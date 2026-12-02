@@ -40,3 +40,25 @@ Verify: npm test = 4 arquivos, 141/141 passando, 0 erros nao tratados; tsc --noE
 
 ## Tarefa 11: Testes de integracao E2E do servidor MCP e API do painel [COMPLETE] (claude, 2026-12-02T12:33:39)
 Verify: npm test = 6 arquivos, 168/168, sem skips e com 0 erros nao tratados; tsc --noEmit exit 0. tests/mcp-e2e.test.ts (12) e tests/api-dashboard.test.ts (15) passam pelo fetch real exportado de src/index.ts (roteador, auth, transporte do MCP SDK, tools, services, D1 e DO reais); so AI, Vectorize e a API do GitHub sao falsos, e o GitHub falso registra as chamadas para provar que nenhuma escrita aconteceu. MCP: 401 com Bearer ausente ou errado; initialize; 28 tools; 4 prompts (resumo-projeto com dados reais); fluxo create->claim (dependencia recusada)->lock e conflito->context pack->handoff (libera locks)->claim pelo novo agente->complete; save_memory->semantic_search agent-memory->query_memory; create_branch/commit_files/open_pull_request na branch padrao recusados como forbidden sem nenhuma escrita; command le na hora, faz preview e aplica com confirm=true, salva ADR e responde unknown. Painel: login so do email permitido (403 para outro email ou chave), cookie __Host- HttpOnly Secure Lax de 30 dias, me, cookie adulterado 401, logout, CSRF (Origin, Sec-Fetch-Site, Content-Type), 404/405 com Allow, assets, command preview/confirm, dashboard agregado, quota com rebalance, rebalance de tarefa unica (409 para alvo esgotado), memories GET/POST com filtros e busca, index status/search/reindex (.env fora do plano), webhook pelo roteador. Refatoracao: o harness de fakes foi movido para tests/fakes.ts e reaproveitado pelo rebalancer-context.test.ts; testSecrets adicionado em helpers.ts. Observacao: POST /api/agents/:id/quota cria perfil para qualquer id valido (por desenho, para subagentes); um id digitado errado no painel vira perfil novo sem capacidades.
+
+## Tarefa 12: Validacao final [COMPLETE] (claude, 2026-12-02T13:18:13)
+Validacao final + provisionamento em producao.
+
+FEITO (verificado):
+- Suite: 181 testes passando (7 arquivos + auth-github), tsc --noEmit limpo, 0 unhandled errors.
+- Producao: https://mandeta-devflow-mcp.mandetalucas.workers.dev (D1 mandeta-devflow-db, Vectorize 1024/cosine com indices scope/category/project_id, Workers AI, Queue, DO, assets com CSP).
+- /mcp: 28 tools, Bearer MCP_AUTH_TOKEN; Claude Code MCP devflow-cloud conectado.
+- Webhook GitHub ativo (ping 200, push 202 -> sync incremental). Reindex full: 48 arquivos, 329 chunks; semantic_search devolve resultados relevantes.
+- Login do painel com GitHub OAuth (decisao do usuario, altera contrato de auth da SPEC): so o user id 183038437; state em cookie __Host- comparado em tempo constante; token GitHub descartado; mesma sessao 30 dias. Chave mestra mantida como acesso de emergencia recolhido. Login real confirmado em log (github_login.ok).
+- Bug de producao corrigido: GitHubClient "Illegal invocation" (fetch global guardado como metodo) + teste de regressao.
+- Repo privado Lucasltx1/mandeta-devflow-mcp, commits ate d8d6082.
+
+RISCOS / PENDENTES:
+- GITHUB_TOKEN e o token OAuth amplo do gh (repo em todas as contas); trocar por fine-grained PAT so deste repo.
+- Valores de client secret OAuth vazaram no chat (d950f..., efdf5e...); revogar no GitHub se ainda existirem.
+- Testes rodam com compat date 2026-08-22 (limite do workerd do vitest-pool), producao usa 2026-11-29.
+- Sem rate limit no login por chave mestra.
+- ALLOWED_USER_EMAIL commitado no wrangler.jsonc (repo privado).
+- Erros de input em RPC do DO aparecem como uncaught nos logs; quota para agent id desconhecido cria perfil.
+- Cobertura nao medida; npm audit: 7 high em devDependencies.
+- Supabase nao e usado pela stack.
