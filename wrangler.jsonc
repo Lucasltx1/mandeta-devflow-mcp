@@ -10,13 +10,6 @@
     "traces": { "enabled": true }
   },
 
-  // Panel UI (public/index.html, styles.css, app.js). The Worker handles /mcp, /api/* and /webhooks/* first.
-  "assets": {
-    "directory": "./public",
-    "binding": "ASSETS",
-    "run_worker_first": ["/mcp", "/mcp/*", "/api/*", "/webhooks/*"]
-  },
-
   "d1_databases": [
     {
       "binding": "DB",
@@ -64,18 +57,13 @@
     { "tag": "v1", "new_sqlite_classes": ["AgentCoordinatorDO"] }
   ],
 
-  // Non-secret config. Secrets (MCP_AUTH_TOKEN, GITHUB_TOKEN, GITHUB_WEBHOOK_SECRET, SESSION_SECRET,
-  // PANEL_MASTER_KEY) go through `wrangler secret put` and .dev.vars locally — never in this file.
+  // Non-secret config. Secrets (MCP_AUTH_TOKEN, GITHUB_TOKEN, GITHUB_WEBHOOK_SECRET) go through `wrangler secret put` and .dev.vars locally — never in this file.
   "vars": {
     "ALLOWED_USER_EMAIL": "mandetalucas@gmail.com",
     "CF_ACCESS_TEAM_DOMAIN": "",
     "CF_ACCESS_AUD": "",
     "GITHUB_REPO_OWNER": "Lucasltx1",
     "GITHUB_REPO_NAME": "mandeta-devflow-mcp",
-    "GITHUB_DEFAULT_BRANCH": "main",
-    // Panel login with GitHub: OAuth App client id (public) and the only GitHub user id allowed.
-    // The client secret is a secret: npx wrangler secret put GITHUB_OAUTH_CLIENT_SECRET
-    "GITHUB_OAUTH_CLIENT_ID": "Ov23lioD8dlR33SVQhZb",
-    "ALLOWED_GITHUB_USER_ID": "183038437"
+    "GITHUB_DEFAULT_BRANCH": "main"
   }
 }

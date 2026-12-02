@@ -2,15 +2,10 @@ import { env } from "cloudflare:workers";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ACCESS_JWT_HEADER,
-  SESSION_COOKIE_NAME,
-  SESSION_TTL_SEC,
   authErrorResponse,
   authenticate,
-  buildSessionCookie,
-  createSessionToken,
   resetJwksCache,
   timingSafeEqualString,
-  verifyPanelLogin,
 } from "../src/auth";
 import { GitHubClient } from "../src/github/client";
 import { ProtectedBranchError, type IndexJobMessage } from "../src/github/types";
@@ -30,8 +25,6 @@ const ALLOWED = "owner@example.com";
 const TEAM = "team.cloudflareaccess.com";
 const AUD = "test-aud-0123456789";
 const MCP_TOKEN = "t".repeat(40);
-const SESSION_SECRET = "s".repeat(40);
-const MASTER_KEY = "m".repeat(40);
 const WEBHOOK_SECRET = "w".repeat(40);
 const NOW = Date.UTC(2026, 11, 1, 12, 0, 0);
 const NOW_SEC = Math.floor(NOW / 1000);
@@ -41,8 +34,6 @@ const authEnv = {
   CF_ACCESS_TEAM_DOMAIN: TEAM,
   CF_ACCESS_AUD: AUD,
   MCP_AUTH_TOKEN: MCP_TOKEN,
-  SESSION_SECRET,
-  PANEL_MASTER_KEY: MASTER_KEY,
 };
 const noAccessEnv = { ...authEnv, CF_ACCESS_TEAM_DOMAIN: "", CF_ACCESS_AUD: "" };
 
@@ -87,7 +78,7 @@ const jwksFetcher = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit)
 ) as unknown as typeof fetch & ReturnType<typeof vi.fn>;
 
 function req(headers: Record<string, string> = {}): Request {
-  return new Request("https://devflow.example.com/api/status", { headers });
+  return new Request("https://devflow.example.com/mcp", { headers });
 }
 
 beforeAll(async () => {
@@ -130,13 +121,13 @@ describe("timingSafeEqualString", () => {
 
 describe("authenticate(/mcp) with Bearer token", () => {
   it("accepts the exact MCP_AUTH_TOKEN", async () => {
-    const result = await authenticate(req({ Authorization: `Bearer ${MCP_TOKEN}` }), authEnv, "mcp", { now: NOW });
+    const result = await authenticate(req({ Authorization: `Bearer ${MCP_TOKEN}` }), authEnv, { now: NOW });
     expect(result).toEqual({ ok: true, principal: { kind: "bearer" } });
   });
 
   it("compares the bearer token in constant time", async () => {
     const spy = vi.spyOn(crypto.subtle, "timingSafeEqual");
-    await authenticate(req({ Authorization: `Bearer ${MCP_TOKEN}` }), authEnv, "mcp", { now: NOW });
+    await authenticate(req({ Authorization: `Bearer ${MCP_TOKEN}` }), authEnv, { now: NOW });
     expect(spy).toHaveBeenCalled();
   });
 
@@ -147,29 +138,29 @@ describe("authenticate(/mcp) with Bearer token", () => {
     ["non-bearer scheme", `Basic ${MCP_TOKEN}`],
     ["empty bearer", "Bearer "],
   ])("rejects %s with 401", async (_name, header) => {
-    const result = await authenticate(req({ Authorization: header }), authEnv, "mcp", { now: NOW });
+    const result = await authenticate(req({ Authorization: header }), authEnv, { now: NOW });
     expect(result).toMatchObject({ ok: false, status: 401 });
   });
 
   it("rejects a request without credentials and advertises Bearer auth", async () => {
-    const result = await authenticate(req(), authEnv, "mcp", { now: NOW });
+    const result = await authenticate(req(), authEnv, { now: NOW });
     expect(result.ok).toBe(false);
     if (result.ok) return;
-    const response = authErrorResponse(result, "mcp");
+    const response = authErrorResponse(result);
     expect(response.status).toBe(401);
     expect(response.headers.get("WWW-Authenticate")).toContain("Bearer");
     expect(await response.text()).not.toContain(MCP_TOKEN);
   });
 
   it("fails closed (500) when MCP_AUTH_TOKEN is missing or too short", async () => {
-    const result = await authenticate(req({ Authorization: "Bearer anything" }), { ...authEnv, MCP_AUTH_TOKEN: "short" }, "mcp", {
+    const result = await authenticate(req({ Authorization: "Bearer anything" }), { ...authEnv, MCP_AUTH_TOKEN: "short" }, {
       now: NOW,
     });
     expect(result).toMatchObject({ ok: false, status: 500, error: "auth_not_configured" });
   });
 
   it("fails closed (500) when ALLOWED_USER_EMAIL is not configured", async () => {
-    const result = await authenticate(req({ Authorization: `Bearer ${MCP_TOKEN}` }), { ...authEnv, ALLOWED_USER_EMAIL: "" }, "mcp", {
+    const result = await authenticate(req({ Authorization: `Bearer ${MCP_TOKEN}` }), { ...authEnv, ALLOWED_USER_EMAIL: "" }, {
       now: NOW,
     });
     expect(result).toMatchObject({ ok: false, status: 500 });
@@ -181,8 +172,8 @@ describe("authenticate(/mcp) with Bearer token", () => {
 // ---------------------------------------------------------------------------------------------
 
 describe("authenticate with Cf-Access-Jwt-Assertion", () => {
-  const run = async (token: string, surface: "panel" | "mcp" = "panel", e = authEnv) =>
-    authenticate(req({ [ACCESS_JWT_HEADER]: token }), e, surface, { now: NOW, fetcher: jwksFetcher });
+  const run = async (token: string, e = authEnv) =>
+    authenticate(req({ [ACCESS_JWT_HEADER]: token }), e, { now: NOW, fetcher: jwksFetcher });
 
   it("accepts a valid JWT for ALLOWED_USER_EMAIL and fetches the team JWKS", async () => {
     const result = await run(await signJwt(baseClaims()));
@@ -198,11 +189,6 @@ describe("authenticate with Cf-Access-Jwt-Assertion", () => {
   it("returns 403 for a validly signed JWT of another email (no self-registration)", async () => {
     const result = await run(await signJwt(baseClaims({ email: "intruder@example.com" })));
     expect(result).toEqual({ ok: false, status: 403, error: "forbidden" });
-  });
-
-  it("returns 403 for another email on /mcp too", async () => {
-    const result = await run(await signJwt(baseClaims({ email: "intruder@example.com" })), "mcp");
-    expect(result).toMatchObject({ ok: false, status: 403 });
   });
 
   it.each<[string, Record<string, unknown>]>([
@@ -238,98 +224,32 @@ describe("authenticate with Cf-Access-Jwt-Assertion", () => {
 
   it("returns 401 (not 500) when the JWKS endpoint fails", async () => {
     const failing = vi.fn(async () => new Response("down", { status: 503 })) as unknown as typeof fetch;
-    const result = await authenticate(req({ [ACCESS_JWT_HEADER]: await signJwt(baseClaims()) }), authEnv, "panel", {
+    const result = await authenticate(req({ [ACCESS_JWT_HEADER]: await signJwt(baseClaims()) }), authEnv, {
       now: NOW,
       fetcher: failing,
     });
     expect(result).toMatchObject({ ok: false, status: 401 });
   });
 
-  it("accepts a service token only on /mcp, never on the panel", async () => {
+  it("accepts a Cloudflare Access service token", async () => {
     const token = await signJwt(baseClaims({ email: undefined, common_name: "client-id.access" }));
-    expect(await run(token, "mcp")).toEqual({ ok: true, principal: { kind: "access_service_token", clientId: "client-id.access" } });
-    expect(await run(token, "panel")).toMatchObject({ ok: false, status: 403 });
+    expect(await run(token)).toEqual({ ok: true, principal: { kind: "access_service_token", clientId: "client-id.access" } });
   });
 
-  it("ignores the Access header when Access is not configured (header could be forged)", async () => {
-    const result = await run(await signJwt(baseClaims()), "panel", noAccessEnv);
+  it("prefers the Bearer header over an Access JWT when both are present", async () => {
+    const result = await authenticate(
+      req({ Authorization: `Bearer ${"x".repeat(40)}`, [ACCESS_JWT_HEADER]: await signJwt(baseClaims()) }),
+      authEnv,
+      { now: NOW, fetcher: jwksFetcher },
+    );
     expect(result).toMatchObject({ ok: false, status: 401 });
     expect(jwksFetcher).not.toHaveBeenCalled();
   });
-});
 
-// ---------------------------------------------------------------------------------------------
-// Single-user login + 30-day HttpOnly session cookie
-// ---------------------------------------------------------------------------------------------
-
-describe("panel login and session cookie", () => {
-  it("issues an HttpOnly; Secure; SameSite=Lax cookie valid for 30 days", async () => {
-    const cookie = await buildSessionCookie(authEnv, NOW);
-    expect(SESSION_TTL_SEC).toBe(30 * 24 * 60 * 60);
-    expect(cookie.startsWith(`${SESSION_COOKIE_NAME}=`)).toBe(true);
-    expect(cookie).toContain(`Max-Age=${SESSION_TTL_SEC}`);
-    expect(cookie).toContain("HttpOnly");
-    expect(cookie).toContain("Secure");
-    expect(cookie).toContain("SameSite=Lax");
-    expect(cookie).toContain("Path=/");
-    expect(cookie).not.toContain(SESSION_SECRET);
-  });
-
-  const cookieHeader = async (nowMs: number, email = ALLOWED, secret = SESSION_SECRET): Promise<string> => {
-    const { token } = await createSessionToken(secret, email, nowMs);
-    return `other=1; ${SESSION_COOKIE_NAME}=${token}`;
-  };
-
-  it("authenticates the panel with a fresh session cookie", async () => {
-    const result = await authenticate(req({ Cookie: await cookieHeader(NOW) }), noAccessEnv, "panel", { now: NOW });
-    expect(result).toMatchObject({ ok: true, principal: { kind: "session", email: ALLOWED } });
-  });
-
-  it("keeps the session valid for the whole 30 days without re-login", async () => {
-    const at = NOW + (SESSION_TTL_SEC - 60) * 1000;
-    const result = await authenticate(req({ Cookie: await cookieHeader(NOW) }), noAccessEnv, "panel", { now: at });
-    expect(result.ok).toBe(true);
-  });
-
-  it("rejects the session after 30 days", async () => {
-    const at = NOW + (SESSION_TTL_SEC + 1) * 1000;
-    const result = await authenticate(req({ Cookie: await cookieHeader(NOW) }), noAccessEnv, "panel", { now: at });
+  it("ignores the Access header when Access is not configured (header could be forged)", async () => {
+    const result = await run(await signJwt(baseClaims()), noAccessEnv);
     expect(result).toMatchObject({ ok: false, status: 401 });
-  });
-
-  it("rejects a cookie signed with another secret or tampered", async () => {
-    const forged = await cookieHeader(NOW, ALLOWED, "x".repeat(40));
-    expect(await authenticate(req({ Cookie: forged }), noAccessEnv, "panel", { now: NOW })).toMatchObject({ status: 401 });
-
-    const { token } = await createSessionToken(SESSION_SECRET, ALLOWED, NOW);
-    const [v, email, exp, sig] = token.split(".");
-    const extended = `${v}.${email}.${Number(exp) + 86_400}.${sig}`;
-    const result = await authenticate(req({ Cookie: `${SESSION_COOKIE_NAME}=${extended}` }), noAccessEnv, "panel", { now: NOW });
-    expect(result).toMatchObject({ ok: false, status: 401 });
-  });
-
-  it("returns 403 for a validly signed session of another email", async () => {
-    const result = await authenticate(req({ Cookie: await cookieHeader(NOW, "intruder@example.com") }), noAccessEnv, "panel", {
-      now: NOW,
-    });
-    expect(result).toMatchObject({ ok: false, status: 403 });
-  });
-
-  it("does not accept the session cookie on /mcp", async () => {
-    const result = await authenticate(req({ Cookie: await cookieHeader(NOW) }), noAccessEnv, "mcp", { now: NOW });
-    expect(result).toMatchObject({ ok: false, status: 401 });
-  });
-
-  it("logs in only with ALLOWED_USER_EMAIL + master key", async () => {
-    expect((await verifyPanelLogin(authEnv, " OWNER@example.com ", MASTER_KEY)).ok).toBe(true);
-    expect(await verifyPanelLogin(authEnv, "intruder@example.com", MASTER_KEY)).toMatchObject({ ok: false, status: 403 });
-    expect(await verifyPanelLogin(authEnv, ALLOWED, "wrong-key")).toMatchObject({ ok: false, status: 403 });
-    expect(await verifyPanelLogin(authEnv, undefined, undefined)).toMatchObject({ ok: false, status: 403 });
-  });
-
-  it("fails closed (500) when the master key or session secret is not configured", async () => {
-    expect(await verifyPanelLogin({ ...authEnv, PANEL_MASTER_KEY: "" }, ALLOWED, "")).toMatchObject({ status: 500 });
-    expect(await verifyPanelLogin({ ...authEnv, SESSION_SECRET: "short" }, ALLOWED, MASTER_KEY)).toMatchObject({ status: 500 });
+    expect(jwksFetcher).not.toHaveBeenCalled();
   });
 });
 

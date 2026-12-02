@@ -1,9 +1,7 @@
 /**
- * Worker entry (docs/SPEC.md "Arquitetura"): routes /mcp, /webhooks/github and /api/*; anything
- * else is served from Workers Assets (public/). Also the INDEX_QUEUE consumer and the
- * AgentCoordinatorDO export.
+ * Worker entry (docs/SPEC.md "Arquitetura"): routes /mcp and /webhooks/github; anything else is
+ * 404. Also the INDEX_QUEUE consumer and the AgentCoordinatorDO export.
  */
-import { handleApi } from "./api/routes";
 import { authenticate, authErrorResponse } from "./auth";
 import { getCoordinator } from "./do/coordinator";
 import type { AppEnv } from "./env";
@@ -36,13 +34,15 @@ async function route(request: Request, env: AppEnv): Promise<Response> {
   const { pathname } = new URL(request.url);
 
   if (isPath(pathname, "/mcp")) {
-    const auth = await authenticate(request, env, "mcp");
-    if (!auth.ok) return authErrorResponse(auth, "mcp");
+    const auth = await authenticate(request, env);
+    if (!auth.ok) return authErrorResponse(auth);
     return handleMcpRequest(request, { env, coord: coordinatorClient(env) });
   }
   if (pathname === "/webhooks/github") return handleGithubWebhook(request, env);
-  if (isPath(pathname, "/api")) return handleApi(request, { env, coord: coordinatorClient(env) });
-  return env.ASSETS.fetch(request);
+  return new Response(JSON.stringify({ success: false, data: null, error: "not_found" }), {
+    status: 404,
+    headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+  });
 }
 
 export default {
