@@ -24,7 +24,7 @@ Tudo roda na Cloudflare. Não é preciso rodar nada localmente para usar o paine
 O login do painel **não** configura o MCP: o Claude se autentica no `/mcp` com o `MCP_AUTH_TOKEN`, separadamente, em cada máquina.
 
 1. Instale o Claude Code no computador.
-2. Tenha em mãos o `MCP_AUTH_TOKEN`. Guarde-o num gerenciador de senhas; nunca o envie por chat ou e-mail nem o commite.
+2. Tenha em mãos o `MCP_AUTH_TOKEN` (veja [Onde encontrar cada item](#onde-encontrar-cada-item)). Guarde-o num gerenciador de senhas; nunca o envie por chat ou e-mail nem o commite.
 3. Rode uma vez:
    ```bash
    claude mcp add --transport http --scope user devflow-cloud https://mandeta-devflow-mcp.mandetalucas.workers.dev/mcp --header "Authorization: Bearer <MCP_AUTH_TOKEN>"
@@ -33,6 +33,27 @@ O login do painel **não** configura o MCP: o Claude se autentica no `/mcp` com 
 5. Para remover: `claude mcp remove devflow-cloud --scope user`.
 
 > Claude Desktop / claude.ai: a tela de conector personalizado costuma exigir OAuth e não aceitar token fixo no cabeçalho, então hoje o caminho suportado é o Claude Code (ou um cliente que aceite cabeçalho `Authorization`).
+
+### Onde encontrar cada item
+
+> **Secrets da Cloudflare não podem ser lidos de volta.** O painel e o `wrangler` só mostram os **nomes** (Cloudflare → Workers & Pages → `mandeta-devflow-mcp` → Settings → Variables and Secrets, ou `npx wrangler secret list`). Os valores gerados no setup ficam **somente** no arquivo local de credenciais do computador onde o setup foi feito: `%USERPROFILE%.devflowmandeta-devflow-mcp.credentials.json`. Copie-os para um gerenciador de senhas.
+
+| Item | Para que serve | Onde encontrar |
+|---|---|---|
+| URL do painel / `/mcp` | Acessar o painel e conectar o MCP | Topo deste README, ou Cloudflare → Workers & Pages → `mandeta-devflow-mcp` (campo *Domains & Routes*) |
+| `MCP_AUTH_TOKEN` | Conectar o Claude Code ao `/mcp` | Arquivo de credenciais, chave `MCP_AUTH_TOKEN` |
+| `PANEL_MASTER_KEY` | Acesso de emergência do painel | Arquivo de credenciais, chave `PANEL_MASTER_KEY` |
+| E-mail autorizado (`ALLOWED_USER_EMAIL`) | Acesso de emergência do painel | `wrangler.jsonc` → `vars` |
+| `ALLOWED_GITHUB_USER_ID` | Única conta GitHub aceita no painel | `wrangler.jsonc` → `vars`. Seu id: `gh api user --jq .id` ou `https://api.github.com/users/<seu-login>` |
+| `GITHUB_OAUTH_CLIENT_ID` | Login com GitHub | `wrangler.jsonc` → `vars`, ou GitHub → Settings → Developer settings → OAuth Apps → o app |
+| `GITHUB_OAUTH_CLIENT_SECRET` | Login com GitHub | Só aparece no GitHub no momento em que é gerado (mesma página do OAuth App). Não dá para ler de novo |
+| `GITHUB_WEBHOOK_SECRET` | Assinatura do webhook | Arquivo de credenciais. No GitHub: repositório → Settings → Webhooks (o campo fica oculto depois de salvo) |
+| `SESSION_SECRET` | Assina o cookie de sessão do painel | Arquivo de credenciais (não é usado manualmente) |
+| `GITHUB_TOKEN` | Worker ler/escrever no repositório | Secret da Cloudflare. Para criar um novo: GitHub → Settings → Developer settings → Personal access tokens → Fine-grained tokens |
+| Config do MCP no Claude Code | Saber se está conectado | `claude mcp list` (fica salva em `~/.claude.json`) |
+| Logs de produção | Diagnosticar erros | `npx wrangler tail` ou Cloudflare → Workers & Pages → `mandeta-devflow-mcp` → Logs |
+
+**Perdeu um valor?** Gere outro e grave no Worker: `npx wrangler secret put <NOME>`, colando o valor quando pedido (nunca na própria linha de comando). Ex.: novo `MCP_AUTH_TOKEN` com `node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"`; depois refaça o `claude mcp add` em cada computador. Um novo `SESSION_SECRET` desloga todas as sessões; um novo `GITHUB_WEBHOOK_SECRET` precisa ser colado também no webhook do GitHub.
 
 ---
 
