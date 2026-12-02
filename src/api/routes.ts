@@ -14,6 +14,7 @@ import {
   verifyPanelLogin,
   type Principal,
 } from "../auth";
+import { GITHUB_CALLBACK_PATH, finishGithubLogin, startGithubLogin } from "../auth-github";
 import { ConfigError, type AppEnv } from "../env";
 import { GitHubApiError, GitHubInputError, GitHubRateLimitError, ProtectedBranchError } from "../github/types";
 import { enqueueReindex } from "../indexing/queue-consumer";
@@ -276,6 +277,8 @@ export async function handleApi(request: Request, deps: ApiDeps): Promise<Respon
 
     // Public auth endpoints (login is rate-limited only by the 32+ char master key; see report).
     if (url.pathname === "/api/auth/login") return method === "POST" ? await login(request, deps.env) : fail(405, "method_not_allowed");
+    if (url.pathname === "/api/auth/github/login") return method === "GET" ? startGithubLogin(request, deps.env) : fail(405, "method_not_allowed");
+    if (url.pathname === GITHUB_CALLBACK_PATH) return method === "GET" ? await finishGithubLogin(request, deps.env) : fail(405, "method_not_allowed");
     if (url.pathname === "/api/auth/logout") {
       return method === "POST" ? ok({ loggedOut: true }, 200, { "Set-Cookie": buildClearSessionCookie() }) : fail(405, "method_not_allowed");
     }

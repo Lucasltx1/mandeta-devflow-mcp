@@ -14,6 +14,9 @@ export const TEST_BINDINGS = {
   PANEL_MASTER_KEY: "test-master-key-0123456789abcdef0123456789",
   GITHUB_WEBHOOK_SECRET: "test-webhook-secret-0123456789abcdef0123",
   GITHUB_TOKEN: "test-github-token-not-a-real-credential-0001",
+  GITHUB_OAUTH_CLIENT_ID: "test-oauth-client-id",
+  GITHUB_OAUTH_CLIENT_SECRET: "test-oauth-client-secret-0123456789abcdef",
+  ALLOWED_GITHUB_USER_ID: "4242",
 } as const;
 
 const TEST_COMPATIBILITY_DATE = "2026-08-22";

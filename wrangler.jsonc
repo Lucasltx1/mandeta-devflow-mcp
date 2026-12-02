@@ -72,6 +72,10 @@
     "CF_ACCESS_AUD": "",
     "GITHUB_REPO_OWNER": "Lucasltx1",
     "GITHUB_REPO_NAME": "mandeta-devflow-mcp",
-    "GITHUB_DEFAULT_BRANCH": "main"
+    "GITHUB_DEFAULT_BRANCH": "main",
+    // Panel login with GitHub: OAuth App client id (public) and the only GitHub user id allowed.
+    // The client secret is a secret: npx wrangler secret put GITHUB_OAUTH_CLIENT_SECRET
+    "GITHUB_OAUTH_CLIENT_ID": "",
+    "ALLOWED_GITHUB_USER_ID": "183038437"
   }
 }

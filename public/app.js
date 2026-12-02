@@ -1002,7 +1002,30 @@ async function runCommand(text, confirm = false) {
   }
 }
 
+const AUTH_ERROR_MESSAGES = {
+  forbidden: "Esta conta do GitHub não está autorizada neste console.",
+  denied: "Login cancelado no GitHub.",
+  state: "A tentativa de login expirou ou é inválida. Tente novamente.",
+  github_unavailable: "Não foi possível falar com o GitHub agora. Tente novamente em instantes.",
+  not_configured: "Login com GitHub ainda não configurado no servidor.",
+};
+
+/** Reads ?auth_error=<code> set by the GitHub callback, then removes it from the URL. */
+function takeAuthError() {
+  const url = new URL(window.location.href);
+  const code = url.searchParams.get("auth_error");
+  if (code === null) return null;
+  url.searchParams.delete("auth_error");
+  window.history.replaceState(null, "", url.pathname + url.search + url.hash);
+  return Object.hasOwn(AUTH_ERROR_MESSAGES, code) ? AUTH_ERROR_MESSAGES[code] : "Falha no login.";
+}
+
 async function bootstrapAuth() {
+  const authError = takeAuthError();
+  if (authError !== null) {
+    showAuthGate(authError);
+    return;
+  }
   try {
     state.auth = await apiFetch("/api/auth/me");
     showAppShell();

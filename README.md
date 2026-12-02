@@ -60,17 +60,23 @@ Em produção (via `wrangler secret put`) ou localmente em `.dev.vars` (nunca co
 
 ---
 
-## Login Único por E-mail (Cloudflare Access + Fallback 30 dias)
+## Login do Painel (GitHub + alternativas, sessão de 30 dias)
 
-Não existe tela nem endpoint de cadastro de novos usuários.
+Não existe tela nem endpoint de cadastro de novos usuários. Todas as formas abaixo emitem o mesmo cookie `__Host-devflow_session` (`HttpOnly; Secure; SameSite=Lax`, HMAC-SHA256, 30 dias).
 
-1. **Modo Principal (Cloudflare Access / Zero Trust — zero fricção)**:
+0. **Login com GitHub (padrão do painel)**:
+   - Crie um **OAuth App** em GitHub → Settings → Developer settings → OAuth Apps, com *Authorization callback URL* = `https://<seu-worker>/api/auth/github/callback`.
+   - Em `wrangler.jsonc`: `GITHUB_OAUTH_CLIENT_ID` = Client ID e `ALLOWED_GITHUB_USER_ID` = id numérico da sua conta (`gh api user --jq .id`). O id é usado em vez do login porque nunca muda nem é reaproveitado.
+   - Secret: `npx wrangler secret put GITHUB_OAUTH_CLIENT_SECRET`.
+   - Qualquer outra conta do GitHub é recusada (`/?auth_error=forbidden`). O token do GitHub é usado uma vez para ler `/user` e descartado.
+
+1. **Cloudflare Access / Zero Trust (opcional)**:
    - Crie uma aplicação *Self-hosted* no **Cloudflare Zero Trust → Access → Applications** apontando para a URL do Worker.
    - Adicione uma política **Allow** restrita exclusivamente a `Emails` = seu `ALLOWED_USER_EMAIL`.
    - Preencha `CF_ACCESS_TEAM_DOMAIN` (ex.: `seutime.cloudflareaccess.com`) e `CF_ACCESS_AUD` (Application Audience Tag) em `wrangler.jsonc`.
    - O Worker valida a assinatura RS256 de `Cf-Access-Jwt-Assertion` via JWKS e bloqueia qualquer e-mail diferente de `ALLOWED_USER_EMAIL` com `HTTP 403`.
-2. **Fallback Integrado (sem Cloudflare Access)**:
-   - Na primeira abertura do painel, informe `ALLOWED_USER_EMAIL` + `PANEL_MASTER_KEY`.
+2. **Acesso de emergência (chave mestra)**:
+   - No painel, abra "Acesso de emergência" e informe `ALLOWED_USER_EMAIL` + `PANEL_MASTER_KEY`.
    - O servidor emite o cookie `__Host-devflow_session` (`HttpOnly; Secure; SameSite=Lax`, assinado via HMAC-SHA256) válido por **30 dias**, sem pedir login a cada acesso.
 
 ---
