@@ -170,7 +170,9 @@ export class GitHubClient {
     this.owner = requireVar(env, "GITHUB_REPO_OWNER");
     this.repo = requireVar(env, "GITHUB_REPO_NAME");
     this.configuredDefaultBranch = validateBranchName(requireVar(env, "GITHUB_DEFAULT_BRANCH"));
-    this.fetcher = options.fetcher ?? fetch;
+    // Never store the global fetch as a method: workerd throws "Illegal invocation" when it is
+    // called with `this` bound to another object. Resolve it at call time instead.
+    this.fetcher = options.fetcher ?? ((input, init) => fetch(input, init));
   }
 
   get fullName(): string {

@@ -535,3 +535,21 @@ describe("GitHubClient default-branch guardrail", () => {
     expect(writes(calls)).toHaveLength(1);
   });
 });
+
+describe("GitHubClient default fetcher", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("calls the global fetch unbound, as workerd requires (regression: Illegal invocation in production)", async () => {
+    // Mirrors workerd: the real fetch throws when invoked with a `this` other than globalThis.
+    const brandedFetch = function (this: unknown, input: RequestInfo | URL): Promise<Response> {
+      if (this !== undefined && this !== globalThis) throw new TypeError("Illegal invocation");
+      expect(String(input instanceof Request ? input.url : input)).toBe("https://api.github.com/repos/acme/app");
+      return Promise.resolve(new Response(JSON.stringify({ default_branch: "main" }), { status: 200 }));
+    };
+    vi.stubGlobal("fetch", brandedFetch);
+    const client = new GitHubClient({ ...env, GITHUB_TOKEN: "t".repeat(40), GITHUB_REPO_OWNER: "acme", GITHUB_REPO_NAME: "app" } as never);
+    await expect(client.getDefaultBranch()).resolves.toBe("main");
+  });
+});
