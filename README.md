@@ -1,6 +1,38 @@
 # Mandeta DevFlow MCP
 
-Servidor **MCP (Model Context Protocol)** remoto na **Cloudflare Edge** evoluindo o `devflow` para orquestração multiagente conectado a **1 repositório no GitHub** (leitura + escrita protegida), com busca semântica no **Cloudflare Vectorize**, memória compartilhada (**ADRs**, armadilhas, convenções), **locks e handoffs atômicos** via Durable Object, **login único por e-mail** e **comandos em linguagem padrão**.
+Servidor **MCP (Model Context Protocol)** remoto na **Cloudflare Edge** evoluindo o `devflow` para orquestração multiagente conectado a **1 repositório no GitHub** (leitura + escrita protegida), com busca semântica no **Cloudflare Vectorize**, memória compartilhada (**ADRs**, armadilhas, convenções), **locks e handoffs atômicos** via Durable Object, **login no painel com GitHub (conta única)** e **comandos em linguagem padrão**.
+
+---
+
+## Uso rápido (instância em produção)
+
+- **Painel web:** https://mandeta-devflow-mcp.mandetalucas.workers.dev
+- **Endpoint MCP:** `https://mandeta-devflow-mcp.mandetalucas.workers.dev/mcp`
+- **Webhook do GitHub:** `https://mandeta-devflow-mcp.mandetalucas.workers.dev/webhooks/github`
+
+Tudo roda na Cloudflare. Não é preciso rodar nada localmente para usar o painel ou o MCP.
+
+### Entrar no painel (qualquer computador)
+
+1. Abra https://mandeta-devflow-mcp.mandetalucas.workers.dev.
+2. Clique em **Entrar com GitHub** e autorize. Só a conta GitHub configurada em `ALLOWED_GITHUB_USER_ID` é aceita.
+3. A sessão fica salva por 30 dias naquele navegador.
+4. Se o GitHub estiver indisponível, use **Acesso de emergência**: e-mail autorizado + `PANEL_MASTER_KEY`.
+
+### Conectar o MCP no Claude Code (uma vez por computador)
+
+O login do painel **não** configura o MCP: o Claude se autentica no `/mcp` com o `MCP_AUTH_TOKEN`, separadamente, em cada máquina.
+
+1. Instale o Claude Code no computador.
+2. Tenha em mãos o `MCP_AUTH_TOKEN`. Guarde-o num gerenciador de senhas; nunca o envie por chat ou e-mail nem o commite.
+3. Rode uma vez:
+   ```bash
+   claude mcp add --transport http --scope user devflow-cloud https://mandeta-devflow-mcp.mandetalucas.workers.dev/mcp --header "Authorization: Bearer <MCP_AUTH_TOKEN>"
+   ```
+4. Confira com `claude mcp list`: `devflow-cloud` deve aparecer como `✔ Connected`.
+5. Para remover: `claude mcp remove devflow-cloud --scope user`.
+
+> Claude Desktop / claude.ai: a tela de conector personalizado costuma exigir OAuth e não aceitar token fixo no cabeçalho, então hoje o caminho suportado é o Claude Code (ou um cliente que aceite cabeçalho `Authorization`).
 
 ---
 
@@ -95,7 +127,7 @@ Cada `push` na branch padrão valida `X-Hub-Signature-256` e enfileira apenas os
 
 ## Configuração no Claude (MCP Remoto)
 
-Configure o servidor MCP no Claude (Claude Code / Claude Desktop) apontando para `/mcp` com `Authorization: Bearer <MCP_AUTH_TOKEN>` (ou `Cf-Access-Client-Id` + `Cf-Access-Client-Secret` de Service Token do Cloudflare Access):
+Para a instância em produção, siga [Conectar o MCP no Claude Code](#conectar-o-mcp-no-claude-code-uma-vez-por-computador). Em uma instalação própria, configure o servidor MCP apontando para `/mcp` com `Authorization: Bearer <MCP_AUTH_TOKEN>` (ou `Cf-Access-Client-Id` + `Cf-Access-Client-Secret` de Service Token do Cloudflare Access):
 
 ```json
 {
