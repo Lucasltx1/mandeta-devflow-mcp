@@ -1,0 +1,401 @@
+{
+  "name": "mandeta-devflow-mcp",
+  "summary": "Servidor MCP remoto na Cloudflare evoluindo o devflow para orquestracao multiagente conectado a 1 repositorio GitHub com Vectorize, memoria compartilhada, handoffs, locks e redistribuicao de contexto/tarefas entre IAs.",
+  "stack": "TypeScript, Cloudflare Workers, Durable Objects, Cloudflare D1, Cloudflare Vectorize, Workers AI, Cloudflare Queues, HTML/CSS/JS",
+  "created_at": "2026-12-02T11:00:11",
+  "tasks": [
+    {
+      "title": "Bootstrap Cloudflare Worker, Wrangler e schema D1",
+      "description": "Justificativa Claude: configuracao multi-binding Cloudflare Workers e schema relacional D1 com migracoes SQLite. Cria package.json, tsconfig.json, wrangler.jsonc e migrations/0001_init.sql.",
+      "files": [
+        "package.json",
+        "tsconfig.json",
+        "wrangler.jsonc",
+        "migrations/0001_init.sql",
+        ".gitignore"
+      ],
+      "acceptance": [
+        "package.json com scripts dev, typegen, test e deploy configurados",
+        "wrangler.jsonc valido com bindings DB, VECTORIZE, AI, INDEX_QUEUE, COORDINATOR_DO, ASSETS e observability.enabled=true e observability.traces.enabled=true",
+        "migrations/0001_init.sql cria todas as tabelas e indices do Modelo de dados e aplica sem erros em D1 local"
+      ],
+      "verify": "npx wrangler d1 migrations apply mandeta-devflow-db --local && npx tsc --noEmit",
+      "assignee": "claude",
+      "kind": "build",
+      "spec_sections": [
+        "Arquitetura",
+        "Modelo de dados",
+        "Requisitos não funcionais"
+      ],
+      "depends_on": [],
+      "id": 1,
+      "status": "pending",
+      "report": "",
+      "started_by": "",
+      "reviewer": null,
+      "rounds": 0,
+      "feedback": ""
+    },
+    {
+      "title": "Auth middleware, logger estruturado e Durable Object de coordenacao",
+      "description": "Justificativa Claude: seguranca (timing-safe auth) e concorrencia atomica com SQLite interno do Durable Object. Implementa validacao de env/auth e AgentCoordinatorDO.",
+      "files": [
+        "src/auth.ts",
+        "src/env.ts",
+        "src/do/coordinator.ts",
+        "src/logger.ts"
+      ],
+      "acceptance": [
+        "Middleware rejeita requisicoes sem Authorization Bearer valido com 401 usando comparacao constant-time",
+        "AgentCoordinatorDO garante claim_task atomico com lease_ttl_sec e libera leases expirados",
+        "acquire_file_lock impede colisao entre agentes diferentes no mesmo path e respeita release/TTL"
+      ],
+      "verify": "npx tsc --noEmit",
+      "assignee": "claude",
+      "kind": "build",
+      "spec_sections": [
+        "Arquitetura",
+        "Requisitos não funcionais",
+        "Modelo de dados"
+      ],
+      "depends_on": [
+        1
+      ],
+      "id": 2,
+      "status": "pending",
+      "report": "",
+      "started_by": "",
+      "reviewer": null,
+      "rounds": 0,
+      "feedback": ""
+    },
+    {
+      "title": "Cliente GitHub leitura/escrita protegida e webhook HMAC",
+      "description": "Justificativa Claude: integracao externa GitHub Git Data API, HMAC-SHA256 e guardrails de escrita protegida. Implementa cliente GitHub e handler de webhook.",
+      "files": [
+        "src/github/client.ts",
+        "src/github/webhook.ts",
+        "src/github/types.ts"
+      ],
+      "acceptance": [
+        "Leitura funciona para getTree, getFile com slice de linhas, searchCode, recentCommits, listPullRequests e getPrDiff",
+        "commitFiles e createBranch bloqueiam explicitamente qualquer escrita direta na GITHUB_DEFAULT_BRANCH",
+        "POST /webhooks/github valida X-Hub-Signature-256 via HMAC-SHA256 e rejeita assinatura invalida com 401"
+      ],
+      "verify": "npx tsc --noEmit",
+      "assignee": "claude",
+      "kind": "build",
+      "spec_sections": [
+        "Requisitos funcionais",
+        "Requisitos não funcionais",
+        "Endpoints"
+      ],
+      "depends_on": [
+        2
+      ],
+      "id": 3,
+      "status": "pending",
+      "report": "",
+      "started_by": "",
+      "reviewer": null,
+      "rounds": 0,
+      "feedback": ""
+    },
+    {
+      "title": "Pipeline de chunking, embeddings Workers AI e fila Vectorize",
+      "description": "Justificativa Claude: pipeline assincrono em Cloudflare Queues, chunking com preservacao de linhas e filtro anti-vazamento de segredos. Implementa indexador e consumer de fila.",
+      "files": [
+        "src/indexing/filter.ts",
+        "src/indexing/chunker.ts",
+        "src/indexing/queue-consumer.ts",
+        "src/indexing/search.ts"
+      ],
+      "acceptance": [
+        "Denylist bloqueia .env*, *.pem, *.key, secrets/, node_modules/, dist/ e binarios antes de gerar embeddings",
+        "Chunker preserva path, start_line, end_line e blob_sha em cada chunk para repo-code",
+        "Consumer da INDEX_QUEUE faz upsert no Vectorize via Workers AI (@cf/baai/bge-m3) e atualiza indexed_files e sync_runs no D1"
+      ],
+      "verify": "npx tsc --noEmit",
+      "assignee": "claude",
+      "kind": "build",
+      "spec_sections": [
+        "Requisitos funcionais",
+        "Requisitos não funcionais",
+        "Arquitetura",
+        "Modelo de dados"
+      ],
+      "depends_on": [
+        3
+      ],
+      "id": 4,
+      "status": "pending",
+      "report": "",
+      "started_by": "",
+      "reviewer": null,
+      "rounds": 0,
+      "feedback": ""
+    },
+    {
+      "title": "Servicos de fluxo, handoff, memoria e redistribuicao de IAs",
+      "description": "Justificativa Claude: logica de negocio sutil de handoff, redistribuicao por capacidade/cota e montagem de Context Pack com orcamento de tokens. Implementa servicos de dominio.",
+      "files": [
+        "src/services/workflow.ts",
+        "src/services/memory.ts",
+        "src/services/rebalancer.ts",
+        "src/services/context-pack.ts"
+      ],
+      "acceptance": [
+        "claim_task, heartbeat_task, handoff_task, complete_task e update_task atualizam D1/DO e validam dependencias entre tarefas",
+        "save_memory persiste no D1 e vetoriza no Vectorize (agent-memory) e query_memory retorna resultados ordenados por relevancia",
+        "set_agent_quota e rebalance_tasks redistribuem tarefas pendentes para agente apto; get_context_pack respeita max_tokens"
+      ],
+      "verify": "npx tsc --noEmit",
+      "assignee": "claude",
+      "kind": "build",
+      "spec_sections": [
+        "Requisitos funcionais",
+        "Modelo de dados",
+        "Arquitetura"
+      ],
+      "depends_on": [
+        4
+      ],
+      "id": 5,
+      "status": "pending",
+      "report": "",
+      "started_by": "",
+      "reviewer": null,
+      "rounds": 0,
+      "feedback": ""
+    },
+    {
+      "title": "Servidor MCP Streamable HTTP e API REST do painel",
+      "description": "Justificativa Claude: implementacao completa do servidor MCP Streamable HTTP e camada REST unificada no Worker principal. Conecta ferramentas e rotas HTTP.",
+      "files": [
+        "src/mcp/server.ts",
+        "src/api/routes.ts",
+        "src/index.ts"
+      ],
+      "acceptance": [
+        "Endpoint /mcp registra e executa todas as ferramentas definidas na SPEC (fluxo, locks, rebalance, memoria, GitHub e Vectorize)",
+        "Rotas /api/dashboard, /api/agents/:agentId/quota, /api/tasks/:taskId/rebalance, /api/memories e /api/index/* retornam JSON consistente e autenticado",
+        "Worker principal integra fetch, queue consumer e export da classe AgentCoordinatorDO"
+      ],
+      "verify": "npx tsc --noEmit",
+      "assignee": "claude",
+      "kind": "build",
+      "spec_sections": [
+        "Endpoints",
+        "Arquitetura",
+        "Requisitos funcionais"
+      ],
+      "depends_on": [
+        5
+      ],
+      "id": 6,
+      "status": "pending",
+      "report": "",
+      "started_by": "",
+      "reviewer": null,
+      "rounds": 0,
+      "feedback": ""
+    },
+    {
+      "title": "Shell do painel web, design system e auth da UI",
+      "description": "Cria shell visual do painel operacional em HTML/CSS/JS, sistema de estilos, navegacao entre visoes, auth via sessionStorage e estados base.",
+      "files": [
+        "public/index.html",
+        "public/styles.css",
+        "public/app.js"
+      ],
+      "acceptance": [
+        "Layout dark-mode responsivo com sidebar de navegacao entre as 4 visoes (Quadro, Agentes, Memoria, Indice)",
+        "Modal de autenticacao coleta MCP_AUTH_TOKEN apenas em sessionStorage e aplica header Bearer nas chamadas /api/*",
+        "Estados loading, empty e error funcionam com feedback claro e acao de retry"
+      ],
+      "verify": "Abrir painel via npx wrangler dev e validar navegacao, modal de token e estados loading/empty/error",
+      "assignee": "antigravity",
+      "kind": "ui",
+      "spec_sections": [
+        "Interface",
+        "Endpoints"
+      ],
+      "depends_on": [
+        6
+      ],
+      "id": 7,
+      "status": "pending",
+      "report": "",
+      "started_by": "",
+      "reviewer": null,
+      "rounds": 0,
+      "feedback": ""
+    },
+    {
+      "title": "UI de Quadro de Tarefas, Handoffs, Agentes e Locks",
+      "description": "Implementa na UI o Quadro de Fluxo com Drawer de handoffs e a visao de Agentes, Cotas, Redistribuicao e Locks ativos.",
+      "files": [
+        "public/index.html",
+        "public/styles.css",
+        "public/app.js"
+      ],
+      "acceptance": [
+        "Quadro Kanban exibe colunas PENDING, IN_PROGRESS (com lease timer), REVIEW, COMPLETE e BLOCKED com filtro por projeto/agente",
+        "Drawer lateral mostra detalhes da tarefa, criterios, historico de handoffs e permite reatribuir agente via API",
+        "Visao Agentes & Locks permite alternar cota (available/throttled/exhausted), acionar redistribuicao de pendentes e listar locks ativos"
+      ],
+      "verify": "Validar no navegador criacao/visualizacao de cards, drawer de tarefa, troca de cota e redistribuicao via /api/*",
+      "assignee": "antigravity",
+      "kind": "ui",
+      "spec_sections": [
+        "Interface",
+        "Endpoints"
+      ],
+      "depends_on": [
+        7
+      ],
+      "id": 8,
+      "status": "pending",
+      "report": "",
+      "started_by": "",
+      "reviewer": null,
+      "rounds": 0,
+      "feedback": ""
+    },
+    {
+      "title": "UI de Memoria, Indice Vectorize e documentacao README",
+      "description": "Implementa visoes de Memoria/ADRs e Indice Vectorize + Playground Semantico na UI e escreve README.md completo de configuracao e deploy.",
+      "files": [
+        "public/index.html",
+        "public/app.js",
+        "public/styles.css",
+        "README.md"
+      ],
+      "acceptance": [
+        "Visao Memoria & ADRs permite busca semantica, filtro por categoria e criacao de nova memoria via modal",
+        "Visao Repositorio & Indice exibe status do ultimo sync, dispara reindexacao e executa busca no Playground Semantico",
+        "README.md documenta setup Cloudflare (D1, Vectorize, Queue, Secrets), webhook GitHub e configuracao do cliente MCP no Claude"
+      ],
+      "verify": "Validar busca semantica e criacao de memoria na UI e revisar instrucoes completas no README.md",
+      "assignee": "antigravity",
+      "kind": "ui",
+      "spec_sections": [
+        "Interface",
+        "Endpoints",
+        "Arquitetura"
+      ],
+      "depends_on": [
+        8
+      ],
+      "id": 9,
+      "status": "pending",
+      "report": "",
+      "started_by": "",
+      "reviewer": null,
+      "rounds": 0,
+      "feedback": ""
+    },
+    {
+      "title": "Testes unitarios de seguranca, DO, indexacao e redistribuicao",
+      "description": "Suite de testes unitarios (Vitest) para seguranca, DO locks/leases, GitHub guardrails, chunker/filtro, rebalancer e Context Pack.",
+      "files": [
+        "vitest.config.ts",
+        "tests/auth-webhook.test.ts",
+        "tests/coordinator-do.test.ts",
+        "tests/indexing.test.ts",
+        "tests/rebalancer-context.test.ts"
+      ],
+      "acceptance": [
+        "Testes cobrem auth constant-time, verificacao HMAC-SHA256 de webhook e guardrail contra escrita na branch padrao",
+        "Testes cobrem locks/leases no DO, denylist de segredos no chunker e preservacao de numeros de linha",
+        "Testes cobrem rebalance_tasks por cota/capacidade e limite max_tokens no get_context_pack"
+      ],
+      "verify": "npm test",
+      "assignee": "claude",
+      "kind": "test",
+      "spec_sections": [
+        "Requisitos funcionais",
+        "Requisitos não funcionais",
+        "Modelo de dados"
+      ],
+      "depends_on": [
+        6
+      ],
+      "id": 10,
+      "status": "pending",
+      "report": "",
+      "started_by": "",
+      "reviewer": null,
+      "rounds": 0,
+      "feedback": ""
+    },
+    {
+      "title": "Testes de integracao E2E do servidor MCP e API do painel",
+      "description": "Testes de integracao end-to-end do handler MCP (/mcp), webhook GitHub e API REST do painel com mocks dos servicos externos.",
+      "files": [
+        "tests/mcp-e2e.test.ts",
+        "tests/api-dashboard.test.ts"
+      ],
+      "acceptance": [
+        "Testes end-to-end validam chamadas MCP (/mcp) de fluxo completo (create_project, claim_task, handoff_task, save_memory, semantic_search, commit_files protegido)",
+        "Testes validam endpoints REST do painel (/api/dashboard, /api/agents/:id/quota, /api/tasks/:id/rebalance, /api/memories, /api/index/*) com bindings mockados",
+        "Todos os testes passam sem skips ou falhas apos execucao final"
+      ],
+      "verify": "npm test",
+      "assignee": "claude",
+      "kind": "test",
+      "spec_sections": [
+        "Endpoints",
+        "Requisitos funcionais",
+        "Interface"
+      ],
+      "depends_on": [
+        9,
+        10
+      ],
+      "id": 11,
+      "status": "pending",
+      "report": "",
+      "started_by": "",
+      "reviewer": null,
+      "rounds": 0,
+      "feedback": ""
+    },
+    {
+      "id": 12,
+      "title": "Validacao final",
+      "description": "Revisao final do projeto inteiro pelo claude: testes completos, aderencia a SPEC, seguranca.",
+      "files": [],
+      "kind": "final",
+      "assignee": "claude",
+      "reviewer": null,
+      "acceptance": [
+        "Suite de testes completa executada e passando (ou falhas corrigidas e relatadas)",
+        "Cada requisito funcional da SPEC conferido contra o codigo; lacunas corrigidas ou listadas",
+        "Checagem de seguranca: segredos, validacao de entrada, SQL/XSS, permissoes",
+        "docs/REPORT.md encerra com resumo: o que foi feito, o que falta, riscos"
+      ],
+      "verify": "npm test",
+      "spec_sections": [],
+      "depends_on": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11
+      ],
+      "status": "pending",
+      "report": "",
+      "started_by": "",
+      "rounds": 0,
+      "feedback": ""
+    }
+  ],
+  "updated_at": "2026-12-02T11:00:11"
+}
