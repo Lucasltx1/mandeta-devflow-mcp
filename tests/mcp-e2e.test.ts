@@ -86,6 +86,25 @@ describe("/mcp authentication", () => {
   });
 });
 
+describe("router without the web panel", () => {
+  it.each(["/", "/index.html", "/app.js", "/api/dashboard", "/api/auth/me", "/api/auth/github/login"])("returns 404 for %s", async (path) => {
+    const res = await send(new Request(`${ORIGIN}${path}`));
+    expect(res.status).toBe(404);
+    expect(await res.json()).toEqual({ success: false, data: null, error: "not_found" });
+  });
+
+  it("returns 404 for POST /api/command even with a valid MCP token", async () => {
+    const res = await send(
+      new Request(`${ORIGIN}/api/command`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${testSecrets.MCP_AUTH_TOKEN}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ text: "o que falta fazer?" }),
+      }),
+    );
+    expect(res.status).toBe(404);
+  });
+});
+
 describe("/mcp protocol surface", () => {
   it("initializes and advertises tools and prompts", async () => {
     const init = await rpc<{ serverInfo: { name: string }; capabilities: Record<string, unknown> }>("initialize", {

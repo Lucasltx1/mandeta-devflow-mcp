@@ -1,6 +1,6 @@
 # mandeta-devflow-mcp
 Servidor MCP remoto na Cloudflare evoluindo o devflow para orquestracao multiagente conectado a 1 repositorio GitHub com Vectorize, memoria compartilhada, handoffs, locks e redistribuicao de contexto/tarefas entre IAs.
-Stack: TypeScript, Cloudflare Workers, Durable Objects, Cloudflare D1, Cloudflare Vectorize, Workers AI, Cloudflare Queues, HTML/CSS/JS
+Stack: TypeScript, Cloudflare Workers, Durable Objects, Cloudflare D1, Cloudflare Vectorize, Workers AI, Cloudflare Queues
 
 ## Comandos
 - Rodar: npx wrangler dev

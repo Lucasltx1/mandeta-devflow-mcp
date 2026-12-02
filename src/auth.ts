@@ -1,11 +1,7 @@
 /**
- * Authentication for the single allowed user (docs/SPEC.md "Requisitos não funcionais").
- *
- * - Panel (`/`, `/api/*`): Cloudflare Access JWT (`Cf-Access-Jwt-Assertion`, RS256 via team JWKS,
- *   `aud` = CF_ACCESS_AUD) locked to ALLOWED_USER_EMAIL, or a 30-day HttpOnly session cookie signed
- *   with HMAC-SHA256 (SESSION_SECRET) issued by the single-user login (ALLOWED_USER_EMAIL + PANEL_MASTER_KEY).
- * - MCP (`/mcp`): `Authorization: Bearer <MCP_AUTH_TOKEN>` compared in constant time, or an
- *   Access JWT from a Service Token (or from ALLOWED_USER_EMAIL).
+ * Authentication for `/mcp` (docs/SPEC.md "Requisitos não funcionais"): `Authorization: Bearer
+ * <MCP_AUTH_TOKEN>` compared in constant time, or a Cloudflare Access JWT (`Cf-Access-Jwt-Assertion`,
+ * RS256 via team JWKS, `aud` = CF_ACCESS_AUD) from a Service Token or from ALLOWED_USER_EMAIL.
  *
  * There is deliberately no registration flow: the only identity that can ever authenticate is
  * ALLOWED_USER_EMAIL. Every misconfiguration fails closed.
@@ -13,12 +9,9 @@
 import { ConfigError, requireSecret, requireVar, type AppEnv } from "./env";
 import { logger } from "./logger";
 
-export type AuthSurface = "panel" | "mcp";
-
 export type Principal =
   | { readonly kind: "access_user"; readonly email: string }
   | { readonly kind: "access_service_token"; readonly clientId: string }
-  | { readonly kind: "session"; readonly email: string; readonly expiresAt: number }
   | { readonly kind: "bearer" };
 
 export type AuthFailureStatus = 401 | 403 | 500;
@@ -34,22 +27,14 @@ export interface AuthOptions {
   readonly fetcher?: typeof fetch;
 }
 
-type AuthEnv = Pick<
-  AppEnv,
-  "ALLOWED_USER_EMAIL" | "CF_ACCESS_TEAM_DOMAIN" | "CF_ACCESS_AUD" | "MCP_AUTH_TOKEN" | "SESSION_SECRET" | "PANEL_MASTER_KEY"
->;
+type AuthEnv = Pick<AppEnv, "ALLOWED_USER_EMAIL" | "CF_ACCESS_TEAM_DOMAIN" | "CF_ACCESS_AUD" | "MCP_AUTH_TOKEN">;
 
 export const ACCESS_JWT_HEADER = "Cf-Access-Jwt-Assertion";
-export const SESSION_COOKIE_NAME = "__Host-devflow_session";
-export const SESSION_TTL_SEC = 30 * 24 * 60 * 60;
-
-const SESSION_VERSION = "v1";
 const CLOCK_SKEW_SEC = 60;
 const JWKS_CACHE_TTL_MS = 10 * 60 * 1000;
 const JWKS_MIN_REFETCH_MS = 30 * 1000;
 const JWKS_FETCH_TIMEOUT_MS = 5_000;
 const MAX_JWT_LENGTH = 16_384;
-const MAX_COOKIE_VALUE_LENGTH = 1_024;
 const HOSTNAME_RE = /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
 
 const encoder = new TextEncoder();
@@ -61,12 +46,6 @@ const decoder = new TextDecoder();
 
 export function normalizeEmail(email: string): string {
   return email.trim().toLowerCase();
-}
-
-function base64UrlEncode(bytes: Uint8Array): string {
-  let binary = "";
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
 function base64UrlDecode(input: string): Uint8Array | null {
@@ -107,104 +86,8 @@ export async function timingSafeEqualString(a: string, b: string): Promise<boole
   return crypto.subtle.timingSafeEqual(ha, hb);
 }
 
-async function importHmacKey(secret: string): Promise<CryptoKey> {
-  return crypto.subtle.importKey("raw", encoder.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, [
-    "sign",
-    "verify",
-  ]);
-}
-
 function allowedEmail(env: AuthEnv): string {
   return normalizeEmail(requireVar(env, "ALLOWED_USER_EMAIL"));
-}
-
-// ---------------------------------------------------------------------------------------------
-// Session cookie (HMAC-SHA256, 30 days)
-// ---------------------------------------------------------------------------------------------
-
-/** Signed session token: `v1.<b64url(email)>.<expSec>.<b64url(hmac)>`. */
-export async function createSessionToken(
-  secret: string,
-  email: string,
-  nowMs: number = Date.now(),
-): Promise<{ token: string; expiresAt: number }> {
-  const expSec = Math.floor(nowMs / 1000) + SESSION_TTL_SEC;
-  const payload = `${SESSION_VERSION}.${base64UrlEncode(encoder.encode(normalizeEmail(email)))}.${expSec}`;
-  const key = await importHmacKey(secret);
-  const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode(payload)));
-  return { token: `${payload}.${base64UrlEncode(sig)}`, expiresAt: expSec * 1000 };
-}
-
-/** Verifies signature (constant time via WebCrypto) and expiry. Returns the email or null. */
-export async function verifySessionToken(
-  secret: string,
-  token: string,
-  nowMs: number = Date.now(),
-): Promise<{ email: string; expiresAt: number } | null> {
-  if (token.length > MAX_COOKIE_VALUE_LENGTH) return null;
-  const parts = token.split(".");
-  if (parts.length !== 4) return null;
-  const [version, emailPart, expPart, sigPart] = parts as [string, string, string, string];
-  if (version !== SESSION_VERSION || !/^\d{1,12}$/.test(expPart)) return null;
-  const sig = base64UrlDecode(sigPart);
-  const emailBytes = base64UrlDecode(emailPart);
-  if (sig === null || emailBytes === null) return null;
-
-  const key = await importHmacKey(secret);
-  const valid = await crypto.subtle.verify("HMAC", key, sig, encoder.encode(`${version}.${emailPart}.${expPart}`));
-  if (!valid) return null;
-
-  const expSec = Number(expPart);
-  const nowSec = Math.floor(nowMs / 1000);
-  if (expSec <= nowSec || expSec > nowSec + SESSION_TTL_SEC + CLOCK_SKEW_SEC) return null;
-  return { email: decoder.decode(emailBytes), expiresAt: expSec * 1000 };
-}
-
-export function readCookie(request: Request, name: string): string | null {
-  const header = request.headers.get("Cookie");
-  if (header === null) return null;
-  for (const part of header.split(";")) {
-    const index = part.indexOf("=");
-    if (index === -1) continue;
-    if (part.slice(0, index).trim() === name) return part.slice(index + 1).trim();
-  }
-  return null;
-}
-
-/** `Set-Cookie` value for a fresh 30-day session. `__Host-` prefix forces Secure + Path=/ + no Domain. */
-export async function buildSessionCookie(env: AuthEnv, nowMs: number = Date.now()): Promise<string> {
-  const secret = requireSecret(env, "SESSION_SECRET");
-  const { token } = await createSessionToken(secret, allowedEmail(env), nowMs);
-  return `${SESSION_COOKIE_NAME}=${token}; Max-Age=${SESSION_TTL_SEC}; Path=/; HttpOnly; Secure; SameSite=Lax`;
-}
-
-export function buildClearSessionCookie(): string {
-  return `${SESSION_COOKIE_NAME}=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=Lax`;
-}
-
-/**
- * Single-user login check (no registration). Both comparisons always run, in constant time, and
- * any mismatch returns 403 without revealing which field was wrong.
- */
-export async function verifyPanelLogin(env: AuthEnv, email: unknown, masterKey: unknown): Promise<AuthResult> {
-  try {
-    const expectedEmail = allowedEmail(env);
-    const expectedKey = requireSecret(env, "PANEL_MASTER_KEY");
-    requireSecret(env, "SESSION_SECRET");
-    const emailInput = typeof email === "string" ? normalizeEmail(email) : "";
-    const keyInput = typeof masterKey === "string" ? masterKey : "";
-    const [emailOk, keyOk] = await Promise.all([
-      timingSafeEqualString(emailInput, expectedEmail),
-      timingSafeEqualString(keyInput, expectedKey),
-    ]);
-    if (!emailOk || !keyOk) {
-      logger.warn("auth.login_rejected", { emailMatches: emailOk });
-      return { ok: false, status: 403, error: "forbidden" };
-    }
-    return { ok: true, principal: { kind: "session", email: expectedEmail, expiresAt: Date.now() + SESSION_TTL_SEC * 1000 } };
-  } catch (error) {
-    return configFailure(error);
-  }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -354,12 +237,7 @@ function configFailure(error: unknown): AuthResult {
   throw error;
 }
 
-async function authenticateAccess(
-  env: AuthEnv,
-  token: string,
-  surface: AuthSurface,
-  options: AuthOptions,
-): Promise<AuthResult> {
+async function authenticateAccess(env: AuthEnv, token: string, options: AuthOptions): Promise<AuthResult> {
   let identity: AccessIdentity | null;
   try {
     identity = await verifyAccessJwt(env, token, options);
@@ -370,13 +248,10 @@ async function authenticateAccess(
   }
   if (identity === null) return { ok: false, status: 401, error: "unauthorized" };
   if (identity.kind === "service_token") {
-    // Service tokens are machine credentials: only accepted on /mcp, never for the panel.
-    if (surface === "mcp") return { ok: true, principal: { kind: "access_service_token", clientId: identity.clientId } };
-    logger.warn("auth.service_token_on_panel");
-    return { ok: false, status: 403, error: "forbidden" };
+    return { ok: true, principal: { kind: "access_service_token", clientId: identity.clientId } };
   }
   if (identity.email !== allowedEmail(env)) {
-    logger.warn("auth.email_not_allowed", { surface });
+    logger.warn("auth.email_not_allowed");
     return { ok: false, status: 403, error: "forbidden" };
   }
   return { ok: true, principal: { kind: "access_user", email: identity.email } };
@@ -393,46 +268,21 @@ async function authenticateBearer(env: AuthEnv, authorization: string): Promise<
   return { ok: true, principal: { kind: "bearer" } };
 }
 
-async function authenticateSession(env: AuthEnv, cookie: string, nowMs: number): Promise<AuthResult> {
-  const session = await verifySessionToken(requireSecret(env, "SESSION_SECRET"), cookie, nowMs);
-  if (session === null) return { ok: false, status: 401, error: "unauthorized" };
-  if (normalizeEmail(session.email) !== allowedEmail(env)) {
-    // Validly signed but for an email that is no longer allowed (ALLOWED_USER_EMAIL changed).
-    logger.warn("auth.email_not_allowed", { surface: "panel" });
-    return { ok: false, status: 403, error: "forbidden" };
-  }
-  return { ok: true, principal: { kind: "session", email: session.email, expiresAt: session.expiresAt } };
-}
-
 /**
- * Authenticates a request for the given surface. Order:
- * - mcp:   Bearer (if an Authorization header is present it is decisive) → Access JWT → 401.
- * - panel: Access JWT (decisive when present and Access is configured) → session cookie → 401.
- * An `Cf-Access-Jwt-Assertion` header is ignored when Access is not configured, since it could be
- * forged by a client hitting the Worker directly.
+ * Authenticates an `/mcp` request: Bearer (if an Authorization header is present it is decisive)
+ * → Access JWT → 401. An `Cf-Access-Jwt-Assertion` header is ignored when Access is not
+ * configured, since it could be forged by a client hitting the Worker directly.
  */
-export async function authenticate(
-  request: Request,
-  env: AuthEnv,
-  surface: AuthSurface,
-  options: AuthOptions = {},
-): Promise<AuthResult> {
+export async function authenticate(request: Request, env: AuthEnv, options: AuthOptions = {}): Promise<AuthResult> {
   const nowMs = options.now ?? Date.now();
   try {
     allowedEmail(env); // fail closed when the single allowed identity is not configured
+    const authorization = request.headers.get("Authorization");
+    if (authorization !== null) return await authenticateBearer(env, authorization);
     const accessToken = request.headers.get(ACCESS_JWT_HEADER);
-    const useAccess = accessToken !== null && accessToken !== "" && accessConfigured(env);
-
-    if (surface === "mcp") {
-      const authorization = request.headers.get("Authorization");
-      if (authorization !== null) return await authenticateBearer(env, authorization);
-      if (useAccess) return await authenticateAccess(env, accessToken, surface, { ...options, now: nowMs });
-      return { ok: false, status: 401, error: "unauthorized" };
+    if (accessToken !== null && accessToken !== "" && accessConfigured(env)) {
+      return await authenticateAccess(env, accessToken, { ...options, now: nowMs });
     }
-
-    if (useAccess) return await authenticateAccess(env, accessToken, surface, { ...options, now: nowMs });
-    const cookie = readCookie(request, SESSION_COOKIE_NAME);
-    if (cookie !== null && cookie !== "") return await authenticateSession(env, cookie, nowMs);
     return { ok: false, status: 401, error: "unauthorized" };
   } catch (error) {
     return configFailure(error);
@@ -440,9 +290,9 @@ export async function authenticate(
 }
 
 /** JSON error response for a failed AuthResult (never echoes credentials). */
-export function authErrorResponse(result: Extract<AuthResult, { ok: false }>, surface: AuthSurface): Response {
+export function authErrorResponse(result: Extract<AuthResult, { ok: false }>): Response {
   const headers = new Headers({ "Content-Type": "application/json", "Cache-Control": "no-store" });
-  if (result.status === 401 && surface === "mcp") headers.set("WWW-Authenticate", 'Bearer realm="mcp"');
+  if (result.status === 401) headers.set("WWW-Authenticate", 'Bearer realm="mcp"');
   return new Response(JSON.stringify({ success: false, data: null, error: result.error }), {
     status: result.status,
     headers,

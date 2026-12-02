@@ -1,80 +1,122 @@
 # Mandeta DevFlow MCP
 
-Servidor **MCP (Model Context Protocol)** remoto na **Cloudflare Edge** evoluindo o `devflow` para orquestração multiagente conectado a **1 repositório no GitHub** (leitura + escrita protegida), com busca semântica no **Cloudflare Vectorize**, memória compartilhada (**ADRs**, armadilhas, convenções), **locks e handoffs atômicos** via Durable Object, **login no painel com GitHub (conta única)** e **comandos em linguagem padrão**.
+Servidor **MCP (Model Context Protocol)** remoto na **Cloudflare Edge** que evolui o `devflow` para orquestração multiagente (Antigravity, Codex, Claude e subagentes) conectada a **1 repositório no GitHub** (leitura + escrita protegida). Inclui busca semântica no **Cloudflare Vectorize**, memória compartilhada (**ADRs**, armadilhas, convenções), **locks e handoffs atômicos** via Durable Object e **comandos em linguagem padrão**.
+
+Não há site nem painel web: tudo é feito pelas ferramentas MCP, direto do cliente de IA (Claude Code, Codex, Antigravity).
 
 ---
 
 ## Uso rápido (instância em produção)
 
-- **Painel web:** https://mandeta-devflow-mcp.mandetalucas.workers.dev
 - **Endpoint MCP:** `https://mandeta-devflow-mcp.mandetalucas.workers.dev/mcp`
 - **Webhook do GitHub:** `https://mandeta-devflow-mcp.mandetalucas.workers.dev/webhooks/github`
 
-Tudo roda na Cloudflare. Não é preciso rodar nada localmente para usar o painel ou o MCP.
+Qualquer outro caminho responde `404`. Tudo roda na Cloudflare; não é preciso rodar nada localmente.
 
-### Entrar no painel (qualquer computador)
+### Conectar uma IA ao MCP (uma vez por computador)
 
-1. Abra https://mandeta-devflow-mcp.mandetalucas.workers.dev.
-2. Clique em **Entrar com GitHub** e autorize. Só a conta GitHub configurada em `ALLOWED_GITHUB_USER_ID` é aceita.
-3. A sessão fica salva por 30 dias naquele navegador.
-4. Se o GitHub estiver indisponível, use **Acesso de emergência**: e-mail autorizado + `PANEL_MASTER_KEY`.
+Toda IA se autentica no `/mcp` com o mesmo `MCP_AUTH_TOKEN` (veja [Onde encontrar cada item](#onde-encontrar-cada-item)). Guarde-o num gerenciador de senhas; nunca o envie por chat ou e-mail nem o commite.
 
-### Conectar o MCP no Claude Code (uma vez por computador)
+**Claude Code**
+```bash
+claude mcp add --transport http --scope user devflow-cloud https://mandeta-devflow-mcp.mandetalucas.workers.dev/mcp --header "Authorization: Bearer <MCP_AUTH_TOKEN>"
+```
+Confira com `claude mcp list` (`devflow-cloud` deve aparecer como `✔ Connected`). Para remover: `claude mcp remove devflow-cloud --scope user`.
 
-O login do painel **não** configura o MCP: o Claude se autentica no `/mcp` com o `MCP_AUTH_TOKEN`, separadamente, em cada máquina.
+**Codex CLI** (`~/.codex/config.toml`; o formato pode variar conforme a versão do Codex)
+```toml
+[mcp_servers.devflow-cloud]
+url = "https://mandeta-devflow-mcp.mandetalucas.workers.dev/mcp"
+bearer_token_env_var = "DEVFLOW_MCP_TOKEN"
+```
+Defina a variável de ambiente `DEVFLOW_MCP_TOKEN` com o valor do `MCP_AUTH_TOKEN`.
 
-1. Instale o Claude Code no computador.
-2. Tenha em mãos o `MCP_AUTH_TOKEN` (veja [Onde encontrar cada item](#onde-encontrar-cada-item)). Guarde-o num gerenciador de senhas; nunca o envie por chat ou e-mail nem o commite.
-3. Rode uma vez:
-   ```bash
-   claude mcp add --transport http --scope user devflow-cloud https://mandeta-devflow-mcp.mandetalucas.workers.dev/mcp --header "Authorization: Bearer <MCP_AUTH_TOKEN>"
-   ```
-4. Confira com `claude mcp list`: `devflow-cloud` deve aparecer como `✔ Connected`.
-5. Para remover: `claude mcp remove devflow-cloud --scope user`.
+**Antigravity e outros clientes MCP**: cadastre um servidor MCP remoto (HTTP) com a URL do `/mcp` e o cabeçalho `Authorization: Bearer <MCP_AUTH_TOKEN>`. Formato genérico:
+```json
+{
+  "mcpServers": {
+    "devflow-cloud": {
+      "type": "http",
+      "url": "https://mandeta-devflow-mcp.mandetalucas.workers.dev/mcp",
+      "headers": { "Authorization": "Bearer <MCP_AUTH_TOKEN>" }
+    }
+  }
+}
+```
 
-> Claude Desktop / claude.ai: a tela de conector personalizado costuma exigir OAuth e não aceitar token fixo no cabeçalho, então hoje o caminho suportado é o Claude Code (ou um cliente que aceite cabeçalho `Authorization`).
+> Claude Desktop / claude.ai: a tela de conector personalizado costuma exigir OAuth e não aceita token fixo no cabeçalho. Hoje o caminho suportado é um cliente que aceite o cabeçalho `Authorization`.
+
+### Fluxo de trabalho pelo MCP
+
+1. **Criar o projeto**: peça a uma IA conectada para chamar `create_project` com `slug`, `name`, `spec_md` e a lista de `tasks` (cada uma com `assignee`, `kind`, `depends_on`, `files`, `acceptance`).
+2. **Acompanhar**: `project_status`, ou `command` com "o que falta fazer?".
+3. **Executar**: cada IA chama `claim_task` (lease com TTL), renova com `heartbeat_task`, trava arquivos com `acquire_file_lock`, pede contexto com `get_context_pack` e encerra com `complete_task`, ou passa adiante com `handoff_task`.
+4. **Quando uma IA fica sem tokens**: `command` com "codex sem token, passa tudo para o claude" (devolve um preview; confirme com `confirm=true`), ou `set_agent_quota` + `rebalance_tasks`.
+5. **Escrever no GitHub**: `create_branch` → `commit_files` → `open_pull_request`. A escrita direta na branch padrão é recusada.
 
 ### Onde encontrar cada item
 
-> **Secrets da Cloudflare não podem ser lidos de volta.** O painel e o `wrangler` só mostram os **nomes** (Cloudflare → Workers & Pages → `mandeta-devflow-mcp` → Settings → Variables and Secrets, ou `npx wrangler secret list`). Os valores gerados no setup ficam **somente** no arquivo local de credenciais do computador onde o setup foi feito: `C:\Users\<usuario>\.devflow\mandeta-devflow-mcp.credentials.json` (abra com `notepad "$env:USERPROFILE\.devflow\mandeta-devflow-mcp.credentials.json"` no PowerShell, ou `notepad %USERPROFILE%\.devflow\mandeta-devflow-mcp.credentials.json` no cmd). Copie-os para um gerenciador de senhas.
+> **Os secrets da Cloudflare não podem ser lidos de volta.** O dashboard e o `wrangler` mostram só os **nomes** (Cloudflare → Workers & Pages → `mandeta-devflow-mcp` → Settings → Variables and Secrets, ou `npx wrangler secret list`). Os valores gerados no setup ficam **somente** no arquivo local de credenciais do computador onde o setup foi feito: `C:\Users\<usuario>\.devflow\mandeta-devflow-mcp.credentials.json` (no PowerShell: `notepad "$env:USERPROFILE\.devflow\mandeta-devflow-mcp.credentials.json"`). Copie-os para um gerenciador de senhas.
 
 | Item | Para que serve | Onde encontrar |
 |---|---|---|
-| URL do painel / `/mcp` | Acessar o painel e conectar o MCP | Topo deste README, ou Cloudflare → Workers & Pages → `mandeta-devflow-mcp` (campo *Domains & Routes*) |
-| `MCP_AUTH_TOKEN` | Conectar o Claude Code ao `/mcp` | Arquivo de credenciais, chave `MCP_AUTH_TOKEN` |
-| `PANEL_MASTER_KEY` | Acesso de emergência do painel | Arquivo de credenciais, chave `PANEL_MASTER_KEY` |
-| E-mail autorizado (`ALLOWED_USER_EMAIL`) | Acesso de emergência do painel | `wrangler.jsonc` → `vars` |
-| `ALLOWED_GITHUB_USER_ID` | Única conta GitHub aceita no painel | `wrangler.jsonc` → `vars`. Seu id: `gh api user --jq .id` ou `https://api.github.com/users/<seu-login>` |
-| `GITHUB_OAUTH_CLIENT_ID` | Login com GitHub | `wrangler.jsonc` → `vars`, ou GitHub → Settings → Developer settings → OAuth Apps → o app |
-| `GITHUB_OAUTH_CLIENT_SECRET` | Login com GitHub | Só aparece no GitHub no momento em que é gerado (mesma página do OAuth App). Não dá para ler de novo |
+| URL do `/mcp` | Conectar as IAs | Topo deste README, ou Cloudflare → Workers & Pages → `mandeta-devflow-mcp` (*Domains & Routes*) |
+| `MCP_AUTH_TOKEN` | Autenticar as IAs no `/mcp` | Arquivo de credenciais, chave `MCP_AUTH_TOKEN` |
+| `ALLOWED_USER_EMAIL` | Única identidade aceita via Cloudflare Access | `wrangler.jsonc` → `vars` |
 | `GITHUB_WEBHOOK_SECRET` | Assinatura do webhook | Arquivo de credenciais. No GitHub: repositório → Settings → Webhooks (o campo fica oculto depois de salvo) |
-| `SESSION_SECRET` | Assina o cookie de sessão do painel | Arquivo de credenciais (não é usado manualmente) |
 | `GITHUB_TOKEN` | Worker ler/escrever no repositório | Secret da Cloudflare. Para criar um novo: GitHub → Settings → Developer settings → Personal access tokens → Fine-grained tokens |
-| Config do MCP no Claude Code | Saber se está conectado | `claude mcp list` (fica salva em `~/.claude.json`) |
+| Config do MCP no Claude Code | Saber se está conectado | `claude mcp list` (salva em `~/.claude.json`) |
 | Logs de produção | Diagnosticar erros | `npx wrangler tail` ou Cloudflare → Workers & Pages → `mandeta-devflow-mcp` → Logs |
 
-**Perdeu um valor?** Gere outro e grave no Worker: `npx wrangler secret put <NOME>`, colando o valor quando pedido (nunca na própria linha de comando). Ex.: novo `MCP_AUTH_TOKEN` com `node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"`; depois refaça o `claude mcp add` em cada computador. Um novo `SESSION_SECRET` desloga todas as sessões; um novo `GITHUB_WEBHOOK_SECRET` precisa ser colado também no webhook do GitHub.
+**Perdeu um valor?** Gere outro e grave no Worker com `npx wrangler secret put <NOME>`, colando o valor quando pedido (nunca na própria linha de comando). Exemplo para um novo `MCP_AUTH_TOKEN`: `node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"`. Um novo `GITHUB_WEBHOOK_SECRET` precisa ser colado também no webhook do GitHub.
+
+> **Trocar o `MCP_AUTH_TOKEN` derruba todos os computadores de uma vez**: o token antigo deixa de valer no mesmo instante, e cada IA em cada computador passa a receber `401` até ser reconfigurada com o novo valor (no Claude Code: `claude mcp remove devflow-cloud --scope user` e de novo o `claude mcp add ...`).
+
+### Usar em outro computador
+
+**Só usar o MCP (o caso comum).** Não precisa clonar o repositório nem ter conta na Cloudflare.
+1. Pegue o `MCP_AUTH_TOKEN` no seu gerenciador de senhas. O arquivo de credenciais existe **apenas** no computador onde o setup foi feito e a Cloudflare não devolve o valor; se ele não estiver no gerenciador, copie-o daquele computador por um meio seguro (nunca por chat ou e-mail) ou gere um novo (veja o aviso acima).
+2. Instale o cliente de IA (Claude Code, Codex ou Antigravity) e conecte-o seguindo [Conectar uma IA ao MCP](#conectar-uma-ia-ao-mcp-uma-vez-por-computador).
+3. Teste: no Claude Code, `claude mcp list` deve mostrar `devflow-cloud ✔ Connected`; peça "rode `index_status` no devflow-cloud" para confirmar a resposta da nuvem.
+
+**Administrar a Cloudflare (deploy, logs, secrets).** Só é necessário para mudar o servidor.
+1. Instale Node.js (LTS) e Git, depois clone e instale:
+   ```bash
+   git clone https://github.com/Lucasltx1/mandeta-devflow-mcp.git
+   cd mandeta-devflow-mcp
+   npm install
+   ```
+   O repositório é privado: autentique o Git antes (ex.: `gh auth login`).
+2. Entre na conta Cloudflare dona do Worker: `npx wrangler login` (abre o navegador). Confira com `npx wrangler whoami`.
+3. Comandos úteis:
+   ```bash
+   npx wrangler secret list     # nomes dos secrets (os valores não são exibidos)
+   npx wrangler tail            # logs de produção em tempo real
+   npm test                     # rodar os testes antes de publicar
+   npm run deploy               # publicar a versão local
+   ```
+4. Não é preciso criar `.dev.vars` para publicar: os secrets já estão no Worker. Ele só é necessário para `npm run dev` local, com valores de teste.
 
 ---
 
 ## Arquitetura
 
-- **Worker (`src/index.ts`)**: roteia `/mcp` (Streamable HTTP stateless), `/webhooks/github`, `/api/*` e serve o painel web estático (`public/`) via Workers Assets (`ASSETS`).
-- **Durable Object (`AgentCoordinatorDO`)**: serializa `claim_task`, `heartbeat_task`, expiração automática de leases e locks lógicos de arquivos (`acquire_file_lock` / `release_file_lock`).
-- **Cloudflare D1 (`DB`)**: armazena projetos, tarefas, histórico de handoffs, perfis/cotas de agentes, memórias/ADRs, arquivos indexados (`blob_sha`) e `sync_runs`.
-- **Cloudflare Vectorize (`VECTORIZE`) + Workers AI (`AI`)**: embeddings `@cf/baai/bge-m3` (1024 dimensões, métrica `cosine`) segmentados por metadado `scope` (`repo-code` e `agent-memory`).
-- **Cloudflare Queues (`INDEX_QUEUE`)**: reindexação incremental e completa assíncrona respeitando denylist rígida (nunca indexa `.env*`, `*.pem`, `*.key`, `secrets/`, `node_modules/`, `dist/`, `.git/`, binários).
+- **Worker (`src/index.ts`)**: roteia `/mcp` (Streamable HTTP stateless) e `/webhooks/github`; qualquer outro caminho devolve `404`.
+- **Durable Object (`AgentCoordinatorDO`)**: serializa `claim_task`, `heartbeat_task`, a expiração automática de leases e os locks lógicos de arquivos (`acquire_file_lock` / `release_file_lock`).
+- **Cloudflare D1 (`DB`)**: projetos, tarefas, histórico de handoffs, perfis/cotas de agentes, memórias/ADRs, arquivos indexados (`blob_sha`) e `sync_runs`.
+- **Cloudflare Vectorize (`VECTORIZE`) + Workers AI (`AI`)**: embeddings `@cf/baai/bge-m3` (1024 dimensões, métrica `cosine`) segmentados pelo metadado `scope` (`repo-code` e `agent-memory`). O comando em linguagem padrão usa `@cf/meta/llama-3.1-8b-instruct` como fallback.
+- **Cloudflare Queues (`INDEX_QUEUE`)**: reindexação incremental e completa assíncrona, com denylist rígida (nunca indexa `.env*`, `*.pem`, `*.key`, `secrets/`, `node_modules/`, `dist/`, `.git/`, binários).
 
 ---
 
-## Pré-requisitos e Setup na Cloudflare
+## Setup na Cloudflare (instalação própria)
 
 ### 1. Instalar dependências
 ```bash
 npm install
 ```
 
-### 2. Criar recursos na Cloudflare
+### 2. Criar recursos
 ```bash
 # 1) Banco D1
 npx wrangler d1 create mandeta-devflow-db
@@ -96,103 +138,62 @@ npx wrangler vectorize create-metadata-index mandeta-devflow-index --property-na
 npx wrangler queues create mandeta-devflow-index-queue
 ```
 
-### 3. Configurar variáveis (`wrangler.jsonc`) e Secrets
+### 3. Variáveis (`wrangler.jsonc`) e secrets
 Em `wrangler.jsonc` (`vars`):
-- `ALLOWED_USER_EMAIL`: seu único e-mail autorizado a acessar o painel web.
-- `GITHUB_REPO_OWNER`: dono/organização do repositório GitHub.
-- `GITHUB_REPO_NAME`: nome do repositório GitHub.
+- `ALLOWED_USER_EMAIL`: única identidade aceita quando o `/mcp` é acessado via Cloudflare Access.
+- `GITHUB_REPO_OWNER`, `GITHUB_REPO_NAME`: repositório alvo.
 - `GITHUB_DEFAULT_BRANCH`: branch padrão protegida (ex.: `main`).
-- `CF_ACCESS_TEAM_DOMAIN` e `CF_ACCESS_AUD`: preenchidos quando usar Cloudflare Access na frente do Worker.
+- `CF_ACCESS_TEAM_DOMAIN` e `CF_ACCESS_AUD`: preencha só se usar Cloudflare Access na frente do Worker.
 
-Em produção (via `wrangler secret put`) ou localmente em `.dev.vars` (nunca commitar `.dev.vars`!):
-- `MCP_AUTH_TOKEN`: token Bearer (>= 32 caracteres) usado pelo cliente MCP (`/mcp`).
-- `SESSION_SECRET`: segredo HMAC-SHA256 (>= 32 caracteres) para o cookie persistente de 30 dias.
-- `PANEL_MASTER_KEY`: chave mestra (>= 32 caracteres) para o fallback de login único sem Cloudflare Access.
-- `GITHUB_TOKEN`: Personal Access Token / Fine-grained token com leitura/escrita no repositório alvo.
+Em produção (via `wrangler secret put`) ou localmente em `.dev.vars` (nunca commite `.dev.vars`):
+- `MCP_AUTH_TOKEN`: token Bearer (>= 32 caracteres) usado pelas IAs no `/mcp`.
+- `GITHUB_TOKEN`: fine-grained token com leitura/escrita apenas no repositório alvo.
 - `GITHUB_WEBHOOK_SECRET`: segredo HMAC-SHA256 configurado no webhook do GitHub.
 
----
-
-## Login do Painel (GitHub + alternativas, sessão de 30 dias)
-
-Não existe tela nem endpoint de cadastro de novos usuários. Todas as formas abaixo emitem o mesmo cookie `__Host-devflow_session` (`HttpOnly; Secure; SameSite=Lax`, HMAC-SHA256, 30 dias).
-
-0. **Login com GitHub (padrão do painel)**:
-   - Crie um **OAuth App** em GitHub → Settings → Developer settings → OAuth Apps, com *Authorization callback URL* = `https://<seu-worker>/api/auth/github/callback`.
-   - Em `wrangler.jsonc`: `GITHUB_OAUTH_CLIENT_ID` = Client ID e `ALLOWED_GITHUB_USER_ID` = id numérico da sua conta (`gh api user --jq .id`). O id é usado em vez do login porque nunca muda nem é reaproveitado.
-   - Secret: `npx wrangler secret put GITHUB_OAUTH_CLIENT_SECRET`.
-   - Qualquer outra conta do GitHub é recusada (`/?auth_error=forbidden`). O token do GitHub é usado uma vez para ler `/user` e descartado.
-
-1. **Cloudflare Access / Zero Trust (opcional)**:
-   - Crie uma aplicação *Self-hosted* no **Cloudflare Zero Trust → Access → Applications** apontando para a URL do Worker.
-   - Adicione uma política **Allow** restrita exclusivamente a `Emails` = seu `ALLOWED_USER_EMAIL`.
-   - Preencha `CF_ACCESS_TEAM_DOMAIN` (ex.: `seutime.cloudflareaccess.com`) e `CF_ACCESS_AUD` (Application Audience Tag) em `wrangler.jsonc`.
-   - O Worker valida a assinatura RS256 de `Cf-Access-Jwt-Assertion` via JWKS e bloqueia qualquer e-mail diferente de `ALLOWED_USER_EMAIL` com `HTTP 403`.
-2. **Acesso de emergência (chave mestra)**:
-   - No painel, abra "Acesso de emergência" e informe `ALLOWED_USER_EMAIL` + `PANEL_MASTER_KEY`.
-   - O servidor emite o cookie `__Host-devflow_session` (`HttpOnly; Secure; SameSite=Lax`, assinado via HMAC-SHA256) válido por **30 dias**, sem pedir login a cada acesso.
+### 4. Autenticação do `/mcp`
+- **Bearer**: `Authorization: Bearer <MCP_AUTH_TOKEN>`, comparado em tempo constante. Se o cabeçalho `Authorization` existir, só ele é avaliado.
+- **Cloudflare Access (opcional)**: Service Token (`Cf-Access-Client-Id` + `Cf-Access-Client-Secret`) ou usuário `ALLOWED_USER_EMAIL`. O Worker valida o JWT `Cf-Access-Jwt-Assertion` (RS256 via JWKS do time) e ignora esse cabeçalho quando o Access não está configurado.
 
 ---
 
 ## Webhook do GitHub
 
-No repositório alvo em **Settings → Webhooks → Add webhook**:
+No repositório alvo, em **Settings → Webhooks → Add webhook**:
 - **Payload URL**: `https://<seu-worker>.workers.dev/webhooks/github`
 - **Content type**: `application/json`
-- **Secret**: mesmo valor de `GITHUB_WEBHOOK_SECRET`
+- **Secret**: o mesmo valor de `GITHUB_WEBHOOK_SECRET`
 - **Events**: `Just the push event`
 
-Cada `push` na branch padrão valida `X-Hub-Signature-256` e enfileira apenas os arquivos adicionados/modificados/removidos na `INDEX_QUEUE`.
+Cada `push` na branch padrão valida `X-Hub-Signature-256` e enfileira na `INDEX_QUEUE` apenas os arquivos adicionados, modificados ou removidos.
 
 ---
 
-## Configuração no Claude (MCP Remoto)
+## Ferramentas & Prompts do `/mcp`
 
-Para a instância em produção, siga [Conectar o MCP no Claude Code](#conectar-o-mcp-no-claude-code-uma-vez-por-computador). Em uma instalação própria, configure o servidor MCP apontando para `/mcp` com `Authorization: Bearer <MCP_AUTH_TOKEN>` (ou `Cf-Access-Client-Id` + `Cf-Access-Client-Secret` de Service Token do Cloudflare Access):
-
-```json
-{
-  "mcpServers": {
-    "mandeta-devflow": {
-      "type": "http",
-      "url": "https://<seu-worker>.workers.dev/mcp",
-      "headers": {
-        "Authorization": "Bearer SEU_MCP_AUTH_TOKEN"
-      }
-    }
-  }
-}
-```
-
-### Ferramentas & Prompts disponíveis no `/mcp`
 - **Linguagem padrão**: `command` + Prompts (`resumo-projeto`, `redistribuir-ia`, `handoff-subagente`, `buscar-contexto`)
 - **Fluxo multiagente**: `create_project`, `project_status`, `claim_task`, `heartbeat_task`, `handoff_task`, `complete_task`, `update_task`
-- **Coordenação & Contexto**: `acquire_file_lock`, `release_file_lock`, `set_agent_quota`, `rebalance_tasks`, `get_context_pack`
+- **Coordenação & contexto**: `acquire_file_lock`, `release_file_lock`, `set_agent_quota`, `rebalance_tasks`, `get_context_pack`
 - **Memória compartilhada**: `save_memory`, `query_memory`
 - **GitHub & Vectorize**: `semantic_search`, `get_tree`, `get_file`, `search_code`, `recent_commits`, `list_pull_requests`, `get_pr_diff`, `trigger_reindex`, `index_status`
 - **Escrita protegida (bloqueada na branch padrão)**: `create_branch`, `commit_files`, `open_pull_request`, `comment_pr`
 
----
-
-## Comandos em Linguagem Padrão
-
-Tanto na tool MCP `command` quanto na barra superior do painel (`Ctrl+K`), você pode enviar frases simples:
+### Comandos em linguagem padrão (tool `command`)
 - `"o que falta fazer?"` → resumo e próximas tarefas
-- `"codex sem token, passa tudo para o claude"` → preview de confirmação e redistribuição em 1 clique
+- `"codex sem token, passa tudo para o claude"` → preview; aplique com `confirm=true`
 - `"busca onde valida webhook"` → busca semântica no Vectorize (`repo-code`)
 - `"salva ADR: usar D1 para estado relacional"` → grava e vetoriza em `agent-memory`
-- `"quais ADRs sobre autenticação?"` → consulta semântica em `memories`
-- `"reindexar repositório"` / `"reindexar completo"` → enfileira sincronização com o GitHub
-- `"contexto para claude tarefa 3"` → monta Context Pack dentro do orçamento de tokens
+- `"quais ADRs sobre autenticação?"` → consulta semântica nas memórias
+- `"reindexar repositório"` / `"reindexar completo"` → enfileira a sincronização com o GitHub
+- `"contexto para claude tarefa 3"` → monta um Context Pack dentro do orçamento de tokens
 
 ---
 
-## Desenvolvimento, Testes e Deploy
+## Desenvolvimento, testes e deploy
 
 ```bash
 npm run typecheck          # tsc --noEmit
 npm test                   # vitest run
-npm run dev                # npx wrangler dev (conecta AI remoto; requer login Cloudflare)
-npx wrangler dev --local   # dev 100% offline (D1/DO/Queue/Assets locais, sem AI/Vectorize)
+npm run dev                # npx wrangler dev (AI remoto; requer login na Cloudflare)
+npx wrangler dev --local   # dev offline (D1/DO/Queue locais, sem AI/Vectorize)
 npm run deploy             # npx wrangler deploy
 ```

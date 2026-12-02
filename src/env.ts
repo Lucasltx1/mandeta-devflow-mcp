@@ -7,11 +7,8 @@ import type { AgentCoordinatorDO } from "./do/coordinator";
  */
 export interface AppSecrets {
   readonly MCP_AUTH_TOKEN?: string;
-  readonly SESSION_SECRET?: string;
-  readonly PANEL_MASTER_KEY?: string;
   readonly GITHUB_TOKEN?: string;
   readonly GITHUB_WEBHOOK_SECRET?: string;
-  readonly GITHUB_OAUTH_CLIENT_SECRET?: string;
 }
 
 type ConfigVarName =
@@ -20,9 +17,7 @@ type ConfigVarName =
   | "CF_ACCESS_AUD"
   | "GITHUB_REPO_OWNER"
   | "GITHUB_REPO_NAME"
-  | "GITHUB_DEFAULT_BRANCH"
-  | "GITHUB_OAUTH_CLIENT_ID"
-  | "ALLOWED_GITHUB_USER_ID";
+  | "GITHUB_DEFAULT_BRANCH";
 
 /**
  * Worker environment: generated bindings, with vars widened to `string` (the generated literal

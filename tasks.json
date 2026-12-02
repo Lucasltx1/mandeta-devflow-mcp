@@ -403,12 +403,13 @@
         10,
         11
       ],
-      "status": "in_progress",
-      "report": "",
+      "status": "complete",
+      "report": "Validacao final + provisionamento em producao.\n\nFEITO (verificado):\n- Suite: 181 testes passando (7 arquivos + auth-github), tsc --noEmit limpo, 0 unhandled errors.\n- Producao: https://mandeta-devflow-mcp.mandetalucas.workers.dev (D1 mandeta-devflow-db, Vectorize 1024/cosine com indices scope/category/project_id, Workers AI, Queue, DO, assets com CSP).\n- /mcp: 28 tools, Bearer MCP_AUTH_TOKEN; Claude Code MCP devflow-cloud conectado.\n- Webhook GitHub ativo (ping 200, push 202 -> sync incremental). Reindex full: 48 arquivos, 329 chunks; semantic_search devolve resultados relevantes.\n- Login do painel com GitHub OAuth (decisao do usuario, altera contrato de auth da SPEC): so o user id 183038437; state em cookie __Host- comparado em tempo constante; token GitHub descartado; mesma sessao 30 dias. Chave mestra mantida como acesso de emergencia recolhido. Login real confirmado em log (github_login.ok).\n- Bug de producao corrigido: GitHubClient \"Illegal invocation\" (fetch global guardado como metodo) + teste de regressao.\n- Repo privado Lucasltx1/mandeta-devflow-mcp, commits ate d8d6082.\n\nRISCOS / PENDENTES:\n- GITHUB_TOKEN e o token OAuth amplo do gh (repo em todas as contas); trocar por fine-grained PAT so deste repo.\n- Valores de client secret OAuth vazaram no chat (d950f..., efdf5e...); revogar no GitHub se ainda existirem.\n- Testes rodam com compat date 2026-08-22 (limite do workerd do vitest-pool), producao usa 2026-11-29.\n- Sem rate limit no login por chave mestra.\n- ALLOWED_USER_EMAIL commitado no wrangler.jsonc (repo privado).\n- Erros de input em RPC do DO aparecem como uncaught nos logs; quota para agent id desconhecido cria perfil.\n- Cobertura nao medida; npm audit: 7 high em devDependencies.\n- Supabase nao e usado pela stack.",
       "started_by": "claude",
       "rounds": 0,
-      "feedback": ""
+      "feedback": "",
+      "finished_at": "2026-12-02T13:18:13"
     }
   ],
-  "updated_at": "2026-12-02T12:33:42"
+  "updated_at": "2026-12-02T13:18:13"
 }

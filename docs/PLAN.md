@@ -114,7 +114,7 @@ Criterios de aceitacao:
 Verificar: npm test
 Depende de: 9, 10
 
-## 12. Validacao final  [in_progress] -> claude  (final)
+## 12. Validacao final  [complete] -> claude  (final)
 Revisao final do projeto inteiro pelo claude: testes completos, aderencia a SPEC, seguranca.
 Criterios de aceitacao:
 - Suite de testes completa executada e passando (ou falhas corrigidas e relatadas)
