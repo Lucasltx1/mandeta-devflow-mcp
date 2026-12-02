@@ -68,7 +68,34 @@ Defina a variável de ambiente `DEVFLOW_MCP_TOKEN` com o valor do `MCP_AUTH_TOKE
 | Config do MCP no Claude Code | Saber se está conectado | `claude mcp list` (salva em `~/.claude.json`) |
 | Logs de produção | Diagnosticar erros | `npx wrangler tail` ou Cloudflare → Workers & Pages → `mandeta-devflow-mcp` → Logs |
 
-**Perdeu um valor?** Gere outro e grave no Worker com `npx wrangler secret put <NOME>`, colando o valor quando pedido (nunca na própria linha de comando). Exemplo para um novo `MCP_AUTH_TOKEN`: `node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"`; depois reconfigure cada IA em cada computador. Um novo `GITHUB_WEBHOOK_SECRET` precisa ser colado também no webhook do GitHub.
+**Perdeu um valor?** Gere outro e grave no Worker com `npx wrangler secret put <NOME>`, colando o valor quando pedido (nunca na própria linha de comando). Exemplo para um novo `MCP_AUTH_TOKEN`: `node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"`. Um novo `GITHUB_WEBHOOK_SECRET` precisa ser colado também no webhook do GitHub.
+
+> **Trocar o `MCP_AUTH_TOKEN` derruba todos os computadores de uma vez**: o token antigo deixa de valer no mesmo instante, e cada IA em cada computador passa a receber `401` até ser reconfigurada com o novo valor (no Claude Code: `claude mcp remove devflow-cloud --scope user` e de novo o `claude mcp add ...`).
+
+### Usar em outro computador
+
+**Só usar o MCP (o caso comum).** Não precisa clonar o repositório nem ter conta na Cloudflare.
+1. Pegue o `MCP_AUTH_TOKEN` no seu gerenciador de senhas. O arquivo de credenciais existe **apenas** no computador onde o setup foi feito e a Cloudflare não devolve o valor; se ele não estiver no gerenciador, copie-o daquele computador por um meio seguro (nunca por chat ou e-mail) ou gere um novo (veja o aviso acima).
+2. Instale o cliente de IA (Claude Code, Codex ou Antigravity) e conecte-o seguindo [Conectar uma IA ao MCP](#conectar-uma-ia-ao-mcp-uma-vez-por-computador).
+3. Teste: no Claude Code, `claude mcp list` deve mostrar `devflow-cloud ✔ Connected`; peça "rode `index_status` no devflow-cloud" para confirmar a resposta da nuvem.
+
+**Administrar a Cloudflare (deploy, logs, secrets).** Só é necessário para mudar o servidor.
+1. Instale Node.js (LTS) e Git, depois clone e instale:
+   ```bash
+   git clone https://github.com/Lucasltx1/mandeta-devflow-mcp.git
+   cd mandeta-devflow-mcp
+   npm install
+   ```
+   O repositório é privado: autentique o Git antes (ex.: `gh auth login`).
+2. Entre na conta Cloudflare dona do Worker: `npx wrangler login` (abre o navegador). Confira com `npx wrangler whoami`.
+3. Comandos úteis:
+   ```bash
+   npx wrangler secret list     # nomes dos secrets (os valores não são exibidos)
+   npx wrangler tail            # logs de produção em tempo real
+   npm test                     # rodar os testes antes de publicar
+   npm run deploy               # publicar a versão local
+   ```
+4. Não é preciso criar `.dev.vars` para publicar: os secrets já estão no Worker. Ele só é necessário para `npm run dev` local, com valores de teste.
 
 ---
 
