@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Mandeta DevFlow MCP — Console Multiagente</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- Auth Gate (visivel apenas se GET /api/auth/me retornar 401/403) -->
+  <section id="auth-gate" class="auth-gate hidden" aria-label="Autenticação">
+    <div class="auth-card">
+      <div class="auth-brand">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <div>
+          <h1>Mandeta DevFlow MCP</h1>
+          <p class="mono muted">Console Multiagente · Cloudflare Edge</p>
+        </div>
+      </div>
+      <p class="auth-hint">
+        Acesso exclusivo ao operador autorizado. A sessão permanece salva por 30 dias via cookie seguro.
+      </p>
+      <form id="login-form" class="stack-md">
+        <label class="field">
+          <span>E-mail autorizado</span>
+          <input id="login-email" name="email" type="email" autocomplete="email" required placeholder="seu@email.com" />
+        </label>
+        <label class="field">
+          <span>Chave de acesso</span>
+          <input id="login-key" name="key" type="password" autocomplete="current-password" required placeholder="Chave mestra do painel" />
+        </label>
+        <div id="login-error" class="alert alert-error hidden" role="alert"></div>
+        <button id="login-submit" type="submit" class="btn btn-primary btn-full">Entrar no console</button>
+      </form>
+    </div>
+  </section>
+
+  <!-- App Shell -->
+  <div id="app-shell" class="app-shell hidden">
+    <aside id="sidebar" class="sidebar" aria-label="Navegação principal">
+      <div class="sidebar-header">
+        <div class="brand">
+          <span class="brand-dot" aria-hidden="true"></span>
+          <div>
+            <div class="brand-title">Mandeta DevFlow</div>
+            <div class="brand-sub mono">MCP · Edge Control</div>
+          </div>
+        </div>
+        <button id="sidebar-close" class="icon-btn mobile-only" type="button" aria-label="Fechar menu">✕</button>
+      </div>
+
+      <nav class="nav-list">
+        <button class="nav-item active" type="button" data-view="board">
+          <span class="nav-icon">▤</span>
+          <span>Quadro & Handoffs</span>
+        </button>
+        <button class="nav-item" type="button" data-view="agents">
+          <span class="nav-icon">◈</span>
+          <span>Agentes & Locks</span>
+        </button>
+        <button class="nav-item" type="button" data-view="memories">
+          <span class="nav-icon">❖</span>
+          <span>Memória & ADRs</span>
+        </button>
+        <button class="nav-item" type="button" data-view="index">
+          <span class="nav-icon">⌕</span>
+          <span>Repositório & Índice</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="repo-chip">
+          <span class="muted">Repositório</span>
+          <span id="sidebar-repo" class="mono truncate">—</span>
+        </div>
+        <div class="user-chip">
+          <div>
+            <div id="user-email" class="mono truncate">—</div>
+            <div id="user-auth-method" class="muted small">—</div>
+          </div>
+          <button id="logout-btn" class="btn btn-ghost btn-xs" type="button" title="Encerrar sessão">Sair</button>
+        </div>
+      </div>
+    </aside>
+
+    <div class="main-wrap">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="sidebar-open" class="icon-btn mobile-only" type="button" aria-label="Abrir menu">☰</button>
+          <label class="project-picker">
+            <span class="muted small">Projeto</span>
+            <select id="project-select" aria-label="Selecionar projeto"></select>
+          </label>
+        </div>
+
+        <form id="command-form" class="command-bar" autocomplete="off">
+          <span class="command-prefix mono" aria-hidden="true">&gt;_</span>
+          <input
+            id="command-input"
+            type="text"
+            placeholder="Comando em linguagem padrão (Ctrl+K) — ex: o que falta fazer? / passa tudo do codex pro claude"
+            aria-label="Barra de comando em linguagem padrão"
+          />
+          <kbd class="kbd hide-mobile">Ctrl+K</kbd>
+          <button id="command-submit" type="submit" class="btn btn-primary btn-sm">Executar</button>
+        </form>
+
+        <div class="topbar-actions">
+          <button id="refresh-btn" class="btn btn-ghost btn-sm" type="button">↻ Atualizar</button>
+        </div>
+      </header>
+
+      <!-- Sugestoes rapidas e resultado da barra de comando -->
+      <div class="command-strip">
+        <div class="command-chips" id="command-chips">
+          <button type="button" class="chip" data-cmd="o que falta fazer?">o que falta fazer?</button>
+          <button type="button" class="chip" data-cmd="codex sem token, passa tudo para o claude">codex sem token → claude</button>
+          <button type="button" class="chip" data-cmd="busca onde valida webhook">buscar webhook</button>
+          <button type="button" class="chip" data-cmd="reindexar repositório">reindexar repo</button>
+          <button type="button" class="chip" data-cmd="ajuda">ajuda</button>
+        </div>
+        <div id="command-output" class="command-output hidden" aria-live="polite"></div>
+      </div>
+
+      <!-- Banner global de erro -->
+      <div id="global-error" class="global-error hidden" role="alert">
+        <span id="global-error-text"></span>
+        <button id="global-retry-btn" class="btn btn-sm btn-ghost" type="button">Tentar novamente</button>
+      </div>
+
+      <!-- Area principal das 4 visoes -->
+      <main id="main-content" class="main-content">
+        <div id="loading-skeleton" class="skeleton-grid hidden" aria-label="Carregando">
+          <div class="skeleton-card"></div>
+          <div class="skeleton-card"></div>
+          <div class="skeleton-card"></div>
+          <div class="skeleton-card"></div>
+        </div>
+
+        <section id="view-board" class="view active" data-view="board"></section>
+        <section id="view-agents" class="view" data-view="agents"></section>
+        <section id="view-memories" class="view" data-view="memories"></section>
+        <section id="view-index" class="view" data-view="index"></section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Drawer / Modal compartilhado -->
+  <div id="drawer-backdrop" class="backdrop hidden"></div>
+  <aside id="task-drawer" class="drawer hidden" aria-label="Detalhes da tarefa"></aside>
+
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div id="app-modal" class="modal" role="dialog" aria-modal="true"></div>
+  </div>
+
+  <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
+
+  <script src="/app.js" type="module"></script>
+</body>
+</html>

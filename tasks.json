@@ -29,16 +29,17 @@
       ],
       "depends_on": [],
       "id": 1,
-      "status": "pending",
-      "report": "",
-      "started_by": "",
+      "status": "complete",
+      "report": "Criados package.json (dev/typegen/typecheck/test/deploy/db:migrate), tsconfig.json estrito, wrangler.jsonc (DB, VECTORIZE, AI, INDEX_QUEUE producer+consumer, COORDINATOR_DO com new_sqlite_classes, ASSETS ./public com run_worker_first para /mcp,/api,/webhooks, observability+traces, nodejs_compat, compat 2026-11-29), migrations/0001_init.sql (7 tabelas + 10 indices, CHECKs de enum/json_valid, FKs cascade, timestamps epoch ms), .gitignore (.wrangler, .dev.vars, *.pem, *.key, secrets/). worker-configuration.d.ts gerado via wrangler types. Verify OK: migracao local aplicada (18 comandos) e tsc --noEmit exit 0; constraints testadas manualmente (status/quota/trigger invalidos, json invalido, seq_num duplicado, FK, cascade). Pendencias: database_id placeholder (rodar wrangler d1 create); criar Vectorize index 1024/cosine + metadata index scope e a queue; src/index.ts e public/ ainda nao existem (tarefas 6/7), entao wrangler dev/deploy so funcionam apos elas; npm audit: 7 high em deps de dev (sharp/undici/ws/zod via wrangler/miniflare), sem fix nao-breaking.",
+      "started_by": "claude",
       "reviewer": null,
       "rounds": 0,
-      "feedback": ""
+      "feedback": "",
+      "finished_at": "2026-12-02T11:22:01"
     },
     {
       "title": "Auth middleware, logger estruturado e Durable Object de coordenacao",
-      "description": "Justificativa Claude: seguranca (timing-safe auth) e concorrencia atomica com SQLite interno do Durable Object. Implementa validacao de env/auth e AgentCoordinatorDO.",
+      "description": "Justificativa Claude: seguranca (Cloudflare Access JWT + cookie HttpOnly persistente travado em email unico + Bearer timing-safe) e concorrencia atomica no Durable Object. Implementa src/auth.ts, src/env.ts, src/do/coordinator.ts e src/logger.ts.",
       "files": [
         "src/auth.ts",
         "src/env.ts",
@@ -46,7 +47,8 @@
         "src/logger.ts"
       ],
       "acceptance": [
-        "Middleware rejeita requisicoes sem Authorization Bearer valido com 401 usando comparacao constant-time",
+        "Middleware aceita Cloudflare Access JWT (Cf-Access-Jwt-Assertion via JWKS) estritamente para ALLOWED_USER_EMAIL, cookie HttpOnly persistente de 30 dias (assinado HMAC-SHA256) e Bearer MCP_AUTH_TOKEN constant-time em /mcp",
+        "Qualquer email diferente de ALLOWED_USER_EMAIL e bloqueado com 403 e nao existe endpoint/fluxo de cadastro de novos usuarios",
         "AgentCoordinatorDO garante claim_task atomico com lease_ttl_sec e libera leases expirados",
         "acquire_file_lock impede colisao entre agentes diferentes no mesmo path e respeita release/TTL"
       ],
@@ -62,12 +64,13 @@
         1
       ],
       "id": 2,
-      "status": "pending",
-      "report": "",
-      "started_by": "",
+      "status": "complete",
+      "report": "Retomada da implementacao PARTIAL anterior (src/env.ts, logger.ts, auth.ts, do/coordinator.ts) sem reescrever; reset via update_task aprovado pelo usuario so para destravar o status. Verify executado: npx tsc --noEmit exit 0. Revisao manual: auth fail-closed (ConfigError->500), Access JWT RS256/JWKS com aud/iss/exp/nbf e travado em ALLOWED_USER_EMAIL (403 para outro email), header Access ignorado sem CF_ACCESS_* configurado, cookie __Host- HMAC 30d HttpOnly/Secure/Lax, Bearer via SHA-256+timingSafeEqual, sem fluxo de cadastro. DO: claim/heartbeat/release via UPDATE condicional RETURNING em D1 (atomico), alarm devolve leases expirados a PENDING, file_locks com check-and-insert sincrono e conflito por path/ancestral/descendente. Logger redige chaves sensiveis. Para as proximas tarefas: (1) claimTask nao verifica assignee nem depends_on, a camada de servico (tarefa 5) deve validar; (2) POST /api/* com cookie SameSite=Lax: checar Origin na tarefa 6; (3) src/index.ts precisa exportar AgentCoordinatorDO (tarefa 6); (4) comportamento em runtime nao testado ainda: timingSafeEqual e DO exigem vitest-pool-workers (tarefa 10).",
+      "started_by": "claude",
       "reviewer": null,
       "rounds": 0,
-      "feedback": ""
+      "feedback": "",
+      "finished_at": "2026-12-02T11:40:59"
     },
     {
       "title": "Cliente GitHub leitura/escrita protegida e webhook HMAC",
@@ -94,12 +97,13 @@
         2
       ],
       "id": 3,
-      "status": "pending",
-      "report": "",
-      "started_by": "",
+      "status": "complete",
+      "report": "Criados src/github/types.ts (tipos, erros GitHubInputError/ProtectedBranchError/GitHubApiError/GitHubRateLimitError e contrato IndexJobMessage da INDEX_QUEUE), src/github/client.ts e src/github/webhook.ts. Leitura: getTree (filtro por path), getFile (slice 1-based, teto 2000 linhas, fallback blob >1MB, rejeita binario/diretorio), searchCode (remove qualificadores repo:/org:/user: e fixa repo:owner/name), recentCommits, listPullRequests, getPrDiff (truncado em 200KB). Escrita: createBranch, commitFiles (Git Data API: tree com base_tree, commit, PATCH ref force=false, expectedHeadSha opcional, limites de 100 arquivos/1MB/5MB), openPullRequest, commentPr. Guardrail: toda escrita recusa a branch padrao configurada (GITHUB_DEFAULT_BRANCH) E a default real do repo via API, case-insensitive. Rate limit vira GitHubRateLimitError com resetAt; retry 1x em 502/503/504 so para GET; token nunca aparece em erros. Webhook: HMAC-SHA256 constant-time via crypto.subtle.verify antes de parsear (401 se invalido/ausente), ping 200, so push na default do repo configurado, colapsa added/modified/removed (ultima acao vence), cria sync_runs(trigger=webhook) e envia lotes de 25 paths via sendBatch (502 + sync_run=error se a fila falhar), limite 10MB. Mudancas fora da lista: GITHUB_DEFAULT_BRANCH adicionado em wrangler.jsonc (vars, 'main') e em ConfigVarName de src/env.ts; tipos regenerados. Verify: npx tsc --noEmit exit 0. Smoke test (esbuild + Node, fetch/D1/fila mockados, fora do repo): 28/28 PASS. Pendencias: (1) push com >2048 commits vem truncado do GitHub, tarefa 4 pode reconciliar via compare/reindex full; (2) nao bloqueia escrita em .github/workflows (depende do escopo do token); (3) testes definitivos ficam para a tarefa 10; (4) rota /webhooks/github sera ligada no src/index.ts (tarefa 6).",
+      "started_by": "claude",
       "reviewer": null,
       "rounds": 0,
-      "feedback": ""
+      "feedback": "",
+      "finished_at": "2026-12-02T11:46:01"
     },
     {
       "title": "Pipeline de chunking, embeddings Workers AI e fila Vectorize",
@@ -128,16 +132,17 @@
         3
       ],
       "id": 4,
-      "status": "pending",
-      "report": "",
-      "started_by": "",
+      "status": "complete",
+      "report": "Criados src/indexing/filter.ts (denylist de path: .env*, *.pem, *.key e outras extensoes de chave/cert, secrets/, node_modules/, dist/, .git/, .wrangler/, binarios e lockfiles; limite de 512KB; checagem de conteudo: NUL=binario, UTF-8 estrito, padroes de credencial como PRIVATE KEY/AKIA/ghp_/github_pat_/xox/sk-), chunker.ts (Markdown por headings ignorando fences, codigo em janelas de 60 linhas com overlap de 10 e corte em linha vazia, limite de 2400 chars e 300 chunks/arquivo; cada chunk guarda path, blob_sha, start_line e end_line exatos), search.ts (embedTexts bge-m3 em lotes de 50 com validacao de 1024 dims, ids deterministicos c:<sha1(path)>:<i>, semanticSearch com filtro por scope e topK<=20, getIndexStatus) e queue-consumer.ts (handleIndexBatch: filtro->download->conteudo->chunk->embed->upsert, pula blob_sha igual (idempotente), apaga a cauda de vetores de arquivo que encolheu, remove vetores de arquivos deletados ou agora filtrados, atualiza indexed_files e sync_runs; retry com delay pelo resetAt do rate limit, marca sync_run=error e da ack na ultima tentativa; enqueueReindex full/incremental a partir da tree, sem deletes se a tree vier truncada). Mudancas fora da lista: GitHubClient.getRawFile (getFile reutiliza); wrangler.jsonc com max_batch_size 2 (limite de subrequests) e comandos de metadata index para scope/category/project_id. Verify: tsc --noEmit exit 0. Smoke test (esbuild+Node, D1 imitado via node:sqlite com a migracao real, AI/Vectorize/GitHub/fila mockados): 10/10 PASS. Pendencias: os metadata indexes do Vectorize precisam existir antes do primeiro upsert; o consumer exportado ainda precisa ser ligado em src/index.ts (tarefa 6).",
+      "started_by": "claude",
       "reviewer": null,
       "rounds": 0,
-      "feedback": ""
+      "feedback": "",
+      "finished_at": "2026-12-02T11:50:34"
     },
     {
       "title": "Servicos de fluxo, handoff, memoria e redistribuicao de IAs",
-      "description": "Justificativa Claude: logica de negocio sutil de handoff, redistribuicao por capacidade/cota e montagem de Context Pack com orcamento de tokens. Implementa servicos de dominio.",
+      "description": "Justificativa Claude: logica de negocio de handoff, redistribuicao por capacidade/cota, Context Pack e interpretador de comandos em linguagem padrao. Implementa workflow, memory, rebalancer, context-pack e command-interpreter.",
       "files": [
         "src/services/workflow.ts",
         "src/services/memory.ts",
@@ -147,7 +152,8 @@
       "acceptance": [
         "claim_task, heartbeat_task, handoff_task, complete_task e update_task atualizam D1/DO e validam dependencias entre tarefas",
         "save_memory persiste no D1 e vetoriza no Vectorize (agent-memory) e query_memory retorna resultados ordenados por relevancia",
-        "set_agent_quota e rebalance_tasks redistribuem tarefas pendentes para agente apto; get_context_pack respeita max_tokens"
+        "set_agent_quota e rebalance_tasks redistribuem tarefas pendentes para agente apto; get_context_pack respeita max_tokens",
+        "command-interpreter traduz comandos em linguagem padrao (PT/EN) via regras deterministicas + fallback Workers AI para acoes estruturadas com preview/confirm em mutacoes sensiveis"
       ],
       "verify": "npx tsc --noEmit",
       "assignee": "claude",
@@ -161,24 +167,25 @@
         4
       ],
       "id": 5,
-      "status": "pending",
-      "report": "",
-      "started_by": "",
+      "status": "complete",
+      "report": "Criados src/services/workflow.ts (createProject atomico em batch com validacao de dependencias: inexistente, auto-referencia e ciclo; projectStatus com contagem e tarefas prontas; claimTask com checagem de assignee (subagente 'claude:x' herda do pai) e dependencias antes do lease atomico no DO, inclusive claim da proxima tarefa pronta; heartbeat; handoffTask (so holder ou assignee, grava task_handoffs, reatribui e volta a PENDING); completeTask (COMPLETE/REVIEW/BLOCKED so pelo holder, valida pr_url, libera lease e locks); updateTask (edicao, reset, ciclo recusado, COMPLETE congelada); listHandoffs), memory.ts (save_memory em D1 + vetor m:<id> scope agent-memory, com rollback do row se a vetorizacao falhar; query_memory ordenada por score, filtros projeto/categoria/tags, sem query = recentes), rebalancer.ts (perfis default claude/codex/antigravity via INSERT OR IGNORE; planRebalance/pickTarget por capacidade=kind, menor carga e priority_order; so move PENDING/BLOCKED nao reivindicadas, com guarda otimista e handoff registrado; dry_run; rebalanceTask manual; setAgentQuota com rebalance opcional) e context-pack.ts (task + locks de outros + secoes da spec por heading + memorias + codigo semantico; orcamento por max_tokens e max_context_tokens do perfil, trunca ou omite secoes, degrada se o indice falhar). Fora da lista: command-interpreter.ts, exigido pelo 4o criterio e citado na descricao mas ausente de files (regras PT/EN + fallback llama-3.1-8b com temperature 0 e saida validada contra conjunto fechado de intents; reassign/rebalance retornam preview e exigem confirm=true; escrita GitHub nao acessivel por comando), errors.ts (ServiceError + validadores) e export de TaskRow em workflow. Verify: tsc --noEmit exit 0. Smoke test (D1 e SQLite do DO via node:sqlite com a migracao real, AgentCoordinatorDO real, AI/Vectorize com similaridade por bag-of-words): 14/14 PASS. Pendencias: com confirm=true o texto e reinterpretado; para intents vindos do fallback de IA o resultado pode divergir do preview (temperature 0 reduz, mas nao garante); workflow.ts tem 547 linhas, abaixo do teto de 800.",
+      "started_by": "claude",
       "reviewer": null,
       "rounds": 0,
-      "feedback": ""
+      "feedback": "",
+      "finished_at": "2026-12-02T11:58:11"
     },
     {
       "title": "Servidor MCP Streamable HTTP e API REST do painel",
-      "description": "Justificativa Claude: implementacao completa do servidor MCP Streamable HTTP e camada REST unificada no Worker principal. Conecta ferramentas e rotas HTTP.",
+      "description": "Justificativa Claude: implementacao completa do servidor MCP Streamable HTTP (com tool command + prompts) e camada REST/Auth unificada no Worker principal.",
       "files": [
         "src/mcp/server.ts",
         "src/api/routes.ts",
         "src/index.ts"
       ],
       "acceptance": [
-        "Endpoint /mcp registra e executa todas as ferramentas definidas na SPEC (fluxo, locks, rebalance, memoria, GitHub e Vectorize)",
-        "Rotas /api/dashboard, /api/agents/:agentId/quota, /api/tasks/:taskId/rebalance, /api/memories e /api/index/* retornam JSON consistente e autenticado",
+        "Endpoint /mcp registra todas as ferramentas da SPEC incluindo tool command (linguagem padrao) e MCP Prompts pre-configurados",
+        "Rotas /api/auth/me, /api/auth/login (somente ALLOWED_USER_EMAIL + cookie 30d), /api/auth/logout, /api/command, /api/dashboard, /api/agents/:agentId/quota, /api/tasks/:taskId/rebalance, /api/memories e /api/index/* funcionam autenticadas",
         "Worker principal integra fetch, queue consumer e export da classe AgentCoordinatorDO"
       ],
       "verify": "npx tsc --noEmit",
@@ -193,25 +200,26 @@
         5
       ],
       "id": 6,
-      "status": "pending",
-      "report": "",
-      "started_by": "",
+      "status": "complete",
+      "report": "Criados src/mcp/server.ts (McpServer do @modelcontextprotocol/sdk 1.32.2 com WebStandardStreamableHTTPServerTransport stateless + JSON; 28 tools da SPEC, incluindo command, com annotations read/write; 4 prompts: resumo-projeto com status real, redistribuir-ia, handoff-subagente, buscar-contexto; erros conhecidos viram isError com codigo, desconhecidos ficam opacos e vao para o log), src/api/routes.ts (envelope {success,data,error}; /api/auth/me|login|logout, /api/dashboard, /api/command, /api/agents/:id/quota, /api/tasks/:id/rebalance, GET/POST /api/memories, /api/index/reindex|search|status; tudo autenticado exceto login/logout; CSRF: POST exige same-origin (Origin/Sec-Fetch-Site) e Content-Type JSON; corpo limitado a 1MB; 404/405 com Allow) e src/index.ts (roteia /mcp com auth Bearer/Access, /webhooks/github, /api/*, assets; queue consumer; export AgentCoordinatorDO; adaptador RPC coordinatorClient). Dependencias novas: @modelcontextprotocol/sdk + zod (protocolo MCP mantido pelos autores, em vez de JSON-RPC escrito a mao). Corrigido vitest 5 para ^4.1.12, exigido pelo peer de @cloudflare/vitest-pool-workers (erro meu na tarefa 1). Verify: tsc --noEmit exit 0. E2E real com wrangler dev local (config temporaria e segredos falsos no scratchpad, D1 local, DO real via RPC): 401 sem/errado bearer; initialize; tools/list 28; prompts/list 4; create_project, claim com dependencia pendente recusado, claim+lock+conflito de lock+complete liberando lock; command status e preview; login de outro email/chave errada 403; cookie __Host- HttpOnly Secure Lax 30d; cookie adulterado 401; dashboard; cross-origin 403; form-encoded 400; preview e confirm de rebalance; quota e rebalance manual; webhook com assinatura invalida 401; assets; 0 erros nao tratados no log. AI/Vectorize nao rodam localmente: semantic_search e save_memory so foram exercitados no smoke test com mocks. Pendencias: login sem rate limit (mitigado pela chave de 32+ chars; avaliar regra de Rate Limiting na Cloudflare); public/ vem da tarefa 7; npm test sem arquivos de teste ate a tarefa 10.",
+      "started_by": "claude",
       "reviewer": null,
       "rounds": 0,
-      "feedback": ""
+      "feedback": "",
+      "finished_at": "2026-12-02T12:02:55"
     },
     {
       "title": "Shell do painel web, design system e auth da UI",
-      "description": "Cria shell visual do painel operacional em HTML/CSS/JS, sistema de estilos, navegacao entre visoes, auth via sessionStorage e estados base.",
+      "description": "Cria shell visual do painel operacional em HTML/CSS/JS, navegacao entre visoes, auth-gate persistente por email unico, Barra Global de Comando em linguagem natural e estados base.",
       "files": [
         "public/index.html",
         "public/styles.css",
         "public/app.js"
       ],
       "acceptance": [
-        "Layout dark-mode responsivo com sidebar de navegacao entre as 4 visoes (Quadro, Agentes, Memoria, Indice)",
-        "Modal de autenticacao coleta MCP_AUTH_TOKEN apenas em sessionStorage e aplica header Bearer nas chamadas /api/*",
-        "Estados loading, empty e error funcionam com feedback claro e acao de retry"
+        "Layout dark-mode responsivo com sidebar de navegacao entre as 4 visoes e Barra Global de Comando em linguagem padrao (Ctrl+K) no topo",
+        "Fluxo auth-gate consulta GET /api/auth/me e entra direto via Cloudflare Access ou cookie HttpOnly persistente; tela de login unico aceita apenas email autorizado + chave sem opcao de registro",
+        "Estados loading, empty e error funcionam com feedback claro, acao de retry e confirmacao em 1 clique para comandos mutaveis"
       ],
       "verify": "Abrir painel via npx wrangler dev e validar navegacao, modal de token e estados loading/empty/error",
       "assignee": "antigravity",
@@ -224,12 +232,13 @@
         6
       ],
       "id": 7,
-      "status": "pending",
-      "report": "",
-      "started_by": "",
+      "status": "complete",
+      "report": "Implementados public/index.html, public/styles.css e public/app.js com: shell dark-mode responsivo e sidebar para as 4 visoes, fluxo auth-gate via GET /api/auth/me + tela de login unico sem cadastro (POST /api/auth/login com cookie HttpOnly persistente de 30 dias), Barra Global de Comando em linguagem padrao (Ctrl+K + POST /api/command com preview e confirmacao em 1 clique para mutacoes sensiveis), e estados loading/empty/error com retry. Verificado com node --check public/app.js e npx tsc --noEmit (exit 0).",
+      "started_by": "antigravity",
       "reviewer": null,
       "rounds": 0,
-      "feedback": ""
+      "feedback": "",
+      "finished_at": "2026-12-02T12:06:43"
     },
     {
       "title": "UI de Quadro de Tarefas, Handoffs, Agentes e Locks",
@@ -255,16 +264,17 @@
         7
       ],
       "id": 8,
-      "status": "pending",
-      "report": "",
-      "started_by": "",
+      "status": "complete",
+      "report": "Implementado em public/styles.css e public/app.js: Quadro Kanban com 5 colunas (PENDING, IN_PROGRESS com timer de lease em tempo real, REVIEW, COMPLETE, BLOCKED), filtro por agente, Drawer lateral com detalhes/criterios/arquivos/handoffs e reatribuicao via POST /api/tasks/:id/rebalance, além da visao Agentes & Locks com troca de cota (POST /api/agents/:id/quota), botao de redistribuicao global e tabela de locks ativos. Verificado com node --check public/app.js e npx tsc --noEmit (exit 0).",
+      "started_by": "antigravity",
       "reviewer": null,
       "rounds": 0,
-      "feedback": ""
+      "feedback": "",
+      "finished_at": "2026-12-02T12:08:12"
     },
     {
       "title": "UI de Memoria, Indice Vectorize e documentacao README",
-      "description": "Implementa visoes de Memoria/ADRs e Indice Vectorize + Playground Semantico na UI e escreve README.md completo de configuracao e deploy.",
+      "description": "Implementa visoes de Memoria/ADRs e Indice Vectorize + Playground Semantico na UI e escreve README.md completo cobrindo Cloudflare Access de email unico e comandos naturais.",
       "files": [
         "public/index.html",
         "public/app.js",
@@ -274,7 +284,7 @@
       "acceptance": [
         "Visao Memoria & ADRs permite busca semantica, filtro por categoria e criacao de nova memoria via modal",
         "Visao Repositorio & Indice exibe status do ultimo sync, dispara reindexacao e executa busca no Playground Semantico",
-        "README.md documenta setup Cloudflare (D1, Vectorize, Queue, Secrets), webhook GitHub e configuracao do cliente MCP no Claude"
+        "README.md documenta setup Cloudflare (D1, Vectorize, Queue, Secrets, Cloudflare Access com politica de email unico), webhook GitHub, comandos em linguagem padrao e config MCP no Claude"
       ],
       "verify": "Validar busca semantica e criacao de memoria na UI e revisar instrucoes completas no README.md",
       "assignee": "antigravity",
@@ -288,16 +298,17 @@
         8
       ],
       "id": 9,
-      "status": "pending",
-      "report": "",
-      "started_by": "",
+      "status": "complete",
+      "report": "Implementado em public/styles.css, public/app.js e README.md: Visao Memoria & ADRs com busca semantica (GET /api/memories), filtro por categoria e modal de criacao (POST /api/memories); Visao Repositorio & Indice com metricas do ultimo sync_run, disparo de reindexacao incremental/completa (POST /api/index/reindex) e Playground Semantico (POST /api/index/search); e README.md completo com setup Cloudflare (D1, Vectorize + metadata indexes, Queue, Secrets), Cloudflare Access de email unico + cookie 30d, webhook GitHub, comandos em linguagem padrao e config MCP no Claude. Verificado com node --check public/app.js, npx tsc --noEmit (exit 0) e renderizacao ao vivo via npx wrangler dev --local no navegador (http://127.0.0.1:8787 retornando HTTP 200 sem erros de console).",
+      "started_by": "antigravity",
       "reviewer": null,
       "rounds": 0,
-      "feedback": ""
+      "feedback": "",
+      "finished_at": "2026-12-02T12:11:44"
     },
     {
       "title": "Testes unitarios de seguranca, DO, indexacao e redistribuicao",
-      "description": "Suite de testes unitarios (Vitest) para seguranca, DO locks/leases, GitHub guardrails, chunker/filtro, rebalancer e Context Pack.",
+      "description": "Suite de testes unitarios (Vitest) para seguranca/login unico, DO locks/leases, GitHub guardrails, chunker/filtro, rebalancer, Context Pack e command-interpreter.",
       "files": [
         "vitest.config.ts",
         "tests/auth-webhook.test.ts",
@@ -306,9 +317,9 @@
         "tests/rebalancer-context.test.ts"
       ],
       "acceptance": [
-        "Testes cobrem auth constant-time, verificacao HMAC-SHA256 de webhook e guardrail contra escrita na branch padrao",
-        "Testes cobrem locks/leases no DO, denylist de segredos no chunker e preservacao de numeros de linha",
-        "Testes cobrem rebalance_tasks por cota/capacidade e limite max_tokens no get_context_pack"
+        "Testes cobrem auth constant-time, validacao Cf-Access-Jwt-Assertion com ALLOWED_USER_EMAIL, cookie HttpOnly 30d e bloqueio 403 para outro email",
+        "Testes cobrem HMAC-SHA256 de webhook, guardrail contra escrita na branch padrao, locks/leases no DO e denylist/linhas no chunker",
+        "Testes cobrem rebalance_tasks, max_tokens no get_context_pack e interpretacao de comandos em linguagem padrao (deterministico + fallback AI)"
       ],
       "verify": "npm test",
       "assignee": "claude",
@@ -322,23 +333,24 @@
         6
       ],
       "id": 10,
-      "status": "pending",
-      "report": "",
-      "started_by": "",
+      "status": "complete",
+      "report": "Verify: npm test = 4 arquivos, 141/141 passando, 0 erros nao tratados; tsc --noEmit exit 0. Suite roda no workerd real via @cloudflare/vitest-pool-workers (D1 com a migracao real, DO real), com AI/Vectorize/GitHub falsificados. Arquivos: auth-webhook.test.ts (59) e coordinator-do.test.ts (24) vieram de outra sessao que pegou a mesma tarefa; o usuario mandou eu assumir, e eu corrigi o teste de webhook fail-closed (assinava com chave HMAC vazia antes de chamar o handler) e passei os 4 testes de input invalido do DO para runInDurableObject (throw atravessando RPC e logado pelo workerd como uncaught e o pool contava como erro). Novos: indexing.test.ts (31: denylist, limite de tamanho, binario/segredo, linhas exatas e overlap do chunker, pipeline reindex->fila->D1/Vectorize, incremental/delete/shrink, retry da fila, semantic_search) e rebalancer-context.test.ts (27: claim/handoff, rebalance por capacidade + dry_run + alvo esgotado, memoria com rollback e ranking, max_tokens do context pack em 300/800/4000, regras PT/EN, validacao da saida da IA, preview/confirm e fallback AI), usando o DO real pelo adaptador coordinatorClient. Infra: vitest.config.ts (cloudflareTest + readD1Migrations + setupFiles); compatibilityDate de teste fixado em 2026-08-22 porque vitest-pool-workers 0.23.0 (ultima versao) traz workerd 2026-08-15, mais antigo que o compatibility_date 2026-11-29 do wrangler.jsonc (era a causa do travamento); tsconfig ganhou os tipos de @cloudflare/vitest-pool-workers; worker-configuration.d.ts regenerado (COORDINATOR_DO estava sem o tipo do DO); TEST_MIGRATIONS opcional no setup, que falha explicitamente se ausente. Sanidade por mutacao: com a denylist .env e o guardrail da branch padrao desligados, 8 testes falham; codigo restaurado e conferido com cmp. Sem medicao de cobertura (exigiria nova dependencia de coverage). Riscos: excecao de input do DO via RPC perde a classe CoordinatorInputError e aparece como uncaught nos logs (os services validam antes, entao so afeta chamada direta); os testes rodam numa compat date anterior a de producao.",
+      "started_by": "claude",
       "reviewer": null,
       "rounds": 0,
-      "feedback": ""
+      "feedback": "",
+      "finished_at": "2026-12-02T12:28:14"
     },
     {
       "title": "Testes de integracao E2E do servidor MCP e API do painel",
-      "description": "Testes de integracao end-to-end do handler MCP (/mcp), webhook GitHub e API REST do painel com mocks dos servicos externos.",
+      "description": "Testes de integracao E2E do handler MCP (/mcp + command), auth por email unico/cookie, API /api/command, webhook GitHub e endpoints do painel.",
       "files": [
         "tests/mcp-e2e.test.ts",
         "tests/api-dashboard.test.ts"
       ],
       "acceptance": [
-        "Testes end-to-end validam chamadas MCP (/mcp) de fluxo completo (create_project, claim_task, handoff_task, save_memory, semantic_search, commit_files protegido)",
-        "Testes validam endpoints REST do painel (/api/dashboard, /api/agents/:id/quota, /api/tasks/:id/rebalance, /api/memories, /api/index/*) com bindings mockados",
+        "Testes E2E validam /mcp incluindo tool command em linguagem padrao e fluxo completo (create_project, claim_task, handoff_task, save_memory, semantic_search, commit_files protegido)",
+        "Testes validam /api/auth/me, /api/auth/login (email unico + cookie), /api/command (execucao e preview/confirm), /api/dashboard, /api/agents/:id/quota, /api/tasks/:id/rebalance, /api/memories e /api/index/*",
         "Todos os testes passam sem skips ou falhas apos execucao final"
       ],
       "verify": "npm test",
@@ -354,12 +366,13 @@
         10
       ],
       "id": 11,
-      "status": "pending",
-      "report": "",
-      "started_by": "",
+      "status": "complete",
+      "report": "Verify: npm test = 6 arquivos, 168/168, sem skips e com 0 erros nao tratados; tsc --noEmit exit 0. tests/mcp-e2e.test.ts (12) e tests/api-dashboard.test.ts (15) passam pelo fetch real exportado de src/index.ts (roteador, auth, transporte do MCP SDK, tools, services, D1 e DO reais); so AI, Vectorize e a API do GitHub sao falsos, e o GitHub falso registra as chamadas para provar que nenhuma escrita aconteceu. MCP: 401 com Bearer ausente ou errado; initialize; 28 tools; 4 prompts (resumo-projeto com dados reais); fluxo create->claim (dependencia recusada)->lock e conflito->context pack->handoff (libera locks)->claim pelo novo agente->complete; save_memory->semantic_search agent-memory->query_memory; create_branch/commit_files/open_pull_request na branch padrao recusados como forbidden sem nenhuma escrita; command le na hora, faz preview e aplica com confirm=true, salva ADR e responde unknown. Painel: login so do email permitido (403 para outro email ou chave), cookie __Host- HttpOnly Secure Lax de 30 dias, me, cookie adulterado 401, logout, CSRF (Origin, Sec-Fetch-Site, Content-Type), 404/405 com Allow, assets, command preview/confirm, dashboard agregado, quota com rebalance, rebalance de tarefa unica (409 para alvo esgotado), memories GET/POST com filtros e busca, index status/search/reindex (.env fora do plano), webhook pelo roteador. Refatoracao: o harness de fakes foi movido para tests/fakes.ts e reaproveitado pelo rebalancer-context.test.ts; testSecrets adicionado em helpers.ts. Observacao: POST /api/agents/:id/quota cria perfil para qualquer id valido (por desenho, para subagentes); um id digitado errado no painel vira perfil novo sem capacidades.",
+      "started_by": "claude",
       "reviewer": null,
       "rounds": 0,
-      "feedback": ""
+      "feedback": "",
+      "finished_at": "2026-12-02T12:33:39"
     },
     {
       "id": 12,
@@ -390,12 +403,12 @@
         10,
         11
       ],
-      "status": "pending",
+      "status": "in_progress",
       "report": "",
-      "started_by": "",
+      "started_by": "claude",
       "rounds": 0,
       "feedback": ""
     }
   ],
-  "updated_at": "2026-12-02T11:00:11"
+  "updated_at": "2026-12-02T12:33:42"
 }

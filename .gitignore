@@ -7,3 +7,14 @@ __pycache__/
 node_modules/
 dist/
 .DS_Store
+
+# Cloudflare / Wrangler local state and secrets
+.wrangler/
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
+*.pem
+*.key
+secrets/
+coverage/
+.claude/settings.local.json

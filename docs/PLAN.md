@@ -2,7 +2,7 @@
 
 Gerado a partir de tasks.json. Para alterar, use update_task ou edite tasks.json.
 
-## 1. Bootstrap Cloudflare Worker, Wrangler e schema D1  [pending] -> claude  (build)
+## 1. Bootstrap Cloudflare Worker, Wrangler e schema D1  [complete] -> claude  (build)
 Justificativa Claude: configuracao multi-binding Cloudflare Workers e schema relacional D1 com migracoes SQLite. Cria package.json, tsconfig.json, wrangler.jsonc e migrations/0001_init.sql.
 Arquivos: package.json, tsconfig.json, wrangler.jsonc, migrations/0001_init.sql, .gitignore
 Criterios de aceitacao:
@@ -12,17 +12,18 @@ Criterios de aceitacao:
 Verificar: npx wrangler d1 migrations apply mandeta-devflow-db --local && npx tsc --noEmit
 Depende de: nada
 
-## 2. Auth middleware, logger estruturado e Durable Object de coordenacao  [pending] -> claude  (build)
-Justificativa Claude: seguranca (timing-safe auth) e concorrencia atomica com SQLite interno do Durable Object. Implementa validacao de env/auth e AgentCoordinatorDO.
+## 2. Auth middleware, logger estruturado e Durable Object de coordenacao  [complete] -> claude  (build)
+Justificativa Claude: seguranca (Cloudflare Access JWT + cookie HttpOnly persistente travado em email unico + Bearer timing-safe) e concorrencia atomica no Durable Object. Implementa src/auth.ts, src/env.ts, src/do/coordinator.ts e src/logger.ts.
 Arquivos: src/auth.ts, src/env.ts, src/do/coordinator.ts, src/logger.ts
 Criterios de aceitacao:
-- Middleware rejeita requisicoes sem Authorization Bearer valido com 401 usando comparacao constant-time
+- Middleware aceita Cloudflare Access JWT (Cf-Access-Jwt-Assertion via JWKS) estritamente para ALLOWED_USER_EMAIL, cookie HttpOnly persistente de 30 dias (assinado HMAC-SHA256) e Bearer MCP_AUTH_TOKEN constant-time em /mcp
+- Qualquer email diferente de ALLOWED_USER_EMAIL e bloqueado com 403 e nao existe endpoint/fluxo de cadastro de novos usuarios
 - AgentCoordinatorDO garante claim_task atomico com lease_ttl_sec e libera leases expirados
 - acquire_file_lock impede colisao entre agentes diferentes no mesmo path e respeita release/TTL
 Verificar: npx tsc --noEmit
 Depende de: 1
 
-## 3. Cliente GitHub leitura/escrita protegida e webhook HMAC  [pending] -> claude  (build)
+## 3. Cliente GitHub leitura/escrita protegida e webhook HMAC  [complete] -> claude  (build)
 Justificativa Claude: integracao externa GitHub Git Data API, HMAC-SHA256 e guardrails de escrita protegida. Implementa cliente GitHub e handler de webhook.
 Arquivos: src/github/client.ts, src/github/webhook.ts, src/github/types.ts
 Criterios de aceitacao:
@@ -32,7 +33,7 @@ Criterios de aceitacao:
 Verificar: npx tsc --noEmit
 Depende de: 2
 
-## 4. Pipeline de chunking, embeddings Workers AI e fila Vectorize  [pending] -> claude  (build)
+## 4. Pipeline de chunking, embeddings Workers AI e fila Vectorize  [complete] -> claude  (build)
 Justificativa Claude: pipeline assincrono em Cloudflare Queues, chunking com preservacao de linhas e filtro anti-vazamento de segredos. Implementa indexador e consumer de fila.
 Arquivos: src/indexing/filter.ts, src/indexing/chunker.ts, src/indexing/queue-consumer.ts, src/indexing/search.ts
 Criterios de aceitacao:
@@ -42,37 +43,38 @@ Criterios de aceitacao:
 Verificar: npx tsc --noEmit
 Depende de: 3
 
-## 5. Servicos de fluxo, handoff, memoria e redistribuicao de IAs  [pending] -> claude  (build)
-Justificativa Claude: logica de negocio sutil de handoff, redistribuicao por capacidade/cota e montagem de Context Pack com orcamento de tokens. Implementa servicos de dominio.
+## 5. Servicos de fluxo, handoff, memoria e redistribuicao de IAs  [complete] -> claude  (build)
+Justificativa Claude: logica de negocio de handoff, redistribuicao por capacidade/cota, Context Pack e interpretador de comandos em linguagem padrao. Implementa workflow, memory, rebalancer, context-pack e command-interpreter.
 Arquivos: src/services/workflow.ts, src/services/memory.ts, src/services/rebalancer.ts, src/services/context-pack.ts
 Criterios de aceitacao:
 - claim_task, heartbeat_task, handoff_task, complete_task e update_task atualizam D1/DO e validam dependencias entre tarefas
 - save_memory persiste no D1 e vetoriza no Vectorize (agent-memory) e query_memory retorna resultados ordenados por relevancia
 - set_agent_quota e rebalance_tasks redistribuem tarefas pendentes para agente apto; get_context_pack respeita max_tokens
+- command-interpreter traduz comandos em linguagem padrao (PT/EN) via regras deterministicas + fallback Workers AI para acoes estruturadas com preview/confirm em mutacoes sensiveis
 Verificar: npx tsc --noEmit
 Depende de: 4
 
-## 6. Servidor MCP Streamable HTTP e API REST do painel  [pending] -> claude  (build)
-Justificativa Claude: implementacao completa do servidor MCP Streamable HTTP e camada REST unificada no Worker principal. Conecta ferramentas e rotas HTTP.
+## 6. Servidor MCP Streamable HTTP e API REST do painel  [complete] -> claude  (build)
+Justificativa Claude: implementacao completa do servidor MCP Streamable HTTP (com tool command + prompts) e camada REST/Auth unificada no Worker principal.
 Arquivos: src/mcp/server.ts, src/api/routes.ts, src/index.ts
 Criterios de aceitacao:
-- Endpoint /mcp registra e executa todas as ferramentas definidas na SPEC (fluxo, locks, rebalance, memoria, GitHub e Vectorize)
-- Rotas /api/dashboard, /api/agents/:agentId/quota, /api/tasks/:taskId/rebalance, /api/memories e /api/index/* retornam JSON consistente e autenticado
+- Endpoint /mcp registra todas as ferramentas da SPEC incluindo tool command (linguagem padrao) e MCP Prompts pre-configurados
+- Rotas /api/auth/me, /api/auth/login (somente ALLOWED_USER_EMAIL + cookie 30d), /api/auth/logout, /api/command, /api/dashboard, /api/agents/:agentId/quota, /api/tasks/:taskId/rebalance, /api/memories e /api/index/* funcionam autenticadas
 - Worker principal integra fetch, queue consumer e export da classe AgentCoordinatorDO
 Verificar: npx tsc --noEmit
 Depende de: 5
 
-## 7. Shell do painel web, design system e auth da UI  [pending] -> antigravity  (ui)
-Cria shell visual do painel operacional em HTML/CSS/JS, sistema de estilos, navegacao entre visoes, auth via sessionStorage e estados base.
+## 7. Shell do painel web, design system e auth da UI  [complete] -> antigravity  (ui)
+Cria shell visual do painel operacional em HTML/CSS/JS, navegacao entre visoes, auth-gate persistente por email unico, Barra Global de Comando em linguagem natural e estados base.
 Arquivos: public/index.html, public/styles.css, public/app.js
 Criterios de aceitacao:
-- Layout dark-mode responsivo com sidebar de navegacao entre as 4 visoes (Quadro, Agentes, Memoria, Indice)
-- Modal de autenticacao coleta MCP_AUTH_TOKEN apenas em sessionStorage e aplica header Bearer nas chamadas /api/*
-- Estados loading, empty e error funcionam com feedback claro e acao de retry
+- Layout dark-mode responsivo com sidebar de navegacao entre as 4 visoes e Barra Global de Comando em linguagem padrao (Ctrl+K) no topo
+- Fluxo auth-gate consulta GET /api/auth/me e entra direto via Cloudflare Access ou cookie HttpOnly persistente; tela de login unico aceita apenas email autorizado + chave sem opcao de registro
+- Estados loading, empty e error funcionam com feedback claro, acao de retry e confirmacao em 1 clique para comandos mutaveis
 Verificar: Abrir painel via npx wrangler dev e validar navegacao, modal de token e estados loading/empty/error
 Depende de: 6
 
-## 8. UI de Quadro de Tarefas, Handoffs, Agentes e Locks  [pending] -> antigravity  (ui)
+## 8. UI de Quadro de Tarefas, Handoffs, Agentes e Locks  [complete] -> antigravity  (ui)
 Implementa na UI o Quadro de Fluxo com Drawer de handoffs e a visao de Agentes, Cotas, Redistribuicao e Locks ativos.
 Arquivos: public/index.html, public/styles.css, public/app.js
 Criterios de aceitacao:
@@ -82,37 +84,37 @@ Criterios de aceitacao:
 Verificar: Validar no navegador criacao/visualizacao de cards, drawer de tarefa, troca de cota e redistribuicao via /api/*
 Depende de: 7
 
-## 9. UI de Memoria, Indice Vectorize e documentacao README  [pending] -> antigravity  (ui)
-Implementa visoes de Memoria/ADRs e Indice Vectorize + Playground Semantico na UI e escreve README.md completo de configuracao e deploy.
+## 9. UI de Memoria, Indice Vectorize e documentacao README  [complete] -> antigravity  (ui)
+Implementa visoes de Memoria/ADRs e Indice Vectorize + Playground Semantico na UI e escreve README.md completo cobrindo Cloudflare Access de email unico e comandos naturais.
 Arquivos: public/index.html, public/app.js, public/styles.css, README.md
 Criterios de aceitacao:
 - Visao Memoria & ADRs permite busca semantica, filtro por categoria e criacao de nova memoria via modal
 - Visao Repositorio & Indice exibe status do ultimo sync, dispara reindexacao e executa busca no Playground Semantico
-- README.md documenta setup Cloudflare (D1, Vectorize, Queue, Secrets), webhook GitHub e configuracao do cliente MCP no Claude
+- README.md documenta setup Cloudflare (D1, Vectorize, Queue, Secrets, Cloudflare Access com politica de email unico), webhook GitHub, comandos em linguagem padrao e config MCP no Claude
 Verificar: Validar busca semantica e criacao de memoria na UI e revisar instrucoes completas no README.md
 Depende de: 8
 
-## 10. Testes unitarios de seguranca, DO, indexacao e redistribuicao  [pending] -> claude  (test)
-Suite de testes unitarios (Vitest) para seguranca, DO locks/leases, GitHub guardrails, chunker/filtro, rebalancer e Context Pack.
+## 10. Testes unitarios de seguranca, DO, indexacao e redistribuicao  [complete] -> claude  (test)
+Suite de testes unitarios (Vitest) para seguranca/login unico, DO locks/leases, GitHub guardrails, chunker/filtro, rebalancer, Context Pack e command-interpreter.
 Arquivos: vitest.config.ts, tests/auth-webhook.test.ts, tests/coordinator-do.test.ts, tests/indexing.test.ts, tests/rebalancer-context.test.ts
 Criterios de aceitacao:
-- Testes cobrem auth constant-time, verificacao HMAC-SHA256 de webhook e guardrail contra escrita na branch padrao
-- Testes cobrem locks/leases no DO, denylist de segredos no chunker e preservacao de numeros de linha
-- Testes cobrem rebalance_tasks por cota/capacidade e limite max_tokens no get_context_pack
+- Testes cobrem auth constant-time, validacao Cf-Access-Jwt-Assertion com ALLOWED_USER_EMAIL, cookie HttpOnly 30d e bloqueio 403 para outro email
+- Testes cobrem HMAC-SHA256 de webhook, guardrail contra escrita na branch padrao, locks/leases no DO e denylist/linhas no chunker
+- Testes cobrem rebalance_tasks, max_tokens no get_context_pack e interpretacao de comandos em linguagem padrao (deterministico + fallback AI)
 Verificar: npm test
 Depende de: 6
 
-## 11. Testes de integracao E2E do servidor MCP e API do painel  [pending] -> claude  (test)
-Testes de integracao end-to-end do handler MCP (/mcp), webhook GitHub e API REST do painel com mocks dos servicos externos.
+## 11. Testes de integracao E2E do servidor MCP e API do painel  [complete] -> claude  (test)
+Testes de integracao E2E do handler MCP (/mcp + command), auth por email unico/cookie, API /api/command, webhook GitHub e endpoints do painel.
 Arquivos: tests/mcp-e2e.test.ts, tests/api-dashboard.test.ts
 Criterios de aceitacao:
-- Testes end-to-end validam chamadas MCP (/mcp) de fluxo completo (create_project, claim_task, handoff_task, save_memory, semantic_search, commit_files protegido)
-- Testes validam endpoints REST do painel (/api/dashboard, /api/agents/:id/quota, /api/tasks/:id/rebalance, /api/memories, /api/index/*) com bindings mockados
+- Testes E2E validam /mcp incluindo tool command em linguagem padrao e fluxo completo (create_project, claim_task, handoff_task, save_memory, semantic_search, commit_files protegido)
+- Testes validam /api/auth/me, /api/auth/login (email unico + cookie), /api/command (execucao e preview/confirm), /api/dashboard, /api/agents/:id/quota, /api/tasks/:id/rebalance, /api/memories e /api/index/*
 - Todos os testes passam sem skips ou falhas apos execucao final
 Verificar: npm test
 Depende de: 9, 10
 
-## 12. Validacao final  [pending] -> claude  (final)
+## 12. Validacao final  [in_progress] -> claude  (final)
 Revisao final do projeto inteiro pelo claude: testes completos, aderencia a SPEC, seguranca.
 Criterios de aceitacao:
 - Suite de testes completa executada e passando (ou falhas corrigidas e relatadas)

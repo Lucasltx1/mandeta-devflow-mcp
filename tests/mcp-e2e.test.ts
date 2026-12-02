@@ -1,0 +1,284 @@
+/**
+ * End-to-end through the Worker's real fetch handler (router → auth → MCP SDK transport → tools →
+ * services → D1 / Durable Object). Only Workers AI, Vectorize and the GitHub API are faked.
+ */
+import { env } from "cloudflare:workers";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import worker from "../src/index";
+import { setAgentQuota } from "../src/services/rebalancer";
+import { fakeGitHub, harness, type Harness } from "./fakes";
+import { testSecrets, uniqueSlug } from "./helpers";
+
+const ORIGIN = "https://devflow.test";
+let h: Harness;
+let gh: ReturnType<typeof fakeGitHub>;
+let rpcId = 0;
+
+beforeEach(() => {
+  h = harness();
+  gh = fakeGitHub();
+  vi.stubGlobal("fetch", gh.fetcher);
+});
+
+afterEach(async () => {
+  vi.unstubAllGlobals();
+  for (const agent_id of ["claude", "codex", "antigravity"]) await setAgentQuota(env, { agent_id, quota_status: "available" });
+});
+
+async function send(request: Request): Promise<Response> {
+  // Test requests carry no edge `cf` metadata; the handler never reads it.
+  return worker.fetch(request as Parameters<typeof worker.fetch>[0], h.env);
+}
+
+function mcpRequest(body: unknown, token: string | null = testSecrets.MCP_AUTH_TOKEN): Request {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    Accept: "application/json, text/event-stream",
+    "MCP-Protocol-Version": "2025-06-18",
+  };
+  if (token !== null) headers.Authorization = `Bearer ${token}`;
+  return new Request(`${ORIGIN}/mcp`, { method: "POST", headers, body: JSON.stringify(body) });
+}
+
+async function rpc<T = Record<string, unknown>>(method: string, params?: unknown): Promise<T> {
+  rpcId += 1;
+  const res = await send(mcpRequest({ jsonrpc: "2.0", id: rpcId, method, ...(params === undefined ? {} : { params }) }));
+  expect(res.status).toBe(200);
+  const body = (await res.json()) as { result?: T; error?: { message: string } };
+  if (body.result === undefined) throw new Error(`rpc ${method} failed: ${body.error?.message ?? "no result"}`);
+  return body.result;
+}
+
+interface ToolOutcome {
+  isError: boolean;
+  text: string;
+  data: unknown;
+}
+
+async function tool(name: string, args: Record<string, unknown> = {}): Promise<ToolOutcome> {
+  const result = await rpc<{ content: { type: string; text: string }[]; isError?: boolean }>("tools/call", { name, arguments: args });
+  const text = result.content[0]?.text ?? "";
+  let data: unknown = null;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    data = null;
+  }
+  return { isError: result.isError === true, text, data };
+}
+
+async function ok<T = Record<string, unknown>>(name: string, args: Record<string, unknown> = {}): Promise<T> {
+  const out = await tool(name, args);
+  if (out.isError) throw new Error(`${name} failed: ${out.text}`);
+  return out.data as T;
+}
+
+// ---------------------------------------------------------------------------------------------
+
+describe("/mcp authentication", () => {
+  it("rejects missing and wrong bearer tokens with 401 and a Bearer challenge", async () => {
+    const init = { jsonrpc: "2.0", id: 1, method: "tools/list" };
+    for (const token of [null, "wrong-token", `${testSecrets.MCP_AUTH_TOKEN}x`]) {
+      const res = await send(mcpRequest(init, token));
+      expect(res.status).toBe(401);
+      expect(res.headers.get("WWW-Authenticate")).toContain("Bearer");
+    }
+  });
+});
+
+describe("/mcp protocol surface", () => {
+  it("initializes and advertises tools and prompts", async () => {
+    const init = await rpc<{ serverInfo: { name: string }; capabilities: Record<string, unknown> }>("initialize", {
+      protocolVersion: "2025-06-18",
+      capabilities: {},
+      clientInfo: { name: "vitest", version: "1" },
+    });
+    expect(init.serverInfo.name).toBe("mandeta-devflow-mcp");
+    expect(Object.keys(init.capabilities)).toEqual(expect.arrayContaining(["tools", "prompts"]));
+  });
+
+  it("registers every SPEC tool, including command", async () => {
+    const { tools } = await rpc<{ tools: { name: string; inputSchema: unknown }[] }>("tools/list");
+    const names = tools.map((t) => t.name);
+    expect(names).toEqual(
+      expect.arrayContaining([
+        "command",
+        "create_project",
+        "project_status",
+        "claim_task",
+        "heartbeat_task",
+        "handoff_task",
+        "complete_task",
+        "update_task",
+        "acquire_file_lock",
+        "release_file_lock",
+        "set_agent_quota",
+        "rebalance_tasks",
+        "get_context_pack",
+        "save_memory",
+        "query_memory",
+        "semantic_search",
+        "get_tree",
+        "get_file",
+        "search_code",
+        "recent_commits",
+        "list_pull_requests",
+        "get_pr_diff",
+        "trigger_reindex",
+        "index_status",
+        "create_branch",
+        "commit_files",
+        "open_pull_request",
+        "comment_pr",
+      ]),
+    );
+    expect(tools.every((t) => t.inputSchema !== undefined)).toBe(true);
+  });
+
+  it("serves the four prompts, with live project data in resumo-projeto", async () => {
+    const { prompts } = await rpc<{ prompts: { name: string }[] }>("prompts/list");
+    expect(prompts.map((p) => p.name).sort()).toEqual(["buscar-contexto", "handoff-subagente", "redistribuir-ia", "resumo-projeto"]);
+    const slug = uniqueSlug("prompt");
+    await ok("create_project", { slug, name: "Prompted", tasks: [{ title: "Only task", assignee: "claude" }] });
+    const prompt = await rpc<{ messages: { content: { text: string } }[] }>("prompts/get", { name: "resumo-projeto", arguments: { project_slug: slug } });
+    expect(prompt.messages[0]?.content.text).toContain("Only task");
+  });
+});
+
+describe("/mcp full workflow", () => {
+  it("create → claim → lock → handoff → claim by new agent → complete", async () => {
+    const slug = uniqueSlug("flow");
+    const created = await ok<{ tasks: { seq: number }[] }>("create_project", {
+      slug,
+      name: "Flow",
+      spec_md: "## API\nGET /x\n",
+      tasks: [
+        { title: "API", assignee: "claude", files: ["src/api.ts"], spec_sections: ["API"] },
+        { title: "Tests", kind: "test", assignee: "claude", depends_on: [1] },
+      ],
+    });
+    expect(created.tasks.map((t) => t.seq)).toEqual([1, 2]);
+
+    const blocked = await tool("claim_task", { project_slug: slug, task: 2, agent: "claude" });
+    expect(blocked.isError).toBe(true);
+    expect(blocked.text).toMatch(/^conflict:/);
+
+    const claim = await ok<{ task: { status: string; claimedBy: string } }>("claim_task", { project_slug: slug, agent: "claude", lease_ttl_sec: 120 });
+    expect(claim.task).toMatchObject({ status: "IN_PROGRESS", claimedBy: "claude" });
+
+    expect(await ok("acquire_file_lock", { path: "src/api.ts", agent: "claude", project_slug: slug, task: 1 })).toMatchObject({ ok: true });
+    expect(await ok("acquire_file_lock", { path: "src", agent: "codex" })).toMatchObject({ ok: false, reason: "conflict" });
+
+    const pack = await ok<{ markdown: string; tokensUsed: number }>("get_context_pack", { project_slug: slug, agent: "claude", task: 1, max_tokens: 1000 });
+    expect(pack.tokensUsed).toBeLessThanOrEqual(1000);
+    expect(pack.markdown).toContain("GET /x");
+
+    const handoff = await ok<{ task: { status: string; assignee: string } }>("handoff_task", {
+      project_slug: slug,
+      task: 1,
+      from_agent: "claude",
+      to_agent: "codex",
+      summary: "rotas prontas, falta validação",
+      files_touched: ["src/api.ts"],
+      next_steps: "validar entrada",
+    });
+    expect(handoff.task).toMatchObject({ status: "PENDING", assignee: "codex" });
+    // The handoff released claude's locks, so codex can now lock the directory.
+    expect(await ok("acquire_file_lock", { path: "src", agent: "codex" })).toMatchObject({ ok: true });
+
+    await ok("claim_task", { project_slug: slug, task: 1, agent: "codex" });
+    const done = await ok<{ status: string; report: string }>("complete_task", {
+      project_slug: slug,
+      task: 1,
+      agent: "codex",
+      status: "COMPLETE",
+      report: "feito",
+    });
+    expect(done).toMatchObject({ status: "COMPLETE", report: "feito" });
+    const status = await ok<{ next: { seq: number }[] }>("project_status", { project_slug: slug });
+    expect(status.next.map((t) => t.seq)).toEqual([2]);
+  });
+
+  it("save_memory → semantic_search (agent-memory) → query_memory", async () => {
+    const slug = uniqueSlug("mem");
+    await ok("create_project", { slug, name: "Mem" });
+    const saved = await ok<{ id: number; vectorId: string }>("save_memory", {
+      project_slug: slug,
+      category: "pitfall",
+      title: "Webhook sem assinatura",
+      content: "sempre validar a assinatura hmac do webhook do github",
+      tags: ["security"],
+      author_agent: "claude",
+    });
+    expect(saved.vectorId).toBe(`m:${saved.id}`);
+    await ok("save_memory", { project_slug: slug, category: "adr", title: "Usar D1", content: "estado relacional no d1", author_agent: "codex" });
+
+    const hits = await ok<{ memoryId: number; score: number }[]>("semantic_search", { query: "validar assinatura do webhook", scope: "agent-memory", top_k: 2 });
+    expect(hits[0]?.memoryId).toBe(saved.id);
+    const memories = await ok<{ title: string }[]>("query_memory", { query: "webhook", project_slug: slug, category: "pitfall" });
+    expect(memories.map((m) => m.title)).toEqual(["Webhook sem assinatura"]);
+
+    const bad = await tool("save_memory", { project_slug: slug, category: "nota", title: "x", content: "y", author_agent: "claude" });
+    expect(bad.isError).toBe(true);
+  });
+
+  it("refuses GitHub writes to the default branch before any write request", async () => {
+    for (const [name, args] of [
+      ["create_branch", { name: "main" }],
+      ["commit_files", { branch: "main", message: "x", files: [{ path: "a.ts", content: "b" }] }],
+      ["commit_files", { branch: "refs/heads/MAIN", message: "x", files: [{ path: "a.ts", content: "b" }] }],
+      ["open_pull_request", { head: "main", title: "x" }],
+    ] as const) {
+      const out = await tool(name, args);
+      expect(out.isError, name).toBe(true);
+      expect(out.text, name).toMatch(/^forbidden:/);
+    }
+    expect(gh.writes()).toEqual([]);
+  });
+
+  it("validates commit_files input shape", async () => {
+    const out = await tool("commit_files", { branch: "feature/x", message: "x", files: [{ path: "a.ts" }] });
+    expect(out.isError).toBe(true);
+    expect(out.text).toMatch(/needs content or delete=true/);
+    expect(gh.writes()).toEqual([]);
+  });
+});
+
+describe("/mcp command tool (natural language)", () => {
+  it("answers reads immediately and previews sensitive actions until confirm=true", async () => {
+    const slug = uniqueSlug("cmd");
+    await ok("create_project", {
+      slug,
+      name: "Cmd",
+      tasks: [
+        { title: "UI", kind: "ui", assignee: "codex" },
+        { title: "Docs", assignee: "codex" },
+      ],
+    });
+
+    const status = await ok<{ status: string; intent: { action: string } }>("command", { text: "o que falta fazer?", project_slug: slug });
+    expect(status).toMatchObject({ status: "done", intent: { action: "project_status" } });
+
+    const text = "codex sem token, passa tudo para o claude";
+    const preview = await ok<{ status: string }>("command", { text, project_slug: slug });
+    expect(preview.status).toBe("needs_confirmation");
+    const before = await ok<{ tasks: { assignee: string }[] }>("project_status", { project_slug: slug });
+    expect(before.tasks.every((t) => t.assignee === "codex")).toBe(true);
+
+    expect(await ok("command", { text, project_slug: slug, confirm: true })).toMatchObject({ status: "done" });
+    const after = await ok<{ tasks: { assignee: string }[] }>("project_status", { project_slug: slug });
+    expect(after.tasks.every((t) => t.assignee === "claude")).toBe(true);
+  });
+
+  it("saves memories from plain language and reports unknown commands", async () => {
+    const slug = uniqueSlug("cmd");
+    await ok("create_project", { slug, name: "Cmd2" });
+    const saved = await ok<{ status: string; result: { category: string; title: string } }>("command", {
+      text: "salva ADR: usar D1 para estado relacional",
+      project_slug: slug,
+      agent: "claude",
+    });
+    expect(saved).toMatchObject({ status: "done", result: { category: "adr" } });
+    expect(await ok("command", { text: "faça um bolo", project_slug: slug })).toMatchObject({ status: "unknown" });
+  });
+});

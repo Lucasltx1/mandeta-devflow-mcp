@@ -1,0 +1,453 @@
+/**
+ * MCP server over Streamable HTTP (docs/SPEC.md "Endpoint MCP"). Stateless: one McpServer +
+ * transport per request, JSON responses (no SSE sessions), which fits the Worker request model.
+ * Authentication happens before this module (src/index.ts → authenticate(..., "mcp")).
+ *
+ * Tools are thin adapters: services/clients validate every argument again, so the zod schemas
+ * here only describe the shape for MCP clients.
+ */
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
+import { z } from "zod";
+import { ConfigError, type AppEnv } from "../env";
+import { GitHubClient } from "../github/client";
+import { GitHubApiError, GitHubInputError, GitHubRateLimitError, ProtectedBranchError, type FileChange } from "../github/types";
+import { enqueueReindex } from "../indexing/queue-consumer";
+import { getIndexStatus, SearchInputError, semanticSearch } from "../indexing/search";
+import { logger } from "../logger";
+import { executeCommand } from "../services/command-interpreter";
+import { getContextPack } from "../services/context-pack";
+import { ServiceError } from "../services/errors";
+import { queryMemory, saveMemory } from "../services/memory";
+import { rebalanceTasks, setAgentQuota } from "../services/rebalancer";
+import * as workflow from "../services/workflow";
+
+const log = logger.child({ component: "mcp" });
+
+export const MCP_SERVER_NAME = "mandeta-devflow-mcp";
+export const MCP_SERVER_VERSION = "0.1.0";
+
+export interface McpDeps {
+  readonly env: AppEnv;
+  readonly coord: workflow.CoordinatorApi;
+}
+
+type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean };
+
+/** Maps known failures to a tool error the agent can act on; unknown failures stay opaque. */
+export function toolError(error: unknown): ToolResult {
+  const message = (text: string): ToolResult => ({ content: [{ type: "text", text }], isError: true });
+  if (error instanceof ServiceError) return message(`${error.code}: ${error.message}${error.details === undefined ? "" : ` ${JSON.stringify(error.details)}`}`);
+  if (error instanceof ProtectedBranchError) return message(`forbidden: ${error.message}`);
+  if (error instanceof GitHubRateLimitError) return message(`rate_limited: ${error.message}`);
+  if (error instanceof GitHubInputError || error instanceof SearchInputError) return message(`invalid_input: ${error.message}`);
+  if (error instanceof GitHubApiError) return message(`github_error: ${error.message}`);
+  if (error instanceof ConfigError) return message("not_configured: a required secret or variable is missing on the server");
+  log.error("mcp.tool_failed", { error });
+  return message("internal_error: unexpected failure (see server logs)");
+}
+
+async function run(fn: () => Promise<unknown>): Promise<ToolResult> {
+  try {
+    const result = await fn();
+    return { content: [{ type: "text", text: JSON.stringify(result ?? null, null, 2) }] };
+  } catch (error) {
+    return toolError(error);
+  }
+}
+
+// Shared schema fragments
+const project = z.string().describe("Project slug");
+const task = z.number().int().positive().describe("Task number inside the project (seq)");
+const agent = z.string().describe("Agent id: claude, codex, antigravity or a subagent like claude:tests");
+const leaseTtl = z.number().int().min(30).max(86_400).optional().describe("Lease TTL in seconds (default 900)");
+const category = z.enum(["adr", "pitfall", "convention", "handoff"]);
+const quota = z.enum(["available", "throttled", "exhausted"]);
+
+const READ = { readOnlyHint: true, openWorldHint: false } as const;
+const WRITE = { readOnlyHint: false, destructiveHint: false } as const;
+const GITHUB_WRITE = { readOnlyHint: false, destructiveHint: false, openWorldHint: true } as const;
+
+export function buildMcpServer({ env, coord }: McpDeps): McpServer {
+  const server = new McpServer({ name: MCP_SERVER_NAME, version: MCP_SERVER_VERSION });
+  const github = (): GitHubClient => new GitHubClient(env);
+
+  // ------------------------------------------------------------------ natural language
+  server.registerTool(
+    "command",
+    {
+      description:
+        "Linguagem padrão (PT/EN): ex. 'o que falta fazer?', 'codex sem token, passa tudo para o claude', 'busca onde valida webhook', 'salva ADR: usar D1'. Mutações sensíveis retornam preview; repita com confirm=true.",
+      inputSchema: { text: z.string().max(2000), project_slug: project.optional(), confirm: z.boolean().optional(), agent: agent.optional() },
+      annotations: WRITE,
+    },
+    (a) => run(() => executeCommand(env, coord, a)),
+  );
+
+  // ------------------------------------------------------------------ workflow
+  server.registerTool(
+    "create_project",
+    {
+      description: "Cria projeto com tarefas (depends_on usa o número da tarefa, 1-based).",
+      inputSchema: {
+        slug: project,
+        name: z.string(),
+        summary: z.string().optional(),
+        spec_md: z.string().optional(),
+        tasks: z
+          .array(
+            z.object({
+              title: z.string(),
+              description: z.string().optional(),
+              kind: z.enum(["build", "ui", "test"]).optional(),
+              assignee: agent.optional(),
+              files: z.array(z.string()).optional(),
+              acceptance: z.array(z.string()).optional(),
+              spec_sections: z.array(z.string()).optional(),
+              verify: z.string().optional(),
+              depends_on: z.array(z.number().int().positive()).optional(),
+            }),
+          )
+          .optional(),
+      },
+      annotations: WRITE,
+    },
+    (a) => run(() => workflow.createProject(env, a)),
+  );
+  server.registerTool(
+    "project_status",
+    { description: "Contagem por status, tarefas e próximas tarefas prontas.", inputSchema: { project_slug: project }, annotations: READ },
+    (a) => run(() => workflow.projectStatus(env, a.project_slug)),
+  );
+  server.registerTool(
+    "claim_task",
+    {
+      description: "Reivindica atomicamente uma tarefa (sem 'task': a próxima pronta do agente). Valida assignee e dependências.",
+      inputSchema: { project_slug: project, task: task.optional(), agent, lease_ttl_sec: leaseTtl },
+      annotations: WRITE,
+    },
+    (a) => run(() => workflow.claimTask(env, coord, a)),
+  );
+  server.registerTool(
+    "heartbeat_task",
+    { description: "Renova o lease de uma tarefa que o agente detém.", inputSchema: { project_slug: project, task, agent, lease_ttl_sec: leaseTtl }, annotations: WRITE },
+    (a) => run(() => workflow.heartbeatTask(env, coord, a)),
+  );
+  server.registerTool(
+    "handoff_task",
+    {
+      description: "Transfere a tarefa para outro agente com resumo estruturado (volta a PENDING, libera lease e locks).",
+      inputSchema: {
+        project_slug: project,
+        task,
+        from_agent: agent,
+        to_agent: agent,
+        summary: z.string(),
+        files_touched: z.array(z.string()).optional(),
+        next_steps: z.string().optional(),
+      },
+      annotations: WRITE,
+    },
+    (a) => run(() => workflow.handoffTask(env, coord, a)),
+  );
+  server.registerTool(
+    "complete_task",
+    {
+      description: "Conclui a tarefa reivindicada: COMPLETE, REVIEW ou BLOCKED, com relatório.",
+      inputSchema: {
+        project_slug: project,
+        task,
+        agent,
+        status: z.enum(["COMPLETE", "REVIEW", "BLOCKED"]),
+        report: z.string(),
+        pr_url: z.string().optional(),
+        branch_name: z.string().optional(),
+      },
+      annotations: WRITE,
+    },
+    (a) => run(() => workflow.completeTask(env, coord, a)),
+  );
+  server.registerTool(
+    "update_task",
+    {
+      description: "Edita tarefa não concluída (texto, assignee, dependências) ou reset=true para refazer.",
+      inputSchema: {
+        project_slug: project,
+        task,
+        title: z.string().optional(),
+        description: z.string().optional(),
+        kind: z.enum(["build", "ui", "test"]).optional(),
+        assignee: agent.nullable().optional(),
+        acceptance: z.array(z.string()).optional(),
+        files: z.array(z.string()).optional(),
+        verify: z.string().optional(),
+        depends_on: z.array(z.number().int().positive()).optional(),
+        reset: z.boolean().optional(),
+      },
+      annotations: WRITE,
+    },
+    (a) => run(() => workflow.updateTask(env, coord, a)),
+  );
+
+  // ------------------------------------------------------------------ coordination & context
+  server.registerTool(
+    "acquire_file_lock",
+    {
+      description: "Trava um caminho (arquivo ou diretório) para o agente; conflita com locks de outros agentes no mesmo path, ancestral ou descendente.",
+      inputSchema: { path: z.string(), agent, project_slug: project.optional(), task: task.optional(), ttl_sec: z.number().int().min(30).max(86_400).optional() },
+      annotations: WRITE,
+    },
+    (a) =>
+      run(async () => {
+        const taskId =
+          a.project_slug !== undefined && a.task !== undefined
+            ? (await workflow.getTask(env, (await workflow.getProject(env, a.project_slug)).id, a.task)).id
+            : null;
+        return coord.acquireFileLock({ path: a.path, agent: a.agent, taskId, ...(a.ttl_sec === undefined ? {} : { ttlSec: a.ttl_sec }) });
+      }),
+  );
+  server.registerTool(
+    "release_file_lock",
+    { description: "Libera um lock que o agente detém.", inputSchema: { path: z.string(), agent }, annotations: WRITE },
+    (a) => run(() => coord.releaseFileLock(a)),
+  );
+  server.registerTool(
+    "set_agent_quota",
+    {
+      description: "Define a cota do agente; com rebalance=true move as tarefas pendentes/bloqueadas dele.",
+      inputSchema: { agent_id: agent, quota_status: quota, rebalance: z.boolean().optional() },
+      annotations: WRITE,
+    },
+    (a) => run(() => setAgentQuota(env, a)),
+  );
+  server.registerTool(
+    "rebalance_tasks",
+    {
+      description: "Redistribui tarefas pendentes/bloqueadas para agentes disponíveis e capazes. Use dry_run=true para ver o plano.",
+      inputSchema: { project_slug: project.optional(), from_agent: agent.optional(), to_agent: agent.optional(), dry_run: z.boolean().optional() },
+      annotations: WRITE,
+    },
+    (a) => run(() => rebalanceTasks(env, a)),
+  );
+  server.registerTool(
+    "get_context_pack",
+    {
+      description: "Pacote compacto (tarefa, spec, ADRs, trechos de código, locks) dentro de max_tokens.",
+      inputSchema: { project_slug: project, agent, task: task.optional(), query: z.string().optional(), max_tokens: z.number().int().min(300).max(32_000).optional() },
+      annotations: READ,
+    },
+    (a) => run(() => getContextPack(env, coord, a)),
+  );
+
+  // ------------------------------------------------------------------ memory
+  server.registerTool(
+    "save_memory",
+    {
+      description: "Salva ADR, armadilha, convenção ou nota de handoff (D1 + Vectorize).",
+      inputSchema: { project_slug: project, category, title: z.string(), content: z.string(), tags: z.array(z.string()).optional(), author_agent: agent },
+      annotations: WRITE,
+    },
+    (a) => run(() => saveMemory(env, a)),
+  );
+  server.registerTool(
+    "query_memory",
+    {
+      description: "Busca semântica em memórias/ADRs (sem query: mais recentes), com filtros.",
+      inputSchema: { query: z.string().optional(), project_slug: project.optional(), category: category.optional(), tags: z.array(z.string()).optional(), limit: z.number().int().min(1).max(50).optional() },
+      annotations: READ,
+    },
+    (a) => run(() => queryMemory(env, a)),
+  );
+
+  // ------------------------------------------------------------------ GitHub & index (read)
+  server.registerTool(
+    "semantic_search",
+    {
+      description: "Busca semântica no repositório (repo-code) ou memórias (agent-memory): path, start_line, end_line, blob_sha, score.",
+      inputSchema: { query: z.string(), scope: z.enum(["repo-code", "agent-memory"]).optional(), top_k: z.number().int().min(1).max(20).optional() },
+      annotations: READ,
+    },
+    (a) => run(() => semanticSearch(env, { query: a.query, scope: a.scope ?? "repo-code", ...(a.top_k === undefined ? {} : { topK: a.top_k }) })),
+  );
+  server.registerTool(
+    "get_tree",
+    { description: "Árvore de arquivos (filtro opcional por diretório).", inputSchema: { ref: z.string().optional(), path: z.string().optional() }, annotations: READ },
+    (a) => run(() => github().getTree({ ...(a.ref === undefined ? {} : { ref: a.ref }), ...(a.path === undefined ? {} : { path: a.path }) })),
+  );
+  server.registerTool(
+    "get_file",
+    {
+      description: "Lê um arquivo exato, opcionalmente só o intervalo de linhas (1-based, inclusivo).",
+      inputSchema: { path: z.string(), ref: z.string().optional(), start_line: z.number().int().positive().optional(), end_line: z.number().int().positive().optional() },
+      annotations: READ,
+    },
+    (a) =>
+      run(() =>
+        github().getFile(a.path, {
+          ...(a.ref === undefined ? {} : { ref: a.ref }),
+          ...(a.start_line === undefined ? {} : { startLine: a.start_line }),
+          ...(a.end_line === undefined ? {} : { endLine: a.end_line }),
+        }),
+      ),
+  );
+  server.registerTool(
+    "search_code",
+    { description: "Busca textual do GitHub restrita ao repositório configurado.", inputSchema: { query: z.string(), limit: z.number().int().min(1).max(50).optional() }, annotations: READ },
+    (a) => run(() => github().searchCode(a.query, a.limit === undefined ? {} : { limit: a.limit })),
+  );
+  server.registerTool(
+    "recent_commits",
+    { description: "Commits recentes (opcional: ref, path).", inputSchema: { ref: z.string().optional(), path: z.string().optional(), limit: z.number().int().min(1).max(100).optional() }, annotations: READ },
+    (a) =>
+      run(() =>
+        github().recentCommits({
+          ...(a.ref === undefined ? {} : { ref: a.ref }),
+          ...(a.path === undefined ? {} : { path: a.path }),
+          ...(a.limit === undefined ? {} : { limit: a.limit }),
+        }),
+      ),
+  );
+  server.registerTool(
+    "list_pull_requests",
+    { description: "Lista PRs.", inputSchema: { state: z.enum(["open", "closed", "all"]).optional(), limit: z.number().int().min(1).max(100).optional() }, annotations: READ },
+    (a) => run(() => github().listPullRequests({ ...(a.state === undefined ? {} : { state: a.state }), ...(a.limit === undefined ? {} : { limit: a.limit }) })),
+  );
+  server.registerTool(
+    "get_pr_diff",
+    { description: "Diff de um PR (truncado em max_bytes).", inputSchema: { number: z.number().int().positive(), max_bytes: z.number().int().min(1024).max(1_000_000).optional() }, annotations: READ },
+    (a) => run(() => github().getPrDiff(a.number, a.max_bytes === undefined ? {} : { maxBytes: a.max_bytes })),
+  );
+  server.registerTool(
+    "trigger_reindex",
+    { description: "Agenda reindexação do repositório (incremental por blob_sha ou full).", inputSchema: { mode: z.enum(["full", "incremental"]).optional() }, annotations: WRITE },
+    (a) => run(() => enqueueReindex(env, a.mode ?? "incremental")),
+  );
+  server.registerTool(
+    "index_status",
+    { description: "Arquivos e chunks indexados + último sync_run.", inputSchema: {}, annotations: READ },
+    () => run(() => getIndexStatus(env)),
+  );
+
+  // ------------------------------------------------------------------ GitHub (guarded writes)
+  server.registerTool(
+    "create_branch",
+    { description: "Cria branch de trabalho (nunca a branch padrão).", inputSchema: { name: z.string(), from_ref: z.string().optional() }, annotations: GITHUB_WRITE },
+    (a) => run(() => github().createBranch(a.name, a.from_ref)),
+  );
+  server.registerTool(
+    "commit_files",
+    {
+      description: "Commit em lote via Git Data API numa branch de trabalho (escrita na branch padrão é recusada).",
+      inputSchema: {
+        branch: z.string(),
+        message: z.string(),
+        files: z.array(z.object({ path: z.string(), content: z.string().optional(), delete: z.literal(true).optional() })).min(1).max(100),
+        expected_head_sha: z.string().optional(),
+      },
+      annotations: GITHUB_WRITE,
+    },
+    (a) =>
+      run(() => {
+        const files: FileChange[] = a.files.map((f) => {
+          if (f.delete === true) return { path: f.path, delete: true };
+          if (f.content === undefined) throw new GitHubInputError(`'${f.path}' needs content or delete=true`);
+          return { path: f.path, content: f.content };
+        });
+        return github().commitFiles({
+          branch: a.branch,
+          message: a.message,
+          files,
+          ...(a.expected_head_sha === undefined ? {} : { expectedHeadSha: a.expected_head_sha }),
+        });
+      }),
+  );
+  server.registerTool(
+    "open_pull_request",
+    {
+      description: "Abre PR da branch de trabalho para a base (padrão: branch padrão).",
+      inputSchema: { head: z.string(), base: z.string().optional(), title: z.string(), body: z.string().optional(), draft: z.boolean().optional() },
+      annotations: GITHUB_WRITE,
+    },
+    (a) =>
+      run(() =>
+        github().openPullRequest({
+          head: a.head,
+          title: a.title,
+          ...(a.base === undefined ? {} : { base: a.base }),
+          ...(a.body === undefined ? {} : { body: a.body }),
+          ...(a.draft === undefined ? {} : { draft: a.draft }),
+        }),
+      ),
+  );
+  server.registerTool(
+    "comment_pr",
+    { description: "Comenta num PR.", inputSchema: { number: z.number().int().positive(), body: z.string() }, annotations: GITHUB_WRITE },
+    (a) => run(() => github().commentPr(a.number, a.body)),
+  );
+
+  registerPrompts(server, { env, coord });
+  return server;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Prompts
+// ---------------------------------------------------------------------------------------------
+
+const userMessage = (text: string) => ({ messages: [{ role: "user" as const, content: { type: "text" as const, text } }] });
+
+function registerPrompts(server: McpServer, { env }: McpDeps): void {
+  server.registerPrompt(
+    "resumo-projeto",
+    { description: "Resumo do estado do projeto e próximos passos.", argsSchema: { project_slug: z.string() } },
+    async ({ project_slug }) => {
+      const status = await workflow.projectStatus(env, project_slug);
+      return userMessage(
+        `Resuma em português o estado do projeto abaixo: o que está concluído, o que está em andamento (e com quem), bloqueios e as próximas tarefas prontas por agente. Seja objetivo.\n\n${JSON.stringify(status, null, 2)}`,
+      );
+    },
+  );
+  server.registerPrompt(
+    "redistribuir-ia",
+    { description: "Redistribuir tarefas quando um agente fica sem cota.", argsSchema: { agent_id: z.string(), to_agent: z.string().optional() } },
+    ({ agent_id, to_agent }) =>
+      userMessage(
+        `O agente '${agent_id}' ficou sem cota. 1) Chame set_agent_quota(agent_id='${agent_id}', quota_status='exhausted'). 2) Chame rebalance_tasks(from_agent='${agent_id}'${to_agent === undefined ? "" : `, to_agent='${to_agent}'`}, dry_run=true) e mostre o plano. 3) Só depois da minha confirmação, repita sem dry_run. Tarefas IN_PROGRESS não são movidas: avise quais aguardam o lease expirar ou um handoff.`,
+      ),
+  );
+  server.registerPrompt(
+    "handoff-subagente",
+    {
+      description: "Transferir uma tarefa para um subagente com contexto compacto.",
+      argsSchema: { project_slug: z.string(), task: z.string(), from_agent: z.string(), to_agent: z.string() },
+    },
+    ({ project_slug, task, from_agent, to_agent }) =>
+      userMessage(
+        `Prepare o handoff da tarefa ${task} do projeto '${project_slug}' de '${from_agent}' para '${to_agent}': 1) get_context_pack(project_slug='${project_slug}', agent='${to_agent}', task=${task}, max_tokens=4000); 2) liste arquivos tocados e próximos passos concretos; 3) chame handoff_task com summary, files_touched e next_steps; 4) se houver decisão importante, save_memory(category='handoff').`,
+      ),
+  );
+  server.registerPrompt(
+    "buscar-contexto",
+    { description: "Buscar contexto relevante no código e nas memórias.", argsSchema: { query: z.string(), project_slug: z.string().optional() } },
+    ({ query, project_slug }) =>
+      userMessage(
+        `Encontre o contexto para: "${query}". 1) semantic_search(query, scope='repo-code', top_k=8); 2) query_memory(query${project_slug === undefined ? "" : `, project_slug='${project_slug}'`}); 3) para os 2-3 trechos mais relevantes, get_file com start_line/end_line exatos para confirmar. Responda citando path:linhas.`,
+      ),
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// HTTP entry
+// ---------------------------------------------------------------------------------------------
+
+export async function handleMcpRequest(request: Request, deps: McpDeps): Promise<Response> {
+  const server = buildMcpServer(deps);
+  // No sessionIdGenerator = stateless mode.
+  const transport = new WebStandardStreamableHTTPServerTransport({ enableJsonResponse: true });
+  await server.connect(transport);
+  try {
+    return await transport.handleRequest(request);
+  } finally {
+    // Stateless: nothing survives the request.
+    void server.close().catch((error: unknown) => log.warn("mcp.close_failed", { error }));
+  }
+}

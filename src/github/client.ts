@@ -1,0 +1,515 @@
+/**
+ * GitHub REST / Git Data API client for the single configured repository.
+ *
+ * - Reads: tree, file (with line slice), code search, commits, pull requests, PR diff.
+ * - Writes: branch, batch commit (Git Data API), pull request, PR comment.
+ * - Guardrail: every write refuses the default branch, checked against BOTH the configured
+ *   GITHUB_DEFAULT_BRANCH and the repository's actual default branch reported by the API.
+ * - Rate limits surface as GitHubRateLimitError (with resetAt); the token never appears in errors/logs.
+ */
+import { requireSecret, requireVar } from "../env";
+import { logger } from "../logger";
+import {
+  GitHubApiError,
+  GitHubInputError,
+  GitHubRateLimitError,
+  ProtectedBranchError,
+  type BranchResult,
+  type CodeSearchHit,
+  type CommentResult,
+  type CommitFilesInput,
+  type CommitResult,
+  type CommitSummary,
+  type FileSlice,
+  type GitHubEnv,
+  type PrDiff,
+  type PullRequestResult,
+  type PullRequestSummary,
+  type TreeEntry,
+  type TreeResult,
+} from "./types";
+
+const API_BASE = "https://api.github.com";
+const API_VERSION = "2022-11-28";
+const USER_AGENT = "mandeta-devflow-mcp";
+const REQUEST_TIMEOUT_MS = 15_000;
+const RETRYABLE_STATUSES = new Set([502, 503, 504]);
+
+export const MAX_FILE_BYTES = 2 * 1024 * 1024;
+export const MAX_SLICE_LINES = 2_000;
+export const DEFAULT_DIFF_MAX_BYTES = 200 * 1024;
+export const MAX_COMMIT_FILES = 100;
+export const MAX_COMMIT_FILE_BYTES = 1024 * 1024;
+export const MAX_COMMIT_TOTAL_BYTES = 5 * 1024 * 1024;
+const MAX_PATH_LENGTH = 1_024;
+const MAX_TEXT_BODY = 65_536;
+const SHA_RE = /^[0-9a-f]{40}$/i;
+
+const log = logger.child({ component: "github" });
+const encoder = new TextEncoder();
+
+// ---------------------------------------------------------------------------------------------
+// Validation helpers (pure, exported for tests)
+// ---------------------------------------------------------------------------------------------
+
+/** Repo-relative path: no leading `/`, no `.`/`..` segments, no `.git/`, no control chars. */
+export function validateRepoPath(raw: unknown): string {
+  if (typeof raw !== "string") throw new GitHubInputError("path must be a string");
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f]/.test(raw)) throw new GitHubInputError("path contains control characters");
+  const segments = raw.trim().replace(/\\/g, "/").split("/").filter((s) => s !== "");
+  if (segments.length === 0) throw new GitHubInputError("path must not be empty");
+  if (segments.some((s) => s === "." || s === "..")) throw new GitHubInputError("path must not contain '.' or '..'");
+  if (segments[0]?.toLowerCase() === ".git") throw new GitHubInputError("path must not target .git/");
+  const path = segments.join("/");
+  if (path.length > MAX_PATH_LENGTH) throw new GitHubInputError("path is too long");
+  return path;
+}
+
+/** Strips `refs/heads/` and validates against git's check-ref-format rules. */
+export function validateBranchName(raw: unknown): string {
+  if (typeof raw !== "string") throw new GitHubInputError("branch must be a string");
+  const name = raw.trim().replace(/^refs\/heads\//, "");
+  const invalid =
+    name === "" ||
+    name.length > 255 ||
+    name === "@" ||
+    /[\u0000- \u007f~^:?*[\\]/.test(name) ||
+    name.includes("..") ||
+    name.includes("@{") ||
+    name.includes("//") ||
+    name.startsWith("/") ||
+    name.startsWith("-") ||
+    name.endsWith("/") ||
+    name.endsWith(".") ||
+    name.endsWith(".lock") ||
+    name.split("/").some((part) => part.startsWith("."));
+  if (invalid) throw new GitHubInputError(`invalid branch name '${name}'`);
+  return name;
+}
+
+function validatePositiveInt(value: unknown, field: string): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
+    throw new GitHubInputError(`${field} must be a positive integer`);
+  }
+  return value;
+}
+
+function clampLimit(value: number | undefined, fallback: number, max: number): number {
+  if (value === undefined) return fallback;
+  return Math.min(validatePositiveInt(value, "limit"), max);
+}
+
+function validateText(value: unknown, field: string, max: number): string {
+  if (typeof value !== "string" || value.trim() === "") throw new GitHubInputError(`${field} must not be empty`);
+  if (value.length > max) throw new GitHubInputError(`${field} exceeds ${max} characters`);
+  return value;
+}
+
+/** Removes repo/org/user qualifiers so a search can never escape the configured repository. */
+export function sanitizeSearchQuery(raw: unknown): string {
+  if (typeof raw !== "string") throw new GitHubInputError("query must be a string");
+  const query = raw.replace(/\b(repo|org|user):\S+/gi, " ").replace(/\s+/g, " ").trim();
+  if (query === "" || query.length > 256) throw new GitHubInputError("query must have 1-256 characters");
+  return query;
+}
+
+function encodePath(path: string): string {
+  return path.split("/").map(encodeURIComponent).join("/");
+}
+
+function decodeBase64(b64: string): Uint8Array {
+  const binary = atob(b64.replace(/\s+/g, ""));
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+/** Splits text into lines and returns the inclusive 1-based slice, capped at MAX_SLICE_LINES. */
+export function sliceLines(
+  text: string,
+  startLine?: number,
+  endLine?: number,
+): { start: number; end: number; total: number; content: string } {
+  const lines = text.split(/\r?\n/);
+  if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
+  const total = lines.length;
+  const start = startLine === undefined ? 1 : validatePositiveInt(startLine, "startLine");
+  const requestedEnd = endLine === undefined ? total : validatePositiveInt(endLine, "endLine");
+  if (requestedEnd < start) throw new GitHubInputError("endLine must be >= startLine");
+  if (start > total) throw new GitHubInputError(`startLine ${start} is beyond the end of the file (${total} lines)`);
+  const end = Math.min(requestedEnd, total, start + MAX_SLICE_LINES - 1);
+  return { start, end, total, content: lines.slice(start - 1, end).join("\n") };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Client
+// ---------------------------------------------------------------------------------------------
+
+interface RequestOptions {
+  readonly query?: Readonly<Record<string, string | number | undefined>>;
+  readonly body?: unknown;
+  readonly accept?: string;
+  readonly text?: boolean;
+}
+
+export interface GitHubClientOptions {
+  readonly fetcher?: typeof fetch;
+}
+
+export class GitHubClient {
+  private readonly token: string;
+  private readonly owner: string;
+  private readonly repo: string;
+  private readonly configuredDefaultBranch: string;
+  private readonly fetcher: typeof fetch;
+  private repoDefaultBranch: string | null = null;
+
+  constructor(env: GitHubEnv, options: GitHubClientOptions = {}) {
+    this.token = requireSecret(env, "GITHUB_TOKEN");
+    this.owner = requireVar(env, "GITHUB_REPO_OWNER");
+    this.repo = requireVar(env, "GITHUB_REPO_NAME");
+    this.configuredDefaultBranch = validateBranchName(requireVar(env, "GITHUB_DEFAULT_BRANCH"));
+    this.fetcher = options.fetcher ?? fetch;
+  }
+
+  get fullName(): string {
+    return `${this.owner}/${this.repo}`;
+  }
+
+  // ------------------------------------------------------------------ transport
+
+  private async request<T>(method: string, endpoint: string, options: RequestOptions = {}): Promise<T> {
+    const url = new URL(`${API_BASE}${endpoint}`);
+    for (const [key, value] of Object.entries(options.query ?? {})) {
+      if (value !== undefined) url.searchParams.set(key, String(value));
+    }
+    const headers: Record<string, string> = {
+      Accept: options.accept ?? "application/vnd.github+json",
+      Authorization: `Bearer ${this.token}`,
+      "User-Agent": USER_AGENT,
+      "X-GitHub-Api-Version": API_VERSION,
+    };
+    if (options.body !== undefined) headers["Content-Type"] = "application/json";
+    const init: RequestInit = {
+      method,
+      headers,
+      ...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }),
+    };
+
+    const maxAttempts = method === "GET" ? 2 : 1;
+    for (let attempt = 1; ; attempt++) {
+      const response = await this.fetcher(url.toString(), { ...init, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+      if (response.ok) {
+        if (response.status === 204) return undefined as T;
+        return (options.text === true ? await response.text() : await response.json()) as T;
+      }
+      if (RETRYABLE_STATUSES.has(response.status) && attempt < maxAttempts) {
+        log.warn("github.retry", { method, endpoint, status: response.status });
+        continue;
+      }
+      throw await this.toError(response, method, endpoint);
+    }
+  }
+
+  private async toError(response: Response, method: string, endpoint: string): Promise<GitHubApiError> {
+    const remaining = response.headers.get("x-ratelimit-remaining");
+    const retryAfter = response.headers.get("retry-after");
+    if ((response.status === 403 || response.status === 429) && (remaining === "0" || retryAfter !== null)) {
+      const reset = Number(response.headers.get("x-ratelimit-reset"));
+      const resetAt =
+        retryAfter !== null && Number.isFinite(Number(retryAfter))
+          ? Date.now() + Number(retryAfter) * 1000
+          : Number.isFinite(reset) && reset > 0
+            ? reset * 1000
+            : Date.now() + 60_000;
+      log.warn("github.rate_limited", { method, endpoint, status: response.status, resetAt });
+      return new GitHubRateLimitError(response.status, endpoint, resetAt);
+    }
+    let message = `GitHub API ${method} ${endpoint} failed with HTTP ${response.status}`;
+    try {
+      const body = (await response.json()) as { message?: unknown };
+      if (typeof body.message === "string") message = `${message}: ${body.message.slice(0, 300)}`;
+    } catch {
+      // non-JSON error body; keep the generic message
+    }
+    log.warn("github.api_error", { method, endpoint, status: response.status });
+    return new GitHubApiError(response.status, message, endpoint);
+  }
+
+  private repoPath(suffix: string): string {
+    return `/repos/${encodeURIComponent(this.owner)}/${encodeURIComponent(this.repo)}${suffix}`;
+  }
+
+  // ------------------------------------------------------------------ guardrail
+
+  /** The repository's real default branch (cached per client). */
+  async getDefaultBranch(): Promise<string> {
+    if (this.repoDefaultBranch === null) {
+      const repo = await this.request<{ default_branch: string }>("GET", this.repoPath(""));
+      this.repoDefaultBranch = repo.default_branch;
+    }
+    return this.repoDefaultBranch;
+  }
+
+  /** Throws ProtectedBranchError when `branch` is the configured or the actual default branch. */
+  async assertWritableBranch(rawBranch: unknown): Promise<string> {
+    const branch = validateBranchName(rawBranch);
+    const protectedNames = [this.configuredDefaultBranch, await this.getDefaultBranch()].map((b) => b.toLowerCase());
+    if (protectedNames.includes(branch.toLowerCase())) {
+      log.warn("github.protected_branch_write_blocked", { branch });
+      throw new ProtectedBranchError(branch);
+    }
+    return branch;
+  }
+
+  // ------------------------------------------------------------------ reads
+
+  async getTree(options: { ref?: string; path?: string; recursive?: boolean } = {}): Promise<TreeResult> {
+    const ref = options.ref ?? (await this.getDefaultBranch());
+    const prefix = options.path === undefined || options.path.trim() === "" ? null : validateRepoPath(options.path);
+    const tree = await this.request<{
+      sha: string;
+      truncated: boolean;
+      tree: { path: string; type: TreeEntry["type"]; sha: string; size?: number }[];
+    }>("GET", this.repoPath(`/git/trees/${encodePath(ref)}`), {
+      query: { recursive: options.recursive === false ? undefined : 1 },
+    });
+    const entries = tree.tree
+      .filter((e) => prefix === null || e.path === prefix || e.path.startsWith(`${prefix}/`))
+      .map((e) => ({ path: e.path, type: e.type, sha: e.sha, size: e.size ?? null }));
+    return { ref, sha: tree.sha, truncated: tree.truncated, entries };
+  }
+
+  /**
+   * Raw bytes of a file at `ref`. Returns null when the path does not exist at that ref.
+   * Throws GitHubInputError for directories, non-files and files above `maxBytes` (content is not
+   * downloaded in that case).
+   */
+  async getRawFile(
+    rawPath: string,
+    ref: string,
+    maxBytes: number = MAX_FILE_BYTES,
+  ): Promise<{ path: string; blobSha: string; sizeBytes: number; bytes: Uint8Array } | null> {
+    const path = validateRepoPath(rawPath);
+    let meta: { type: string; sha: string; size: number; content?: string; encoding?: string } | unknown[];
+    try {
+      meta = await this.request("GET", this.repoPath(`/contents/${encodePath(path)}`), { query: { ref } });
+    } catch (error) {
+      if (error instanceof GitHubApiError && error.status === 404) return null;
+      throw error;
+    }
+    if (Array.isArray(meta)) throw new GitHubInputError(`'${path}' is a directory; use get_tree`);
+    if (meta.type !== "file") throw new GitHubInputError(`'${path}' is not a regular file (${meta.type})`);
+    if (meta.size > maxBytes) throw new GitHubInputError(`'${path}' is larger than ${maxBytes} bytes`);
+
+    let base64 = meta.encoding === "base64" ? meta.content : undefined;
+    if (base64 === undefined || base64 === "") {
+      // Contents API omits content above 1 MB; fall back to the blob endpoint.
+      const blob = await this.request<{ content: string; encoding: string }>(
+        "GET",
+        this.repoPath(`/git/blobs/${meta.sha}`),
+      );
+      base64 = blob.encoding === "base64" ? blob.content : "";
+    }
+    return { path, blobSha: meta.sha, sizeBytes: meta.size, bytes: decodeBase64(base64) };
+  }
+
+  async getFile(rawPath: string, options: { ref?: string; startLine?: number; endLine?: number } = {}): Promise<FileSlice> {
+    const ref = options.ref ?? (await this.getDefaultBranch());
+    const file = await this.getRawFile(rawPath, ref);
+    if (file === null) throw new GitHubInputError(`'${validateRepoPath(rawPath)}' not found at ${ref}`);
+    if (file.bytes.includes(0)) throw new GitHubInputError(`'${file.path}' looks like a binary file`);
+    const slice = sliceLines(new TextDecoder().decode(file.bytes), options.startLine, options.endLine);
+    return {
+      path: file.path,
+      ref,
+      blobSha: file.blobSha,
+      sizeBytes: file.sizeBytes,
+      totalLines: slice.total,
+      startLine: slice.start,
+      endLine: slice.end,
+      content: slice.content,
+    };
+  }
+
+  async searchCode(rawQuery: string, options: { limit?: number } = {}): Promise<CodeSearchHit[]> {
+    const query = sanitizeSearchQuery(rawQuery);
+    const result = await this.request<{
+      items: { path: string; sha: string; score: number; text_matches?: { fragment: string }[] }[];
+    }>("GET", "/search/code", {
+      query: { q: `${query} repo:${this.fullName}`, per_page: clampLimit(options.limit, 20, 50) },
+      accept: "application/vnd.github.text-match+json",
+    });
+    return result.items.map((item) => ({
+      path: item.path,
+      blobSha: item.sha,
+      score: item.score,
+      fragments: (item.text_matches ?? []).map((m) => m.fragment),
+    }));
+  }
+
+  async recentCommits(options: { ref?: string; path?: string; limit?: number } = {}): Promise<CommitSummary[]> {
+    const commits = await this.request<
+      { sha: string; html_url: string; commit: { message: string; author: { name?: string; date?: string } | null } }[]
+    >("GET", this.repoPath("/commits"), {
+      query: {
+        sha: options.ref,
+        path: options.path === undefined ? undefined : validateRepoPath(options.path),
+        per_page: clampLimit(options.limit, 20, 100),
+      },
+    });
+    return commits.map((c) => ({
+      sha: c.sha,
+      message: c.commit.message,
+      author: c.commit.author?.name ?? null,
+      date: c.commit.author?.date ?? null,
+      url: c.html_url,
+    }));
+  }
+
+  async listPullRequests(
+    options: { state?: "open" | "closed" | "all"; limit?: number } = {},
+  ): Promise<PullRequestSummary[]> {
+    const state = options.state ?? "open";
+    if (!["open", "closed", "all"].includes(state)) throw new GitHubInputError("state must be open, closed or all");
+    const prs = await this.request<
+      {
+        number: number;
+        title: string;
+        state: string;
+        draft?: boolean;
+        html_url: string;
+        updated_at: string;
+        user: { login: string } | null;
+        head: { ref: string };
+        base: { ref: string };
+      }[]
+    >("GET", this.repoPath("/pulls"), {
+      query: { state, sort: "updated", direction: "desc", per_page: clampLimit(options.limit, 20, 100) },
+    });
+    return prs.map((pr) => ({
+      number: pr.number,
+      title: pr.title,
+      state: pr.state,
+      draft: pr.draft ?? false,
+      head: pr.head.ref,
+      base: pr.base.ref,
+      author: pr.user?.login ?? null,
+      url: pr.html_url,
+      updatedAt: pr.updated_at,
+    }));
+  }
+
+  async getPrDiff(rawNumber: number, options: { maxBytes?: number } = {}): Promise<PrDiff> {
+    const number = validatePositiveInt(rawNumber, "number");
+    const maxBytes = options.maxBytes ?? DEFAULT_DIFF_MAX_BYTES;
+    const diff = await this.request<string>("GET", this.repoPath(`/pulls/${number}`), {
+      accept: "application/vnd.github.diff",
+      text: true,
+    });
+    const bytes = encoder.encode(diff);
+    if (bytes.length <= maxBytes) return { number, diff, truncated: false, totalBytes: bytes.length };
+    const cut = new TextDecoder().decode(bytes.slice(0, maxBytes)).replace(/�$/, "");
+    return { number, diff: cut, truncated: true, totalBytes: bytes.length };
+  }
+
+  // ------------------------------------------------------------------ writes (guarded)
+
+  private async getBranchHead(branch: string): Promise<string> {
+    try {
+      const ref = await this.request<{ object: { sha: string } }>(
+        "GET",
+        this.repoPath(`/git/ref/heads/${encodePath(branch)}`),
+      );
+      return ref.object.sha;
+    } catch (error) {
+      if (error instanceof GitHubApiError && error.status === 404) {
+        throw new GitHubInputError(`branch '${branch}' does not exist; call create_branch first`);
+      }
+      throw error;
+    }
+  }
+
+  async createBranch(rawName: string, fromRef?: string): Promise<BranchResult> {
+    const branch = await this.assertWritableBranch(rawName);
+    const source = fromRef === undefined ? await this.getDefaultBranch() : fromRef.trim();
+    const sha = SHA_RE.test(source) ? source.toLowerCase() : await this.getBranchHead(validateBranchName(source));
+    await this.request("POST", this.repoPath("/git/refs"), { body: { ref: `refs/heads/${branch}`, sha } });
+    log.info("github.branch_created", { branch, fromRef: source });
+    return { branch, sha, fromRef: source };
+  }
+
+  async commitFiles(input: CommitFilesInput): Promise<CommitResult> {
+    const branch = await this.assertWritableBranch(input.branch);
+    const message = validateText(input.message, "message", 10_000);
+    if (!Array.isArray(input.files) || input.files.length === 0 || input.files.length > MAX_COMMIT_FILES) {
+      throw new GitHubInputError(`files must contain 1-${MAX_COMMIT_FILES} entries`);
+    }
+
+    const seen = new Set<string>();
+    let totalBytes = 0;
+    const treeEntries = input.files.map((file) => {
+      const path = validateRepoPath(file.path);
+      if (seen.has(path)) throw new GitHubInputError(`duplicate path '${path}'`);
+      seen.add(path);
+      if ("delete" in file) return { path, mode: "100644", type: "blob", sha: null };
+      if (typeof file.content !== "string") throw new GitHubInputError(`content for '${path}' must be a string`);
+      const size = encoder.encode(file.content).length;
+      if (size > MAX_COMMIT_FILE_BYTES) throw new GitHubInputError(`'${path}' exceeds ${MAX_COMMIT_FILE_BYTES} bytes`);
+      totalBytes += size;
+      return { path, mode: "100644", type: "blob", content: file.content };
+    });
+    if (totalBytes > MAX_COMMIT_TOTAL_BYTES) throw new GitHubInputError(`commit exceeds ${MAX_COMMIT_TOTAL_BYTES} bytes`);
+
+    const parentSha = await this.getBranchHead(branch);
+    if (input.expectedHeadSha !== undefined && input.expectedHeadSha.toLowerCase() !== parentSha.toLowerCase()) {
+      throw new GitHubApiError(409, `branch '${branch}' moved: head is ${parentSha}`, "commit_files");
+    }
+    const parent = await this.request<{ tree: { sha: string } }>("GET", this.repoPath(`/git/commits/${parentSha}`));
+    const tree = await this.request<{ sha: string }>("POST", this.repoPath("/git/trees"), {
+      body: { base_tree: parent.tree.sha, tree: treeEntries },
+    });
+    const commit = await this.request<{ sha: string; html_url: string }>("POST", this.repoPath("/git/commits"), {
+      body: { message, tree: tree.sha, parents: [parentSha] },
+    });
+    // force=false: GitHub rejects the update if the branch moved since we read it (fast-forward only).
+    await this.request("PATCH", this.repoPath(`/git/refs/heads/${encodePath(branch)}`), {
+      body: { sha: commit.sha, force: false },
+    });
+    log.info("github.commit_created", { branch, commitSha: commit.sha, filesChanged: treeEntries.length });
+    return { branch, commitSha: commit.sha, parentSha, url: commit.html_url, filesChanged: treeEntries.length };
+  }
+
+  async openPullRequest(input: {
+    head: string;
+    base?: string;
+    title: string;
+    body?: string;
+    draft?: boolean;
+  }): Promise<PullRequestResult> {
+    const head = await this.assertWritableBranch(input.head);
+    const base = input.base === undefined ? await this.getDefaultBranch() : validateBranchName(input.base);
+    const title = validateText(input.title, "title", 256);
+    const body = input.body === undefined ? "" : input.body;
+    if (body.length > MAX_TEXT_BODY) throw new GitHubInputError(`body exceeds ${MAX_TEXT_BODY} characters`);
+    const pr = await this.request<{ number: number; html_url: string; draft?: boolean }>(
+      "POST",
+      this.repoPath("/pulls"),
+      { body: { head, base, title, body, draft: input.draft ?? false } },
+    );
+    log.info("github.pull_request_opened", { number: pr.number, head, base });
+    return { number: pr.number, url: pr.html_url, head, base, draft: pr.draft ?? false };
+  }
+
+  async commentPr(rawNumber: number, rawBody: string): Promise<CommentResult> {
+    const number = validatePositiveInt(rawNumber, "number");
+    const body = validateText(rawBody, "body", MAX_TEXT_BODY);
+    const comment = await this.request<{ id: number; html_url: string }>(
+      "POST",
+      this.repoPath(`/issues/${number}/comments`),
+      { body: { body } },
+    );
+    return { id: comment.id, url: comment.html_url };
+  }
+}

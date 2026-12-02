@@ -1,0 +1,418 @@
+/**
+ * AgentCoordinatorDO (docs/SPEC.md "Arquitetura"): single global instance that serializes
+ * `claim_task`, `heartbeat_task`, lease expiry and file locks.
+ *
+ * - Task leases live in D1 (`tasks.claimed_by`, `tasks.lease_expires_at`). Every mutation is one
+ *   conditional UPDATE ... RETURNING, so it stays atomic even if two calls interleave across an
+ *   await, and even against writers outside this DO.
+ * - File locks live in this DO's SQLite (`file_locks`). Acquire/release run fully synchronously
+ *   (no await), so they are atomic with respect to every other call into this object.
+ * - An alarm releases expired leases and purges expired locks.
+ */
+import { DurableObject } from "cloudflare:workers";
+import type { AppEnv } from "../env";
+import { logger } from "../logger";
+
+export const COORDINATOR_INSTANCE_NAME = "global";
+
+export const DEFAULT_LEASE_TTL_SEC = 900;
+export const MIN_LEASE_TTL_SEC = 30;
+export const MAX_LEASE_TTL_SEC = 24 * 60 * 60;
+export const DEFAULT_LOCK_TTL_SEC = 1800;
+export const MIN_LOCK_TTL_SEC = 30;
+export const MAX_LOCK_TTL_SEC = 24 * 60 * 60;
+export const MAX_LOCK_PATH_LENGTH = 1024;
+const ALARM_FALLBACK_MS = 60 * 60 * 1000;
+
+const AGENT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,99}$/;
+
+const log = logger.child({ component: "AgentCoordinatorDO" });
+
+// ---------------------------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------------------------
+
+export class CoordinatorInputError extends Error {
+  override readonly name = "CoordinatorInputError";
+}
+
+export interface ClaimTaskInput {
+  readonly taskId: number;
+  readonly agent: string;
+  readonly leaseTtlSec?: number;
+}
+
+export interface TaskLease {
+  readonly taskId: number;
+  readonly claimedBy: string;
+  readonly leaseExpiresAt: number;
+  readonly status: string;
+}
+
+export type ClaimTaskResult =
+  | { readonly ok: true; readonly lease: TaskLease }
+  | { readonly ok: false; readonly reason: "not_found" | "not_claimable"; readonly status?: string }
+  | {
+      readonly ok: false;
+      readonly reason: "already_claimed";
+      readonly claimedBy: string;
+      readonly leaseExpiresAt: number;
+    };
+
+export type HeartbeatResult =
+  | { readonly ok: true; readonly lease: TaskLease }
+  | { readonly ok: false; readonly reason: "not_found" | "not_holder" | "lease_expired" };
+
+export type ReleaseTaskResult =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly reason: "not_found" | "not_holder" };
+
+export interface AcquireFileLockInput {
+  readonly path: string;
+  readonly agent: string;
+  readonly taskId?: number | null;
+  readonly ttlSec?: number;
+}
+
+export interface FileLock {
+  readonly path: string;
+  readonly holderAgent: string;
+  readonly taskId: number | null;
+  readonly expiresAt: number;
+}
+
+export type AcquireFileLockResult =
+  | { readonly ok: true; readonly lock: FileLock; readonly renewed: boolean }
+  | { readonly ok: false; readonly reason: "conflict"; readonly conflict: FileLock };
+
+export type ReleaseFileLockResult =
+  | { readonly ok: true; readonly released: boolean }
+  | { readonly ok: false; readonly reason: "not_holder"; readonly holderAgent: string };
+
+export interface ExpiredLeaseSweep {
+  readonly releasedTaskIds: readonly number[];
+  readonly purgedLocks: number;
+}
+
+type LockRow = { path: string; holder_agent: string; task_id: number | null; expires_at: number };
+
+// ---------------------------------------------------------------------------------------------
+// Validation (pure, exported for tests)
+// ---------------------------------------------------------------------------------------------
+
+export function validateAgentId(agent: unknown): string {
+  if (typeof agent !== "string" || !AGENT_ID_RE.test(agent)) {
+    throw new CoordinatorInputError("agent must be 1-100 chars of [A-Za-z0-9_.:-]");
+  }
+  return agent;
+}
+
+export function validateTaskId(taskId: unknown): number {
+  if (typeof taskId !== "number" || !Number.isSafeInteger(taskId) || taskId <= 0) {
+    throw new CoordinatorInputError("taskId must be a positive integer");
+  }
+  return taskId;
+}
+
+export function validateTtlSec(value: unknown, fallback: number, min: number, max: number): number {
+  if (value === undefined) return fallback;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max) {
+    throw new CoordinatorInputError(`ttl must be an integer between ${min} and ${max} seconds`);
+  }
+  return value;
+}
+
+/**
+ * Normalizes a repo-relative path: `\` → `/`, strips `./` and leading/trailing `/`, collapses
+ * duplicate slashes. Rejects empty paths, `.`/`..` segments and control characters.
+ */
+export function normalizeLockPath(raw: unknown): string {
+  if (typeof raw !== "string") throw new CoordinatorInputError("path must be a string");
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f]/.test(raw)) throw new CoordinatorInputError("path contains control characters");
+  const segments = raw
+    .trim()
+    .replace(/\\/g, "/")
+    .split("/")
+    .filter((segment) => segment !== "" && segment !== ".");
+  if (segments.length === 0) throw new CoordinatorInputError("path must not be empty");
+  if (segments.includes("..")) throw new CoordinatorInputError("path must not contain '..'");
+  const path = segments.join("/");
+  if (path.length > MAX_LOCK_PATH_LENGTH) throw new CoordinatorInputError("path is too long");
+  return path;
+}
+
+/** True when one path equals the other or is an ancestor directory of it. */
+export function pathsOverlap(a: string, b: string): boolean {
+  return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+}
+
+function toFileLock(row: LockRow): FileLock {
+  return { path: row.path, holderAgent: row.holder_agent, taskId: row.task_id, expiresAt: row.expires_at };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Durable Object
+// ---------------------------------------------------------------------------------------------
+
+export class AgentCoordinatorDO extends DurableObject<AppEnv> {
+  constructor(ctx: DurableObjectState, env: AppEnv) {
+    super(ctx, env);
+    ctx.blockConcurrencyWhile(async () => {
+      ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS file_locks (
+          path         TEXT    PRIMARY KEY,
+          holder_agent TEXT    NOT NULL,
+          task_id      INTEGER,
+          expires_at   INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_file_locks_expires ON file_locks (expires_at);
+        CREATE INDEX IF NOT EXISTS idx_file_locks_holder ON file_locks (holder_agent);
+      `);
+    });
+  }
+
+  // ------------------------------------------------------------------ task leases (D1)
+
+  /**
+   * Atomically claims a task for `agent`. Succeeds when the task is PENDING, or IN_PROGRESS with
+   * no live lease (expired or never set), or already held by the same agent (renews the lease).
+   */
+  async claimTask(input: ClaimTaskInput): Promise<ClaimTaskResult> {
+    const taskId = validateTaskId(input.taskId);
+    const agent = validateAgentId(input.agent);
+    const ttlSec = validateTtlSec(input.leaseTtlSec, DEFAULT_LEASE_TTL_SEC, MIN_LEASE_TTL_SEC, MAX_LEASE_TTL_SEC);
+    const now = Date.now();
+    const expiresAt = now + ttlSec * 1000;
+
+    const claimed = await this.env.DB.prepare(
+      `UPDATE tasks
+          SET claimed_by = ?1, lease_expires_at = ?2, status = 'IN_PROGRESS', updated_at = ?3
+        WHERE id = ?4
+          AND (
+            status = 'PENDING'
+            OR (status = 'IN_PROGRESS'
+                AND (claimed_by IS NULL OR claimed_by = ?1 OR lease_expires_at IS NULL OR lease_expires_at <= ?3))
+          )
+       RETURNING id, claimed_by, lease_expires_at, status`,
+    )
+      .bind(agent, expiresAt, now, taskId)
+      .first<{ id: number; claimed_by: string; lease_expires_at: number; status: string }>();
+
+    if (claimed !== null) {
+      await this.scheduleAlarm(expiresAt);
+      log.info("task.claimed", { taskId, agent, leaseExpiresAt: expiresAt });
+      return {
+        ok: true,
+        lease: { taskId: claimed.id, claimedBy: claimed.claimed_by, leaseExpiresAt: claimed.lease_expires_at, status: claimed.status },
+      };
+    }
+
+    const current = await this.env.DB.prepare(
+      "SELECT status, claimed_by, lease_expires_at FROM tasks WHERE id = ?1",
+    )
+      .bind(taskId)
+      .first<{ status: string; claimed_by: string | null; lease_expires_at: number | null }>();
+    if (current === null) return { ok: false, reason: "not_found" };
+    if (current.status === "IN_PROGRESS" && current.claimed_by !== null && current.lease_expires_at !== null) {
+      return { ok: false, reason: "already_claimed", claimedBy: current.claimed_by, leaseExpiresAt: current.lease_expires_at };
+    }
+    return { ok: false, reason: "not_claimable", status: current.status };
+  }
+
+  /** Renews the lease of a task still held (and not expired) by `agent`. */
+  async heartbeatTask(input: ClaimTaskInput): Promise<HeartbeatResult> {
+    const taskId = validateTaskId(input.taskId);
+    const agent = validateAgentId(input.agent);
+    const ttlSec = validateTtlSec(input.leaseTtlSec, DEFAULT_LEASE_TTL_SEC, MIN_LEASE_TTL_SEC, MAX_LEASE_TTL_SEC);
+    const now = Date.now();
+    const expiresAt = now + ttlSec * 1000;
+
+    const renewed = await this.env.DB.prepare(
+      `UPDATE tasks SET lease_expires_at = ?1, updated_at = ?2
+        WHERE id = ?3 AND status = 'IN_PROGRESS' AND claimed_by = ?4 AND lease_expires_at > ?2
+       RETURNING id, claimed_by, lease_expires_at, status`,
+    )
+      .bind(expiresAt, now, taskId, agent)
+      .first<{ id: number; claimed_by: string; lease_expires_at: number; status: string }>();
+
+    if (renewed !== null) {
+      await this.scheduleAlarm(expiresAt);
+      return {
+        ok: true,
+        lease: { taskId: renewed.id, claimedBy: renewed.claimed_by, leaseExpiresAt: renewed.lease_expires_at, status: renewed.status },
+      };
+    }
+
+    const current = await this.env.DB.prepare("SELECT claimed_by, lease_expires_at FROM tasks WHERE id = ?1")
+      .bind(taskId)
+      .first<{ claimed_by: string | null; lease_expires_at: number | null }>();
+    if (current === null) return { ok: false, reason: "not_found" };
+    if (current.claimed_by !== agent) return { ok: false, reason: "not_holder" };
+    return { ok: false, reason: "lease_expired" };
+  }
+
+  /**
+   * Drops the lease of a task held by `agent` without changing its status (used by complete/handoff
+   * flows after they set the new status), and releases that agent's file locks for the task.
+   */
+  async releaseTaskLease(input: { readonly taskId: number; readonly agent: string }): Promise<ReleaseTaskResult> {
+    const taskId = validateTaskId(input.taskId);
+    const agent = validateAgentId(input.agent);
+    const released = await this.env.DB.prepare(
+      `UPDATE tasks SET claimed_by = NULL, lease_expires_at = NULL, updated_at = ?1
+        WHERE id = ?2 AND claimed_by = ?3
+       RETURNING id`,
+    )
+      .bind(Date.now(), taskId, agent)
+      .first<{ id: number }>();
+    if (released === null) {
+      const exists = await this.env.DB.prepare("SELECT id FROM tasks WHERE id = ?1").bind(taskId).first();
+      return { ok: false, reason: exists === null ? "not_found" : "not_holder" };
+    }
+    this.ctx.storage.sql.exec("DELETE FROM file_locks WHERE holder_agent = ? AND task_id = ?", agent, taskId);
+    return { ok: true };
+  }
+
+  /**
+   * Returns IN_PROGRESS tasks whose lease expired to PENDING (clearing claimed_by) and purges
+   * expired file locks.
+   */
+  async releaseExpiredLeases(now: number = Date.now()): Promise<ExpiredLeaseSweep> {
+    const purgedLocks = this.purgeExpiredLocks(now);
+    const { results } = await this.env.DB.prepare(
+      `UPDATE tasks SET status = 'PENDING', claimed_by = NULL, lease_expires_at = NULL, updated_at = ?1
+        WHERE status = 'IN_PROGRESS' AND claimed_by IS NOT NULL AND lease_expires_at IS NOT NULL
+          AND lease_expires_at <= ?1
+       RETURNING id`,
+    )
+      .bind(now)
+      .all<{ id: number }>();
+    const releasedTaskIds = results.map((row) => row.id);
+    if (releasedTaskIds.length > 0 || purgedLocks > 0) {
+      log.info("leases.expired_released", { releasedTaskIds, purgedLocks });
+    }
+    return { releasedTaskIds, purgedLocks };
+  }
+
+  override async alarm(): Promise<void> {
+    try {
+      await this.releaseExpiredLeases();
+    } catch (error) {
+      log.error("alarm.sweep_failed", { error });
+      throw error; // let the runtime retry the alarm
+    }
+    await this.rescheduleAlarm();
+  }
+
+  // ------------------------------------------------------------------ file locks (DO SQLite)
+
+  /**
+   * Acquires (or renews) a lock on `path`. Fails with `conflict` if another agent holds a live lock
+   * on the same path, an ancestor directory, or a descendant. All reads/writes run synchronously
+   * before the first await (alarm scheduling), so check-and-insert is atomic.
+   */
+  async acquireFileLock(input: AcquireFileLockInput): Promise<AcquireFileLockResult> {
+    const path = normalizeLockPath(input.path);
+    const agent = validateAgentId(input.agent);
+    const taskId = input.taskId === undefined || input.taskId === null ? null : validateTaskId(input.taskId);
+    const ttlSec = validateTtlSec(input.ttlSec, DEFAULT_LOCK_TTL_SEC, MIN_LOCK_TTL_SEC, MAX_LOCK_TTL_SEC);
+    const now = Date.now();
+    const expiresAt = now + ttlSec * 1000;
+
+    this.purgeExpiredLocks(now);
+    const others = this.ctx.storage.sql
+      .exec<LockRow>("SELECT path, holder_agent, task_id, expires_at FROM file_locks WHERE holder_agent != ?", agent)
+      .toArray();
+    const conflict = others.find((row) => pathsOverlap(row.path, path));
+    if (conflict !== undefined) {
+      log.info("lock.conflict", { path, agent, holderAgent: conflict.holder_agent });
+      return { ok: false, reason: "conflict", conflict: toFileLock(conflict) };
+    }
+
+    const existing = this.ctx.storage.sql
+      .exec<LockRow>("SELECT path, holder_agent, task_id, expires_at FROM file_locks WHERE path = ?", path)
+      .toArray();
+    this.ctx.storage.sql.exec(
+      `INSERT INTO file_locks (path, holder_agent, task_id, expires_at) VALUES (?, ?, ?, ?)
+       ON CONFLICT(path) DO UPDATE SET holder_agent = excluded.holder_agent, task_id = excluded.task_id,
+                                       expires_at = excluded.expires_at`,
+      path,
+      agent,
+      taskId,
+      expiresAt,
+    );
+    await this.scheduleAlarm(expiresAt);
+    return { ok: true, lock: { path, holderAgent: agent, taskId, expiresAt }, renewed: existing.length > 0 };
+  }
+
+  /** Releases `path` if held by `agent`. Releasing a missing/expired lock is a no-op success. */
+  releaseFileLock(input: { readonly path: string; readonly agent: string }): ReleaseFileLockResult {
+    const path = normalizeLockPath(input.path);
+    const agent = validateAgentId(input.agent);
+    const now = Date.now();
+    this.purgeExpiredLocks(now);
+    const row = this.ctx.storage.sql
+      .exec<Pick<LockRow, "holder_agent">>("SELECT holder_agent FROM file_locks WHERE path = ?", path)
+      .toArray()[0];
+    if (row === undefined) return { ok: true, released: false };
+    if (row.holder_agent !== agent) return { ok: false, reason: "not_holder", holderAgent: row.holder_agent };
+    this.ctx.storage.sql.exec("DELETE FROM file_locks WHERE path = ? AND holder_agent = ?", path, agent);
+    return { ok: true, released: true };
+  }
+
+  /** Live (non-expired) locks, optionally filtered by holder. */
+  listFileLocks(filter: { readonly agent?: string } = {}): FileLock[] {
+    const now = Date.now();
+    const rows =
+      filter.agent === undefined
+        ? this.ctx.storage.sql
+            .exec<LockRow>(
+              "SELECT path, holder_agent, task_id, expires_at FROM file_locks WHERE expires_at > ? ORDER BY path",
+              now,
+            )
+            .toArray()
+        : this.ctx.storage.sql
+            .exec<LockRow>(
+              "SELECT path, holder_agent, task_id, expires_at FROM file_locks WHERE expires_at > ? AND holder_agent = ? ORDER BY path",
+              now,
+              validateAgentId(filter.agent),
+            )
+            .toArray();
+    return rows.map(toFileLock);
+  }
+
+  // ------------------------------------------------------------------ internals
+
+  private purgeExpiredLocks(now: number): number {
+    return this.ctx.storage.sql.exec("DELETE FROM file_locks WHERE expires_at <= ?", now).rowsWritten;
+  }
+
+  /** Moves the alarm earlier if `at` precedes the currently scheduled one. */
+  private async scheduleAlarm(at: number): Promise<void> {
+    const current = await this.ctx.storage.getAlarm();
+    if (current === null || at < current) await this.ctx.storage.setAlarm(at);
+  }
+
+  /** After a sweep, schedules the next alarm at the earliest pending lease/lock expiry. */
+  private async rescheduleAlarm(): Promise<void> {
+    const nextLock = this.ctx.storage.sql
+      .exec<{ next: number | null }>("SELECT MIN(expires_at) AS next FROM file_locks")
+      .toArray()[0]?.next;
+    const nextLease = await this.env.DB.prepare(
+      "SELECT MIN(lease_expires_at) AS next FROM tasks WHERE status = 'IN_PROGRESS' AND lease_expires_at IS NOT NULL",
+    ).first<{ next: number | null }>();
+    const candidates = [nextLock, nextLease?.next].filter((v): v is number => typeof v === "number");
+    if (candidates.length > 0) {
+      await this.ctx.storage.setAlarm(Math.min(...candidates));
+    } else {
+      // Leases may also be set by writers outside this DO; keep a slow safety sweep.
+      await this.ctx.storage.setAlarm(Date.now() + ALARM_FALLBACK_MS);
+    }
+  }
+}
+
+/** Stub for the single global coordinator instance. */
+export function getCoordinator(env: Pick<AppEnv, "COORDINATOR_DO">): DurableObjectStub<AgentCoordinatorDO> {
+  return env.COORDINATOR_DO.get(env.COORDINATOR_DO.idFromName(COORDINATOR_INSTANCE_NAME));
+}

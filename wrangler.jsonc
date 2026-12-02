@@ -1,0 +1,77 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "mandeta-devflow-mcp",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-29",
+  "compatibility_flags": ["nodejs_compat"],
+
+  "observability": {
+    "enabled": true,
+    "traces": { "enabled": true }
+  },
+
+  // Panel UI (public/index.html, styles.css, app.js). The Worker handles /mcp, /api/* and /webhooks/* first.
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": ["/mcp", "/mcp/*", "/api/*", "/webhooks/*"]
+  },
+
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "mandeta-devflow-db",
+      // Placeholder for local dev. Replace with the id printed by: npx wrangler d1 create mandeta-devflow-db
+      "database_id": "8c71e52a-8ed6-45cb-ae70-8bb73fa41e1e",
+      "migrations_dir": "migrations"
+    }
+  ],
+
+  // Create once: npx wrangler vectorize create mandeta-devflow-index --dimensions=1024 --metric=cosine
+  // Then, BEFORE inserting any vector (filters only see vectors written after the index exists):
+  //   npx wrangler vectorize create-metadata-index mandeta-devflow-index --property-name=scope --type=string
+  //   npx wrangler vectorize create-metadata-index mandeta-devflow-index --property-name=category --type=string
+  //   npx wrangler vectorize create-metadata-index mandeta-devflow-index --property-name=project_id --type=number
+  "vectorize": [
+    { "binding": "VECTORIZE", "index_name": "mandeta-devflow-index" }
+  ],
+
+  "ai": { "binding": "AI" },
+
+  // Create once: npx wrangler queues create mandeta-devflow-index-queue
+  "queues": {
+    "producers": [
+      { "binding": "INDEX_QUEUE", "queue": "mandeta-devflow-index-queue" }
+    ],
+    "consumers": [
+      {
+        "queue": "mandeta-devflow-index-queue",
+        // Each message carries up to 25 files (~4 subrequests each): keep one invocation well under
+        // the Workers subrequest limit.
+        "max_batch_size": 2,
+        "max_batch_timeout": 5,
+        "max_retries": 3
+      }
+    ]
+  },
+
+  "durable_objects": {
+    "bindings": [
+      { "name": "COORDINATOR_DO", "class_name": "AgentCoordinatorDO" }
+    ]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["AgentCoordinatorDO"] }
+  ],
+
+  // Non-secret config. Secrets (MCP_AUTH_TOKEN, GITHUB_TOKEN, GITHUB_WEBHOOK_SECRET, SESSION_SECRET,
+  // PANEL_MASTER_KEY) go through `wrangler secret put` and .dev.vars locally — never in this file.
+  "vars": {
+    "ALLOWED_USER_EMAIL": "mandetalucas@gmail.com",
+    "CF_ACCESS_TEAM_DOMAIN": "",
+    "CF_ACCESS_AUD": "",
+    "GITHUB_REPO_OWNER": "Lucasltx1",
+    "GITHUB_REPO_NAME": "mandeta-devflow-mcp",
+    "GITHUB_DEFAULT_BRANCH": "main"
+  }
+}

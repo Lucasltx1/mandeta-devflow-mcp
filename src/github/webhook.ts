@@ -1,0 +1,229 @@
+/**
+ * POST /webhooks/github (docs/SPEC.md "Endpoints").
+ *
+ * 1. Verifies `X-Hub-Signature-256` (HMAC-SHA256 of the raw body with GITHUB_WEBHOOK_SECRET) in
+ *    constant time via WebCrypto; missing/invalid signature → 401, before any parsing.
+ * 2. `ping` → 200. Events other than `push` → 202 ignored.
+ * 3. `push` to the configured repository's default branch: collapses added/modified/removed files
+ *    across commits (last action per path wins), records a `sync_runs` row (trigger=webhook) and
+ *    publishes IndexJobMessage batches to INDEX_QUEUE.
+ */
+import { ConfigError, requireSecret, requireVar } from "../env";
+import { logger } from "../logger";
+import { validateRepoPath } from "./client";
+import { GitHubInputError, type IndexJobMessage } from "./types";
+
+export const SIGNATURE_HEADER = "X-Hub-Signature-256";
+export const MAX_WEBHOOK_BYTES = 10 * 1024 * 1024;
+export const FILES_PER_MESSAGE = 25;
+const QUEUE_BATCH_LIMIT = 100;
+const SIGNATURE_RE = /^sha256=([0-9a-f]{64})$/i;
+
+const log = logger.child({ component: "github.webhook" });
+const encoder = new TextEncoder();
+
+export interface WebhookEnv {
+  readonly GITHUB_WEBHOOK_SECRET?: string;
+  readonly GITHUB_REPO_OWNER: string;
+  readonly GITHUB_REPO_NAME: string;
+  readonly GITHUB_DEFAULT_BRANCH: string;
+  readonly DB: D1Database;
+  readonly INDEX_QUEUE: Queue<IndexJobMessage>;
+}
+
+interface PushCommit {
+  readonly added?: unknown;
+  readonly modified?: unknown;
+  readonly removed?: unknown;
+}
+
+interface PushPayload {
+  readonly ref?: unknown;
+  readonly after?: unknown;
+  readonly deleted?: unknown;
+  readonly repository?: { readonly full_name?: unknown } | null;
+  readonly commits?: unknown;
+}
+
+export interface FileChanges {
+  readonly upserts: string[];
+  readonly deletes: string[];
+}
+
+function json(status: number, data: unknown, error: string | null = null): Response {
+  return new Response(JSON.stringify({ success: error === null, data, error }), {
+    status,
+    headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+  });
+}
+
+function hexToBytes(hex: string): Uint8Array {
+  const bytes = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  return bytes;
+}
+
+/** Constant-time check of `sha256=<hex>` against HMAC-SHA256(secret, body). */
+export async function verifyWebhookSignature(
+  secret: string,
+  body: ArrayBuffer | Uint8Array,
+  header: string | null,
+): Promise<boolean> {
+  if (header === null) return false;
+  const match = SIGNATURE_RE.exec(header.trim());
+  if (match === null) return false;
+  const key = await crypto.subtle.importKey("raw", encoder.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, [
+    "verify",
+  ]);
+  return crypto.subtle.verify("HMAC", key, hexToBytes(match[1] ?? ""), body);
+}
+
+function stringList(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [];
+}
+
+/** Replays commits in order so the last action per path wins (rename = removed + added). */
+export function collectFileChanges(commits: readonly PushCommit[]): FileChanges {
+  const actions = new Map<string, "upsert" | "delete">();
+  const apply = (paths: string[], action: "upsert" | "delete"): void => {
+    for (const raw of paths) {
+      try {
+        actions.set(validateRepoPath(raw), action);
+      } catch (error) {
+        if (!(error instanceof GitHubInputError)) throw error;
+        log.warn("webhook.path_skipped", { reason: error.message });
+      }
+    }
+  };
+  for (const commit of commits) {
+    apply(stringList(commit.removed), "delete");
+    apply([...stringList(commit.added), ...stringList(commit.modified)], "upsert");
+  }
+  const upserts: string[] = [];
+  const deletes: string[] = [];
+  for (const [path, action] of actions) (action === "upsert" ? upserts : deletes).push(path);
+  return { upserts, deletes };
+}
+
+/** Splits changes into queue messages of at most FILES_PER_MESSAGE paths each. */
+export function buildIndexJobs(syncRunId: number, commitSha: string, changes: FileChanges): IndexJobMessage[] {
+  const items: { path: string; del: boolean }[] = [
+    ...changes.upserts.map((path) => ({ path, del: false })),
+    ...changes.deletes.map((path) => ({ path, del: true })),
+  ];
+  const jobs: IndexJobMessage[] = [];
+  for (let i = 0; i < items.length; i += FILES_PER_MESSAGE) {
+    const chunk = items.slice(i, i + FILES_PER_MESSAGE);
+    jobs.push({
+      type: "index_files",
+      syncRunId,
+      commitSha,
+      upserts: chunk.filter((c) => !c.del).map((c) => c.path),
+      deletes: chunk.filter((c) => c.del).map((c) => c.path),
+    });
+  }
+  return jobs;
+}
+
+async function readBody(request: Request): Promise<ArrayBuffer | null> {
+  const declared = Number(request.headers.get("Content-Length") ?? "0");
+  if (Number.isFinite(declared) && declared > MAX_WEBHOOK_BYTES) return null;
+  const body = await request.arrayBuffer();
+  return body.byteLength > MAX_WEBHOOK_BYTES ? null : body;
+}
+
+async function enqueuePush(env: WebhookEnv, commitSha: string, changes: FileChanges): Promise<Response> {
+  const filesTotal = changes.upserts.length + changes.deletes.length;
+  const run = await env.DB.prepare(
+    `INSERT INTO sync_runs ("trigger", commit_sha, status, files_total) VALUES ('webhook', ?1, 'queued', ?2) RETURNING id`,
+  )
+    .bind(commitSha, filesTotal)
+    .first<{ id: number }>();
+  if (run === null) throw new Error("sync_runs insert returned no row");
+
+  const jobs = buildIndexJobs(run.id, commitSha, changes);
+  try {
+    for (let i = 0; i < jobs.length; i += QUEUE_BATCH_LIMIT) {
+      await env.INDEX_QUEUE.sendBatch(jobs.slice(i, i + QUEUE_BATCH_LIMIT).map((body) => ({ body })));
+    }
+  } catch (error) {
+    log.error("webhook.enqueue_failed", { syncRunId: run.id, error });
+    await env.DB.prepare(
+      "UPDATE sync_runs SET status = 'error', error_message = ?1, finished_at = ?2 WHERE id = ?3",
+    )
+      .bind("failed to enqueue index jobs", Date.now(), run.id)
+      .run();
+    return json(502, { syncRunId: run.id }, "enqueue_failed");
+  }
+
+  log.info("webhook.push_enqueued", {
+    syncRunId: run.id,
+    commitSha,
+    upserts: changes.upserts.length,
+    deletes: changes.deletes.length,
+    messages: jobs.length,
+  });
+  return json(202, {
+    syncRunId: run.id,
+    commitSha,
+    upserts: changes.upserts.length,
+    deletes: changes.deletes.length,
+    messages: jobs.length,
+  });
+}
+
+async function handlePush(env: WebhookEnv, payload: PushPayload): Promise<Response> {
+  const owner = requireVar(env, "GITHUB_REPO_OWNER");
+  const repo = requireVar(env, "GITHUB_REPO_NAME");
+  const defaultBranch = requireVar(env, "GITHUB_DEFAULT_BRANCH");
+
+  const fullName = typeof payload.repository?.full_name === "string" ? payload.repository.full_name : "";
+  if (fullName.toLowerCase() !== `${owner}/${repo}`.toLowerCase()) {
+    log.warn("webhook.repository_mismatch", { fullName });
+    return json(202, { ignored: "repository_mismatch" });
+  }
+  if (payload.ref !== `refs/heads/${defaultBranch}`) return json(202, { ignored: "not_default_branch" });
+  if (payload.deleted === true) return json(202, { ignored: "branch_deleted" });
+  if (typeof payload.after !== "string" || !/^[0-9a-f]{40}$/i.test(payload.after)) {
+    return json(400, null, "invalid_payload");
+  }
+
+  const commits = Array.isArray(payload.commits) ? (payload.commits as PushCommit[]) : [];
+  const changes = collectFileChanges(commits);
+  if (changes.upserts.length === 0 && changes.deletes.length === 0) return json(202, { ignored: "no_file_changes" });
+  return enqueuePush(env, payload.after.toLowerCase(), changes);
+}
+
+export async function handleGithubWebhook(request: Request, env: WebhookEnv): Promise<Response> {
+  if (request.method !== "POST") return json(405, null, "method_not_allowed");
+  try {
+    const secret = requireSecret(env, "GITHUB_WEBHOOK_SECRET");
+    const body = await readBody(request);
+    if (body === null) return json(413, null, "payload_too_large");
+
+    if (!(await verifyWebhookSignature(secret, body, request.headers.get(SIGNATURE_HEADER)))) {
+      log.warn("webhook.invalid_signature", { delivery: request.headers.get("X-GitHub-Delivery") });
+      return json(401, null, "invalid_signature");
+    }
+
+    const event = request.headers.get("X-GitHub-Event");
+    if (event === "ping") return json(200, { pong: true });
+    if (event !== "push") return json(202, { ignored: `event:${event ?? "unknown"}` });
+
+    let payload: PushPayload;
+    try {
+      payload = JSON.parse(new TextDecoder().decode(body)) as PushPayload;
+    } catch {
+      return json(400, null, "invalid_json");
+    }
+    if (typeof payload !== "object" || payload === null) return json(400, null, "invalid_payload");
+    return await handlePush(env, payload);
+  } catch (error) {
+    if (error instanceof ConfigError) {
+      log.error("webhook.misconfigured", { error });
+      return json(500, null, "webhook_not_configured");
+    }
+    log.error("webhook.failed", { error });
+    return json(500, null, "internal_error");
+  }
+}

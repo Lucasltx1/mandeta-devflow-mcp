@@ -1,0 +1,158 @@
+/**
+ * Shared memory / ADRs (docs/SPEC.md "Requisitos funcionais" 3).
+ * save_memory writes D1 then the `agent-memory` vector (id `m:<memoryId>`); if vectorization fails
+ * the row is removed so D1 and Vectorize never disagree. query_memory = semantic search (ranked by
+ * score) or, without a query, the most recent memories; both filter by project/category/tags.
+ */
+import { logger } from "../logger";
+import { embedTexts, memoryVectorId, semanticSearch, METADATA_TEXT_CHARS, type MemoryHit } from "../indexing/search";
+import { agentId, oneOf, parseJsonArray, reqInt, reqString, stringArray } from "./errors";
+import { getProject, type WorkflowEnv } from "./workflow";
+
+const log = logger.child({ component: "memory" });
+
+export const MEMORY_CATEGORIES = ["adr", "pitfall", "convention", "handoff"] as const;
+export type MemoryCategory = (typeof MEMORY_CATEGORIES)[number];
+const MAX_CONTENT = 20_000;
+const EMBED_CHARS = 6_000;
+
+export type MemoryEnv = WorkflowEnv & { readonly AI: Ai; readonly VECTORIZE: VectorizeIndex };
+
+export interface Memory {
+  readonly id: number;
+  readonly projectId: number;
+  readonly category: MemoryCategory;
+  readonly title: string;
+  readonly content: string;
+  readonly tags: string[];
+  readonly authorAgent: string;
+  readonly vectorId: string | null;
+  readonly createdAt: number;
+  /** Relevance (cosine) when returned by a semantic query. */
+  readonly score?: number;
+}
+
+interface MemoryRow {
+  id: number;
+  project_id: number;
+  category: MemoryCategory;
+  title: string;
+  content: string;
+  tags_json: string;
+  author_agent: string;
+  vector_id: string | null;
+  created_at: number;
+}
+
+const toMemory = (r: MemoryRow): Memory => ({
+  id: r.id,
+  projectId: r.project_id,
+  category: r.category,
+  title: r.title,
+  content: r.content,
+  tags: parseJsonArray<string>(r.tags_json),
+  authorAgent: r.author_agent,
+  vectorId: r.vector_id,
+  createdAt: r.created_at,
+});
+
+const normalizeTags = (tags: string[]): string[] => [...new Set(tags.map((t) => t.toLowerCase()))];
+
+export async function saveMemory(
+  env: MemoryEnv,
+  input: { project_slug: unknown; category: unknown; title: unknown; content: unknown; tags?: unknown; author_agent: unknown },
+): Promise<Memory> {
+  const project = await getProject(env, input.project_slug);
+  const category = oneOf(input.category, "category", MEMORY_CATEGORIES);
+  const title = reqString(input.title, "title", 300);
+  const content = reqString(input.content, "content", MAX_CONTENT);
+  const tags = normalizeTags(stringArray(input.tags, "tags", 20, 50));
+  const author = agentId(input.author_agent, "author_agent");
+
+  const row = await env.DB.prepare(
+    `INSERT INTO memories (project_id, category, title, content, tags_json, author_agent)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING *`,
+  )
+    .bind(project.id, category, title, content, JSON.stringify(tags), author)
+    .first<MemoryRow>();
+  if (row === null) throw new Error("memories insert returned no row");
+
+  const vectorId = memoryVectorId(row.id);
+  try {
+    const [values] = await embedTexts(env, [`${category.toUpperCase()}: ${title}\n${content}`.slice(0, EMBED_CHARS)]);
+    await env.VECTORIZE.upsert([
+      {
+        id: vectorId,
+        values: values ?? [],
+        metadata: {
+          scope: "agent-memory",
+          memory_id: row.id,
+          project_id: project.id,
+          category,
+          title,
+          tags: tags.join(","),
+          text: content.slice(0, METADATA_TEXT_CHARS),
+        },
+      },
+    ]);
+    await env.DB.prepare("UPDATE memories SET vector_id = ?1 WHERE id = ?2").bind(vectorId, row.id).run();
+  } catch (error) {
+    // Keep D1 and Vectorize consistent: a memory that cannot be found semantically is not saved.
+    await env.DB.prepare("DELETE FROM memories WHERE id = ?1").bind(row.id).run();
+    log.error("memory.vectorize_failed", { memoryId: row.id, error });
+    throw error;
+  }
+  log.info("memory.saved", { memoryId: row.id, projectId: project.id, category });
+  return toMemory({ ...row, vector_id: vectorId });
+}
+
+export interface QueryMemoryInput {
+  query?: unknown;
+  project_slug?: unknown;
+  category?: unknown;
+  tags?: unknown;
+  limit?: unknown;
+}
+
+export async function queryMemory(env: MemoryEnv, input: QueryMemoryInput = {}): Promise<Memory[]> {
+  const projectId = input.project_slug === undefined || input.project_slug === null ? null : (await getProject(env, input.project_slug)).id;
+  const category = input.category === undefined || input.category === null ? null : oneOf(input.category, "category", MEMORY_CATEGORIES);
+  const tags = normalizeTags(stringArray(input.tags, "tags", 20, 50));
+  const limit = input.limit === undefined ? 10 : reqInt(input.limit, "limit", 1, 50);
+  const hasTags = (m: Memory): boolean => tags.every((t) => m.tags.includes(t));
+
+  const query = typeof input.query === "string" ? input.query.trim() : "";
+  if (query === "") {
+    const { results } = await env.DB.prepare(
+      `SELECT * FROM memories WHERE (?1 IS NULL OR project_id = ?1) AND (?2 IS NULL OR category = ?2)
+        ORDER BY created_at DESC, id DESC LIMIT ?3`,
+    )
+      .bind(projectId, category, tags.length > 0 ? 200 : limit)
+      .all<MemoryRow>();
+    return results.map(toMemory).filter(hasTags).slice(0, limit);
+  }
+
+  const hits = (await semanticSearch(env, {
+    query,
+    scope: "agent-memory",
+    topK: Math.min(tags.length > 0 ? limit * 2 : limit, 20),
+    filter: { ...(projectId === null ? {} : { project_id: projectId }), ...(category === null ? {} : { category }) },
+  })) as MemoryHit[];
+  const ids = hits.map((h) => h.memoryId).filter((id) => id > 0);
+  if (ids.length === 0) return [];
+  const { results } = await env.DB.prepare(
+    `SELECT * FROM memories WHERE id IN (${ids.map((_, i) => `?${i + 1}`).join(", ")})`,
+  )
+    .bind(...ids)
+    .all<MemoryRow>();
+  const rows = new Map(results.map((r) => [r.id, r]));
+  // D1 is the source of truth: vectors whose row is gone are dropped; order follows the score.
+  return hits
+    .flatMap((h) => {
+      const row = rows.get(h.memoryId);
+      return row === undefined ? [] : [{ ...toMemory(row), score: h.score }];
+    })
+    .sort((a, b) => (b.score ?? 0) - (a.score ?? 0))
+    .filter(hasTags)
+    .slice(0, limit);
+}

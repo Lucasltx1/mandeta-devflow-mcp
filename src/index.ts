@@ -1,0 +1,64 @@
+/**
+ * Worker entry (docs/SPEC.md "Arquitetura"): routes /mcp, /webhooks/github and /api/*; anything
+ * else is served from Workers Assets (public/). Also the INDEX_QUEUE consumer and the
+ * AgentCoordinatorDO export.
+ */
+import { handleApi } from "./api/routes";
+import { authenticate, authErrorResponse } from "./auth";
+import { getCoordinator } from "./do/coordinator";
+import type { AppEnv } from "./env";
+import { handleGithubWebhook } from "./github/webhook";
+import { handleIndexBatch } from "./indexing/queue-consumer";
+import { logger } from "./logger";
+import { handleMcpRequest } from "./mcp/server";
+import type { CoordinatorApi } from "./services/workflow";
+
+export { AgentCoordinatorDO } from "./do/coordinator";
+
+const log = logger.child({ component: "router" });
+
+/** Adapts the DO RPC stub to the service-layer interface (RPC results are structured clones). */
+export function coordinatorClient(env: Pick<AppEnv, "COORDINATOR_DO">): CoordinatorApi {
+  const stub = getCoordinator(env);
+  return {
+    claimTask: (input) => stub.claimTask(input) as unknown as ReturnType<CoordinatorApi["claimTask"]>,
+    heartbeatTask: (input) => stub.heartbeatTask(input) as unknown as ReturnType<CoordinatorApi["heartbeatTask"]>,
+    releaseTaskLease: (input) => stub.releaseTaskLease(input) as unknown as ReturnType<CoordinatorApi["releaseTaskLease"]>,
+    acquireFileLock: (input) => stub.acquireFileLock(input) as unknown as ReturnType<CoordinatorApi["acquireFileLock"]>,
+    releaseFileLock: (input) => stub.releaseFileLock(input) as unknown as ReturnType<CoordinatorApi["releaseFileLock"]>,
+    listFileLocks: (filter) => stub.listFileLocks(filter ?? {}) as unknown as ReturnType<CoordinatorApi["listFileLocks"]>,
+  };
+}
+
+const isPath = (pathname: string, prefix: string): boolean => pathname === prefix || pathname.startsWith(`${prefix}/`);
+
+async function route(request: Request, env: AppEnv): Promise<Response> {
+  const { pathname } = new URL(request.url);
+
+  if (isPath(pathname, "/mcp")) {
+    const auth = await authenticate(request, env, "mcp");
+    if (!auth.ok) return authErrorResponse(auth, "mcp");
+    return handleMcpRequest(request, { env, coord: coordinatorClient(env) });
+  }
+  if (pathname === "/webhooks/github") return handleGithubWebhook(request, env);
+  if (isPath(pathname, "/api")) return handleApi(request, { env, coord: coordinatorClient(env) });
+  return env.ASSETS.fetch(request);
+}
+
+export default {
+  async fetch(request, env): Promise<Response> {
+    try {
+      return await route(request, env);
+    } catch (error) {
+      log.error("request.unhandled", { method: request.method, path: new URL(request.url).pathname, error });
+      return new Response(JSON.stringify({ success: false, data: null, error: "internal_error" }), {
+        status: 500,
+        headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+      });
+    }
+  },
+
+  async queue(batch, env): Promise<void> {
+    await handleIndexBatch(batch, env);
+  },
+} satisfies ExportedHandler<AppEnv>;

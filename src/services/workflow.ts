@@ -1,0 +1,547 @@
+/**
+ * Workflow service (docs/SPEC.md "Requisitos funcionais" 1): projects, tasks with dependencies,
+ * claim / heartbeat / handoff / complete / update. Leases go through AgentCoordinatorDO (atomic);
+ * this layer adds what the DO does not check: project scoping, assignee and dependencies.
+ *
+ * Tasks are addressed by project slug + `seq` (the task number inside the project).
+ */
+import type {
+  AcquireFileLockInput,
+  AcquireFileLockResult,
+  ClaimTaskInput,
+  ClaimTaskResult,
+  FileLock,
+  HeartbeatResult,
+  ReleaseFileLockResult,
+  ReleaseTaskResult,
+} from "../do/coordinator";
+import { logger } from "../logger";
+import {
+  ServiceError,
+  agentId,
+  invalid,
+  oneOf,
+  optString,
+  parseJsonArray,
+  projectSlug,
+  reqInt,
+  reqString,
+  stringArray,
+} from "./errors";
+
+const log = logger.child({ component: "workflow" });
+
+export const TASK_KINDS = ["build", "ui", "test"] as const;
+export const TASK_STATUSES = ["PENDING", "IN_PROGRESS", "REVIEW", "COMPLETE", "BLOCKED"] as const;
+export type TaskKind = (typeof TASK_KINDS)[number];
+export type TaskStatus = (typeof TASK_STATUSES)[number];
+const MAX_TASKS_PER_PROJECT = 200;
+const MAX_TEXT = 20_000;
+
+export interface WorkflowEnv {
+  readonly DB: D1Database;
+  readonly GITHUB_REPO_OWNER: string;
+  readonly GITHUB_REPO_NAME: string;
+  readonly GITHUB_DEFAULT_BRANCH: string;
+}
+
+/** The subset of AgentCoordinatorDO used here (RPC stub or the object itself). */
+export interface CoordinatorApi {
+  claimTask(input: ClaimTaskInput): Promise<ClaimTaskResult>;
+  heartbeatTask(input: ClaimTaskInput): Promise<HeartbeatResult>;
+  releaseTaskLease(input: { taskId: number; agent: string }): Promise<ReleaseTaskResult>;
+  acquireFileLock(input: AcquireFileLockInput): Promise<AcquireFileLockResult>;
+  releaseFileLock(input: { path: string; agent: string }): Promise<ReleaseFileLockResult>;
+  listFileLocks(filter?: { agent?: string }): Promise<FileLock[]>;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rows and DTOs
+// ---------------------------------------------------------------------------------------------
+
+export interface ProjectRow {
+  id: number;
+  slug: string;
+  name: string;
+  summary: string | null;
+  spec_md: string | null;
+  repo_owner: string | null;
+  repo_name: string | null;
+  default_branch: string;
+  created_at: number;
+}
+
+export interface TaskRow {
+  id: number;
+  project_id: number;
+  seq_num: number;
+  title: string;
+  description: string | null;
+  kind: TaskKind;
+  status: TaskStatus;
+  assignee: string | null;
+  claimed_by: string | null;
+  lease_expires_at: number | null;
+  files_json: string;
+  acceptance_json: string;
+  spec_sections_json: string;
+  verify_cmd: string | null;
+  depends_on_json: string;
+  branch_name: string | null;
+  pr_url: string | null;
+  report: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface Task {
+  readonly id: number;
+  readonly projectId: number;
+  readonly seq: number;
+  readonly title: string;
+  readonly description: string | null;
+  readonly kind: TaskKind;
+  readonly status: TaskStatus;
+  readonly assignee: string | null;
+  readonly claimedBy: string | null;
+  readonly leaseExpiresAt: number | null;
+  readonly files: string[];
+  readonly acceptance: string[];
+  readonly specSections: string[];
+  readonly verify: string | null;
+  readonly dependsOn: number[];
+  readonly branchName: string | null;
+  readonly prUrl: string | null;
+  readonly report: string | null;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+export function toTask(row: TaskRow): Task {
+  return {
+    id: row.id,
+    projectId: row.project_id,
+    seq: row.seq_num,
+    title: row.title,
+    description: row.description,
+    kind: row.kind,
+    status: row.status,
+    assignee: row.assignee,
+    claimedBy: row.claimed_by,
+    leaseExpiresAt: row.lease_expires_at,
+    files: parseJsonArray<string>(row.files_json),
+    acceptance: parseJsonArray<string>(row.acceptance_json),
+    specSections: parseJsonArray<string>(row.spec_sections_json),
+    verify: row.verify_cmd,
+    dependsOn: parseJsonArray<number>(row.depends_on_json),
+    branchName: row.branch_name,
+    prUrl: row.pr_url,
+    report: row.report,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Queries
+// ---------------------------------------------------------------------------------------------
+
+export async function getProject(env: WorkflowEnv, slug: unknown): Promise<ProjectRow> {
+  const row = await env.DB.prepare("SELECT * FROM projects WHERE slug = ?1").bind(projectSlug(slug)).first<ProjectRow>();
+  if (row === null) throw new ServiceError("not_found", `project '${String(slug)}' not found`);
+  return row;
+}
+
+export async function listProjects(env: WorkflowEnv): Promise<ProjectRow[]> {
+  return (await env.DB.prepare("SELECT * FROM projects ORDER BY created_at DESC").all<ProjectRow>()).results;
+}
+
+export async function listTasks(env: WorkflowEnv, projectId: number): Promise<Task[]> {
+  const { results } = await env.DB.prepare("SELECT * FROM tasks WHERE project_id = ?1 ORDER BY seq_num")
+    .bind(projectId)
+    .all<TaskRow>();
+  return results.map(toTask);
+}
+
+export async function getTask(env: WorkflowEnv, projectId: number, seq: unknown): Promise<Task> {
+  const row = await env.DB.prepare("SELECT * FROM tasks WHERE project_id = ?1 AND seq_num = ?2")
+    .bind(projectId, reqInt(seq, "task", 1, 1_000_000))
+    .first<TaskRow>();
+  if (row === null) throw new ServiceError("not_found", `task ${String(seq)} not found`);
+  return toTask(row);
+}
+
+export async function getTaskById(env: WorkflowEnv, taskId: unknown): Promise<Task> {
+  const row = await env.DB.prepare("SELECT * FROM tasks WHERE id = ?1")
+    .bind(reqInt(taskId, "taskId", 1, Number.MAX_SAFE_INTEGER))
+    .first<TaskRow>();
+  if (row === null) throw new ServiceError("not_found", `task id ${String(taskId)} not found`);
+  return toTask(row);
+}
+
+/** Dependencies (by seq) that are not COMPLETE yet. */
+export function unmetDependencies(task: Task, all: readonly Task[]): number[] {
+  const status = new Map(all.map((t) => [t.seq, t.status]));
+  return task.dependsOn.filter((seq) => status.get(seq) !== "COMPLETE");
+}
+
+/** Subagents (`claude:tests`, `claude.reviewer`) may act on tasks assigned to their parent. */
+export function agentMatchesAssignee(agent: string, assignee: string | null): boolean {
+  return assignee === null || agent === assignee || agent.startsWith(`${assignee}:`) || agent.startsWith(`${assignee}.`);
+}
+
+/** Validates depends_on seqs: exist, not self, no cycles. `deps` maps seq → depends_on. */
+export function assertAcyclic(deps: ReadonlyMap<number, readonly number[]>): void {
+  const state = new Map<number, "visiting" | "done">();
+  const visit = (seq: number, path: number[]): void => {
+    if (state.get(seq) === "done") return;
+    if (state.get(seq) === "visiting") throw invalid(`dependency cycle: ${[...path, seq].join(" -> ")}`);
+    state.set(seq, "visiting");
+    for (const dep of deps.get(seq) ?? []) {
+      if (!deps.has(dep)) throw invalid(`task ${seq} depends on unknown task ${dep}`);
+      if (dep === seq) throw invalid(`task ${seq} depends on itself`);
+      visit(dep, [...path, seq]);
+    }
+    state.set(seq, "done");
+  };
+  for (const seq of deps.keys()) visit(seq, []);
+}
+
+// ---------------------------------------------------------------------------------------------
+// create_project / project_status
+// ---------------------------------------------------------------------------------------------
+
+export interface NewTaskInput {
+  title: unknown;
+  description?: unknown;
+  kind?: unknown;
+  assignee?: unknown;
+  files?: unknown;
+  acceptance?: unknown;
+  spec_sections?: unknown;
+  verify?: unknown;
+  depends_on?: unknown;
+}
+
+function normalizeNewTask(raw: NewTaskInput, seq: number) {
+  const dependsOn = Array.isArray(raw.depends_on)
+    ? raw.depends_on.map((d, i) => reqInt(d, `tasks[${seq}].depends_on[${i}]`, 1, MAX_TASKS_PER_PROJECT))
+    : raw.depends_on === undefined || raw.depends_on === null
+      ? []
+      : (() => {
+          throw invalid(`tasks[${seq}].depends_on must be an array`);
+        })();
+  return {
+    seq,
+    title: reqString(raw.title, `tasks[${seq}].title`, 300),
+    description: optString(raw.description, `tasks[${seq}].description`, MAX_TEXT),
+    kind: raw.kind === undefined ? "build" : oneOf(raw.kind, `tasks[${seq}].kind`, TASK_KINDS),
+    assignee: raw.assignee === undefined || raw.assignee === null ? null : agentId(raw.assignee, `tasks[${seq}].assignee`),
+    files: stringArray(raw.files, `tasks[${seq}].files`, 100, 1024),
+    acceptance: stringArray(raw.acceptance, `tasks[${seq}].acceptance`, 50, 2000),
+    specSections: stringArray(raw.spec_sections, `tasks[${seq}].spec_sections`, 50, 200),
+    verify: optString(raw.verify, `tasks[${seq}].verify`, 1000),
+    dependsOn: [...new Set(dependsOn)],
+  };
+}
+
+export async function createProject(
+  env: WorkflowEnv,
+  input: { slug: unknown; name: unknown; summary?: unknown; spec_md?: unknown; tasks?: unknown },
+): Promise<{ project: ProjectRow; tasks: Task[] }> {
+  const slug = projectSlug(input.slug);
+  const name = reqString(input.name, "name", 200);
+  const summary = optString(input.summary, "summary", 5_000);
+  const specMd = optString(input.spec_md, "spec_md", 500_000);
+  const rawTasks = input.tasks === undefined ? [] : input.tasks;
+  if (!Array.isArray(rawTasks) || rawTasks.length > MAX_TASKS_PER_PROJECT) {
+    throw invalid(`tasks must be an array of at most ${MAX_TASKS_PER_PROJECT} items`);
+  }
+  const tasks = rawTasks.map((t, i) => normalizeNewTask((t ?? {}) as NewTaskInput, i + 1));
+  assertAcyclic(new Map(tasks.map((t) => [t.seq, t.dependsOn])));
+
+  const existing = await env.DB.prepare("SELECT id FROM projects WHERE slug = ?1").bind(slug).first();
+  if (existing !== null) throw new ServiceError("conflict", `project '${slug}' already exists`);
+
+  // One batch = one transaction: the project and all its tasks are created together or not at all.
+  const statements = [
+    env.DB.prepare(
+      `INSERT INTO projects (slug, name, summary, spec_md, repo_owner, repo_name, default_branch)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`,
+    ).bind(slug, name, summary, specMd, env.GITHUB_REPO_OWNER || null, env.GITHUB_REPO_NAME || null, env.GITHUB_DEFAULT_BRANCH || "main"),
+    ...tasks.map((t) =>
+      env.DB.prepare(
+        `INSERT INTO tasks (project_id, seq_num, title, description, kind, assignee, files_json, acceptance_json,
+                            spec_sections_json, verify_cmd, depends_on_json)
+         VALUES ((SELECT id FROM projects WHERE slug = ?1), ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`,
+      ).bind(
+        slug, t.seq, t.title, t.description, t.kind, t.assignee, JSON.stringify(t.files), JSON.stringify(t.acceptance),
+        JSON.stringify(t.specSections), t.verify, JSON.stringify(t.dependsOn),
+      ),
+    ),
+  ];
+  await env.DB.batch(statements);
+  const project = await getProject(env, slug);
+  log.info("project.created", { slug, tasks: tasks.length });
+  return { project, tasks: await listTasks(env, project.id) };
+}
+
+export interface ProjectStatus {
+  readonly project: Pick<ProjectRow, "id" | "slug" | "name" | "summary">;
+  readonly counts: Record<TaskStatus, number>;
+  readonly tasks: Task[];
+  /** Ready-to-claim tasks (PENDING with all dependencies COMPLETE), grouped by assignee. */
+  readonly next: { assignee: string | null; seq: number; title: string }[];
+}
+
+export async function projectStatus(env: WorkflowEnv, slug: unknown): Promise<ProjectStatus> {
+  const project = await getProject(env, slug);
+  const tasks = await listTasks(env, project.id);
+  const counts = Object.fromEntries(TASK_STATUSES.map((s) => [s, 0])) as Record<TaskStatus, number>;
+  for (const t of tasks) counts[t.status]++;
+  const next = tasks
+    .filter((t) => t.status === "PENDING" && unmetDependencies(t, tasks).length === 0)
+    .map((t) => ({ assignee: t.assignee, seq: t.seq, title: t.title }));
+  return { project: { id: project.id, slug: project.slug, name: project.name, summary: project.summary }, counts, tasks, next };
+}
+
+// ---------------------------------------------------------------------------------------------
+// claim / heartbeat / handoff / complete / update
+// ---------------------------------------------------------------------------------------------
+
+export interface TaskRef {
+  project_slug: unknown;
+  task?: unknown;
+}
+
+/**
+ * Claims a task (or, without `task`, the lowest ready task assigned to the agent). Checks
+ * assignee and dependencies, then delegates the atomic lease to the DO.
+ */
+export async function claimTask(
+  env: WorkflowEnv,
+  coord: CoordinatorApi,
+  input: TaskRef & { agent: unknown; lease_ttl_sec?: unknown },
+): Promise<{ task: Task; lease: Extract<ClaimTaskResult, { ok: true }>["lease"] }> {
+  const agent = agentId(input.agent);
+  const project = await getProject(env, input.project_slug);
+  const all = await listTasks(env, project.id);
+  let task: Task | undefined;
+  if (input.task === undefined || input.task === null) {
+    task = all.find(
+      (t) => t.status === "PENDING" && t.assignee !== null && agentMatchesAssignee(agent, t.assignee) && unmetDependencies(t, all).length === 0,
+    );
+    if (task === undefined) throw new ServiceError("not_found", `no ready task for '${agent}' in '${project.slug}'`);
+  } else {
+    task = await getTask(env, project.id, input.task);
+  }
+  if (!agentMatchesAssignee(agent, task.assignee)) {
+    throw new ServiceError("forbidden", `task ${task.seq} is assigned to '${task.assignee}'`, { assignee: task.assignee });
+  }
+  const unmet = unmetDependencies(task, all);
+  if (unmet.length > 0) throw new ServiceError("conflict", `task ${task.seq} waits for tasks ${unmet.join(", ")}`, { unmet });
+
+  const result = await coord.claimTask({
+    taskId: task.id,
+    agent,
+    ...(input.lease_ttl_sec === undefined ? {} : { leaseTtlSec: reqInt(input.lease_ttl_sec, "lease_ttl_sec", 30, 86_400) }),
+  });
+  if (!result.ok) {
+    if (result.reason === "already_claimed") {
+      throw new ServiceError("conflict", `task ${task.seq} is claimed by '${result.claimedBy}'`, {
+        claimedBy: result.claimedBy,
+        leaseExpiresAt: result.leaseExpiresAt,
+      });
+    }
+    throw new ServiceError(result.reason === "not_found" ? "not_found" : "conflict", `task ${task.seq} is not claimable (${result.reason})`);
+  }
+  return { task: await getTaskById(env, task.id), lease: result.lease };
+}
+
+export async function heartbeatTask(
+  env: WorkflowEnv,
+  coord: CoordinatorApi,
+  input: TaskRef & { agent: unknown; lease_ttl_sec?: unknown },
+): Promise<Extract<HeartbeatResult, { ok: true }>["lease"]> {
+  const agent = agentId(input.agent);
+  const project = await getProject(env, input.project_slug);
+  const task = await getTask(env, project.id, input.task);
+  const result = await coord.heartbeatTask({
+    taskId: task.id,
+    agent,
+    ...(input.lease_ttl_sec === undefined ? {} : { leaseTtlSec: reqInt(input.lease_ttl_sec, "lease_ttl_sec", 30, 86_400) }),
+  });
+  if (!result.ok) {
+    throw new ServiceError(result.reason === "not_found" ? "not_found" : "conflict", `heartbeat refused: ${result.reason}`);
+  }
+  return result.lease;
+}
+
+/** The agent must hold the lease (IN_PROGRESS) or be the assignee of an unclaimed task. */
+function assertActsOn(task: Task, agent: string): void {
+  const holds = task.status === "IN_PROGRESS" && task.claimedBy === agent;
+  const owns = task.claimedBy === null && task.assignee !== null && agentMatchesAssignee(agent, task.assignee);
+  if (!holds && !owns) {
+    throw new ServiceError("forbidden", `'${agent}' neither holds nor owns task ${task.seq}`, {
+      claimedBy: task.claimedBy,
+      assignee: task.assignee,
+    });
+  }
+}
+
+/** Structured transfer: records task_handoffs, reassigns to `to_agent`, returns the task to PENDING. */
+export async function handoffTask(
+  env: WorkflowEnv,
+  coord: CoordinatorApi,
+  input: TaskRef & { from_agent: unknown; to_agent: unknown; summary: unknown; files_touched?: unknown; next_steps?: unknown },
+): Promise<{ task: Task; handoffId: number }> {
+  const from = agentId(input.from_agent, "from_agent");
+  const to = agentId(input.to_agent, "to_agent");
+  if (from === to) throw invalid("from_agent and to_agent must differ");
+  const summary = reqString(input.summary, "summary", MAX_TEXT);
+  const files = stringArray(input.files_touched, "files_touched", 200, 1024);
+  const nextSteps = optString(input.next_steps, "next_steps", MAX_TEXT);
+  const project = await getProject(env, input.project_slug);
+  const task = await getTask(env, project.id, input.task);
+  if (task.status === "COMPLETE") throw new ServiceError("conflict", `task ${task.seq} is already COMPLETE`);
+  assertActsOn(task, from);
+
+  if (task.claimedBy !== null) {
+    const released = await coord.releaseTaskLease({ taskId: task.id, agent: from });
+    if (!released.ok) throw new ServiceError("conflict", `could not release lease: ${released.reason}`);
+  }
+  const now = Date.now();
+  const [inserted] = await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO task_handoffs (task_id, from_agent, to_agent, summary, files_touched_json, next_steps)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING id`,
+    ).bind(task.id, from, to, summary, JSON.stringify(files), nextSteps),
+    env.DB.prepare(
+      `UPDATE tasks SET assignee = ?1, status = 'PENDING', claimed_by = NULL, lease_expires_at = NULL, updated_at = ?2
+        WHERE id = ?3 AND status <> 'COMPLETE'`,
+    ).bind(to, now, task.id),
+  ]);
+  const handoffId = (inserted?.results[0] as { id?: number } | undefined)?.id ?? 0;
+  log.info("task.handoff", { taskId: task.id, from, to });
+  return { task: await getTaskById(env, task.id), handoffId };
+}
+
+export const COMPLETION_STATUSES = ["COMPLETE", "REVIEW", "BLOCKED"] as const;
+
+/** Finishes a claimed task: sets status/report (+ PR/branch), then drops the lease and file locks. */
+export async function completeTask(
+  env: WorkflowEnv,
+  coord: CoordinatorApi,
+  input: TaskRef & { agent: unknown; status: unknown; report: unknown; pr_url?: unknown; branch_name?: unknown },
+): Promise<Task> {
+  const agent = agentId(input.agent);
+  const status = oneOf(input.status, "status", COMPLETION_STATUSES);
+  const report = reqString(input.report, "report", MAX_TEXT);
+  const prUrl = optString(input.pr_url, "pr_url", 500);
+  if (prUrl !== null && !/^https:\/\/github\.com\/[^/\s]+\/[^/\s]+\/pull\/\d+$/.test(prUrl)) {
+    throw invalid("pr_url must be a https://github.com/<owner>/<repo>/pull/<n> URL");
+  }
+  const branch = optString(input.branch_name, "branch_name", 255);
+  const project = await getProject(env, input.project_slug);
+  const task = await getTask(env, project.id, input.task);
+
+  const updated = await env.DB.prepare(
+    `UPDATE tasks SET status = ?1, report = ?2, pr_url = COALESCE(?3, pr_url), branch_name = COALESCE(?4, branch_name),
+                      updated_at = ?5
+      WHERE id = ?6 AND status = 'IN_PROGRESS' AND claimed_by = ?7 RETURNING id`,
+  )
+    .bind(status, report, prUrl, branch, Date.now(), task.id, agent)
+    .first<{ id: number }>();
+  if (updated === null) {
+    throw new ServiceError("conflict", `task ${task.seq} is not IN_PROGRESS under '${agent}' (status ${task.status}, claimed_by ${task.claimedBy ?? "none"})`);
+  }
+  const released = await coord.releaseTaskLease({ taskId: task.id, agent });
+  if (!released.ok) log.warn("task.release_after_complete_failed", { taskId: task.id, reason: released.reason });
+  log.info("task.completed", { taskId: task.id, agent, status });
+  return getTaskById(env, task.id);
+}
+
+/**
+ * Edits a non-COMPLETE task: text fields, assignee, dependencies, or `reset` (back to PENDING,
+ * clearing claim, lease, report and the holder's file locks).
+ */
+export async function updateTask(
+  env: WorkflowEnv,
+  coord: CoordinatorApi,
+  input: TaskRef & {
+    title?: unknown;
+    description?: unknown;
+    kind?: unknown;
+    assignee?: unknown;
+    acceptance?: unknown;
+    files?: unknown;
+    verify?: unknown;
+    depends_on?: unknown;
+    reset?: unknown;
+  },
+): Promise<Task> {
+  const project = await getProject(env, input.project_slug);
+  const task = await getTask(env, project.id, input.task);
+  if (task.status === "COMPLETE") throw new ServiceError("conflict", `task ${task.seq} is COMPLETE and cannot be edited`);
+
+  const sets: string[] = [];
+  const values: unknown[] = [];
+  const set = (column: string, value: unknown): void => {
+    values.push(value);
+    sets.push(`${column} = ?${values.length}`);
+  };
+  if (input.title !== undefined) set("title", reqString(input.title, "title", 300));
+  if (input.description !== undefined) set("description", optString(input.description, "description", MAX_TEXT));
+  if (input.kind !== undefined) set("kind", oneOf(input.kind, "kind", TASK_KINDS));
+  if (input.assignee !== undefined) set("assignee", input.assignee === null ? null : agentId(input.assignee, "assignee"));
+  if (input.acceptance !== undefined) set("acceptance_json", JSON.stringify(stringArray(input.acceptance, "acceptance", 50, 2000)));
+  if (input.files !== undefined) set("files_json", JSON.stringify(stringArray(input.files, "files", 100, 1024)));
+  if (input.verify !== undefined) set("verify_cmd", optString(input.verify, "verify", 1000));
+  if (input.depends_on !== undefined) {
+    if (!Array.isArray(input.depends_on)) throw invalid("depends_on must be an array");
+    const deps = [...new Set(input.depends_on.map((d, i) => reqInt(d, `depends_on[${i}]`, 1, 1_000_000)))];
+    const all = await listTasks(env, project.id);
+    assertAcyclic(new Map(all.map((t) => [t.seq, t.seq === task.seq ? deps : t.dependsOn])));
+    set("depends_on_json", JSON.stringify(deps));
+  }
+  const reset = input.reset === true;
+  if (reset) {
+    if (task.claimedBy !== null) await coord.releaseTaskLease({ taskId: task.id, agent: task.claimedBy });
+    set("status", "PENDING");
+    set("claimed_by", null);
+    set("lease_expires_at", null);
+    set("report", null);
+  }
+  if (sets.length === 0) throw invalid("nothing to update");
+  set("updated_at", Date.now());
+  values.push(task.id);
+  await env.DB.prepare(`UPDATE tasks SET ${sets.join(", ")} WHERE id = ?${values.length} AND status <> 'COMPLETE'`)
+    .bind(...values)
+    .run();
+  log.info("task.updated", { taskId: task.id, fields: sets.length - 1, reset });
+  return getTaskById(env, task.id);
+}
+
+export async function listHandoffs(
+  env: WorkflowEnv,
+  filter: { taskId?: number; limit?: number } = {},
+): Promise<{ id: number; taskId: number; fromAgent: string; toAgent: string; summary: string; filesTouched: string[]; nextSteps: string | null; createdAt: number }[]> {
+  const limit = Math.min(Math.max(filter.limit ?? 20, 1), 200);
+  const stmt =
+    filter.taskId === undefined
+      ? env.DB.prepare("SELECT * FROM task_handoffs ORDER BY created_at DESC, id DESC LIMIT ?1").bind(limit)
+      : env.DB.prepare("SELECT * FROM task_handoffs WHERE task_id = ?1 ORDER BY created_at DESC, id DESC LIMIT ?2").bind(filter.taskId, limit);
+  const { results } = await stmt.all<{
+    id: number; task_id: number; from_agent: string; to_agent: string; summary: string; files_touched_json: string; next_steps: string | null; created_at: number;
+  }>();
+  return results.map((r) => ({
+    id: r.id,
+    taskId: r.task_id,
+    fromAgent: r.from_agent,
+    toAgent: r.to_agent,
+    summary: r.summary,
+    filesTouched: parseJsonArray<string>(r.files_touched_json),
+    nextSteps: r.next_steps,
+    createdAt: r.created_at,
+  }));
+}
