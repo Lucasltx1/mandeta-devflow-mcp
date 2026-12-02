@@ -137,6 +137,17 @@ describe("GET /api/auth/github/callback", () => {
     expect(setCookies(res).some((c) => c.startsWith("__Host-devflow_session="))).toBe(false);
   });
 
+  it.each(["incorrect_client_credentials", "redirect_uri_mismatch"])(
+    "reports %s from GitHub as a server misconfiguration, not an expired attempt",
+    async (error) => {
+      tokenResponse = { error };
+      const { state, stateCookie } = await begin();
+      const res = await send(`/api/auth/github/callback?code=abc&state=${state}`, stateCookie);
+      expect(res.headers.get("Location")).toBe("/?auth_error=not_configured");
+      expect(setCookies(res).some((c) => c.startsWith("__Host-devflow_session="))).toBe(false);
+    },
+  );
+
   it("reports GitHub outages without leaking details", async () => {
     vi.stubGlobal("fetch", async () => {
       throw new Error("network down");

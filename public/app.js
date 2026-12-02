@@ -1007,7 +1007,7 @@ const AUTH_ERROR_MESSAGES = {
   denied: "Login cancelado no GitHub.",
   state: "A tentativa de login expirou ou é inválida. Tente novamente.",
   github_unavailable: "Não foi possível falar com o GitHub agora. Tente novamente em instantes.",
-  not_configured: "Login com GitHub ainda não configurado no servidor.",
+  not_configured: "Login com GitHub mal configurado no servidor (client secret ou callback). Avise o administrador.",
 };
 
 /** Reads ?auth_error=<code> set by the GitHub callback, then removes it from the URL. */

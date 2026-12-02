@@ -85,7 +85,12 @@ async function exchangeCode(env: GithubAuthEnv, code: string, redirectUri: strin
   if (!response.ok) throw new Error(`token exchange failed with HTTP ${response.status}`);
   const body = (await response.json()) as { access_token?: unknown; error?: unknown };
   if (typeof body.access_token === "string" && body.access_token !== "") return body.access_token;
-  log.warn("github_login.code_rejected", { error: typeof body.error === "string" ? body.error : "unknown" });
+  const error = typeof body.error === "string" ? body.error : "unknown";
+  log.warn("github_login.code_rejected", { error });
+  // Wrong client secret / callback URL are server misconfiguration, not an expired attempt.
+  if (error === "incorrect_client_credentials" || error === "redirect_uri_mismatch") {
+    throw new ConfigError(`GitHub rejected the OAuth app configuration (${error})`);
+  }
   return null;
 }
 
