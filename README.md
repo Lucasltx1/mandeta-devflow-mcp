@@ -36,7 +36,7 @@ O login do painel **não** configura o MCP: o Claude se autentica no `/mcp` com 
 
 ### Onde encontrar cada item
 
-> **Secrets da Cloudflare não podem ser lidos de volta.** O painel e o `wrangler` só mostram os **nomes** (Cloudflare → Workers & Pages → `mandeta-devflow-mcp` → Settings → Variables and Secrets, ou `npx wrangler secret list`). Os valores gerados no setup ficam **somente** no arquivo local de credenciais do computador onde o setup foi feito: `C:Users<usuario>.devflowmandeta-devflow-mcp.credentials.json` (abra com `notepad "$env:USERPROFILE.devflowmandeta-devflow-mcp.credentials.json"` no PowerShell). Copie-os para um gerenciador de senhas.
+> **Secrets da Cloudflare não podem ser lidos de volta.** O painel e o `wrangler` só mostram os **nomes** (Cloudflare → Workers & Pages → `mandeta-devflow-mcp` → Settings → Variables and Secrets, ou `npx wrangler secret list`). Os valores gerados no setup ficam **somente** no arquivo local de credenciais do computador onde o setup foi feito: `C:\Users\<usuario>\.devflow\mandeta-devflow-mcp.credentials.json` (abra com `notepad "$env:USERPROFILE\.devflow\mandeta-devflow-mcp.credentials.json"` no PowerShell, ou `notepad %USERPROFILE%\.devflow\mandeta-devflow-mcp.credentials.json` no cmd). Copie-os para um gerenciador de senhas.
 
 | Item | Para que serve | Onde encontrar |
 |---|---|---|
