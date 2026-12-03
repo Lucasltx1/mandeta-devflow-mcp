@@ -189,7 +189,7 @@ async function applyMoves(env: WorkflowEnv, moves: readonly TaskMove[], reason: 
       continue;
     }
     await env.DB.prepare(
-      `INSERT INTO task_handoffs (task_id, from_agent, to_agent, summary, files_touched_json) VALUES (?1, ?2, ?3, ?4, '[]')`,
+      `INSERT INTO task_handoffs (task_id, from_agent, to_agent, summary, files_touched_json, kind) VALUES (?1, ?2, ?3, ?4, '[]', 'rebalance')`,
     )
       .bind(move.taskId, move.from ?? "unassigned", move.to, reason)
       .run();

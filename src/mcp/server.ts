@@ -145,7 +145,29 @@ export function buildMcpServer({ env, coord }: McpDeps): McpServer {
   );
   server.registerTool(
     "heartbeat_task",
-    { description: "Renova o lease de uma tarefa que o agente detém.", inputSchema: { project_slug: project, task, agent, lease_ttl_sec: leaseTtl }, annotations: WRITE },
+    {
+      description:
+        "Renova o lease de uma tarefa que o agente detém. Envie checkpoint a cada passo relevante: se o lease expirar (ex.: sem tokens), o servidor repassa a tarefa a partir do último checkpoint.",
+      inputSchema: {
+        project_slug: project,
+        task,
+        agent,
+        lease_ttl_sec: leaseTtl,
+        checkpoint: z
+          .object({
+            step: z.string().describe("O que acabou de ser feito"),
+            files_touched: z.array(z.string()).optional(),
+            decisions: z.array(z.string()).optional(),
+            next_steps: z.string().optional(),
+            branch: z.string().optional(),
+            head_sha: z.string().optional(),
+          })
+          .strict()
+          .optional()
+          .describe("Estado estruturado (até 8 KB); guardados os 20 últimos por tarefa"),
+      },
+      annotations: WRITE,
+    },
     (a) => run(() => workflow.heartbeatTask(env, coord, a)),
   );
   server.registerTool(

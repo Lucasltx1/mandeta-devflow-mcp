@@ -9,6 +9,7 @@
  */
 import { semanticSearch, type CodeHit } from "../indexing/search";
 import { logger } from "../logger";
+import { describeCheckpoint, latestCheckpoint, type StoredCheckpoint } from "./checkpoints";
 import { agentId, reqInt } from "./errors";
 import { queryMemory, type MemoryEnv } from "./memory";
 import { getAgentProfile } from "./rebalancer";
@@ -94,7 +95,12 @@ export function selectSpecSections(specMd: string, wanted: readonly string[]): s
     .trim();
 }
 
-function describeTask(task: Task, all: readonly Task[], handoffs: Awaited<ReturnType<typeof listHandoffs>>): string {
+function describeTask(
+  task: Task,
+  all: readonly Task[],
+  handoffs: Awaited<ReturnType<typeof listHandoffs>>,
+  checkpoint: StoredCheckpoint | null,
+): string {
   const unmet = unmetDependencies(task, all);
   const lines = [
     `#${task.seq} ${task.title} [${task.status}] kind=${task.kind} assignee=${task.assignee ?? "-"}`,
@@ -106,7 +112,10 @@ function describeTask(task: Task, all: readonly Task[], handoffs: Awaited<Return
     task.implementedBy === null && task.reviewer === null ? "" : `Implementer: ${task.implementedBy ?? "-"} · Reviewer: ${task.reviewer ?? "(any other agent)"}`,
     task.reviewFeedback === null ? "" : `Review feedback (round ${task.reviewRounds}):\n${task.reviewFeedback}`,
     task.dependsOn.length > 0 ? `Depends on: ${task.dependsOn.join(", ")}${unmet.length > 0 ? ` (pending: ${unmet.join(", ")})` : " (all complete)"}` : "",
-    ...handoffs.slice(0, 3).map((h) => `Handoff ${h.fromAgent} → ${h.toAgent}: ${h.summary}${h.nextSteps === null ? "" : `\nNext: ${h.nextSteps}`}`),
+    checkpoint === null ? "" : `Último checkpoint (${checkpoint.agent}, ${new Date(checkpoint.createdAt).toISOString()}):\n${describeCheckpoint(checkpoint)}`,
+    ...handoffs
+      .slice(0, 3)
+      .map((h) => `Handoff [${h.kind}] ${h.fromAgent} → ${h.toAgent}: ${h.summary}${h.nextSteps === null ? "" : `\nNext: ${h.nextSteps}`}`),
   ];
   return lines.filter((l) => l !== "").join("\n");
 }
@@ -143,6 +152,7 @@ export async function getContextPack(
   const all = await listTasks(env, project.id);
   const task = input.task === undefined || input.task === null ? null : await getTask(env, project.id, input.task);
   const handoffs = task === null ? [] : await listHandoffs(env, { taskId: task.id, limit: 3 });
+  const checkpoint = task === null ? null : await latestCheckpoint(env, task.id);
   const query =
     typeof input.query === "string" && input.query.trim() !== ""
       ? input.query.trim().slice(0, 1_000)
@@ -159,7 +169,7 @@ export async function getContextPack(
   const spec = task === null ? project.summary ?? "" : selectSpecSections(project.spec_md ?? "", task.specSections) || (project.summary ?? "");
   const relevantLocks = locks.value.filter((l) => l.holderAgent !== agent);
   const candidates: { kind: ContextSectionKind; title: string; content: string }[] = [
-    { kind: "task", title: task === null ? `Projeto ${project.slug}` : `Tarefa ${task.seq}`, content: task === null ? `${project.name}\n${project.summary ?? ""}` : describeTask(task, all, handoffs) },
+    { kind: "task", title: task === null ? `Projeto ${project.slug}` : `Tarefa ${task.seq}`, content: task === null ? `${project.name}\n${project.summary ?? ""}` : describeTask(task, all, handoffs, checkpoint) },
     { kind: "locks", title: "Locks ativos de outros agentes", content: relevantLocks.map((l) => `- ${l.path} (${l.holderAgent}, task ${l.taskId ?? "-"}, expira ${new Date(l.expiresAt).toISOString()})`).join("\n") || (locks.note ?? "") },
     { kind: "spec", title: "Spec relevante", content: spec },
     { kind: "memories", title: "ADRs e memórias relevantes", content: memories.value.map((m) => `- [${m.category}] ${m.title}: ${m.content}`).join("\n") || (memories.note ?? "") },

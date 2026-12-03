@@ -7,11 +7,13 @@
  *   await, and even against writers outside this DO.
  * - File locks live in this DO's SQLite (`file_locks`). Acquire/release run fully synchronously
  *   (no await), so they are atomic with respect to every other call into this object.
- * - An alarm releases expired leases and purges expired locks.
+ * - An alarm releases expired leases (reactive handoff, services/lease-recovery) and purges expired
+ *   locks. The same sweep runs before every claim, so an expired lease is never taken silently.
  */
 import { DurableObject } from "cloudflare:workers";
 import type { AppEnv } from "../env";
 import { logger } from "../logger";
+import { findExpiredLeases, recoverExpiredLease, type LeaseRecovery } from "../services/lease-recovery";
 
 export const COORDINATOR_INSTANCE_NAME = "global";
 
@@ -92,6 +94,7 @@ export type ReleaseFileLockResult =
 export interface ExpiredLeaseSweep {
   readonly releasedTaskIds: readonly number[];
   readonly purgedLocks: number;
+  readonly recoveries: readonly LeaseRecovery[];
 }
 
 type LockRow = { path: string; holder_agent: string; task_id: number | null; expires_at: number };
@@ -275,24 +278,31 @@ export class AgentCoordinatorDO extends DurableObject<AppEnv> {
   }
 
   /**
-   * Returns IN_PROGRESS tasks whose lease expired to PENDING (clearing claimed_by) and purges
-   * expired file locks.
+   * Recovers IN_PROGRESS tasks whose lease expired (reactive handoff: back to PENDING, handoff from
+   * the last checkpoint, holder throttled, reassigned) and purges expired file locks. One failing
+   * task does not stop the others; the sweep throws at the end so the alarm is retried.
    */
   async releaseExpiredLeases(now: number = Date.now()): Promise<ExpiredLeaseSweep> {
     const purgedLocks = this.purgeExpiredLocks(now);
-    const { results } = await this.env.DB.prepare(
-      `UPDATE tasks SET status = 'PENDING', claimed_by = NULL, lease_expires_at = NULL, updated_at = ?1
-        WHERE status = 'IN_PROGRESS' AND claimed_by IS NOT NULL AND lease_expires_at IS NOT NULL
-          AND lease_expires_at <= ?1
-       RETURNING id`,
-    )
-      .bind(now)
-      .all<{ id: number }>();
-    const releasedTaskIds = results.map((row) => row.id);
+    const recoveries: LeaseRecovery[] = [];
+    let failures = 0;
+    for (const lease of await findExpiredLeases(this.env, now)) {
+      try {
+        const recovery = await recoverExpiredLease(this.env, lease, now);
+        if (recovery === null) continue;
+        this.ctx.storage.sql.exec("DELETE FROM file_locks WHERE holder_agent = ? AND task_id = ?", lease.holder, lease.taskId);
+        recoveries.push(recovery);
+      } catch (error) {
+        failures += 1;
+        log.error("lease.recovery_failed", { taskId: lease.taskId, holder: lease.holder, error });
+      }
+    }
+    const releasedTaskIds = recoveries.map((r) => r.taskId);
     if (releasedTaskIds.length > 0 || purgedLocks > 0) {
       log.info("leases.expired_released", { releasedTaskIds, purgedLocks });
     }
-    return { releasedTaskIds, purgedLocks };
+    if (failures > 0) throw new Error(`${failures} expired lease(s) could not be recovered`);
+    return { releasedTaskIds, purgedLocks, recoveries };
   }
 
   override async alarm(): Promise<void> {

@@ -1,6 +1,7 @@
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
+import { setAgentQuota } from "../src/services/rebalancer";
 import {
   DEFAULT_LEASE_TTL_SEC,
   normalizeLockPath,
@@ -10,6 +11,11 @@ import {
   type AgentCoordinatorDO,
 } from "../src/do/coordinator";
 import { readTask, seedProject, uniqueSlug } from "./helpers";
+
+// The expiry sweep throttles the holder family (reactive handoff): restore quotas between tests.
+afterEach(async () => {
+  for (const agent_id of ["claude", "codex", "antigravity"]) await setAgentQuota(env, { agent_id, quota_status: "available" });
+});
 
 /** A fresh coordinator instance per test: file locks live in that instance's SQLite. */
 function coordinator(): DurableObjectStub<AgentCoordinatorDO> {
@@ -161,7 +167,8 @@ describe("AgentCoordinatorDO task leases", () => {
     const sweep = await coord.releaseExpiredLeases();
     expect(sweep.releasedTaskIds).toContain(expired);
     expect(sweep.releasedTaskIds).not.toContain(live);
-    expect(await readTask(expired)).toEqual({ status: "PENDING", assignee: null, claimed_by: null, lease_expires_at: null });
+    // Reactive handoff: claude (the holder) is throttled and the heavy task goes to the other heavy agent.
+    expect(await readTask(expired)).toEqual({ status: "PENDING", assignee: "codex", claimed_by: null, lease_expires_at: null });
     expect(await readTask(live)).toMatchObject({ status: "IN_PROGRESS", claimed_by: "codex" });
   });
 

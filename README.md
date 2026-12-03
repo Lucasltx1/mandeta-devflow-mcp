@@ -79,7 +79,7 @@ qwen mcp add --transport http devflow-cloud https://mandeta-devflow-mcp.mandetal
 1. **Criar o projeto**: peça a uma IA conectada para chamar `create_project` com `slug`, `name`, `spec_md` e a lista de `tasks` (cada uma com `assignee`, `kind`, `depends_on`, `files`, `acceptance`).
 2. **Acompanhar**: `project_status`, ou `command` com "o que falta fazer?".
 3. **Executar**: cada IA chama `claim_task` (lease com TTL), renova com `heartbeat_task`, trava arquivos com `acquire_file_lock`, pede contexto com `get_context_pack` e encerra com `complete_task`, ou passa adiante com `handoff_task`.
-4. **Quando uma IA fica sem tokens**: `command` com "codex sem token, passa tudo para o claude" (devolve um preview; confirme com `confirm=true`), ou `set_agent_quota` + `rebalance_tasks`.
+4. **Quando uma IA fica sem tokens**: se ela mandou `checkpoint` no `heartbeat_task` (passo, decisões, arquivos, próximo passo, branch/SHA), basta o lease expirar: o servidor devolve a tarefa, grava o handoff a partir do último checkpoint, marca a família do agente como `throttled` e reatribui a quem pode pegá-la. O novo agente recebe checkpoint e handoff no `claim_task` e no `get_context_pack`. Para agir antes, `command` com "codex sem token, passa tudo para o claude" (devolve um preview; confirme com `confirm=true`), ou `set_agent_quota` + `rebalance_tasks`.
 5. **Escrever no GitHub**: `create_branch` → `commit_files` → `open_pull_request`. A escrita direta na branch padrão é recusada.
 
 ### Onde encontrar cada item
