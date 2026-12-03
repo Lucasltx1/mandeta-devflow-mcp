@@ -14,6 +14,31 @@
 - **Revisão da tarefa 13 (2026-12-03):** veredito amarrado ao SHA do head do PR (data de commit é controlada por quem faz push), gate cobre todo o intervalo desde o último deploy, filtra PRs pela base `main` e só aceita autores OWNER/MEMBER/COLLABORATOR.
 - **Exceção pontual (operador, 2026-12-03):** nas tarefas 13–15 o Claude implementa e revisa (revisor em contexto separado); não vale como regra para as próximas.
 
+## 2026-12-03 — v2: camadas de agentes, handoff reativo e skills propostas por agentes
+- **Decisões (do operador):** nova versão do mesmo repositório. Agentes `heavy` (claude, codex) ficam com tarefas pesadas e revisão; agentes leves e novos com tarefas simples, sempre revisados. A pesquisa de novos agentes não se limita a DeepSeek e Grok: cobre outras ferramentas que contribuam para o fluxo (tarefa 16). Handoff só reativo, no lease expirado. Estado em D1 e skills na pasta `skills/` do repositório.
+- **Governança das skills (operador escolheu a proposta do Claude):** qualquer agente derruba uma skill na hora; ativar exige 2 aprovações de famílias distintas e o merge do operador, que funciona como veto.
+- **Motivo:** agentes aprovando sozinhos o que muda o próprio comportamento é o risco de auto-modificação, e conflita com a regra de que a decisão final é do operador.
+- **Consequência:** o handoff reativo depende de checkpoints incrementais; agente sem checkpoint passa a tarefa só com o último commit.
+
+## 2026-12-03 — Tarefa 16: agentes candidatos a clientes do `/mcp`
+Critério eliminatório: conectar a MCP remoto Streamable HTTP com cabeçalho `Authorization: Bearer` fixo, confirmado em fonte primária. Todas as consultas foram feitas em 2026-12-03. Nenhum cliente foi testado contra o `/mcp` de produção; o primeiro uso de cada um vale como teste. A família de cada agente (para a revisão cruzada) é o `agent_id`.
+
+| Cliente | `agent_id` | Conclusão | Motivo | Fonte primária |
+|---|---|---|---|---|
+| Grok Build | `grok` | entra como `probation` | `--transport http --header` e expansão de `${VAR}` em `headers`; preço não consta na doc lida (fontes secundárias citam assinatura SuperGrok) | [docs.grok.com](https://docs.grok.com/build/features/mcp-servers) |
+| DeepSeek Harness + `@deepseek-ai/dsh-mcp-client` | `deepseek` | entra como `probation` | `transport: streamable-http` com `headers`, token por `process.env`. Risco: *developer preview* com mudanças incompatíveis anunciadas (MIT) | [README do plugin](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/mcp/mcp-client/README.zh.md), [repositório](https://github.com/deepseek-ai/deepseek-harness) |
+| Qwen Code | `qwen` | entra como `probation` | `httpUrl` + `headers` e `qwen mcp add --header`. Risco: variável de ambiente em `headers` não documentada, então o token fica no arquivo de config do usuário | [docs Qwen Code](https://qwenlm.github.io/qwen-code-docs/en/users/features/mcp/) |
+| Kimi Code CLI | `kimi` | entra como `probation` | `url` + `bearerTokenEnvVar`; credencial rejeitada fica `failed` sem retry. O antigo `kimi-cli` foi arquivado | [docs Kimi Code](https://www.kimi.com/code/docs/en/kimi-code-cli/customization/mcp), [kimi-cli arquivado](https://github.com/MoonshotAI/kimi-cli) |
+| Gemini CLI | — | não entra | No tier gratuito foi substituído pelo Antigravity CLI em 2026-06-18, e o Antigravity já é agente; sem variável de ambiente documentada em `headers` | [geminicli.com](https://geminicli.com/docs/tools/mcp-server/) |
+| OpenCode | — | não entra como agente próprio | Suporta (`type: remote`, `headers`, `{env:NAME}`, `oauth: false`), mas é harness multimodelo: a família depende do modelo. Pode ser usado como cliente de um agente aprovado, com o `agent_id` do modelo | [opencode.ai](https://opencode.ai/docs/mcp-servers.md) |
+| Cline | — | não entra como agente próprio | Suporta (`type: streamableHttp`, `headers`, `cline mcp add --header`); multimodelo, mesmo caso do OpenCode | [docs.cline.bot](https://docs.cline.bot/mcp/connecting-to-a-remote-server.md) |
+| Goose | — | bloqueado | Página oficial consultada retornou 404; suporte só confirmado por fontes secundárias | — |
+| Pi | — | bloqueado | Sem fonte primária encontrada | — |
+| Aider | — | bloqueado | Sem cliente MCP nativo confirmado em fonte primária | — |
+
+- **Sinal de limite:** nenhuma das docs lidas descreve um sinal padronizado de "limite de tokens atingido" que o cliente envie ao servidor. Isso confirma o desenho da tarefa 18: o gatilho é o lease expirado no servidor, não um aviso do cliente.
+- **Até a tarefa 17:** os `agent_id` acima ainda não têm nível no servidor. Não atribuir tarefas a eles antes de `tier` existir.
+
 ## 2026-12-03 — Exceção: Claude implementa e revisa as tarefas 13 a 15
 - **Decisão (do operador):** só desta vez, nada vai para o Codex; o Claude implementa e revisa as tarefas 13, 14 e 15. Depois da 15, os revisores voltam a ser outra IA.
 - **Consequência:** a camada 2 vira autorrevisão nessas tarefas; restam como controles independentes o CI e o merge do operador. Os vereditos no PR dizem `by claude (self-review, exceção 2026-12-03)`.

@@ -136,7 +136,7 @@ Criterios de aceitacao:
 Verificar: npm run typecheck && npm test
 Depende de: 12
 
-## 14. Revisao de tarefas no servidor MCP (review_task)  [in_progress] -> claude | revisao: claude  (build)
+## 14. Revisao de tarefas no servidor MCP (review_task)  [complete] -> claude | revisao: claude  (build)
 Camada 2 no servidor. Migracao 0002 (implemented_by, reviewer, review_feedback, review_rounds). complete_task de tarefa com PR vai para REVIEW. Nova tool review_task(project_slug, task, agent, verdict, feedback): exige status REVIEW e agent diferente do implementador; APPROVED -> COMPLETE e comenta 'devflow-review: APPROVED by <agent>' no PR; CHANGES_REQUESTED -> PENDING com feedback, devolvido ao implementador. project_status/context pack mostram tarefas em REVIEW ao revisor.
 Arquivos: migrations/0002_review.sql, src/services/workflow.ts, src/mcp/server.ts, src/services/context-pack.ts, tests/
 Criterios de aceitacao:
@@ -148,7 +148,7 @@ Criterios de aceitacao:
 Verificar: npm run typecheck && npm test
 Depende de: 13
 
-## 15. Vectorize blue/green com avaliacao por consultas-ouro  [pending] -> claude | revisao: claude  (build)
+## 15. Vectorize blue/green com avaliacao por consultas-ouro  [complete] -> claude | revisao: claude  (build)
 Binding opcional VECTORIZE_NEXT (indice candidato versionado). Fila grava no ativo e no candidato; trigger_reindex(target=next) preenche so o candidato; index_status por indice; tool vector_eval roda consultas-ouro (tests/fixtures/golden-queries.json) nos dois indices e reporta recall@k e MRR. Workflow manual (workflow_dispatch) para criar indice candidato e metadata indexes. Promocao = PR que troca index_name, passando pelas 3 camadas.
 Arquivos: wrangler.jsonc, src/env.ts, src/indexing/queue-consumer.ts, src/indexing/search.ts, src/mcp/server.ts, .github/workflows/vectorize-provision.yml, tests/fixtures/golden-queries.json, tests/indexing.test.ts, README.md
 Criterios de aceitacao:
@@ -159,3 +159,74 @@ Criterios de aceitacao:
 - testes com fakes para os dois indices
 Verificar: npm run typecheck && npm test
 Depende de: 14
+
+## 16. Pesquisa: agentes e ferramentas candidatos a clientes do /mcp  [review] -> claude | revisao: codex  (build)
+Nao so DeepSeek e Grok (decisao do operador): avaliar em fontes primarias (docs/repos oficiais) agentes e ferramentas que contribuam para o fluxo e conectem a um servidor MCP remoto Streamable HTTP com Bearer token. Candidatos da triagem preliminar (fontes secundarias, a confirmar): DeepSeek Harness/dsh (alpha), Grok Build (grok mcp add), Gemini CLI (httpUrl+headers), Qwen Code (httpUrl+headers), Kimi Code CLI (--transport http --header), OpenCode, Cline, Goose, Pi; Aider sem cliente MCP nativo confirmado. Criterios: suporte real a MCP remoto com header, custo, limites de contexto e cota, sinal de limite atingido, maturidade (versao estavel, licenca), papel sugerido (tarefa leve, revisao, pesquisa). Registrar em docs/DECISIONS.md quais entram, com qual agent_id, e o passo a passo de conexao no README. Sem codigo de aplicacao.
+Arquivos: docs/DECISIONS.md, README.md
+Criterios de aceitacao:
+- cada cliente avaliado tem fonte primaria citada e data da consulta
+- conclusao explicita por cliente: entra como probation, nao entra, ou bloqueado (e por que)
+- README com o passo a passo de conexao dos clientes aprovados
+- nenhuma chave ou token no repositorio
+Verificar: revisao do documento por codex; links conferidos
+Depende de: 15
+
+## 17. Niveis de agente, peso de tarefa e split_task  [pending] -> claude | revisao: codex  (build)
+Migracao 0004: agent_profiles.tier (heavy|light|probation), tasks.weight (heavy|light), tasks.parent_task_id. Defaults: claude/codex heavy, antigravity light, novos probation. claim_task, rebalance_tasks e handoff respeitam tier x weight. review_task so por heavy de outra familia. complete_task de probation sempre vai para REVIEW. Tool split_task (so heavy, ate 8 filhas, sem netas; mae BLOCKED ate filhas COMPLETE, depois PENDING para quem dividiu). Tool set_agent_tier.
+Arquivos: migrations/0004_agent_layers.sql, src/services/rebalancer.ts, src/services/workflow.ts, src/services/review.ts, src/do/coordinator.ts, src/mcp/server.ts, tests/
+Criterios de aceitacao:
+- agente light/probation nao consegue claim de tarefa heavy; rebalance nunca move heavy para light
+- review_task recusa revisor light/probation e revisor da mesma familia
+- probation sem PR: complete_task vai para REVIEW
+- split_task recusa nao-heavy, mais de 8 filhas e neta; mae volta a PENDING quando todas as filhas fecham
+- migracao aplica em D1 local sem perder dados; tarefas antigas ficam weight=heavy
+- testes de sucesso, falha e limites; E2E MCP atualizado
+Verificar: npm run typecheck && npm test
+Depende de: 15
+
+## 18. Checkpoint no heartbeat e handoff reativo por lease expirado  [pending] -> claude | revisao: codex  (build)
+heartbeat_task aceita checkpoint {step, files_touched[], decisions[], next_steps, branch?, head_sha?} (<= 8 KB), gravado em task_checkpoints (20 ultimas por tarefa). Lease expirado de tarefa IN_PROGRESS: devolve a tarefa, grava task_handoffs a partir do ultimo checkpoint (ou 'sem checkpoint'), marca o agente throttled e reatribui pelo roteamento da tarefa 17. claim_task/get_context_pack entregam o ultimo checkpoint e handoff ao novo agente.
+Arquivos: migrations/0005_checkpoints.sql, src/do/coordinator.ts, src/services/workflow.ts, src/services/rebalancer.ts, src/services/context-pack.ts, src/mcp/server.ts, tests/
+Criterios de aceitacao:
+- checkpoint invalido ou acima de 8 KB e recusado sem renovar estado parcial
+- so as 20 ultimas por tarefa ficam guardadas
+- lease expirado gera exatamente um handoff (idempotente sob corrida) com o ultimo checkpoint
+- sem agente compativel a tarefa fica PENDING sem dono e aparece em project_status
+- novo agente recebe checkpoint + handoff no claim e no context pack
+- testes com relogio controlado para expiracao
+Verificar: npm run typecheck && npm test
+Depende de: 17
+
+## 19. Ciclo de vida das skills propostas por agentes  [pending] -> claude | revisao: codex  (build)
+Migracao 0006 tabela skills. Tools propose_skill (validacao de formato, denylist, limite 20 KB, 5/dia por agente; cria branch+commit+PR, nunca main), review_skill (heavy, familia diferente do autor e dos revisores anteriores; 2 aprovacoes de familias distintas -> APPROVED + comentario no formato do release gate; reprovacao -> REJECTED), revoke_skill (qualquer agente, imediato, abre PR de remocao), list_skills/get_skill (so ACTIVE). Webhook push em main tocando skills/ ativa APPROVED cujo content_sha confere.
+Arquivos: migrations/0006_skills.sql, src/services/skills.ts, src/github/webhook.ts, src/mcp/server.ts, skills/README.md, tests/
+Criterios de aceitacao:
+- propose_skill recusa nome invalido, arquivo > 20 KB, conteudo na denylist e a 6a proposta do dia
+- review_skill recusa autor, mesma familia, revisor repetido e nao-heavy
+- skill so vira ACTIVE apos merge em main com content_sha igual ao aprovado
+- revoke_skill tira a skill de list_skills na hora, mesmo se o PR de remocao falhar (erro reportado)
+- nenhuma escrita na branch padrao
+- testes de sucesso, falha e limites com fakes do GitHub
+Verificar: npm run typecheck && npm test
+Depende de: 17
+
+## 20. Metricas de confiabilidade por agente  [pending] -> claude | revisao: codex  (build)
+Tool agent_stats: por agente, tarefas concluidas, aprovacao na 1a rodada, media de review_rounds, handoffs por lease expirado, skills revogadas, e elegibilidade a promocao (>= 10 revisadas e >= 80% na 1a rodada). Rebaixamento automatico para probation abaixo de 50% com 10+ revisadas. Promocao so via set_agent_tier.
+Arquivos: src/services/stats.ts, src/services/rebalancer.ts, src/mcp/server.ts, tests/
+Criterios de aceitacao:
+- metricas batem com dados de fixture conhecidos
+- rebaixamento ocorre exatamente no limite e nunca promove sozinho
+- agente sem historico aparece com contagens zero, sem divisao por zero
+- testes unitarios e E2E MCP
+Verificar: npm run typecheck && npm test
+Depende de: 18, 19
+
+## 21. Validacao final v2  [pending] -> claude | revisao: codex  (test)
+Rodar a suite completa, conferir cada requisito da secao v2 da SPEC, revisar seguranca (denylist de skills, escrita na branch padrao, identidade autodeclarada) e fechar docs/REPORT.md.
+Arquivos: docs/REPORT.md
+Criterios de aceitacao:
+- typecheck e testes verdes
+- cada requisito da secao v2 conferido com evidencia
+- riscos residuais registrados no REPORT
+Verificar: npm run typecheck && npm test
+Depende de: 16, 20

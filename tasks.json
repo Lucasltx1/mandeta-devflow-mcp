@@ -479,12 +479,12 @@
       "depends_on": [
         13
       ],
-      "status": "in_progress",
-      "report": "",
+      "status": "complete",
+      "report": "PR #3 (feat/review-task, head 8c0d5b6, empilhado sobre PR #2 / 2f2a6e4). migrations/0002_review.sql (implemented_by, reviewer, review_feedback, review_rounds); complete_task registra implementador e recusa COMPLETE com PR; src/services/review.ts + tool review_task (REVIEW obrigatorio, revisor fora da familia do implementador, revisor designado via update_task reviewer, update condicional contra corrida, head sha lido de pulls/{n} antes de mudar estado, comentario `devflow-review: <VEREDITO> <sha> by <agent>`, falha no comentario -> commentError); project_status.reviews; context pack com PR/implementador/revisor/feedback; GitHubClient.getPullRequestHead. Verify: tsc ok, npm test 182/182 (17 novos + E2E MCP + contrato com parseVerdict do gate), migracao local ok, CI do PR verde.\n[revisao claude] Autorrevisao (excecao do operador 2026-12-03), PR #3 head 8c0d5b6. Criterios: (1) review_task recusa implementador (inclui subagentes claude:* / claude.*) e tarefa fora de REVIEW — testado; (2) APPROVED fecha e publica veredito no formato SHA-bound do gate — testado, incl. contrato com parseVerdict de scripts/release-gate-core; (3) CHANGES_REQUESTED devolve ao implementador com feedback e review_rounds+1 — testado em 2 rodadas; (4) complete_task com pr_url (novo ou armazenado) recusa COMPLETE — testado; (5) migracao 0002 aplica local; unitarios + E2E MCP atualizados; CI verde. Conferido: rebalancer nao toca REVIEW; feedback nao altera a 1a linha do comentario. Observacoes nao bloqueantes: aprovar PR fechado sem merge e permitido (inofensivo: gate exige merge); tarefas em REVIEW antes da migracao usam assignee como implementador.",
       "started_by": "claude",
       "rounds": 0,
       "feedback": "",
-      "finished_at": null
+      "finished_at": "2026-12-03T09:48:19"
     },
     {
       "id": 15,
@@ -519,13 +519,229 @@
       "depends_on": [
         14
       ],
+      "status": "complete",
+      "report": "PR #4 (feat/vectorize-blue-green, head a98f89d, empilhado sobre #3). targets.ts (ativo/candidato, allowlist de modelos, tabelas fixas); migracao 0003 indexed_files_next; fila grava em todos os indices com modelo/tabela proprios, falha no candidato isolada, jobs target=next com retry; trigger_reindex(target=next) + backfill paginado de memorias; save_memory espelha; semantic_search(target); index_status.candidate; vector_eval (recall@k, MRR, delta) com tests/fixtures/golden-queries.json; workflow manual vectorize-provision.yml; README promocao/rollback; SPEC atualizada. Verify: tsc ok, npm test 193/193, migracao local ok, CI verde.\n[revisao claude] Autorrevisao (excecao do operador 2026-12-03), PR #4 head 1f9a80a. Criterios: (1) sem VECTORIZE_NEXT nada muda — testado (candidate null, sem escrita, target=next recusado); (2) com candidato, upsert/delete nos dois e falha no candidato nao derruba o ativo — testado; corrigido na revisao: leitura da tabela de controle do candidato estava fora do isolamento (commit 1f9a80a); (3) vector_eval ativo x candidato com recall@k, MRR e delta — testado; (4) promocao e rollback no README (inclui migracao de troca das tabelas e backfill de memorias) ; (5) testes com fakes para os dois indices (11 novos). tsc ok, 193/193, CI verde. Nao bloqueante: promocao/rollback sao manuais por desenho; vector_eval limitado a 50 consultas.",
+      "started_by": "claude",
+      "rounds": 0,
+      "feedback": "",
+      "finished_at": "2026-12-03T09:59:17"
+    },
+    {
+      "kind": "build",
+      "assignee": "claude",
+      "reviewer": "codex",
+      "verify": "revisao do documento por codex; links conferidos",
+      "status": "review",
+      "report": "PR #5 (feat/agent-layers, commit 09604ee). DECISIONS.md: tabela com 10 clientes avaliados em fonte primaria (consulta 2026-12-03). Entram como probation: grok (Grok Build), deepseek (DSH + dsh-mcp-client, developer preview), qwen (Qwen Code, token fica no config do usuario), kimi (Kimi Code CLI). Nao entram: Gemini CLI (substituido pelo Antigravity CLI no tier gratuito), OpenCode e Cline (harness multimodelo; usar com agent_id do modelo). Bloqueados sem fonte primaria: Goose (doc 404), Pi, Aider. Nenhuma doc define sinal de limite de tokens -> confirma gatilho por lease expirado (tarefa 18). README: passo a passo dos 4 aprovados com token via DEVFLOW_MCP_TOKEN. Scan do diff sem tokens. Nao testado contra o /mcp de producao. Aguardando revisao do codex.",
+      "started_by": "claude",
+      "rounds": 0,
+      "feedback": "",
+      "finished_at": "2026-12-03T10:38:53",
+      "id": 16,
+      "title": "Pesquisa: agentes e ferramentas candidatos a clientes do /mcp",
+      "description": "Nao so DeepSeek e Grok (decisao do operador): avaliar em fontes primarias (docs/repos oficiais) agentes e ferramentas que contribuam para o fluxo e conectem a um servidor MCP remoto Streamable HTTP com Bearer token. Candidatos da triagem preliminar (fontes secundarias, a confirmar): DeepSeek Harness/dsh (alpha), Grok Build (grok mcp add), Gemini CLI (httpUrl+headers), Qwen Code (httpUrl+headers), Kimi Code CLI (--transport http --header), OpenCode, Cline, Goose, Pi; Aider sem cliente MCP nativo confirmado. Criterios: suporte real a MCP remoto com header, custo, limites de contexto e cota, sinal de limite atingido, maturidade (versao estavel, licenca), papel sugerido (tarefa leve, revisao, pesquisa). Registrar em docs/DECISIONS.md quais entram, com qual agent_id, e o passo a passo de conexao no README. Sem codigo de aplicacao.",
+      "files": [
+        "docs/DECISIONS.md",
+        "README.md"
+      ],
+      "acceptance": [
+        "cada cliente avaliado tem fonte primaria citada e data da consulta",
+        "conclusao explicita por cliente: entra como probation, nao entra, ou bloqueado (e por que)",
+        "README com o passo a passo de conexao dos clientes aprovados",
+        "nenhuma chave ou token no repositorio"
+      ],
+      "spec_sections": [
+        "Camadas de agentes, checkpoints e skills (v2)",
+        "Fora de escopo"
+      ],
+      "depends_on": [
+        15
+      ]
+    },
+    {
+      "kind": "build",
+      "assignee": "claude",
+      "reviewer": "codex",
+      "verify": "npm run typecheck && npm test",
       "status": "pending",
       "report": "",
       "started_by": null,
       "rounds": 0,
       "feedback": "",
-      "finished_at": null
+      "finished_at": null,
+      "id": 17,
+      "title": "Niveis de agente, peso de tarefa e split_task",
+      "description": "Migracao 0004: agent_profiles.tier (heavy|light|probation), tasks.weight (heavy|light), tasks.parent_task_id. Defaults: claude/codex heavy, antigravity light, novos probation. claim_task, rebalance_tasks e handoff respeitam tier x weight. review_task so por heavy de outra familia. complete_task de probation sempre vai para REVIEW. Tool split_task (so heavy, ate 8 filhas, sem netas; mae BLOCKED ate filhas COMPLETE, depois PENDING para quem dividiu). Tool set_agent_tier.",
+      "files": [
+        "migrations/0004_agent_layers.sql",
+        "src/services/rebalancer.ts",
+        "src/services/workflow.ts",
+        "src/services/review.ts",
+        "src/do/coordinator.ts",
+        "src/mcp/server.ts",
+        "tests/"
+      ],
+      "acceptance": [
+        "agente light/probation nao consegue claim de tarefa heavy; rebalance nunca move heavy para light",
+        "review_task recusa revisor light/probation e revisor da mesma familia",
+        "probation sem PR: complete_task vai para REVIEW",
+        "split_task recusa nao-heavy, mais de 8 filhas e neta; mae volta a PENDING quando todas as filhas fecham",
+        "migracao aplica em D1 local sem perder dados; tarefas antigas ficam weight=heavy",
+        "testes de sucesso, falha e limites; E2E MCP atualizado"
+      ],
+      "spec_sections": [
+        "Camadas de agentes, checkpoints e skills (v2)",
+        "Modelo de dados",
+        "Endpoints"
+      ],
+      "depends_on": [
+        15
+      ]
+    },
+    {
+      "kind": "build",
+      "assignee": "claude",
+      "reviewer": "codex",
+      "verify": "npm run typecheck && npm test",
+      "status": "pending",
+      "report": "",
+      "started_by": null,
+      "rounds": 0,
+      "feedback": "",
+      "finished_at": null,
+      "id": 18,
+      "title": "Checkpoint no heartbeat e handoff reativo por lease expirado",
+      "description": "heartbeat_task aceita checkpoint {step, files_touched[], decisions[], next_steps, branch?, head_sha?} (<= 8 KB), gravado em task_checkpoints (20 ultimas por tarefa). Lease expirado de tarefa IN_PROGRESS: devolve a tarefa, grava task_handoffs a partir do ultimo checkpoint (ou 'sem checkpoint'), marca o agente throttled e reatribui pelo roteamento da tarefa 17. claim_task/get_context_pack entregam o ultimo checkpoint e handoff ao novo agente.",
+      "files": [
+        "migrations/0005_checkpoints.sql",
+        "src/do/coordinator.ts",
+        "src/services/workflow.ts",
+        "src/services/rebalancer.ts",
+        "src/services/context-pack.ts",
+        "src/mcp/server.ts",
+        "tests/"
+      ],
+      "acceptance": [
+        "checkpoint invalido ou acima de 8 KB e recusado sem renovar estado parcial",
+        "so as 20 ultimas por tarefa ficam guardadas",
+        "lease expirado gera exatamente um handoff (idempotente sob corrida) com o ultimo checkpoint",
+        "sem agente compativel a tarefa fica PENDING sem dono e aparece em project_status",
+        "novo agente recebe checkpoint + handoff no claim e no context pack",
+        "testes com relogio controlado para expiracao"
+      ],
+      "spec_sections": [
+        "Camadas de agentes, checkpoints e skills (v2)",
+        "Modelo de dados",
+        "Arquitetura"
+      ],
+      "depends_on": [
+        17
+      ]
+    },
+    {
+      "kind": "build",
+      "assignee": "claude",
+      "reviewer": "codex",
+      "verify": "npm run typecheck && npm test",
+      "status": "pending",
+      "report": "",
+      "started_by": null,
+      "rounds": 0,
+      "feedback": "",
+      "finished_at": null,
+      "id": 19,
+      "title": "Ciclo de vida das skills propostas por agentes",
+      "description": "Migracao 0006 tabela skills. Tools propose_skill (validacao de formato, denylist, limite 20 KB, 5/dia por agente; cria branch+commit+PR, nunca main), review_skill (heavy, familia diferente do autor e dos revisores anteriores; 2 aprovacoes de familias distintas -> APPROVED + comentario no formato do release gate; reprovacao -> REJECTED), revoke_skill (qualquer agente, imediato, abre PR de remocao), list_skills/get_skill (so ACTIVE). Webhook push em main tocando skills/ ativa APPROVED cujo content_sha confere.",
+      "files": [
+        "migrations/0006_skills.sql",
+        "src/services/skills.ts",
+        "src/github/webhook.ts",
+        "src/mcp/server.ts",
+        "skills/README.md",
+        "tests/"
+      ],
+      "acceptance": [
+        "propose_skill recusa nome invalido, arquivo > 20 KB, conteudo na denylist e a 6a proposta do dia",
+        "review_skill recusa autor, mesma familia, revisor repetido e nao-heavy",
+        "skill so vira ACTIVE apos merge em main com content_sha igual ao aprovado",
+        "revoke_skill tira a skill de list_skills na hora, mesmo se o PR de remocao falhar (erro reportado)",
+        "nenhuma escrita na branch padrao",
+        "testes de sucesso, falha e limites com fakes do GitHub"
+      ],
+      "spec_sections": [
+        "Camadas de agentes, checkpoints e skills (v2)",
+        "Fluxo de revisão e entrega",
+        "Webhook"
+      ],
+      "depends_on": [
+        17
+      ]
+    },
+    {
+      "kind": "build",
+      "assignee": "claude",
+      "reviewer": "codex",
+      "verify": "npm run typecheck && npm test",
+      "status": "pending",
+      "report": "",
+      "started_by": null,
+      "rounds": 0,
+      "feedback": "",
+      "finished_at": null,
+      "id": 20,
+      "title": "Metricas de confiabilidade por agente",
+      "description": "Tool agent_stats: por agente, tarefas concluidas, aprovacao na 1a rodada, media de review_rounds, handoffs por lease expirado, skills revogadas, e elegibilidade a promocao (>= 10 revisadas e >= 80% na 1a rodada). Rebaixamento automatico para probation abaixo de 50% com 10+ revisadas. Promocao so via set_agent_tier.",
+      "files": [
+        "src/services/stats.ts",
+        "src/services/rebalancer.ts",
+        "src/mcp/server.ts",
+        "tests/"
+      ],
+      "acceptance": [
+        "metricas batem com dados de fixture conhecidos",
+        "rebaixamento ocorre exatamente no limite e nunca promove sozinho",
+        "agente sem historico aparece com contagens zero, sem divisao por zero",
+        "testes unitarios e E2E MCP"
+      ],
+      "spec_sections": [
+        "Camadas de agentes, checkpoints e skills (v2)"
+      ],
+      "depends_on": [
+        18,
+        19
+      ]
+    },
+    {
+      "kind": "test",
+      "assignee": "claude",
+      "reviewer": "codex",
+      "verify": "npm run typecheck && npm test",
+      "status": "pending",
+      "report": "",
+      "started_by": null,
+      "rounds": 0,
+      "feedback": "",
+      "finished_at": null,
+      "id": 21,
+      "title": "Validacao final v2",
+      "description": "Rodar a suite completa, conferir cada requisito da secao v2 da SPEC, revisar seguranca (denylist de skills, escrita na branch padrao, identidade autodeclarada) e fechar docs/REPORT.md.",
+      "files": [
+        "docs/REPORT.md"
+      ],
+      "acceptance": [
+        "typecheck e testes verdes",
+        "cada requisito da secao v2 conferido com evidencia",
+        "riscos residuais registrados no REPORT"
+      ],
+      "spec_sections": [
+        "Camadas de agentes, checkpoints e skills (v2)",
+        "Riscos"
+      ],
+      "depends_on": [
+        16,
+        20
+      ]
     }
   ],
-  "updated_at": "2026-12-03T09:38:07"
+  "updated_at": "2026-12-03T10:38:53"
 }
