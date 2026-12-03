@@ -154,10 +154,11 @@ async function indexFile(env: IndexingEnv, github: GitHubClient, jt: JobTargets,
   if (!bySize.ok) return skipFile(env, jt, path, bySize.reason);
 
   const stale: { target: VectorTarget; existing: { blob_sha: string; chunk_count: number } | null }[] = [];
-  for (const target of jt.targets) {
+  // The candidate's bookkeeping read is isolated too: if it fails, only the candidate is skipped.
+  await forEachTarget(jt, path, async (target) => {
     const existing = await getIndexedFile(env, target, path);
     if (existing === null || existing.blob_sha !== file.blobSha) stale.push({ target, existing });
-  }
+  });
   if (stale.length === 0) return "unchanged";
 
   const { result, text } = checkContent(file.bytes);
