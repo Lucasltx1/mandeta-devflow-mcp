@@ -206,8 +206,10 @@ async function handlePush(env: WebhookEnv, payload: PushPayload, skillFiles?: Sk
   const commits = Array.isArray(payload.commits) ? (payload.commits as PushCommit[]) : [];
   const changes = collectFileChanges(commits);
   if (changes.upserts.length === 0 && changes.deletes.length === 0) return json(202, { ignored: "no_file_changes" });
+  // Indexing is enqueued first, so slow or failing skill checks can never lose it.
+  const response = await enqueuePush(env, payload.after.toLowerCase(), changes);
   await activateSkills(env, skillFiles, payload.after.toLowerCase(), changes);
-  return enqueuePush(env, payload.after.toLowerCase(), changes);
+  return response;
 }
 
 /** `skillFiles` reads main to activate merged skills; without it skills are not activated. */

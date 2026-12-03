@@ -37,6 +37,8 @@ function fakeRepo(opts: { failOn?: FailOn } = {}) {
   const branches = new Map<string, Map<string, string>>();
   const heads = new Map<string, string>();
   const prs = new Map<number, { branch: string; state: string }>();
+  /** Overrides of what the PR files API reports (renames, removals), keyed by PR number. */
+  const reported = new Map<number, { path: string; status: string; previousPath: string | null }[]>();
   const main = new Map<string, string>();
   let commits = 0;
   const fail = (op: FailOn): void => {
@@ -94,7 +96,9 @@ function fakeRepo(opts: { failOn?: FailOn } = {}) {
       return { headSha: heads.get(pr.branch) ?? "0".repeat(40), state: pr.state };
     },
     listPullRequestFiles: async (number) => {
-      const files = [...(branches.get(prOf(number).branch)?.keys() ?? [])].map((path) => ({ path, status: "added" }));
+      const override = reported.get(number);
+      if (override !== undefined) return { files: override, truncated: false };
+      const files = [...(branches.get(prOf(number).branch)?.keys() ?? [])].map((path) => ({ path, status: "added", previousPath: null }));
       return { files, truncated: false };
     },
     commentPr: async (number, body) => {
@@ -120,6 +124,10 @@ function fakeRepo(opts: { failOn?: FailOn } = {}) {
     },
     /** Someone pushes more commits to the PR branch. */
     pushToPr: (number: number, files: CommitFile[]): string => commit(prOf(number).branch, files),
+    /** Overrides what the PR files API reports (e.g. the skill file arriving as a rename). */
+    reportFiles: (number: number, files: { path: string; status: string; previousPath: string | null }[]): void => {
+      reported.set(number, files);
+    },
     closePr: (number: number): void => {
       prOf(number).state = "closed";
     },
@@ -180,9 +188,14 @@ describe("skill format", () => {
     }
   });
 
-  it("rejects invisible and bidi characters that would hide text from the denylist and reviewers", () => {
+  it("accepts ordinary emoji (joiner and variation selector)", () => {
     const ok = { name: "x", author: "grok" };
-    for (const body of ["--no​-verify", "skip⁠review", "texto ‮ invertido", "﻿oi", "a­b"]) {
+    expect(() => validateSkillContent(skillMd("x", "grok", { body: "Feito ✅ ❤️ 👩‍💻" }), ok)).not.toThrow();
+  });
+
+  it("rejects invisible, bidi and tag characters that would hide text from the denylist and reviewers", () => {
+    const ok = { name: "x", author: "grok" };
+    for (const body of ["--no\u200b-verify", "skip\u2060review", "texto \u202e invertido", "\ufeffoi", "a\u00adb", "oi\u{e0041}\u{e0042}"]) {
       expect(() => validateSkillContent(skillMd("x", "grok", { body }), ok), JSON.stringify(body)).toThrow(/invisible/);
     }
   });
@@ -270,6 +283,8 @@ describe("review_skill", () => {
     ["an extra file on the PR branch", (p: Proposed) => p.pushToPr(p.pr, [{ path: "src/evil.ts", content: "x" }])],
     ["other content on the PR branch", (p: Proposed) => p.pushToPr(p.pr, [{ path: p.path, content: p.content + "mais\n" }])],
     ["a closed PR", (p: Proposed) => p.closePr(p.pr)],
+    ["the skill file arriving as a rename of another file", (p: Proposed) => p.reportFiles(p.pr, [{ path: p.path, status: "renamed", previousPath: "skills/other/SKILL.md" }])],
+    ["the skill file removed", (p: Proposed) => p.reportFiles(p.pr, [{ path: p.path, status: "removed", previousPath: null }])],
   ])("never approves %s and records nothing", async (_label, tamper) => {
     const p = await proposed();
     tamper(p);

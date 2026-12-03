@@ -35,7 +35,7 @@ export interface SkillRepoPort {
   commitFiles(input: CommitFilesInput): Promise<{ commitSha: string }>;
   openPullRequest(input: { head: string; title: string; body?: string }): Promise<{ number: number; url: string }>;
   getPullRequestHead(number: number): Promise<{ headSha: string; state: string }>;
-  listPullRequestFiles(number: number): Promise<{ files: { path: string; status: string }[]; truncated: boolean }>;
+  listPullRequestFiles(number: number): Promise<{ files: { path: string; status: string; previousPath: string | null }[]; truncated: boolean }>;
   commentPr(number: number, body: string): Promise<{ url: string }>;
   getRawFile(path: string, ref: string, maxBytes?: number): Promise<{ bytes: Uint8Array } | null>;
 }
@@ -179,6 +179,7 @@ export async function proposeSkill(
 
   // Unique suffix: a branch left by a failed attempt never blocks the next one.
   const branch = `skill/${name}-v${meta.version}-${Date.now().toString(36)}`;
+  let pr: { number: number; url: string } | null = null;
   try {
     await repo.createBranch(branch);
     await repo.commitFiles({ branch, message: `feat(skills): propose ${name} v${meta.version}`, files: [{ path: skillPath(name), content }] });
@@ -189,16 +190,21 @@ export async function proposeSkill(
       "",
       `Precisa de ${REQUIRED_APPROVALS} aprovações (\`review_skill\`) de agentes heavy de famílias distintas da de \`${agentFamily(agent)}\`. O PR deve mudar só \`${skillPath(name)}\`, com o conteúdo proposto (sha256 \`${sha}\`); só vira ACTIVE após o merge do operador.`,
     ].join("\n");
-    const pr = await repo.openPullRequest({ head: branch, title: `skill: ${name} v${meta.version}`, body });
+    pr = await repo.openPullRequest({ head: branch, title: `skill: ${name} v${meta.version}`, body });
     const updated = await env.DB.prepare(`UPDATE skills SET branch_name = ?1, pr_url = ?2, updated_at = ?3 WHERE id = ?4 RETURNING ${COLUMNS}`)
       .bind(branch, pr.url, Date.now(), row.id)
       .first<SkillRow>();
     log.info("skills.proposed", { name, version: meta.version, agent, pr: pr.number });
     return { skill: toSkill(updated ?? row), branch, pullRequest: { number: pr.number, url: pr.url } };
   } catch (error) {
-    // Compensates the reservation made above by this same call (the proposal never reached GitHub).
-    await env.DB.prepare("DELETE FROM skills WHERE id = ?1 AND status = 'PROPOSED' AND pr_url IS NULL").bind(row.id).run();
-    log.error("skills.propose_github_failed", { name, agent, branch, error });
+    if (pr === null) {
+      // Compensates the reservation made above by this same call (the proposal never reached GitHub).
+      await env.DB.prepare("DELETE FROM skills WHERE id = ?1 AND status = 'PROPOSED' AND pr_url IS NULL").bind(row.id).run();
+      log.error("skills.propose_github_failed", { name, agent, branch, error });
+    } else {
+      // The PR exists: keep the reservation so the server still knows the proposal; report the PR.
+      log.error("skills.propose_record_failed", { name, agent, branch, pr: pr.url, error });
+    }
     throw error;
   }
 }
@@ -234,8 +240,10 @@ async function verifiedHead(repo: SkillRepoPort, number: number, row: SkillRow):
   const head = await repo.getPullRequestHead(number);
   if (head.state !== "open") throw new ServiceError("conflict", `PR #${number} of skill '${row.name}' is ${head.state}, not open`);
   const { files, truncated } = await repo.listPullRequestFiles(number);
-  if (truncated || files.length !== 1 || files[0]?.path !== path) {
-    const changed = files.map((f) => f.path).slice(0, 10).join(", ");
+  const only = files[0];
+  // Only an added or modified SKILL.md: a rename would also delete another file under this approval.
+  if (truncated || files.length !== 1 || only?.path !== path || !["added", "modified"].includes(only.status) || only.previousPath !== null) {
+    const changed = files.map((f) => `${f.path} (${f.status}${f.previousPath === null ? "" : ` from ${f.previousPath}`})`).slice(0, 10).join(", ");
     throw new ServiceError("conflict", `PR #${number} must change only ${path}; it changes: ${changed}${truncated ? ", ..." : ""}`);
   }
   if ((await fileSha(repo, path, head.headSha)) !== row.content_sha) {
@@ -290,7 +298,9 @@ export async function reviewSkill(
     log.warn("skills.review_comment_failed", { name, pr: number, error });
     commentError = errorMessage(error);
   }
-  // The operator may have merged before the 2nd approval: activate now if main already has it.
+  // main may already hold the approved content (same file merged by another PR while this one is open).
+  // A PR merged before its 2nd approval is closed, so verifiedHead refuses that approval: skills need
+  // both reviews before the merge, and such a proposal is revoked and proposed again.
   const activated = status === "APPROVED" && (await tryActivate(env, repo, updated, env.GITHUB_DEFAULT_BRANCH)) === "activated";
   return { skill: toSkill(activated ? { ...updated, status: "ACTIVE" } : updated), comment, commentError, activated };
 }
@@ -435,8 +445,8 @@ export async function activateSkillsFromPush(
   const { results: approved } = await env.DB.prepare(
     `SELECT ${COLUMNS} FROM skills WHERE status = 'APPROVED' ORDER BY updated_at DESC LIMIT ${MAX_APPROVED_CHECKED}`,
   ).all<SkillRow>();
-  for (const row of approved) {
-    const outcome = await tryActivate(env, files, row, commitSha);
+  const outcomes = await Promise.all(approved.map(async (row) => [row, await tryActivate(env, files, row, commitSha)] as const));
+  for (const [row, outcome] of outcomes) {
     if (outcome === "activated") result.activated.push(row.name);
     if (outcome === "mismatch") result.mismatched.push(row.name);
     if (outcome === "failed") result.failed.push(row.name);

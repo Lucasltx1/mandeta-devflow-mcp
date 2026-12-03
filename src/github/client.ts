@@ -418,12 +418,17 @@ export class GitHubClient {
    * Files changed by a PR (first page, up to 100). `truncated` is true when there may be more, so a
    * caller that needs the exact set must treat it as "too many".
    */
-  async listPullRequestFiles(rawNumber: number): Promise<{ files: { path: string; status: string }[]; truncated: boolean }> {
+  async listPullRequestFiles(
+    rawNumber: number,
+  ): Promise<{ files: { path: string; status: string; previousPath: string | null }[]; truncated: boolean }> {
     const number = validatePositiveInt(rawNumber, "number");
-    const page = await this.request<{ filename: string; status: string }[]>("GET", this.repoPath(`/pulls/${number}/files`), {
-      query: { per_page: "100" },
-    });
-    return { files: page.map((f) => ({ path: f.filename, status: f.status })), truncated: page.length >= 100 };
+    const page = await this.request<{ filename: string; status: string; previous_filename?: string }[]>(
+      "GET",
+      this.repoPath(`/pulls/${number}/files`),
+      { query: { per_page: "100" } },
+    );
+    const files = page.map((f) => ({ path: f.filename, status: f.status, previousPath: f.previous_filename ?? null }));
+    return { files, truncated: page.length >= 100 };
   }
 
   async getPrDiff(rawNumber: number, options: { maxBytes?: number } = {}): Promise<PrDiff> {

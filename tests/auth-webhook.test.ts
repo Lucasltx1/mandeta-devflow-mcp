@@ -418,11 +418,20 @@ corpo
 
     it("a failing GitHub read never activates nor breaks the webhook", async () => {
       const { name, path } = await approvedSkill();
-      const skillFiles: SkillFileReader = { getRawFile: async () => { throw new Error("GITHUB_TOKEN missing"); } };
+      const enqueuedAtRead: number[] = [];
+      const skillFiles: SkillFileReader = {
+        getRawFile: async () => {
+          enqueuedAtRead.push((queue.sendBatch as ReturnType<typeof vi.fn>).mock.calls.length);
+          throw new Error("GITHUB_TOKEN missing");
+        },
+      };
       const res = await deliver(pushPayload({ commits: [{ added: [path], modified: [], removed: [] }] }), { skillFiles });
       expect(res.status).toBe(202);
       expect(await statusOf(name)).toBe("APPROVED");
       expect(queue.sendBatch).toHaveBeenCalledTimes(1);
+      // Indexing was already enqueued when the skill checks ran.
+      expect(enqueuedAtRead.length).toBeGreaterThan(0);
+      expect(enqueuedAtRead.every((n) => n === 1)).toBe(true);
     });
   });
 });
@@ -511,7 +520,9 @@ describe("GitHubClient.listPullRequestFiles", () => {
     const page = (n: number) => Array.from({ length: n }, (_, i) => ({ filename: `f${i}.ts`, status: "modified" }));
     const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
     const one = await client(async (input) => (urls.push(String(input instanceof Request ? input.url : input)), json(page(1)))).listPullRequestFiles(7);
-    expect(one).toEqual({ files: [{ path: "f0.ts", status: "modified" }], truncated: false });
+    expect(one).toEqual({ files: [{ path: "f0.ts", status: "modified", previousPath: null }], truncated: false });
+    const renamed = await client(async () => json([{ filename: "b.md", status: "renamed", previous_filename: "a.md" }])).listPullRequestFiles(7);
+    expect(renamed.files).toEqual([{ path: "b.md", status: "renamed", previousPath: "a.md" }]);
     expect(urls[0]).toBe("https://api.github.com/repos/acme/app/pulls/7/files?per_page=100");
     expect((await client(async () => json(page(100))).listPullRequestFiles(7)).truncated).toBe(true);
     await expect(client(async () => json([])).listPullRequestFiles(0)).rejects.toThrow();

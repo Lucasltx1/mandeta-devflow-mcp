@@ -19,7 +19,11 @@ export const MAX_SKILL_BYTES = 20 * 1024;
 export const SKILL_NAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
 const VERSION_RE = /^\d{1,4}\.\d{1,4}\.\d{1,4}$/;
 const FRONTMATTER_RE = /^---\n([\s\S]*?)\n---\n/;
-const INVISIBLE_RE = /[­͏؜ᅟᅠ឴឵᠎​-‏‪-‮⁠-⁤⁦-⁯ㅤ︀-️﻿ﾠ]/;
+/**
+ * Invisible, bidi and tag characters (U+E0000 block, read by LLMs but not shown in diffs). The emoji
+ * joiner (U+200D) and variation selectors (U+FE0E/U+FE0F) stay allowed so ordinary emoji work.
+ */
+const INVISIBLE_RE = /[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b\u200c\u200e\u200f\u202a-\u202e\u2060-\u2064\u2066-\u206f\u3164\ufe00-\ufe0d\ufeff\uffa0\u{e0000}-\u{e007f}]/u;
 
 export const skillPath = (name: string): string => `skills/${name}/SKILL.md`;
 const SKILL_PATH_RE = /^skills\/([a-z0-9-]{1,64})\/SKILL\.md$/;
