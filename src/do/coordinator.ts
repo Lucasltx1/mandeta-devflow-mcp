@@ -25,6 +25,8 @@ export const MIN_LOCK_TTL_SEC = 30;
 export const MAX_LOCK_TTL_SEC = 24 * 60 * 60;
 export const MAX_LOCK_PATH_LENGTH = 1024;
 const ALARM_FALLBACK_MS = 60 * 60 * 1000;
+/** Delay before retrying a sweep that failed, so a failing lease cannot make the alarm spin. */
+const ALARM_RETRY_MS = 60 * 1000;
 
 const AGENT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,99}$/;
 
@@ -54,6 +56,8 @@ export interface TaskLease {
 export type ClaimTaskResult =
   | { readonly ok: true; readonly lease: TaskLease }
   | { readonly ok: false; readonly reason: "not_found" | "not_claimable"; readonly status?: string }
+  /** The task had another agent's expired lease: it was just recovered (handoff, rerouting); claim again. */
+  | { readonly ok: false; readonly reason: "lease_recovered"; readonly previousHolder: string }
   | {
       readonly ok: false;
       readonly reason: "already_claimed";
@@ -178,8 +182,9 @@ export class AgentCoordinatorDO extends DurableObject<AppEnv> {
   // ------------------------------------------------------------------ task leases (D1)
 
   /**
-   * Atomically claims a task for `agent`. Succeeds when the task is PENDING, or IN_PROGRESS with
-   * no live lease (expired or never set), or already held by the same agent (renews the lease).
+   * Atomically claims a task for `agent`. Succeeds when the task is PENDING, IN_PROGRESS without a
+   * holder or lease, or already held by the same agent (renews the lease). Another agent's expired
+   * lease is never taken over silently: it goes through the reactive handoff first (lease_recovered).
    */
   async claimTask(input: ClaimTaskInput): Promise<ClaimTaskResult> {
     const taskId = validateTaskId(input.taskId);
@@ -195,7 +200,7 @@ export class AgentCoordinatorDO extends DurableObject<AppEnv> {
           AND (
             status = 'PENDING'
             OR (status = 'IN_PROGRESS'
-                AND (claimed_by IS NULL OR claimed_by = ?1 OR lease_expires_at IS NULL OR lease_expires_at <= ?3))
+                AND (claimed_by IS NULL OR claimed_by = ?1 OR lease_expires_at IS NULL))
           )
        RETURNING id, claimed_by, lease_expires_at, status`,
     )
@@ -217,6 +222,13 @@ export class AgentCoordinatorDO extends DurableObject<AppEnv> {
       .bind(taskId)
       .first<{ status: string; claimed_by: string | null; lease_expires_at: number | null }>();
     if (current === null) return { ok: false, reason: "not_found" };
+    if (current.status === "IN_PROGRESS" && current.claimed_by !== null && current.lease_expires_at !== null && current.lease_expires_at <= now) {
+      const lease = { taskId, holder: current.claimed_by, leaseExpiresAt: current.lease_expires_at };
+      if ((await recoverExpiredLease(this.env, lease, now)) !== null) {
+        this.ctx.storage.sql.exec("DELETE FROM file_locks WHERE holder_agent = ? AND task_id = ?", lease.holder, taskId);
+      }
+      return { ok: false, reason: "lease_recovered", previousHolder: lease.holder };
+    }
     if (current.status === "IN_PROGRESS" && current.claimed_by !== null && current.lease_expires_at !== null) {
       return { ok: false, reason: "already_claimed", claimedBy: current.claimed_by, leaseExpiresAt: current.lease_expires_at };
     }
@@ -305,14 +317,16 @@ export class AgentCoordinatorDO extends DurableObject<AppEnv> {
     return { releasedTaskIds, purgedLocks, recoveries };
   }
 
+  /** Always reschedules: after a failed sweep, retries in ALARM_RETRY_MS instead of relying on runtime retries. */
   override async alarm(): Promise<void> {
+    let retryAt = 0;
     try {
       await this.releaseExpiredLeases();
     } catch (error) {
       log.error("alarm.sweep_failed", { error });
-      throw error; // let the runtime retry the alarm
+      retryAt = Date.now() + ALARM_RETRY_MS;
     }
-    await this.rescheduleAlarm();
+    await this.rescheduleAlarm(retryAt);
   }
 
   // ------------------------------------------------------------------ file locks (DO SQLite)
@@ -404,8 +418,8 @@ export class AgentCoordinatorDO extends DurableObject<AppEnv> {
     if (current === null || at < current) await this.ctx.storage.setAlarm(at);
   }
 
-  /** After a sweep, schedules the next alarm at the earliest pending lease/lock expiry. */
-  private async rescheduleAlarm(): Promise<void> {
+  /** After a sweep, schedules the next alarm at the earliest pending lease/lock expiry, not before `notBefore`. */
+  private async rescheduleAlarm(notBefore = 0): Promise<void> {
     const nextLock = this.ctx.storage.sql
       .exec<{ next: number | null }>("SELECT MIN(expires_at) AS next FROM file_locks")
       .toArray()[0]?.next;
@@ -414,7 +428,7 @@ export class AgentCoordinatorDO extends DurableObject<AppEnv> {
     ).first<{ next: number | null }>();
     const candidates = [nextLock, nextLease?.next].filter((v): v is number => typeof v === "number");
     if (candidates.length > 0) {
-      await this.ctx.storage.setAlarm(Math.min(...candidates));
+      await this.ctx.storage.setAlarm(Math.max(Math.min(...candidates), notBefore));
     } else {
       // Leases may also be set by writers outside this DO; keep a slow safety sweep.
       await this.ctx.storage.setAlarm(Date.now() + ALARM_FALLBACK_MS);

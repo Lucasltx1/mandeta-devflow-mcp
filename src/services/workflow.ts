@@ -415,6 +415,11 @@ export async function claimTask(
         leaseExpiresAt: result.leaseExpiresAt,
       });
     }
+    if (result.reason === "lease_recovered") {
+      throw new ServiceError("conflict", `task ${task.seq}: the lease of '${result.previousHolder}' had expired and was just handed off; call claim_task again`, {
+        previousHolder: result.previousHolder,
+      });
+    }
     throw new ServiceError(result.reason === "not_found" ? "not_found" : "conflict", `task ${task.seq} is not claimable (${result.reason})`);
   }
   const [handoff] = await listHandoffs(env, { taskId: task.id, limit: 1 });
