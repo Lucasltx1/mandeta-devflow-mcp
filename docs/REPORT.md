@@ -70,3 +70,6 @@ VERIFICADO: npm run typecheck ok; npm test 159/159; gate rodado localmente contr
 NAO VERIFICADO: execucao real no GitHub Actions (npm ci em node 24, gh issue create) — so apos push.
 PENDENTE DO OPERADOR: secrets CLOUDFLARE_API_TOKEN e CLOUDFLARE_ACCOUNT_ID no repo.
 LIMITES: sem branch protection, push direto nao e impedido, so nao chega a producao; veredito nao prova identidade do revisor (mesma conta GitHub) — tratado na tarefa 14.
+
+## Tarefa 13: Pipeline de revisao: CI, release gate e deploy automatico [APPROVED] (claude, 2026-12-03T09:36:44)
+Autorrevisao (excecao do operador 2026-12-03). Criterios: (1) ci.yml typecheck+testes em PR — ok, 3 runs verdes no PR #2; (2) deploy so apos CI + gate, migracoes antes do deploy — ok (needs [ci, release-gate]); (3) gate falha fechado — ok, 9 testes + execucao real contra API (PR #1 -> BLOCKED); (4) bloqueio abre issue — ok (step if: failure()), nao exercitado em Actions ainda; (5) testes cobrem sucesso/falha/limites — ok. Corrigido na revisao: README sem o fluxo e com permissoes do token insuficientes (faltavam Queues/DO via modelo Edit Cloudflare Workers + D1 + Queues); excecao registrada em DECISIONS. Verify: tsc ok, 159/159. Risco residual: gate e alerta so rodam de verdade no primeiro push em main.

@@ -124,7 +124,7 @@ Criterios de aceitacao:
 Verificar: npm test
 Depende de: 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11
 
-## 13. Pipeline de revisao: CI, release gate e deploy automatico  [review] -> claude | revisao: claude  (build)
+## 13. Pipeline de revisao: CI, release gate e deploy automatico  [complete] -> claude | revisao: claude  (build)
 Camadas 1 e 3 do fluxo de revisao + deploy. CI em PR, release gate (PR mergeado + devflow-review: APPROVED apos o ultimo commit) e deploy Cloudflare no push em main; push direto abre issue e nao publica.
 Arquivos: .github/workflows/ci.yml, .github/workflows/deploy.yml, scripts/release-gate-core.ts, scripts/release-gate.mjs, tests/release-gate.test.ts, tsconfig.json, docs/SPEC.md, docs/DECISIONS.md, AGENTS.md
 Criterios de aceitacao:
