@@ -184,7 +184,7 @@ Criterios de aceitacao:
 Verificar: npm run typecheck && npm test
 Depende de: 15
 
-## 18. Checkpoint no heartbeat e handoff reativo por lease expirado  [pending] -> claude | revisao: codex  (build)
+## 18. Checkpoint no heartbeat e handoff reativo por lease expirado  [review] -> claude | revisao: codex  (build)
 heartbeat_task aceita checkpoint {step, files_touched[], decisions[], next_steps, branch?, head_sha?} (<= 8 KB), gravado em task_checkpoints (20 ultimas por tarefa). Lease expirado de tarefa IN_PROGRESS: devolve a tarefa, grava task_handoffs a partir do ultimo checkpoint (ou 'sem checkpoint'), marca o agente throttled e reatribui pelo roteamento da tarefa 17. claim_task/get_context_pack entregam o ultimo checkpoint e handoff ao novo agente.
 Arquivos: migrations/0005_checkpoints.sql, src/do/coordinator.ts, src/services/workflow.ts, src/services/rebalancer.ts, src/services/context-pack.ts, src/mcp/server.ts, tests/
 Criterios de aceitacao:

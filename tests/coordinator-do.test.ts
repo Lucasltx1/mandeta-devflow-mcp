@@ -1,6 +1,7 @@
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
+import { setAgentQuota } from "../src/services/rebalancer";
 import {
   DEFAULT_LEASE_TTL_SEC,
   normalizeLockPath,
@@ -10,6 +11,11 @@ import {
   type AgentCoordinatorDO,
 } from "../src/do/coordinator";
 import { readTask, seedProject, uniqueSlug } from "./helpers";
+
+// The expiry sweep throttles the holder family (reactive handoff): restore quotas between tests.
+afterEach(async () => {
+  for (const agent_id of ["claude", "codex", "antigravity"]) await setAgentQuota(env, { agent_id, quota_status: "available" });
+});
 
 /** A fresh coordinator instance per test: file locks live in that instance's SQLite. */
 function coordinator(): DurableObjectStub<AgentCoordinatorDO> {
@@ -101,14 +107,46 @@ describe("AgentCoordinatorDO task leases", () => {
     expect(results.filter((r) => !r.ok && r.reason === "already_claimed")).toHaveLength(agents.length - 1);
   });
 
-  it("allows another agent to take over after the lease expires", async () => {
+  it("lets another agent take over an expired lease only after the reactive handoff", async () => {
     const { taskIds } = await seedProject([{}]);
     const id = taskIds[0] as number;
     const coord = coordinator();
     await coord.claimTask({ taskId: id, agent: "claude", leaseTtlSec: 60 });
     await expireLease(id);
+    // First attempt recovers the expired lease (never a silent takeover) and asks for a new claim.
+    expect(await coord.claimTask({ taskId: id, agent: "codex" })).toEqual({ ok: false, reason: "lease_recovered", previousHolder: "claude" });
+    const handoffs = await env.DB.prepare("SELECT kind, from_agent FROM task_handoffs WHERE task_id = ?1").bind(id).all();
+    expect(handoffs.results).toEqual([{ kind: "lease_expired", from_agent: "claude" }]);
     const takeover = await coord.claimTask({ taskId: id, agent: "codex" });
     expect(takeover).toMatchObject({ ok: true, lease: { claimedBy: "codex" } });
+  });
+
+  it("the alarm reschedules itself after a failed sweep instead of stopping", async () => {
+    const { taskIds } = await seedProject([{}]);
+    const id = taskIds[0] as number;
+    const coord = coordinator();
+    await coord.claimTask({ taskId: id, agent: "claude", leaseTtlSec: 60 });
+    await expireLease(id);
+    const before = Date.now();
+    // D1 batch failing inside the DO makes every recovery throw (poison task); reads still work.
+    const next = await runInDurableObject(coord, async (instance, state) => {
+      const holder = instance as unknown as { env: typeof env };
+      const realEnv = holder.env;
+      const db = new Proxy(realEnv.DB, {
+        get: (target, prop) => (prop === "batch" ? async () => { throw new Error("d1 down"); } : (Reflect.get(target, prop) as (...args: unknown[]) => unknown).bind(target)),
+      });
+      holder.env = { ...realEnv, DB: db };
+      try {
+        await (instance as unknown as { alarm(): Promise<void> }).alarm();
+      } finally {
+        holder.env = realEnv;
+      }
+      return state.storage.getAlarm();
+    });
+    expect(await readTask(id)).toMatchObject({ status: "IN_PROGRESS" }); // the sweep really failed on it
+    expect(next).not.toBeNull();
+    expect(next as number).toBeGreaterThanOrEqual(before + 50_000);
+    await coord.releaseExpiredLeases(); // clean up: recovers it now that D1 works
   });
 
   it("reports not_found and not_claimable", async () => {
@@ -161,7 +199,8 @@ describe("AgentCoordinatorDO task leases", () => {
     const sweep = await coord.releaseExpiredLeases();
     expect(sweep.releasedTaskIds).toContain(expired);
     expect(sweep.releasedTaskIds).not.toContain(live);
-    expect(await readTask(expired)).toEqual({ status: "PENDING", assignee: null, claimed_by: null, lease_expires_at: null });
+    // Reactive handoff: claude (the holder) is throttled and the heavy task goes to the other heavy agent.
+    expect(await readTask(expired)).toEqual({ status: "PENDING", assignee: "codex", claimed_by: null, lease_expires_at: null });
     expect(await readTask(live)).toMatchObject({ status: "IN_PROGRESS", claimed_by: "codex" });
   });
 
