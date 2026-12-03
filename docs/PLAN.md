@@ -160,7 +160,7 @@ Criterios de aceitacao:
 Verificar: npm run typecheck && npm test
 Depende de: 14
 
-## 16. Pesquisa: agentes e ferramentas candidatos a clientes do /mcp  [pending] -> claude | revisao: codex  (build)
+## 16. Pesquisa: agentes e ferramentas candidatos a clientes do /mcp  [review] -> claude | revisao: codex  (build)
 Nao so DeepSeek e Grok (decisao do operador): avaliar em fontes primarias (docs/repos oficiais) agentes e ferramentas que contribuam para o fluxo e conectem a um servidor MCP remoto Streamable HTTP com Bearer token. Candidatos da triagem preliminar (fontes secundarias, a confirmar): DeepSeek Harness/dsh (alpha), Grok Build (grok mcp add), Gemini CLI (httpUrl+headers), Qwen Code (httpUrl+headers), Kimi Code CLI (--transport http --header), OpenCode, Cline, Goose, Pi; Aider sem cliente MCP nativo confirmado. Criterios: suporte real a MCP remoto com header, custo, limites de contexto e cota, sinal de limite atingido, maturidade (versao estavel, licenca), papel sugerido (tarefa leve, revisao, pesquisa). Registrar em docs/DECISIONS.md quais entram, com qual agent_id, e o passo a passo de conexao no README. Sem codigo de aplicacao.
 Arquivos: docs/DECISIONS.md, README.md
 Criterios de aceitacao:

@@ -531,12 +531,12 @@
       "assignee": "claude",
       "reviewer": "codex",
       "verify": "revisao do documento por codex; links conferidos",
-      "status": "pending",
-      "report": "",
-      "started_by": null,
+      "status": "review",
+      "report": "PR #5 (feat/agent-layers, commit 09604ee). DECISIONS.md: tabela com 10 clientes avaliados em fonte primaria (consulta 2026-12-03). Entram como probation: grok (Grok Build), deepseek (DSH + dsh-mcp-client, developer preview), qwen (Qwen Code, token fica no config do usuario), kimi (Kimi Code CLI). Nao entram: Gemini CLI (substituido pelo Antigravity CLI no tier gratuito), OpenCode e Cline (harness multimodelo; usar com agent_id do modelo). Bloqueados sem fonte primaria: Goose (doc 404), Pi, Aider. Nenhuma doc define sinal de limite de tokens -> confirma gatilho por lease expirado (tarefa 18). README: passo a passo dos 4 aprovados com token via DEVFLOW_MCP_TOKEN. Scan do diff sem tokens. Nao testado contra o /mcp de producao. Aguardando revisao do codex.",
+      "started_by": "claude",
       "rounds": 0,
       "feedback": "",
-      "finished_at": null,
+      "finished_at": "2026-12-03T10:38:53",
       "id": 16,
       "title": "Pesquisa: agentes e ferramentas candidatos a clientes do /mcp",
       "description": "Nao so DeepSeek e Grok (decisao do operador): avaliar em fontes primarias (docs/repos oficiais) agentes e ferramentas que contribuam para o fluxo e conectem a um servidor MCP remoto Streamable HTTP com Bearer token. Candidatos da triagem preliminar (fontes secundarias, a confirmar): DeepSeek Harness/dsh (alpha), Grok Build (grok mcp add), Gemini CLI (httpUrl+headers), Qwen Code (httpUrl+headers), Kimi Code CLI (--transport http --header), OpenCode, Cline, Goose, Pi; Aider sem cliente MCP nativo confirmado. Criterios: suporte real a MCP remoto com header, custo, limites de contexto e cota, sinal de limite atingido, maturidade (versao estavel, licenca), papel sugerido (tarefa leve, revisao, pesquisa). Registrar em docs/DECISIONS.md quais entram, com qual agent_id, e o passo a passo de conexao no README. Sem codigo de aplicacao.",
@@ -743,5 +743,5 @@
       ]
     }
   ],
-  "updated_at": "2026-12-03T10:31:37"
+  "updated_at": "2026-12-03T10:38:53"
 }
