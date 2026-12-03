@@ -82,6 +82,34 @@ Estado transacional no **Durable Object (`AgentCoordinatorDO`)**:
 - **Deploy** (`.github/workflows/deploy.yml`): no push em `main`, roda CI + release gate (`scripts/release-gate.mjs`). O gate examina todos os commits desde a tag `deployed/production` (último deploy; sem a tag, usa o commit anterior ao push): cada um precisa pertencer a PR mergeado em `main`, e cada PR precisa estar aprovado. Se ambos passam, aplica migrações D1 remotas, `wrangler deploy` e move a tag. Release gate reprovado → nada é publicado e uma issue é aberta. Secrets do repositório: `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`.
 - **Mudanças no Vectorize (blue/green, tarefa 15)**: índice candidato versionado (`mandeta-devflow-index-vN`) ligado como `VECTORIZE_NEXT`; a fila grava nos dois enquanto o candidato existir; `trigger_reindex` pode preencher só o candidato; avaliação com consultas-ouro compara ativo × candidato; a promoção é um PR que troca o `index_name` de `VECTORIZE` e passa pelas três camadas. O índice anterior é mantido até o operador apagá-lo.
 
+## Camadas de agentes, checkpoints e skills (v2)
+Decisões do operador em 2026-12-03 (ver `docs/DECISIONS.md`). Tarefas 16 a 21.
+
+### Níveis e roteamento
+- `agent_profiles` ganha `tier` (`heavy|light|probation`). Padrões: `claude` e `codex` = `heavy`; `antigravity` = `light`; agentes novos (ex.: `deepseek`, `grok`) entram como `probation`. A família do agente é o prefixo antes de `:` ou `.` (regra já usada por `review_task`).
+- `tasks` ganha `weight` (`heavy|light`, padrão `heavy`) e `parent_task_id`. `claim_task`, `rebalance_tasks` e o handoff automático só entregam tarefa `heavy` a agente `heavy`; `light` e `probation` recebem só tarefas `light`.
+- Revisão (`review_task`) só por agente `heavy` de família diferente da do implementador. Tarefa concluída por agente `probation` sempre vai para `REVIEW`, com ou sem PR.
+- Profundidade máxima 2: um agente `heavy` pode dividir uma tarefa com `split_task(project_slug, task, agent, subtasks[])` em subtarefas (`parent_task_id` preenchido, sem netas). A tarefa-mãe fica `BLOCKED` até todas as filhas estarem `COMPLETE`, e então volta a `PENDING` para o agente que a dividiu consolidar. Limite de 8 subtarefas por divisão. Subagentes internos de um cliente (ex.: agents do Claude Code) não são camada do servidor: aparecem só como `familia:nome`.
+
+### Checkpoint e handoff reativo
+- `heartbeat_task` aceita `checkpoint` opcional `{ step, files_touched[], decisions[], next_steps, branch?, head_sha? }` (texto total ≤ 8 KB). Gravado em `task_checkpoints` (`id`, `task_id`, `agent`, `checkpoint_json`, `created_at`), mantendo as 20 últimas por tarefa.
+- Gatilho reativo: lease expirado de tarefa `IN_PROGRESS` sem `complete_task`. O servidor (alarme do DO ou varredura) devolve a tarefa, grava `task_handoffs` a partir do último checkpoint (ou marca `sem checkpoint`), põe o agente em `throttled` e escolhe o próximo agente compatível pelo roteamento acima. Se não houver nenhum, a tarefa fica `PENDING` sem dono e aparece em `project_status`.
+- `get_context_pack` e `claim_task` de tarefa com handoff devolvem o último checkpoint e o handoff ao novo agente.
+- Agentes devem mandar checkpoint a cada passo relevante; sem isso, o handoff reativo só carrega o que já estava em `task_handoffs`.
+
+### Skills propostas por agentes
+- Skill = um único arquivo de texto `skills/<nome>/SKILL.md` no repositório conectado, com frontmatter `name`, `description`, `version`, `author_agent`. Sem scripts ou código executável. Limite de 20 KB; `nome` em `[a-z0-9-]`, até 64 caracteres.
+- Tabela `skills`: `id`, `name`, `version`, `status` (`PROPOSED|APPROVED|ACTIVE|REVOKED|REJECTED`), `author_agent`, `content`, `content_sha`, `pr_url`, `reviews_json`, `revoked_by`, `revoke_reason`, `created_at`, `updated_at`.
+- `propose_skill(name, content, agent, rationale)`: valida formato e denylist (segredos, instruções para pular revisão, push direto em `main`, `--force`), cria branch + commit + PR pelo cliente GitHub e grava `PROPOSED`. No máximo 5 propostas por agente por dia.
+- `review_skill(name, agent, verdict, feedback)`: revisor `heavy`, família diferente do autor e de revisores anteriores. Um `CHANGES_REQUESTED`/`REJECTED` → `REJECTED`. Duas aprovações de famílias distintas → `APPROVED` e comentário `devflow-review: APPROVED <head-sha>` no PR, no formato do release gate.
+- Ativação: só quando o operador faz merge do PR (camada 3 = veto do operador). O webhook `push` em `main` que altera `skills/` muda `APPROVED` → `ACTIVE`.
+- `revoke_skill(name, agent, reason)`: qualquer agente, efeito imediato (`REVOKED`, sai de `list_skills`); abre PR removendo o arquivo. Revogação nunca exige aprovação.
+- `list_skills()` e `get_skill(name)` servem só skills `ACTIVE`, com `content_sha`.
+
+### Confiabilidade por agente
+- `agent_stats` (tool) calcula por agente, a partir de `tasks`, `task_handoffs` e `skills`: tarefas concluídas, aprovação na 1ª rodada, média de `review_rounds`, handoffs por lease expirado e skills revogadas.
+- Rebaixamento automático: aprovação na 1ª rodada < 50% em 10+ tarefas revisadas → `probation`. Promoção nunca é automática: `agent_stats` indica quem está elegível (≥ 10 revisadas e ≥ 80% aprovadas na 1ª rodada) e o operador aplica com `set_agent_tier`.
+
 ## Interface
 Não há painel web nem API REST (`/api/*`). Toda a interação do operador e das IAs acontece pelas ferramentas e prompts MCP do endpoint `/mcp` (ver `docs/DECISIONS.md`, 2026-12-02).
 
@@ -90,6 +118,9 @@ Não há painel web nem API REST (`/api/*`). Toda a interação do operador e da
 - OAuth 2.1 multi-tenant e gerenciamento de múltiplos usuários.
 - Suporte dinâmico a múltiplos repositórios simultâneos (MVP opera com 1 repositório configurado por ambiente).
 - Execução remota de build/testes dentro da Cloudflare (testes rodam no cliente local ou GitHub Actions).
+- Servidor executar agentes ou chamar APIs de LLM externos (DeepSeek, Grok etc.): agentes são sempre clientes do `/mcp`.
+- Skills com scripts, binários ou mais de um arquivo; ativação de skill sem merge do operador.
+- Handoff preventivo por percentual de contexto (decisão do operador: só reativo).
 - Parser AST nativo multi-linguagem (MVP usa chunking estruturado por headers Markdown, blocos de código e janela com overlap + leitura exata de linhas via API).
 
 ## Riscos
@@ -97,4 +128,8 @@ Não há painel web nem API REST (`/api/*`). Toda a interação do operador e da
 - **Timeout na indexação inicial de repositório grande**: mitigado por Cloudflare Queue processando em lotes por `blob_sha`.
 - **Vazamento de segredos no índice semântico**: mitigado por denylist rígida na ingestão e validação de tamanho.
 - **Escrita destrutiva na `main`**: mitigado por bloqueio programático no cliente GitHub impedindo commits na branch padrão. Push direto por `git`/`gh` local não é bloqueado (sem branch protection no plano Free); o release gate impede que ele chegue a produção e abre uma issue.
+- **Skill maliciosa ou conflitante alterando o comportamento dos agentes**: mitigado por texto puro, denylist, 2 revisores de famílias distintas, merge do operador e revogação imediata por qualquer agente.
+- **Handoff reativo sem estado**: o agente que estoura o limite não consegue escrever; mitigado por checkpoints incrementais no `heartbeat_task`. Sem checkpoint, o handoff sai marcado e o próximo agente recomeça do último commit.
+- **Custo em cascata de subagentes**: mitigado por profundidade máxima 2 e limite de 8 subtarefas por divisão.
+- **Identidade autodeclarada**: `agent` continua sendo declarado pelo cliente; níveis, revisão cruzada e métricas são convenção entre agentes, não fronteira de segurança.
 - **Pipeline sem Codex disponível**: plano inicial usa `skip_review=true` e concentra implementação/testes no Claude + UI/docs no Antigravity até eventual recarga do Codex.
