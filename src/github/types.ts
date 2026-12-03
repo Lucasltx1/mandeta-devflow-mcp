@@ -168,4 +168,11 @@ export interface IndexJobMessage {
   readonly upserts: readonly string[];
   /** Repo-relative paths whose vectors must be deleted. */
   readonly deletes: readonly string[];
+  /**
+   * Which indexes the job writes: "all" (default; active + candidate if bound, candidate failures
+   * isolated) or "next" (only the candidate, used to fill it during a blue/green change).
+   */
+  readonly target?: "all" | "next";
+  /** Re-embed even when the target's bookkeeping already lists the blob (full reindex). */
+  readonly force?: boolean;
 }

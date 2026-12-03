@@ -1,0 +1,113 @@
+# Production deploy on push to main (docs/SPEC.md "Fluxo de revisão e entrega"), only after:
+#   1. CI passes on the pushed commit, and
+#   2. the release gate confirms that EVERY commit since the last production deploy (tag
+#      deployed/production) belongs to a PR merged into main whose latest trusted AI verdict is
+#      `devflow-review: APPROVED <head-sha>`. Otherwise nothing ships and an issue is opened.
+# Layer 3 (the operator's merge) happens on GitHub before this runs.
+# Required repo secrets: CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID.
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+env:
+  DEPLOYED_TAG: deployed/production
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  release-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: Resolve range start (last production deploy)
+        id: range
+        run: |
+          # Fall back only when the tag does not exist (HTTP 404); any other API failure blocks.
+          if out=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${DEPLOYED_TAG}" --jq .object.sha 2>&1); then
+            echo "before=${out}" >> "$GITHUB_OUTPUT"
+          elif printf '%s' "${out}" | grep -q 'HTTP 404'; then
+            echo "::warning::tag ${DEPLOYED_TAG} not found; bootstrapping from the push's previous commit"
+            echo "before=${EVENT_BEFORE}" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::could not read tag ${DEPLOYED_TAG}: ${out}"
+            exit 1
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_BEFORE: ${{ github.event.before }}
+      - name: Check every commit since the last deploy
+        run: node scripts/release-gate.mjs
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          BEFORE_SHA: ${{ steps.range.outputs.before }}
+          GATE_BRANCH: main
+          GATE_REASON_FILE: ${{ runner.temp }}/gate-reason.txt
+      - name: Alert on blocked release
+        if: failure()
+        run: |
+          reason="(sem motivo registrado: falha antes do release gate)"
+          if [ -s "${REASON_FILE}" ]; then reason=$(cat "${REASON_FILE}"); fi
+          printf 'O push %s em main não passou no release gate e nada foi publicado.\n\nMotivo: %s\n\nRegra: todo commit desde a tag `%s` precisa estar em PR mergeado no main cujo último veredito confiável seja `devflow-review: APPROVED <head-sha>`.\n\nLog: %s/%s/actions/runs/%s\n' \
+            "${GITHUB_SHA}" "${reason}" "${DEPLOYED_TAG}" "${GITHUB_SERVER_URL}" "${GITHUB_REPOSITORY}" "${GITHUB_RUN_ID}" > "${RUNNER_TEMP}/issue.md"
+          gh issue create --title "Deploy bloqueado: ${GITHUB_SHA::7} em main" --body-file "${RUNNER_TEMP}/issue.md"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REASON_FILE: ${{ runner.temp }}/gate-reason.txt
+
+  deploy:
+    needs: [ci, release-gate]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Apply D1 migrations
+        run: npx wrangler d1 migrations apply mandeta-devflow-db --remote
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      - name: Deploy Worker
+        run: npx wrangler deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
+  # Separate job so the write token never coexists with npm ci / wrangler and the Cloudflare secrets.
+  record-deploy:
+    needs: deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write # only to move the deployed/production tag
+    steps:
+      - name: Record deployed commit
+        run: |
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${DEPLOYED_TAG}" >/dev/null 2>&1; then
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${DEPLOYED_TAG}" -f sha="${GITHUB_SHA}" -F force=true >/dev/null
+          else
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" -f ref="refs/tags/${DEPLOYED_TAG}" -f sha="${GITHUB_SHA}" >/dev/null
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}

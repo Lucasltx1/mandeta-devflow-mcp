@@ -6,7 +6,7 @@ import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import worker from "../src/index";
 import { setAgentQuota } from "../src/services/rebalancer";
-import { fakeGitHub, harness, type Harness } from "./fakes";
+import { fakeGitHub, harness, PR_HEAD_SHA, type Harness } from "./fakes";
 import { testSecrets, uniqueSlug } from "./helpers";
 
 const ORIGIN = "https://devflow.test";
@@ -129,6 +129,7 @@ describe("/mcp protocol surface", () => {
         "handoff_task",
         "complete_task",
         "update_task",
+        "review_task",
         "acquire_file_lock",
         "release_file_lock",
         "set_agent_quota",
@@ -216,6 +217,40 @@ describe("/mcp full workflow", () => {
     expect(done).toMatchObject({ status: "COMPLETE", report: "feito" });
     const status = await ok<{ next: { seq: number }[] }>("project_status", { project_slug: slug });
     expect(status.next.map((t) => t.seq)).toEqual([2]);
+  });
+
+  it("complete_task → REVIEW → review_task posts the verdict on the PR and closes the task", async () => {
+    const slug = uniqueSlug("review");
+    await ok("create_project", { slug, name: "Review", tasks: [{ title: "Feature", assignee: "claude" }] });
+    await ok("claim_task", { project_slug: slug, task: 1, agent: "claude" });
+    const direct = await tool("complete_task", {
+      project_slug: slug,
+      task: 1,
+      agent: "claude",
+      status: "COMPLETE",
+      report: "x",
+      pr_url: "https://github.com/acme/app/pull/9",
+    });
+    expect(direct.isError).toBe(true);
+    expect(direct.text).toContain("conflict");
+    await ok("complete_task", { project_slug: slug, task: 1, agent: "claude", status: "REVIEW", report: "pronto", pr_url: "https://github.com/acme/app/pull/9" });
+
+    const self = await tool("review_task", { project_slug: slug, task: 1, agent: "claude:tests", verdict: "APPROVED" });
+    expect(self.isError).toBe(true);
+    expect(self.text).toContain("forbidden");
+    expect(gh.prComments).toEqual([]);
+
+    const reviewed = await ok<{ task: { status: string; reviewer: string }; comment: { url: string } }>("review_task", {
+      project_slug: slug,
+      task: 1,
+      agent: "codex",
+      verdict: "APPROVED",
+      feedback: "ok",
+    });
+    expect(reviewed.task).toMatchObject({ status: "COMPLETE", reviewer: "codex" });
+    expect(reviewed.comment.url).toContain("/pull/9#issuecomment-");
+    expect(gh.prComments).toHaveLength(1);
+    expect(gh.prComments[0]?.body.split("\n")[0]).toBe(`devflow-review: APPROVED ${PR_HEAD_SHA} by codex`);
   });
 
   it("save_memory → semantic_search (agent-memory) → query_memory", async () => {

@@ -13,13 +13,16 @@ import { ConfigError, type AppEnv } from "../env";
 import { GitHubClient } from "../github/client";
 import { GitHubApiError, GitHubInputError, GitHubRateLimitError, ProtectedBranchError, type FileChange } from "../github/types";
 import { enqueueReindex } from "../indexing/queue-consumer";
+import { GOLDEN_QUERIES_PATH, vectorEval } from "../indexing/eval";
 import { getIndexStatus, SearchInputError, semanticSearch } from "../indexing/search";
+import { parseTargetName } from "../indexing/targets";
 import { logger } from "../logger";
 import { executeCommand } from "../services/command-interpreter";
 import { getContextPack } from "../services/context-pack";
 import { ServiceError } from "../services/errors";
-import { queryMemory, saveMemory } from "../services/memory";
+import { backfillMemoryVectors, queryMemory, saveMemory } from "../services/memory";
 import { rebalanceTasks, setAgentQuota } from "../services/rebalancer";
+import { reviewTask } from "../services/review";
 import * as workflow from "../services/workflow";
 
 const log = logger.child({ component: "mcp" });
@@ -63,6 +66,19 @@ const agent = z.string().describe("Agent id: claude, codex, antigravity or a sub
 const leaseTtl = z.number().int().min(30).max(86_400).optional().describe("Lease TTL in seconds (default 900)");
 const category = z.enum(["adr", "pitfall", "convention", "handoff"]);
 const quota = z.enum(["available", "throttled", "exhausted"]);
+
+const indexTarget = z.enum(["active", "next"]).optional().describe("Índice: active (padrão) ou next (candidato blue/green)");
+
+/** Reads the golden queries file from the default branch (reviewed like code). */
+async function loadGoldenQueries(client: GitHubClient): Promise<unknown> {
+  const file = await client.getRawFile(GOLDEN_QUERIES_PATH, await client.getDefaultBranch(), 256 * 1024);
+  if (file === null) throw new SearchInputError(`${GOLDEN_QUERIES_PATH} not found on the default branch; pass queries explicitly`);
+  try {
+    return JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(file.bytes)) as unknown;
+  } catch {
+    throw new SearchInputError(`${GOLDEN_QUERIES_PATH} is not valid UTF-8 JSON`);
+  }
+}
 
 const READ = { readOnlyHint: true, openWorldHint: false } as const;
 const WRITE = { readOnlyHint: false, destructiveHint: false } as const;
@@ -153,7 +169,7 @@ export function buildMcpServer({ env, coord }: McpDeps): McpServer {
   server.registerTool(
     "complete_task",
     {
-      description: "Conclui a tarefa reivindicada: COMPLETE, REVIEW ou BLOCKED, com relatório.",
+      description: "Conclui a tarefa reivindicada: COMPLETE, REVIEW ou BLOCKED, com relatório. Tarefa com PR deve ir para REVIEW (outra IA fecha com review_task).",
       inputSchema: {
         project_slug: project,
         task,
@@ -178,6 +194,7 @@ export function buildMcpServer({ env, coord }: McpDeps): McpServer {
         description: z.string().optional(),
         kind: z.enum(["build", "ui", "test"]).optional(),
         assignee: agent.nullable().optional(),
+        reviewer: agent.nullable().optional().describe("Agente que deve revisar (review_task)"),
         acceptance: z.array(z.string()).optional(),
         files: z.array(z.string()).optional(),
         verify: z.string().optional(),
@@ -187,6 +204,22 @@ export function buildMcpServer({ env, coord }: McpDeps): McpServer {
       annotations: WRITE,
     },
     (a) => run(() => workflow.updateTask(env, coord, a)),
+  );
+  server.registerTool(
+    "review_task",
+    {
+      description:
+        "Revisa uma tarefa em REVIEW (agente diferente do implementador). APPROVED → COMPLETE; CHANGES_REQUESTED (feedback obrigatório) → volta PENDING ao implementador. Com PR no repositório, publica o veredito no PR (devflow-review: <VEREDITO> <head-sha> by <agent>).",
+      inputSchema: {
+        project_slug: project,
+        task,
+        agent,
+        verdict: z.enum(["APPROVED", "CHANGES_REQUESTED"]),
+        feedback: z.string().optional(),
+      },
+      annotations: GITHUB_WRITE,
+    },
+    (a) => run(() => reviewTask(env, github(), a)),
   );
 
   // ------------------------------------------------------------------ coordination & context
@@ -264,10 +297,18 @@ export function buildMcpServer({ env, coord }: McpDeps): McpServer {
     "semantic_search",
     {
       description: "Busca semântica no repositório (repo-code) ou memórias (agent-memory): path, start_line, end_line, blob_sha, score.",
-      inputSchema: { query: z.string(), scope: z.enum(["repo-code", "agent-memory"]).optional(), top_k: z.number().int().min(1).max(20).optional() },
+      inputSchema: {
+        query: z.string(),
+        scope: z.enum(["repo-code", "agent-memory"]).optional(),
+        top_k: z.number().int().min(1).max(20).optional(),
+        target: indexTarget,
+      },
       annotations: READ,
     },
-    (a) => run(() => semanticSearch(env, { query: a.query, scope: a.scope ?? "repo-code", ...(a.top_k === undefined ? {} : { topK: a.top_k }) })),
+    (a) =>
+      run(() =>
+        semanticSearch(env, { query: a.query, scope: a.scope ?? "repo-code", target: parseTargetName(a.target), ...(a.top_k === undefined ? {} : { topK: a.top_k }) }),
+      ),
   );
   server.registerTool(
     "get_tree",
@@ -319,13 +360,41 @@ export function buildMcpServer({ env, coord }: McpDeps): McpServer {
   );
   server.registerTool(
     "trigger_reindex",
-    { description: "Agenda reindexação do repositório (incremental por blob_sha ou full).", inputSchema: { mode: z.enum(["full", "incremental"]).optional() }, annotations: WRITE },
-    (a) => run(() => enqueueReindex(env, a.mode ?? "incremental")),
+    {
+      description:
+        "Agenda reindexação do repositório (incremental por blob_sha ou full). target=next preenche só o índice candidato (blue/green) e, por padrão, regrava as memórias nele em lotes (memory_after_id = nextCursor do lote anterior).",
+      inputSchema: {
+        mode: z.enum(["full", "incremental"]).optional(),
+        target: indexTarget,
+        memories: z.boolean().optional().describe("Regravar vetores de memória no alvo (padrão: true para target=next)"),
+        memory_after_id: z.number().int().min(0).optional(),
+      },
+      annotations: WRITE,
+    },
+    (a) =>
+      run(async () => {
+        const target = parseTargetName(a.target);
+        const files = await enqueueReindex(env, a.mode ?? "incremental", undefined, target);
+        const withMemories = a.memories ?? target === "next";
+        return { ...files, target, memories: withMemories ? await backfillMemoryVectors(env, target, a.memory_after_id ?? 0) : null };
+      }),
   );
   server.registerTool(
     "index_status",
-    { description: "Arquivos e chunks indexados + último sync_run.", inputSchema: {}, annotations: READ },
+    { description: "Arquivos e chunks indexados + último sync_run (+ índice candidato, se houver).", inputSchema: {}, annotations: READ },
     () => run(() => getIndexStatus(env)),
+  );
+  server.registerTool(
+    "vector_eval",
+    {
+      description: `Compara índice ativo × candidato em consultas-ouro (recall@k e MRR). Sem queries, usa ${GOLDEN_QUERIES_PATH} da branch padrão.`,
+      inputSchema: {
+        k: z.number().int().min(1).max(20).optional(),
+        queries: z.array(z.object({ query: z.string(), expected_paths: z.array(z.string()) })).max(50).optional(),
+      },
+      annotations: READ,
+    },
+    (a) => run(() => vectorEval(env, a, () => loadGoldenQueries(github()))),
   );
 
   // ------------------------------------------------------------------ GitHub (guarded writes)

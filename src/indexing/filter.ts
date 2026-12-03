@@ -44,11 +44,15 @@ const SECRET_CONTENT_PATTERNS: readonly RegExp[] = [
   /\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{32,}\b/, // OpenAI / Anthropic style keys
 ];
 
+/** Evaluation fixtures would match their own golden queries and skew vector_eval. */
+const DENIED_PATHS = new Set(["tests/fixtures/golden-queries.json"]);
+
 /** Path-only check. Cheap: run it before downloading anything. */
 export function checkPath(path: string): FilterResult {
   const segments = path.toLowerCase().split("/");
   const basename = segments[segments.length - 1] ?? "";
   if (segments.slice(0, -1).some((dir) => DENIED_DIRS.has(dir))) return deny("denied_directory");
+  if (DENIED_PATHS.has(path.toLowerCase())) return deny("eval_fixture");
   if (basename.startsWith(".env")) return deny("env_file");
   if (DENIED_BASENAMES.has(basename)) return deny("secret_file");
   const dot = basename.lastIndexOf(".");

@@ -84,10 +84,14 @@ export function harness(opts: HarnessOptions = {}): Harness {
   return { env: testEnv, coord: coordinatorClient(testEnv), vectors, coordinatorInstance };
 }
 
+/** Head SHA every fake pull request reports. */
+export const PR_HEAD_SHA = "d".repeat(40);
+
 /** Minimal GitHub REST stand-in: records every request so tests can assert no write happened. */
 export function fakeGitHub(options: { defaultBranch?: string; files?: Record<string, string> } = {}) {
   const files = options.files ?? {};
   const calls: { method: string; path: string }[] = [];
+  const prComments: { number: number; body: string }[] = [];
   const json = (body: unknown, status = 200): Response =>
     new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
   const fetcher = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
@@ -98,6 +102,16 @@ export function fakeGitHub(options: { defaultBranch?: string; files?: Record<str
     if (url.pathname === "/repos/acme/app") return json({ default_branch: options.defaultBranch ?? "main" });
     if (url.pathname === "/repos/acme/app/commits") {
       return json([{ sha: "c".repeat(40), html_url: "", commit: { message: "m", author: null } }]);
+    }
+    const pull = /^\/repos\/acme\/app\/pulls\/(\d+)$/.exec(url.pathname);
+    if (pull !== null && request.method === "GET") {
+      return json({ number: Number(pull[1]), state: "open", merged: false, head: { sha: PR_HEAD_SHA } });
+    }
+    const comment = /^\/repos\/acme\/app\/issues\/(\d+)\/comments$/.exec(url.pathname);
+    if (comment !== null && request.method === "POST") {
+      const { body } = (await request.json()) as { body: string };
+      prComments.push({ number: Number(comment[1]), body });
+      return json({ id: prComments.length, html_url: `https://github.com/acme/app/pull/${comment[1]}#issuecomment-${prComments.length}` }, 201);
     }
     if (url.pathname.startsWith("/repos/acme/app/git/trees/")) {
       const tree = Object.entries(files).map(([path, content], i) => ({
@@ -110,5 +124,5 @@ export function fakeGitHub(options: { defaultBranch?: string; files?: Record<str
     }
     return json({ message: "Not Found" }, 404);
   };
-  return { fetcher, calls, writes: () => calls.filter((c) => c.method !== "GET") };
+  return { fetcher, calls, prComments, writes: () => calls.filter((c) => c.method !== "GET") };
 }

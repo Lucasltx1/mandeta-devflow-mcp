@@ -102,6 +102,9 @@ function describeTask(task: Task, all: readonly Task[], handoffs: Awaited<Return
     task.acceptance.length > 0 ? `Acceptance:\n${task.acceptance.map((a) => `- ${a}`).join("\n")}` : "",
     task.files.length > 0 ? `Files: ${task.files.join(", ")}` : "",
     task.verify === null ? "" : `Verify: ${task.verify}`,
+    task.prUrl === null ? "" : `PR: ${task.prUrl}`,
+    task.implementedBy === null && task.reviewer === null ? "" : `Implementer: ${task.implementedBy ?? "-"} · Reviewer: ${task.reviewer ?? "(any other agent)"}`,
+    task.reviewFeedback === null ? "" : `Review feedback (round ${task.reviewRounds}):\n${task.reviewFeedback}`,
     task.dependsOn.length > 0 ? `Depends on: ${task.dependsOn.join(", ")}${unmet.length > 0 ? ` (pending: ${unmet.join(", ")})` : " (all complete)"}` : "",
     ...handoffs.slice(0, 3).map((h) => `Handoff ${h.fromAgent} → ${h.toAgent}: ${h.summary}${h.nextSteps === null ? "" : `\nNext: ${h.nextSteps}`}`),
   ];

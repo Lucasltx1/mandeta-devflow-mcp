@@ -409,7 +409,123 @@
       "rounds": 0,
       "feedback": "",
       "finished_at": "2026-12-02T13:18:13"
+    },
+    {
+      "id": 13,
+      "title": "Pipeline de revisao: CI, release gate e deploy automatico",
+      "description": "Camadas 1 e 3 do fluxo de revisao + deploy. CI em PR, release gate (PR mergeado + devflow-review: APPROVED apos o ultimo commit) e deploy Cloudflare no push em main; push direto abre issue e nao publica.",
+      "files": [
+        ".github/workflows/ci.yml",
+        ".github/workflows/deploy.yml",
+        "scripts/release-gate-core.ts",
+        "scripts/release-gate.mjs",
+        "tests/release-gate.test.ts",
+        "tsconfig.json",
+        "docs/SPEC.md",
+        "docs/DECISIONS.md",
+        "AGENTS.md"
+      ],
+      "kind": "build",
+      "assignee": "claude",
+      "reviewer": "claude",
+      "acceptance": [
+        "ci.yml roda typecheck e testes em todo PR",
+        "deploy.yml so publica apos CI verde e release gate aprovado; migracoes D1 remotas antes do deploy",
+        "release gate falha fechado: push direto, PR sem veredito, veredito antigo ou CHANGES_REQUESTED bloqueiam",
+        "bloqueio abre issue no repositorio",
+        "testes unitarios do release gate cobrem sucesso, falha e casos-limite"
+      ],
+      "verify": "npm run typecheck && npm test",
+      "spec_sections": [
+        "Fluxo de revisão e entrega"
+      ],
+      "depends_on": [
+        12
+      ],
+      "status": "complete",
+      "report": "Branch chore/review-pipeline (nao commitado, aguardando autorizacao do operador).\nFEITO: .github/workflows/ci.yml (typecheck+testes em PR, reutilizavel); .github/workflows/deploy.yml (push main -> CI + release gate -> d1 migrations --remote -> wrangler deploy; gate reprovado abre issue e nao publica; concurrency sem cancelamento); scripts/release-gate-core.ts (logica pura, falha fechada) + scripts/release-gate.mjs (I/O GitHub, paginacao de comentarios, nao imprime token); tests/release-gate.test.ts (9 casos); tsconfig inclui scripts/; SPEC secao \"Fluxo de revisão e entrega\"; DECISIONS 2026-12-03; AGENTS.md passos 3a/3b; tarefas 14 e 15 criadas.\nVERIFICADO: npm run typecheck ok; npm test 159/159; gate rodado localmente contra a API real: commits 3aa4443 e 0706588 -> BLOCKED (PR #1 sem veredito), como esperado.\nNAO VERIFICADO: execucao real no GitHub Actions (npm ci em node 24, gh issue create) — so apos push.\nPENDENTE DO OPERADOR: secrets CLOUDFLARE_API_TOKEN e CLOUDFLARE_ACCOUNT_ID no repo.\nLIMITES: sem branch protection, push direto nao e impedido, so nao chega a producao; veredito nao prova identidade do revisor (mesma conta GitHub) — tratado na tarefa 14.\n[revisao claude] Autorrevisao (excecao do operador 2026-12-03). Criterios: (1) ci.yml typecheck+testes em PR — ok, 3 runs verdes no PR #2; (2) deploy so apos CI + gate, migracoes antes do deploy — ok (needs [ci, release-gate]); (3) gate falha fechado — ok, 9 testes + execucao real contra API (PR #1 -> BLOCKED); (4) bloqueio abre issue — ok (step if: failure()), nao exercitado em Actions ainda; (5) testes cobrem sucesso/falha/limites — ok. Corrigido na revisao: README sem o fluxo e com permissoes do token insuficientes (faltavam Queues/DO via modelo Edit Cloudflare Workers + D1 + Queues); excecao registrada em DECISIONS. Verify: tsc ok, 159/159. Risco residual: gate e alerta so rodam de verdade no primeiro push em main.",
+      "started_by": "claude",
+      "rounds": 0,
+      "feedback": "",
+      "finished_at": "2026-12-03T09:36:44"
+    },
+    {
+      "id": 14,
+      "title": "Revisao de tarefas no servidor MCP (review_task)",
+      "description": "Camada 2 no servidor. Migracao 0002 (implemented_by, reviewer, review_feedback, review_rounds). complete_task de tarefa com PR vai para REVIEW. Nova tool review_task(project_slug, task, agent, verdict, feedback): exige status REVIEW e agent diferente do implementador; APPROVED -> COMPLETE e comenta 'devflow-review: APPROVED by <agent>' no PR; CHANGES_REQUESTED -> PENDING com feedback, devolvido ao implementador. project_status/context pack mostram tarefas em REVIEW ao revisor.",
+      "files": [
+        "migrations/0002_review.sql",
+        "src/services/workflow.ts",
+        "src/mcp/server.ts",
+        "src/services/context-pack.ts",
+        "tests/"
+      ],
+      "kind": "build",
+      "assignee": "claude",
+      "reviewer": "claude",
+      "acceptance": [
+        "review_task recusa revisor igual ao implementador e tarefa fora de REVIEW",
+        "APPROVED fecha a tarefa e publica o veredito no PR no formato do release gate",
+        "CHANGES_REQUESTED devolve a tarefa ao implementador com feedback e incrementa review_rounds",
+        "complete_task com pr_url nao aceita COMPLETE direto",
+        "migracao aplica em D1 local; testes unitarios e E2E MCP atualizados"
+      ],
+      "verify": "npm run typecheck && npm test",
+      "spec_sections": [
+        "Fluxo de revisão e entrega",
+        "Modelo de dados",
+        "Endpoints"
+      ],
+      "depends_on": [
+        13
+      ],
+      "status": "in_progress",
+      "report": "",
+      "started_by": "claude",
+      "rounds": 0,
+      "feedback": "",
+      "finished_at": null
+    },
+    {
+      "id": 15,
+      "title": "Vectorize blue/green com avaliacao por consultas-ouro",
+      "description": "Binding opcional VECTORIZE_NEXT (indice candidato versionado). Fila grava no ativo e no candidato; trigger_reindex(target=next) preenche so o candidato; index_status por indice; tool vector_eval roda consultas-ouro (tests/fixtures/golden-queries.json) nos dois indices e reporta recall@k e MRR. Workflow manual (workflow_dispatch) para criar indice candidato e metadata indexes. Promocao = PR que troca index_name, passando pelas 3 camadas.",
+      "files": [
+        "wrangler.jsonc",
+        "src/env.ts",
+        "src/indexing/queue-consumer.ts",
+        "src/indexing/search.ts",
+        "src/mcp/server.ts",
+        ".github/workflows/vectorize-provision.yml",
+        "tests/fixtures/golden-queries.json",
+        "tests/indexing.test.ts",
+        "README.md"
+      ],
+      "kind": "build",
+      "assignee": "claude",
+      "reviewer": "claude",
+      "acceptance": [
+        "sem VECTORIZE_NEXT o comportamento atual nao muda",
+        "com VECTORIZE_NEXT, upsert/delete vao para os dois indices e falha no candidato nao derruba o ativo",
+        "vector_eval compara ativo x candidato com recall@k e MRR",
+        "promocao e rollback documentados no README",
+        "testes com fakes para os dois indices"
+      ],
+      "verify": "npm run typecheck && npm test",
+      "spec_sections": [
+        "Fluxo de revisão e entrega",
+        "Arquitetura"
+      ],
+      "depends_on": [
+        14
+      ],
+      "status": "pending",
+      "report": "",
+      "started_by": null,
+      "rounds": 0,
+      "feedback": "",
+      "finished_at": null
     }
   ],
-  "updated_at": "2026-12-02T13:18:13"
+  "updated_at": "2026-12-03T09:38:07"
 }

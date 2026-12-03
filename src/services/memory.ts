@@ -6,6 +6,7 @@
  */
 import { logger } from "../logger";
 import { embedTexts, memoryVectorId, semanticSearch, METADATA_TEXT_CHARS, type MemoryHit } from "../indexing/search";
+import { activeTarget, getTarget, nextTarget, type TargetEnv, type TargetName, type VectorTarget } from "../indexing/targets";
 import { agentId, oneOf, parseJsonArray, reqInt, reqString, stringArray } from "./errors";
 import { getProject, type WorkflowEnv } from "./workflow";
 
@@ -16,7 +17,8 @@ export type MemoryCategory = (typeof MEMORY_CATEGORIES)[number];
 const MAX_CONTENT = 20_000;
 const EMBED_CHARS = 6_000;
 
-export type MemoryEnv = WorkflowEnv & { readonly AI: Ai; readonly VECTORIZE: VectorizeIndex };
+export type MemoryEnv = WorkflowEnv & TargetEnv & { readonly AI: Ai };
+const BACKFILL_MAX = 500;
 
 export interface Memory {
   readonly id: number;
@@ -79,22 +81,7 @@ export async function saveMemory(
 
   const vectorId = memoryVectorId(row.id);
   try {
-    const [values] = await embedTexts(env, [`${category.toUpperCase()}: ${title}\n${content}`.slice(0, EMBED_CHARS)]);
-    await env.VECTORIZE.upsert([
-      {
-        id: vectorId,
-        values: values ?? [],
-        metadata: {
-          scope: "agent-memory",
-          memory_id: row.id,
-          project_id: project.id,
-          category,
-          title,
-          tags: tags.join(","),
-          text: content.slice(0, METADATA_TEXT_CHARS),
-        },
-      },
-    ]);
+    await upsertMemoryVectors(env, activeTarget(env), [row]);
     await env.DB.prepare("UPDATE memories SET vector_id = ?1 WHERE id = ?2").bind(vectorId, row.id).run();
   } catch (error) {
     // Keep D1 and Vectorize consistent: a memory that cannot be found semantically is not saved.
@@ -102,8 +89,65 @@ export async function saveMemory(
     log.error("memory.vectorize_failed", { memoryId: row.id, error });
     throw error;
   }
+  // Blue/green: mirror into the candidate index; a failure there never loses the memory
+  // (backfillMemoryVectors repairs the candidate before promotion).
+  const candidate = nextTarget(env);
+  if (candidate !== null) {
+    try {
+      await upsertMemoryVectors(env, candidate, [row]);
+    } catch (error) {
+      log.warn("memory.candidate_write_failed", { memoryId: row.id, error });
+    }
+  }
   log.info("memory.saved", { memoryId: row.id, projectId: project.id, category });
   return toMemory({ ...row, vector_id: vectorId });
+}
+
+function memoryEmbeddingText(row: MemoryRow): string {
+  return `${row.category.toUpperCase()}: ${row.title}\n${row.content}`.slice(0, EMBED_CHARS);
+}
+
+/** Embeds memories with the target's model and upserts their `agent-memory` vectors. */
+async function upsertMemoryVectors(env: MemoryEnv, target: VectorTarget, rows: readonly MemoryRow[]): Promise<void> {
+  if (rows.length === 0) return;
+  const vectors = await embedTexts(env, rows.map(memoryEmbeddingText), target);
+  await target.index.upsert(
+    rows.map((row, i) => ({
+      id: memoryVectorId(row.id),
+      values: vectors[i] ?? [],
+      metadata: {
+        scope: "agent-memory",
+        memory_id: row.id,
+        project_id: row.project_id,
+        category: row.category,
+        title: row.title,
+        tags: parseJsonArray<string>(row.tags_json).join(","),
+        text: row.content.slice(0, METADATA_TEXT_CHARS),
+      },
+    })),
+  );
+}
+
+export interface MemoryBackfillResult {
+  readonly target: TargetName;
+  readonly processed: number;
+  /** Pass as `after_id` to continue; null when every memory has been written. */
+  readonly nextCursor: number | null;
+}
+
+/**
+ * Re-embeds memories (id > afterId, in id order, at most `limit`) into a target index. Used to fill
+ * the candidate before promotion, or to repair an index after a rollback.
+ */
+export async function backfillMemoryVectors(env: MemoryEnv, targetName: TargetName, afterId = 0, limit = BACKFILL_MAX): Promise<MemoryBackfillResult> {
+  const target = getTarget(env, targetName);
+  const after = reqInt(afterId, "after_id", 0, Number.MAX_SAFE_INTEGER);
+  const max = reqInt(limit, "limit", 1, BACKFILL_MAX);
+  const { results } = await env.DB.prepare("SELECT * FROM memories WHERE id > ?1 ORDER BY id LIMIT ?2").bind(after, max).all<MemoryRow>();
+  await upsertMemoryVectors(env, target, results);
+  const last = results[results.length - 1];
+  log.info("memory.backfilled", { target: targetName, processed: results.length, after });
+  return { target: targetName, processed: results.length, nextCursor: results.length < max || last === undefined ? null : last.id };
 }
 
 export interface QueryMemoryInput {

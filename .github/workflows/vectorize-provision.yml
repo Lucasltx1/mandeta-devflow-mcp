@@ -1,0 +1,81 @@
+# Blue/green step 1 (manual): create a candidate Vectorize index and its metadata indexes.
+# Run it from Actions → "Vectorize provision" → Run workflow. It only CREATES an index; binding it
+# (VECTORIZE_NEXT) and promoting it are code changes that go through PR + review + merge.
+# Requires the repo secrets CLOUDFLARE_API_TOKEN (with Vectorize: Edit) and CLOUDFLARE_ACCOUNT_ID.
+name: Vectorize provision
+
+on:
+  workflow_dispatch:
+    inputs:
+      index_name:
+        description: "Nome do índice candidato (mandeta-devflow-index-vN, N >= 2)"
+        required: true
+        type: string
+      embedding_model:
+        description: "Modelo de embedding que o candidato vai usar (define as dimensões)"
+        required: true
+        type: choice
+        default: "@cf/baai/bge-m3"
+        options:
+          - "@cf/baai/bge-m3"
+          - "@cf/baai/bge-large-en-v1.5"
+          - "@cf/baai/bge-base-en-v1.5"
+          - "@cf/baai/bge-small-en-v1.5"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vectorize-provision
+  cancel-in-progress: false
+
+jobs:
+  provision:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Validate inputs
+        id: inputs
+        env:
+          INDEX_NAME: ${{ inputs.index_name }}
+          EMBEDDING_MODEL: ${{ inputs.embedding_model }}
+        run: |
+          if ! [[ "$INDEX_NAME" =~ ^mandeta-devflow-index-v([2-9]|[1-9][0-9])$ ]]; then
+            echo "index_name must match mandeta-devflow-index-vN (N >= 2)"; exit 1
+          fi
+          case "$EMBEDDING_MODEL" in
+            "@cf/baai/bge-m3"|"@cf/baai/bge-large-en-v1.5") DIMS=1024 ;;
+            "@cf/baai/bge-base-en-v1.5") DIMS=768 ;;
+            "@cf/baai/bge-small-en-v1.5") DIMS=384 ;;
+            *) echo "unsupported model"; exit 1 ;;
+          esac
+          echo "dimensions=$DIMS" >> "$GITHUB_OUTPUT"
+      - name: Create index and metadata indexes
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          INDEX_NAME: ${{ inputs.index_name }}
+          DIMS: ${{ steps.inputs.outputs.dimensions }}
+        run: |
+          npx wrangler vectorize create "$INDEX_NAME" --dimensions="$DIMS" --metric=cosine
+          # Metadata indexes must exist BEFORE any vector is written (filters only see later vectors).
+          npx wrangler vectorize create-metadata-index "$INDEX_NAME" --property-name=scope --type=string
+          npx wrangler vectorize create-metadata-index "$INDEX_NAME" --property-name=category --type=string
+          npx wrangler vectorize create-metadata-index "$INDEX_NAME" --property-name=project_id --type=number
+      - name: Next steps
+        env:
+          INDEX_NAME: ${{ inputs.index_name }}
+          EMBEDDING_MODEL: ${{ inputs.embedding_model }}
+        run: |
+          {
+            echo "### Índice candidato criado: \`$INDEX_NAME\` ($EMBEDDING_MODEL)"
+            echo "1. PR ligando o candidato: em wrangler.jsonc, adicione VECTORIZE_NEXT -> $INDEX_NAME e EMBEDDING_MODEL_NEXT=$EMBEDDING_MODEL."
+            echo "2. Depois do deploy: trigger_reindex(mode=full, target=next) e repita com memory_after_id até memories.nextCursor = null."
+            echo "3. vector_eval e PR de promoção (README, seção Blue/green)."
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -174,7 +174,7 @@ Cada `push` na branch padrão valida `X-Hub-Signature-256` e enfileira na `INDEX
 - **Fluxo multiagente**: `create_project`, `project_status`, `claim_task`, `heartbeat_task`, `handoff_task`, `complete_task`, `update_task`
 - **Coordenação & contexto**: `acquire_file_lock`, `release_file_lock`, `set_agent_quota`, `rebalance_tasks`, `get_context_pack`
 - **Memória compartilhada**: `save_memory`, `query_memory`
-- **GitHub & Vectorize**: `semantic_search`, `get_tree`, `get_file`, `search_code`, `recent_commits`, `list_pull_requests`, `get_pr_diff`, `trigger_reindex`, `index_status`
+- **GitHub & Vectorize**: `semantic_search`, `get_tree`, `get_file`, `search_code`, `recent_commits`, `list_pull_requests`, `get_pr_diff`, `trigger_reindex` (`target=next` + backfill de memórias), `index_status`, `vector_eval`
 - **Escrita protegida (bloqueada na branch padrão)**: `create_branch`, `commit_files`, `open_pull_request`, `comment_pr`
 
 ### Comandos em linguagem padrão (tool `command`)
@@ -197,3 +197,35 @@ npm run dev                # npx wrangler dev (AI remoto; requer login na Cloudf
 npx wrangler dev --local   # dev offline (D1/DO/Queue locais, sem AI/Vectorize)
 npm run deploy             # npx wrangler deploy
 ```
+
+### Fluxo de revisão e deploy automático
+Toda mudança entra por branch + PR e passa por três camadas (detalhes em `docs/SPEC.md`, "Fluxo de revisão e entrega"):
+1. **CI** (`.github/workflows/ci.yml`): typecheck + testes no PR.
+2. **Revisão por IA**: o revisor comenta no PR com a 1ª linha `devflow-review: APPROVED <head-sha>` ou `devflow-review: CHANGES_REQUESTED <head-sha>` + motivo, onde `<head-sha>` é o SHA completo do último commit do PR (`gh pr view <n> --json headRefOid -q .headRefOid`); a tool MCP `review_task` faz isso. Vale o veredito mais recente de OWNER/MEMBER/COLLABORATOR para o head atual: todo commit novo exige nova aprovação.
+3. **Merge pelo operador.**
+
+No push em `main`, `.github/workflows/deploy.yml` roda CI + release gate (`scripts/release-gate.mjs`) e, se ambos passam, aplica as migrações D1 remotas e faz `wrangler deploy`. Push direto ou PR sem aprovação não publica e abre uma issue.
+
+Secrets do repositório (Settings → Secrets and variables → Actions, ou `gh secret set <NOME>` no PowerShell):
+- `CLOUDFLARE_ACCOUNT_ID`: ID da conta (painel da Cloudflare, barra lateral de Workers & Pages).
+- `CLOUDFLARE_API_TOKEN`: token criado em My Profile → API Tokens a partir do modelo **Edit Cloudflare Workers**, acrescentando **D1: Edit** e **Queues: Edit**, restrito à sua conta. Se o deploy falhar com erro de autorização, o log do wrangler indica a permissão que falta.
+
+Rodar o gate localmente (ex.: conferir um intervalo): `GITHUB_TOKEN=$(gh auth token) GITHUB_REPOSITORY=<owner>/<repo> GATE_BRANCH=main BEFORE_SHA=<último deploy> GITHUB_SHA=<sha> node scripts/release-gate.mjs`. No CI, `BEFORE_SHA` é a tag `deployed/production` (movida a cada deploy).
+
+### Blue/green do Vectorize
+Mudanças que afetam o banco vetorial (modelo de embedding, dimensões, metadados) nunca alteram o índice ativo no lugar. O índice ativo (`VECTORIZE`) continua servindo todas as buscas enquanto um índice candidato (`VECTORIZE_NEXT`) é preenchido e avaliado.
+
+1. **Criar o candidato**: Actions → **Vectorize provision** → Run workflow, com `index_name` (`mandeta-devflow-index-vN`) e o modelo. O workflow cria o índice e os metadata indexes (`scope`, `category`, `project_id`). O token precisa também de **Vectorize: Edit**.
+2. **PR de ligação** (passa pelas 3 camadas): em `wrangler.jsonc`, adicione `{ "binding": "VECTORIZE_NEXT", "index_name": "mandeta-devflow-index-vN" }` e, se o modelo mudar, `"EMBEDDING_MODEL_NEXT": "<modelo>"` em `vars`. Depois do deploy, toda escrita (webhook, `trigger_reindex`, `save_memory`) vai para os dois índices; falha no candidato só gera log `index.candidate_write_failed` e nunca derruba o ativo.
+3. **Preencher**: `trigger_reindex(mode="full", target="next")`. O modo `full` reprocessa todo arquivo, mesmo que o controle do candidato (`indexed_files_next`) já o liste, então restos de um candidato anterior não atrapalham. A resposta traz `memories.nextCursor`; enquanto não for `null`, repita com `memory_after_id=<nextCursor>` (as memórias de agentes moram no mesmo índice e precisam ir junto). Acompanhe com `index_status` (campo `candidate`) até `filesIndexed` do candidato igual ao ativo; se `candidate` vier como `{ error }`, a configuração do candidato (ex.: `EMBEDDING_MODEL_NEXT`) está inválida e ele está desligado, sem afetar o ativo. O status não conta memórias: antes de promover, rode o backfill de memórias até `nextCursor` = `null` (é idempotente). Para reparar lacunas: `trigger_reindex(mode="incremental", target="next")`.
+4. **Avaliar**: `vector_eval` (padrão: `tests/fixtures/golden-queries.json` da branch padrão; ou `queries=[{query, expected_paths}]`). Compare `recallAtK` e `mrr` de `active` e `candidate`; `delta` positivo = candidato melhor. Cole o relatório no PR de promoção.
+5. **PR de promoção** (passa pelas 3 camadas): em `wrangler.jsonc`, troque o `index_name` de `VECTORIZE` para o candidato, defina `"EMBEDDING_MODEL"` com o modelo do candidato (se mudou) e remova `VECTORIZE_NEXT`/`EMBEDDING_MODEL_NEXT`. Inclua uma migração `migrations/000N_promote_index_vN.sql`:
+   ```sql
+   DELETE FROM indexed_files;
+   INSERT INTO indexed_files SELECT * FROM indexed_files_next;
+   DELETE FROM indexed_files_next;
+   ```
+   O deploy aplica a migração antes de publicar o Worker; nesse intervalo o Worker antigo ainda grava no índice velho e no `indexed_files`. Por isso, **obrigatório** logo após o deploy: `trigger_reindex(mode="full")` (reprocessa tudo no novo ativo, ignorando o controle).
+6. **Rollback**: PR revertendo a promoção (volta o `index_name` antigo e o modelo). O índice antigo não recebeu escritas depois da promoção, então em seguida rode `trigger_reindex(mode="full")` (obrigatório: o `indexed_files` descreve o índice promovido, e o `full` reprocessa tudo ignorando esse controle) e o backfill de memórias no ativo (`trigger_reindex(mode="full", memories=true)`, repetindo com `memory_after_id`). Só apague o índice antigo (`npx wrangler vectorize delete <nome>`) quando não precisar mais de rollback.
+
+Custos e limites: com candidato ligado, cada arquivo é embedado duas vezes (mesmo com o mesmo modelo), dobrando o uso de Workers AI durante o blue/green; mantenha o candidato ligado só pelo tempo da validação. Cada invocação da fila fica em torno de 400 subrequests (2 mensagens × 25 arquivos × ~8), abaixo do limite de 1000 do plano pago; o plano gratuito (50) não comporta a indexação.
