@@ -5,11 +5,12 @@
  * different agent close it (APPROVED → COMPLETE) or send it back to the implementer
  * (CHANGES_REQUESTED → PENDING with feedback). When the task has a PR in the configured repository,
  * the verdict is also posted on the PR, bound to the PR head SHA, in the format the release gate
- * reads: `devflow-review: <VERDICT> <head-sha> by <agent>`.
+ * reads: `devflow-review: <VERDICT> <head-sha> by <agent>`. Only heavy agents review (v2 tiers).
  */
 import { logger } from "../logger";
 import { ServiceError, agentId, invalid, oneOf, optString, reqString } from "./errors";
-import { agentMatchesAssignee, getProject, getTask, getTaskById, rootAgent, type Task, type WorkflowEnv } from "./workflow";
+import { assertHeavy } from "./tiers";
+import { agentMatchesAssignee, getProject, getTask, getTaskById, resumeParentIfDone, rootAgent, type Task, type WorkflowEnv } from "./workflow";
 
 export { rootAgent };
 
@@ -93,6 +94,7 @@ export async function reviewTask(
   const project = await getProject(env, input.project_slug);
   const task = await getTask(env, project.id, input.task);
   assertCanReview(task, agent);
+  await assertHeavy(env, agent, "review tasks");
 
   // Resolve the PR before changing state: an unreachable PR leaves the task untouched in REVIEW.
   const prNumber = task.prUrl === null ? null : prNumberInRepo(task.prUrl, env.GITHUB_REPO_OWNER, env.GITHUB_REPO_NAME);
@@ -107,6 +109,7 @@ export async function reviewTask(
 
   await recordVerdict(env, task, agent, verdict, feedback);
   log.info("task.reviewed", { taskId: task.id, agent, verdict, pr: prNumber });
+  if (verdict === "APPROVED") await resumeParentIfDone(env, task);
   const reviewed = await getTaskById(env, task.id);
   if (prNumber === null || headSha === null) return { task: reviewed, comment: null, commentError: null };
 

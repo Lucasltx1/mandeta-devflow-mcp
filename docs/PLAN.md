@@ -160,7 +160,7 @@ Criterios de aceitacao:
 Verificar: npm run typecheck && npm test
 Depende de: 14
 
-## 16. Pesquisa: agentes e ferramentas candidatos a clientes do /mcp  [review] -> claude | revisao: codex  (build)
+## 16. Pesquisa: agentes e ferramentas candidatos a clientes do /mcp  [complete] -> claude | revisao: codex  (build)
 Nao so DeepSeek e Grok (decisao do operador): avaliar em fontes primarias (docs/repos oficiais) agentes e ferramentas que contribuam para o fluxo e conectem a um servidor MCP remoto Streamable HTTP com Bearer token. Candidatos da triagem preliminar (fontes secundarias, a confirmar): DeepSeek Harness/dsh (alpha), Grok Build (grok mcp add), Gemini CLI (httpUrl+headers), Qwen Code (httpUrl+headers), Kimi Code CLI (--transport http --header), OpenCode, Cline, Goose, Pi; Aider sem cliente MCP nativo confirmado. Criterios: suporte real a MCP remoto com header, custo, limites de contexto e cota, sinal de limite atingido, maturidade (versao estavel, licenca), papel sugerido (tarefa leve, revisao, pesquisa). Registrar em docs/DECISIONS.md quais entram, com qual agent_id, e o passo a passo de conexao no README. Sem codigo de aplicacao.
 Arquivos: docs/DECISIONS.md, README.md
 Criterios de aceitacao:
@@ -171,7 +171,7 @@ Criterios de aceitacao:
 Verificar: revisao do documento por codex; links conferidos
 Depende de: 15
 
-## 17. Niveis de agente, peso de tarefa e split_task  [pending] -> claude | revisao: codex  (build)
+## 17. Niveis de agente, peso de tarefa e split_task  [complete] -> claude | revisao: codex  (build)
 Migracao 0004: agent_profiles.tier (heavy|light|probation), tasks.weight (heavy|light), tasks.parent_task_id. Defaults: claude/codex heavy, antigravity light, novos probation. claim_task, rebalance_tasks e handoff respeitam tier x weight. review_task so por heavy de outra familia. complete_task de probation sempre vai para REVIEW. Tool split_task (so heavy, ate 8 filhas, sem netas; mae BLOCKED ate filhas COMPLETE, depois PENDING para quem dividiu). Tool set_agent_tier.
 Arquivos: migrations/0004_agent_layers.sql, src/services/rebalancer.ts, src/services/workflow.ts, src/services/review.ts, src/do/coordinator.ts, src/mcp/server.ts, tests/
 Criterios de aceitacao:

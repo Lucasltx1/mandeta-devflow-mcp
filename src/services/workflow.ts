@@ -28,6 +28,7 @@ import {
   reqString,
   stringArray,
 } from "./errors";
+import { TASK_WEIGHTS, agentTier, assertCanTake, canTake, type TaskWeight } from "./tiers";
 
 const log = logger.child({ component: "workflow" });
 
@@ -35,7 +36,7 @@ export const TASK_KINDS = ["build", "ui", "test"] as const;
 export const TASK_STATUSES = ["PENDING", "IN_PROGRESS", "REVIEW", "COMPLETE", "BLOCKED"] as const;
 export type TaskKind = (typeof TASK_KINDS)[number];
 export type TaskStatus = (typeof TASK_STATUSES)[number];
-const MAX_TASKS_PER_PROJECT = 200;
+export const MAX_TASKS_PER_PROJECT = 200;
 const MAX_TEXT = 20_000;
 
 export interface WorkflowEnv {
@@ -94,6 +95,8 @@ export interface TaskRow {
   reviewer: string | null;
   review_feedback: string | null;
   review_rounds: number;
+  weight: TaskWeight;
+  parent_task_id: number | null;
   created_at: number;
   updated_at: number;
 }
@@ -121,6 +124,8 @@ export interface Task {
   readonly reviewer: string | null;
   readonly reviewFeedback: string | null;
   readonly reviewRounds: number;
+  readonly weight: TaskWeight;
+  readonly parentTaskId: number | null;
   readonly createdAt: number;
   readonly updatedAt: number;
 }
@@ -149,6 +154,8 @@ export function toTask(row: TaskRow): Task {
     reviewer: row.reviewer,
     reviewFeedback: row.review_feedback,
     reviewRounds: row.review_rounds,
+    weight: row.weight,
+    parentTaskId: row.parent_task_id,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -232,6 +239,7 @@ export interface NewTaskInput {
   title: unknown;
   description?: unknown;
   kind?: unknown;
+  weight?: unknown;
   assignee?: unknown;
   files?: unknown;
   acceptance?: unknown;
@@ -240,7 +248,7 @@ export interface NewTaskInput {
   depends_on?: unknown;
 }
 
-function normalizeNewTask(raw: NewTaskInput, seq: number) {
+export function normalizeNewTask(raw: NewTaskInput, seq: number) {
   const dependsOn = Array.isArray(raw.depends_on)
     ? raw.depends_on.map((d, i) => reqInt(d, `tasks[${seq}].depends_on[${i}]`, 1, MAX_TASKS_PER_PROJECT))
     : raw.depends_on === undefined || raw.depends_on === null
@@ -253,6 +261,7 @@ function normalizeNewTask(raw: NewTaskInput, seq: number) {
     title: reqString(raw.title, `tasks[${seq}].title`, 300),
     description: optString(raw.description, `tasks[${seq}].description`, MAX_TEXT),
     kind: raw.kind === undefined ? "build" : oneOf(raw.kind, `tasks[${seq}].kind`, TASK_KINDS),
+    weight: raw.weight === undefined ? "heavy" : oneOf(raw.weight, `tasks[${seq}].weight`, TASK_WEIGHTS),
     assignee: raw.assignee === undefined || raw.assignee === null ? null : agentId(raw.assignee, `tasks[${seq}].assignee`),
     files: stringArray(raw.files, `tasks[${seq}].files`, 100, 1024),
     acceptance: stringArray(raw.acceptance, `tasks[${seq}].acceptance`, 50, 2000),
@@ -289,11 +298,11 @@ export async function createProject(
     ...tasks.map((t) =>
       env.DB.prepare(
         `INSERT INTO tasks (project_id, seq_num, title, description, kind, assignee, files_json, acceptance_json,
-                            spec_sections_json, verify_cmd, depends_on_json)
-         VALUES ((SELECT id FROM projects WHERE slug = ?1), ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`,
+                            spec_sections_json, verify_cmd, depends_on_json, weight)
+         VALUES ((SELECT id FROM projects WHERE slug = ?1), ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)`,
       ).bind(
         slug, t.seq, t.title, t.description, t.kind, t.assignee, JSON.stringify(t.files), JSON.stringify(t.acceptance),
-        JSON.stringify(t.specSections), t.verify, JSON.stringify(t.dependsOn),
+        JSON.stringify(t.specSections), t.verify, JSON.stringify(t.dependsOn), t.weight,
       ),
     ),
   ];
@@ -350,8 +359,14 @@ export async function claimTask(
   const all = await listTasks(env, project.id);
   let task: Task | undefined;
   if (input.task === undefined || input.task === null) {
+    const tier = await agentTier(env, agent);
     task = all.find(
-      (t) => t.status === "PENDING" && t.assignee !== null && agentMatchesAssignee(agent, t.assignee) && unmetDependencies(t, all).length === 0,
+      (t) =>
+        t.status === "PENDING" &&
+        t.assignee !== null &&
+        agentMatchesAssignee(agent, t.assignee) &&
+        canTake(tier, t.weight) &&
+        unmetDependencies(t, all).length === 0,
     );
     if (task === undefined) throw new ServiceError("not_found", `no ready task for '${agent}' in '${project.slug}'`);
   } else {
@@ -360,6 +375,7 @@ export async function claimTask(
   if (!agentMatchesAssignee(agent, task.assignee)) {
     throw new ServiceError("forbidden", `task ${task.seq} is assigned to '${task.assignee}'`, { assignee: task.assignee });
   }
+  await assertCanTake(env, agent, task.weight, `task ${task.seq}`);
   const unmet = unmetDependencies(task, all);
   if (unmet.length > 0) throw new ServiceError("conflict", `task ${task.seq} waits for tasks ${unmet.join(", ")}`, { unmet });
 
@@ -400,7 +416,7 @@ export async function heartbeatTask(
 }
 
 /** The agent must hold the lease (IN_PROGRESS) or be the assignee of an unclaimed task. */
-function assertActsOn(task: Task, agent: string): void {
+export function assertActsOn(task: Task, agent: string): void {
   const holds = task.status === "IN_PROGRESS" && task.claimedBy === agent;
   const owns = task.claimedBy === null && task.assignee !== null && agentMatchesAssignee(agent, task.assignee);
   if (!holds && !owns) {
@@ -427,6 +443,7 @@ export async function handoffTask(
   const task = await getTask(env, project.id, input.task);
   if (task.status === "COMPLETE") throw new ServiceError("conflict", `task ${task.seq} is already COMPLETE`);
   assertActsOn(task, from);
+  await assertCanTake(env, to, task.weight, `task ${task.seq}`);
 
   if (task.claimedBy !== null) {
     const released = await coord.releaseTaskLease({ taskId: task.id, agent: from });
@@ -451,13 +468,32 @@ export async function handoffTask(
 export const COMPLETION_STATUSES = ["COMPLETE", "REVIEW", "BLOCKED"] as const;
 
 /** Finishes a claimed task: sets status/report (+ PR/branch), then drops the lease and file locks. */
+/**
+ * When the last child of a split task is COMPLETE, the parent goes from BLOCKED back to PENDING for
+ * the agent that split it (its assignee). No-op for tasks without a parent.
+ */
+export async function resumeParentIfDone(env: WorkflowEnv, task: Pick<Task, "parentTaskId">): Promise<boolean> {
+  if (task.parentTaskId === null) return false;
+  const resumed = await env.DB.prepare(
+    `UPDATE tasks SET status = 'PENDING', updated_at = ?1
+      WHERE id = ?2 AND status = 'BLOCKED'
+        AND NOT EXISTS (SELECT 1 FROM tasks WHERE parent_task_id = ?2 AND status <> 'COMPLETE') RETURNING id`,
+  )
+    .bind(Date.now(), task.parentTaskId)
+    .first<{ id: number }>();
+  if (resumed !== null) log.info("task.parent_resumed", { parentId: task.parentTaskId });
+  return resumed !== null;
+}
+
 export async function completeTask(
   env: WorkflowEnv,
   coord: CoordinatorApi,
   input: TaskRef & { agent: unknown; status: unknown; report: unknown; pr_url?: unknown; branch_name?: unknown },
 ): Promise<Task> {
   const agent = agentId(input.agent);
-  const status = oneOf(input.status, "status", COMPLETION_STATUSES);
+  const requested = oneOf(input.status, "status", COMPLETION_STATUSES);
+  // Work by an agent on probation is always reviewed, with or without a pull request.
+  const status = requested === "COMPLETE" && (await agentTier(env, agent)) === "probation" ? "REVIEW" : requested;
   const report = reqString(input.report, "report", MAX_TEXT);
   const prUrl = optString(input.pr_url, "pr_url", 500);
   if (prUrl !== null && !/^https:\/\/github\.com\/[^/\s]+\/[^/\s]+\/pull\/\d+$/.test(prUrl)) {
@@ -467,7 +503,7 @@ export async function completeTask(
   const project = await getProject(env, input.project_slug);
   const task = await getTask(env, project.id, input.task);
   // Work with a pull request goes through review_task; it cannot be closed directly.
-  if (status === "COMPLETE" && (prUrl ?? task.prUrl) !== null) {
+  if (requested === "COMPLETE" && (prUrl ?? task.prUrl) !== null) {
     throw new ServiceError("conflict", `task ${task.seq} has a pull request: complete it with status REVIEW and let another agent run review_task`);
   }
 
@@ -483,7 +519,8 @@ export async function completeTask(
   }
   const released = await coord.releaseTaskLease({ taskId: task.id, agent });
   if (!released.ok) log.warn("task.release_after_complete_failed", { taskId: task.id, reason: released.reason });
-  log.info("task.completed", { taskId: task.id, agent, status });
+  log.info("task.completed", { taskId: task.id, agent, status, ...(status === requested ? {} : { requested }) });
+  if (status === "COMPLETE") await resumeParentIfDone(env, task);
   return getTaskById(env, task.id);
 }
 
@@ -498,6 +535,7 @@ export async function updateTask(
     title?: unknown;
     description?: unknown;
     kind?: unknown;
+    weight?: unknown;
     assignee?: unknown;
     reviewer?: unknown;
     acceptance?: unknown;
@@ -520,6 +558,7 @@ export async function updateTask(
   if (input.title !== undefined) set("title", reqString(input.title, "title", 300));
   if (input.description !== undefined) set("description", optString(input.description, "description", MAX_TEXT));
   if (input.kind !== undefined) set("kind", oneOf(input.kind, "kind", TASK_KINDS));
+  if (input.weight !== undefined) set("weight", oneOf(input.weight, "weight", TASK_WEIGHTS));
   if (input.assignee !== undefined) set("assignee", input.assignee === null ? null : agentId(input.assignee, "assignee"));
   if (input.reviewer !== undefined) {
     const reviewer = input.reviewer === null ? null : agentId(input.reviewer, "reviewer");
@@ -542,6 +581,13 @@ export async function updateTask(
   }
   const reset = input.reset === true;
   if (reset) {
+    // A split parent must wait for its children; resetting it would let it close before them.
+    const openChild = await env.DB.prepare("SELECT seq_num FROM tasks WHERE parent_task_id = ?1 AND status <> 'COMPLETE' LIMIT 1")
+      .bind(task.id)
+      .first<{ seq_num: number }>();
+    if (openChild !== null) {
+      throw new ServiceError("conflict", `task ${task.seq} has open subtasks (e.g. ${openChild.seq_num}); finish or reset them first`);
+    }
     if (task.claimedBy !== null) await coord.releaseTaskLease({ taskId: task.id, agent: task.claimedBy });
     set("status", "PENDING");
     set("claimed_by", null);

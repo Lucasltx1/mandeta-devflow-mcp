@@ -130,9 +130,11 @@ describe("/mcp protocol surface", () => {
         "complete_task",
         "update_task",
         "review_task",
+        "split_task",
         "acquire_file_lock",
         "release_file_lock",
         "set_agent_quota",
+        "set_agent_tier",
         "rebalance_tasks",
         "get_context_pack",
         "save_memory",
@@ -217,6 +219,30 @@ describe("/mcp full workflow", () => {
     expect(done).toMatchObject({ status: "COMPLETE", report: "feito" });
     const status = await ok<{ next: { seq: number }[] }>("project_status", { project_slug: slug });
     expect(status.next.map((t) => t.seq)).toEqual([2]);
+  });
+
+  it("set_agent_tier + split_task: a light agent works a child and the parent comes back", async () => {
+    const slug = uniqueSlug("split");
+    await ok("create_project", { slug, name: "Split", tasks: [{ title: "Epic", assignee: "claude" }] });
+    expect(await ok("set_agent_tier", { agent_id: "antigravity", tier: "light" })).toMatchObject({ agentId: "antigravity", tier: "light" });
+
+    const refused = await tool("split_task", { project_slug: slug, task: 1, agent: "antigravity", subtasks: [{ title: "x" }] });
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toMatch(/^forbidden:/);
+
+    const split = await ok<{ parent: { status: string }; children: { seq: number; weight: string }[] }>("split_task", {
+      project_slug: slug,
+      task: 1,
+      agent: "claude",
+      subtasks: [{ title: "UI", kind: "ui", assignee: "antigravity" }],
+    });
+    expect(split.parent.status).toBe("BLOCKED");
+    expect(split.children).toEqual([expect.objectContaining({ seq: 2, weight: "light" })]);
+
+    await ok("claim_task", { project_slug: slug, agent: "antigravity" });
+    await ok("complete_task", { project_slug: slug, task: 2, agent: "antigravity", status: "COMPLETE", report: "ok" });
+    const status = await ok<{ next: { seq: number; assignee: string }[] }>("project_status", { project_slug: slug });
+    expect(status.next).toEqual([expect.objectContaining({ seq: 1, assignee: "claude" })]);
   });
 
   it("complete_task → REVIEW → review_task posts the verdict on the PR and closes the task", async () => {
