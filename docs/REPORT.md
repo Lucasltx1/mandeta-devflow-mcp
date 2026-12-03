@@ -62,3 +62,11 @@ RISCOS / PENDENTES:
 - Erros de input em RPC do DO aparecem como uncaught nos logs; quota para agent id desconhecido cria perfil.
 - Cobertura nao medida; npm audit: 7 high em devDependencies.
 - Supabase nao e usado pela stack.
+
+## Tarefa 13: Pipeline de revisao: CI, release gate e deploy automatico [COMPLETE] (claude, 2026-12-03T09:22:31)
+Branch chore/review-pipeline (nao commitado, aguardando autorizacao do operador).
+FEITO: .github/workflows/ci.yml (typecheck+testes em PR, reutilizavel); .github/workflows/deploy.yml (push main -> CI + release gate -> d1 migrations --remote -> wrangler deploy; gate reprovado abre issue e nao publica; concurrency sem cancelamento); scripts/release-gate-core.ts (logica pura, falha fechada) + scripts/release-gate.mjs (I/O GitHub, paginacao de comentarios, nao imprime token); tests/release-gate.test.ts (9 casos); tsconfig inclui scripts/; SPEC secao "Fluxo de revisão e entrega"; DECISIONS 2026-12-03; AGENTS.md passos 3a/3b; tarefas 14 e 15 criadas.
+VERIFICADO: npm run typecheck ok; npm test 159/159; gate rodado localmente contra a API real: commits 3aa4443 e 0706588 -> BLOCKED (PR #1 sem veredito), como esperado.
+NAO VERIFICADO: execucao real no GitHub Actions (npm ci em node 24, gh issue create) — so apos push.
+PENDENTE DO OPERADOR: secrets CLOUDFLARE_API_TOKEN e CLOUDFLARE_ACCOUNT_ID no repo.
+LIMITES: sem branch protection, push direto nao e impedido, so nao chega a producao; veredito nao prova identidade do revisor (mesma conta GitHub) — tratado na tarefa 14.

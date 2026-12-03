@@ -123,3 +123,39 @@ Criterios de aceitacao:
 - docs/REPORT.md encerra com resumo: o que foi feito, o que falta, riscos
 Verificar: npm test
 Depende de: 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11
+
+## 13. Pipeline de revisao: CI, release gate e deploy automatico  [review] -> claude | revisao: codex  (build)
+Camadas 1 e 3 do fluxo de revisao + deploy. CI em PR, release gate (PR mergeado + devflow-review: APPROVED apos o ultimo commit) e deploy Cloudflare no push em main; push direto abre issue e nao publica.
+Arquivos: .github/workflows/ci.yml, .github/workflows/deploy.yml, scripts/release-gate-core.ts, scripts/release-gate.mjs, tests/release-gate.test.ts, tsconfig.json, docs/SPEC.md, docs/DECISIONS.md, AGENTS.md
+Criterios de aceitacao:
+- ci.yml roda typecheck e testes em todo PR
+- deploy.yml so publica apos CI verde e release gate aprovado; migracoes D1 remotas antes do deploy
+- release gate falha fechado: push direto, PR sem veredito, veredito antigo ou CHANGES_REQUESTED bloqueiam
+- bloqueio abre issue no repositorio
+- testes unitarios do release gate cobrem sucesso, falha e casos-limite
+Verificar: npm run typecheck && npm test
+Depende de: 12
+
+## 14. Revisao de tarefas no servidor MCP (review_task)  [pending] -> claude | revisao: codex  (build)
+Camada 2 no servidor. Migracao 0002 (implemented_by, reviewer, review_feedback, review_rounds). complete_task de tarefa com PR vai para REVIEW. Nova tool review_task(project_slug, task, agent, verdict, feedback): exige status REVIEW e agent diferente do implementador; APPROVED -> COMPLETE e comenta 'devflow-review: APPROVED by <agent>' no PR; CHANGES_REQUESTED -> PENDING com feedback, devolvido ao implementador. project_status/context pack mostram tarefas em REVIEW ao revisor.
+Arquivos: migrations/0002_review.sql, src/services/workflow.ts, src/mcp/server.ts, src/services/context-pack.ts, tests/
+Criterios de aceitacao:
+- review_task recusa revisor igual ao implementador e tarefa fora de REVIEW
+- APPROVED fecha a tarefa e publica o veredito no PR no formato do release gate
+- CHANGES_REQUESTED devolve a tarefa ao implementador com feedback e incrementa review_rounds
+- complete_task com pr_url nao aceita COMPLETE direto
+- migracao aplica em D1 local; testes unitarios e E2E MCP atualizados
+Verificar: npm run typecheck && npm test
+Depende de: 13
+
+## 15. Vectorize blue/green com avaliacao por consultas-ouro  [pending] -> claude | revisao: codex  (build)
+Binding opcional VECTORIZE_NEXT (indice candidato versionado). Fila grava no ativo e no candidato; trigger_reindex(target=next) preenche so o candidato; index_status por indice; tool vector_eval roda consultas-ouro (tests/fixtures/golden-queries.json) nos dois indices e reporta recall@k e MRR. Workflow manual (workflow_dispatch) para criar indice candidato e metadata indexes. Promocao = PR que troca index_name, passando pelas 3 camadas.
+Arquivos: wrangler.jsonc, src/env.ts, src/indexing/queue-consumer.ts, src/indexing/search.ts, src/mcp/server.ts, .github/workflows/vectorize-provision.yml, tests/fixtures/golden-queries.json, tests/indexing.test.ts, README.md
+Criterios de aceitacao:
+- sem VECTORIZE_NEXT o comportamento atual nao muda
+- com VECTORIZE_NEXT, upsert/delete vao para os dois indices e falha no candidato nao derruba o ativo
+- vector_eval compara ativo x candidato com recall@k e MRR
+- promocao e rollback documentados no README
+- testes com fakes para os dois indices
+Verificar: npm run typecheck && npm test
+Depende de: 14

@@ -73,6 +73,13 @@ Estado transacional no **Durable Object (`AgentCoordinatorDO`)**:
 ### Webhook
 - `POST /webhooks/github`: valida `X-Hub-Signature-256`, extrai arquivos adicionados/modificados/removidos do evento `push` e publica jobs na `INDEX_QUEUE`.
 
+## Fluxo de revisão e entrega
+- **Camada 1 — CI** (`.github/workflows/ci.yml`): `npm run typecheck` e `npm test` em todo PR.
+- **Camada 2 — Revisão por IA**: o revisor (agente diferente do implementador) registra o veredito com `comment_pr`, primeira linha `devflow-review: APPROVED` ou `devflow-review: CHANGES_REQUESTED`, seguida do motivo. Vale o último veredito posterior ao último commit do PR. No servidor, `complete_task` de tarefa com PR vai para `REVIEW`, e `review_task` (tarefa 14) fecha ou devolve a tarefa.
+- **Camada 3 — Operador**: só o operador faz merge em `main`.
+- **Deploy** (`.github/workflows/deploy.yml`): no push em `main`, roda CI + release gate (`scripts/release-gate.mjs`); se ambos passam, aplica migrações D1 remotas e `wrangler deploy`. Release gate reprovado → nada é publicado e uma issue é aberta. Secrets do repositório: `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`.
+- **Mudanças no Vectorize (blue/green, tarefa 15)**: índice candidato versionado (`mandeta-devflow-index-vN`) ligado como `VECTORIZE_NEXT`; a fila grava nos dois enquanto o candidato existir; `trigger_reindex` pode preencher só o candidato; avaliação com consultas-ouro compara ativo × candidato; a promoção é um PR que troca o `index_name` de `VECTORIZE` e passa pelas três camadas. O índice anterior é mantido até o operador apagá-lo.
+
 ## Interface
 Não há painel web nem API REST (`/api/*`). Toda a interação do operador e das IAs acontece pelas ferramentas e prompts MCP do endpoint `/mcp` (ver `docs/DECISIONS.md`, 2026-12-02).
 
@@ -87,5 +94,5 @@ Não há painel web nem API REST (`/api/*`). Toda a interação do operador e da
 - **Colisão de subagentes paralelos**: mitigado por Durable Object serializando `claim_task` com lease TTL e `file_locks`.
 - **Timeout na indexação inicial de repositório grande**: mitigado por Cloudflare Queue processando em lotes por `blob_sha`.
 - **Vazamento de segredos no índice semântico**: mitigado por denylist rígida na ingestão e validação de tamanho.
-- **Escrita destrutiva na `main`**: mitigado por bloqueio programático no cliente GitHub impedindo commits na branch padrão.
+- **Escrita destrutiva na `main`**: mitigado por bloqueio programático no cliente GitHub impedindo commits na branch padrão. Push direto por `git`/`gh` local não é bloqueado (sem branch protection no plano Free); o release gate impede que ele chegue a produção e abre uma issue.
 - **Pipeline sem Codex disponível**: plano inicial usa `skip_review=true` e concentra implementação/testes no Claude + UI/docs no Antigravity até eventual recarga do Codex.
