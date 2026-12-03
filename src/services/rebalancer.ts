@@ -281,8 +281,8 @@ export async function setAgentTier(env: WorkflowEnv, input: { agent_id: unknown;
   const tier = oneOf(input.tier, "tier", AGENT_TIERS);
   await ensureAgentProfiles(env);
   await env.DB.prepare(
-    `INSERT INTO agent_profiles (agent_id, display_name, tier, updated_at) VALUES (?1, ?1, ?2, ?3)
-     ON CONFLICT(agent_id) DO UPDATE SET tier = excluded.tier, updated_at = excluded.updated_at`,
+    `INSERT INTO agent_profiles (agent_id, display_name, tier, updated_at, tier_set_at) VALUES (?1, ?1, ?2, ?3, ?3)
+     ON CONFLICT(agent_id) DO UPDATE SET tier = excluded.tier, updated_at = excluded.updated_at, tier_set_at = excluded.tier_set_at`,
   )
     .bind(id, tier, Date.now())
     .run();

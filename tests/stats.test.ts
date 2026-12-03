@@ -52,7 +52,7 @@ describe("agent_stats", () => {
     const { taskIds } = await fixture([
       { agent: fam, status: "COMPLETE", reviewed: true },
       { agent: `${fam}:tests`, status: "COMPLETE", reviewed: true },
-      { agent: `${fam}.ui`, status: "COMPLETE", reviewed: true },
+      { agent: `${fam}.ui:deep`, status: "COMPLETE", reviewed: true },
       { agent: fam, status: "COMPLETE", reviewed: true, rounds: 2 },
       { agent: fam, status: "REVIEW", reviewed: true, rounds: 1 },
       { agent: fam, status: "COMPLETE" }, // closed without a PR: counts as completed, not reviewed
@@ -82,6 +82,8 @@ describe("agent_stats", () => {
       avgReviewRounds: 0.6,
       leaseExpiredHandoffs: 2,
       skillsRevoked: 1,
+      reviewedSinceTierSet: 5,
+      firstRoundSinceTierSet: 3,
       eligibleForPromotion: false,
       belowDemotionThreshold: false,
     });
@@ -102,6 +104,8 @@ describe("agent_stats", () => {
       avgReviewRounds: null,
       leaseExpiredHandoffs: 0,
       skillsRevoked: 0,
+      reviewedSinceTierSet: 0,
+      firstRoundSinceTierSet: 0,
       eligibleForPromotion: false,
       belowDemotionThreshold: false,
     });
@@ -148,8 +152,25 @@ describe("automatic demotion", () => {
     const { fam, slug } = await nearThreshold();
     await reviewTask(env, noPulls, { project_slug: slug, task: 1, agent: "codex", verdict: "CHANGES_REQUESTED", feedback: "faltam testes" });
     expect(await statsOf(fam)).toMatchObject({ tier: "probation", tasksReviewed: 10, firstRoundApprovalRate: 0.4 });
-    // Already on probation: nothing more to do.
+    // Already on probation: nothing more to do. The reviewer's family is untouched.
     expect(await enforceDemotion(env, fam)).toBe(false);
+    expect(await agentTier(env, "codex")).toBe("heavy");
+  });
+
+  it("a manual promotion after a demotion is not undone by the old history", async () => {
+    const { fam, slug } = await nearThreshold();
+    await reviewTask(env, noPulls, { project_slug: slug, task: 1, agent: "codex", verdict: "CHANGES_REQUESTED", feedback: "faltam testes" });
+    expect(await agentTier(env, fam)).toBe("probation");
+
+    await new Promise((r) => setTimeout(r, 5)); // the promotion happens strictly after those reviews
+    await setAgentTier(env, { agent_id: fam, tier: "light" });
+    expect(await statsOf(fam)).toMatchObject({ tier: "light", tasksReviewed: 10, reviewedSinceTierSet: 0, belowDemotionThreshold: false });
+    await env.DB.prepare("UPDATE tasks SET status = 'REVIEW' WHERE id = (SELECT id FROM tasks WHERE project_id = (SELECT id FROM projects WHERE slug = ?1) AND seq_num = 1)")
+      .bind(slug)
+      .run();
+    await reviewTask(env, noPulls, { project_slug: slug, task: 1, agent: "codex", verdict: "CHANGES_REQUESTED", feedback: "de novo" });
+    expect(await agentTier(env, fam)).toBe("light");
+    expect(await statsOf(fam)).toMatchObject({ reviewedSinceTierSet: 1, firstRoundSinceTierSet: 0 });
   });
 
   it("is idempotent and only lowers the tier", async () => {

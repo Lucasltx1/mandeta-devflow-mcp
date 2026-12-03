@@ -5,7 +5,9 @@
  * - first-round approval: reviewed tasks that are COMPLETE with review_rounds = 0;
  * - automatic demotion to probation below 50% first-round approval with 10+ reviewed tasks;
  * - promotion is never automatic: agent_stats only flags who is eligible (>= 10 reviewed and
- *   >= 80%), and the operator applies it with set_agent_tier.
+ *   >= 80%), and the operator applies it with set_agent_tier;
+ * - demotion and eligibility count only reviews since the family's tier was last set
+ *   (agent_profiles.tier_set_at), so a manual promotion is not undone by the old history.
  */
 import { logger } from "../logger";
 import { agentId } from "./errors";
@@ -30,6 +32,9 @@ export interface AgentStats {
   readonly avgReviewRounds: number | null;
   readonly leaseExpiredHandoffs: number;
   readonly skillsRevoked: number;
+  /** Reviews since the tier was last set (all history when it never was): base of the two flags. */
+  readonly reviewedSinceTierSet: number;
+  readonly firstRoundSinceTierSet: number;
   readonly eligibleForPromotion: boolean;
   readonly belowDemotionThreshold: boolean;
 }
@@ -41,11 +46,29 @@ interface Counters {
   rounds: number;
   leaseExpired: number;
   skillsRevoked: number;
+  reviewedRecent: number;
+  firstRoundRecent: number;
 }
 
-const zero = (): Counters => ({ completed: 0, reviewed: 0, firstRound: 0, rounds: 0, leaseExpired: 0, skillsRevoked: 0 });
+const zero = (): Counters => ({
+  completed: 0,
+  reviewed: 0,
+  firstRound: 0,
+  rounds: 0,
+  leaseExpired: 0,
+  skillsRevoked: 0,
+  reviewedRecent: 0,
+  firstRoundRecent: 0,
+});
 
-/** Rows are grouped by raw agent id in SQL and folded by family here (claude:tests counts for claude). */
+/** SQL twin of agentFamily(): the part before the first ':' or '.'. */
+const familySql = (col: string): string =>
+  `CASE WHEN instr(${col}, ':') = 0 AND instr(${col}, '.') = 0 THEN ${col}
+        WHEN instr(${col}, ':') = 0 THEN substr(${col}, 1, instr(${col}, '.') - 1)
+        WHEN instr(${col}, '.') = 0 THEN substr(${col}, 1, instr(${col}, ':') - 1)
+        ELSE substr(${col}, 1, min(instr(${col}, ':'), instr(${col}, '.')) - 1) END`;
+
+/** Rows are grouped by family (claude:tests counts for claude); the window starts at tier_set_at. */
 async function collect(env: WorkflowEnv): Promise<Map<string, Counters>> {
   await ensureAgentProfiles(env);
   const byFamily = new Map<string, Counters>();
@@ -57,20 +80,41 @@ async function collect(env: WorkflowEnv): Promise<Map<string, Counters>> {
   };
   const [tasks, handoffs, skills, profiles] = await env.DB.batch([
     env.DB.prepare(
-      `SELECT COALESCE(implemented_by, assignee) AS agent,
-              SUM(status = 'COMPLETE') AS completed,
-              SUM(reviewed_at IS NOT NULL) AS reviewed,
-              SUM(reviewed_at IS NOT NULL AND status = 'COMPLETE' AND review_rounds = 0) AS first_round,
-              SUM(CASE WHEN reviewed_at IS NOT NULL THEN review_rounds ELSE 0 END) AS rounds
-         FROM tasks WHERE COALESCE(implemented_by, assignee) IS NOT NULL GROUP BY 1`,
+      `WITH t AS (
+         SELECT ${familySql("COALESCE(implemented_by, assignee)")} AS family, status, review_rounds, reviewed_at
+           FROM tasks WHERE COALESCE(implemented_by, assignee) IS NOT NULL)
+       SELECT t.family AS agent,
+              SUM(t.status = 'COMPLETE') AS completed,
+              SUM(t.reviewed_at IS NOT NULL) AS reviewed,
+              SUM(t.reviewed_at IS NOT NULL AND t.status = 'COMPLETE' AND t.review_rounds = 0) AS first_round,
+              SUM(CASE WHEN t.reviewed_at IS NOT NULL THEN t.review_rounds ELSE 0 END) AS rounds,
+              SUM(t.reviewed_at >= COALESCE(p.tier_set_at, 0)) AS reviewed_recent,
+              SUM(t.reviewed_at >= COALESCE(p.tier_set_at, 0) AND t.status = 'COMPLETE' AND t.review_rounds = 0) AS first_round_recent
+         FROM t LEFT JOIN agent_profiles p ON p.agent_id = t.family
+        GROUP BY t.family`,
     ),
     env.DB.prepare("SELECT from_agent AS agent, count(*) AS n FROM task_handoffs WHERE kind = 'lease_expired' GROUP BY 1"),
     env.DB.prepare("SELECT author_agent AS agent, count(*) AS n FROM skills WHERE status = 'REVOKED' AND COALESCE(revoked_by, '') <> 'system' GROUP BY 1"),
     env.DB.prepare("SELECT agent_id AS agent FROM agent_profiles"),
   ]);
-  type TaskAgg = { agent: string; completed: number; reviewed: number; first_round: number; rounds: number };
+  type TaskAgg = {
+    agent: string;
+    completed: number;
+    reviewed: number;
+    first_round: number;
+    rounds: number;
+    reviewed_recent: number | null;
+    first_round_recent: number | null;
+  };
   for (const r of (tasks?.results ?? []) as TaskAgg[]) {
-    add(r.agent, { completed: r.completed, reviewed: r.reviewed, firstRound: r.first_round, rounds: r.rounds });
+    add(r.agent, {
+      completed: r.completed,
+      reviewed: r.reviewed,
+      firstRound: r.first_round,
+      rounds: r.rounds,
+      reviewedRecent: r.reviewed_recent ?? 0,
+      firstRoundRecent: r.first_round_recent ?? 0,
+    });
   }
   for (const r of (handoffs?.results ?? []) as { agent: string; n: number }[]) add(r.agent, { leaseExpired: r.n });
   for (const r of (skills?.results ?? []) as { agent: string; n: number }[]) add(r.agent, { skillsRevoked: r.n });
@@ -80,7 +124,8 @@ async function collect(env: WorkflowEnv): Promise<Map<string, Counters>> {
 
 function toStats(agent: string, tier: AgentTier, c: Counters): AgentStats {
   const rate = c.reviewed === 0 ? null : c.firstRound / c.reviewed;
-  const enough = c.reviewed >= MIN_REVIEWED_FOR_TIER_CHANGE;
+  const enough = c.reviewedRecent >= MIN_REVIEWED_FOR_TIER_CHANGE;
+  const recentRate = c.reviewedRecent === 0 ? null : c.firstRoundRecent / c.reviewedRecent;
   return {
     agent,
     tier,
@@ -91,8 +136,10 @@ function toStats(agent: string, tier: AgentTier, c: Counters): AgentStats {
     avgReviewRounds: c.reviewed === 0 ? null : c.rounds / c.reviewed,
     leaseExpiredHandoffs: c.leaseExpired,
     skillsRevoked: c.skillsRevoked,
-    eligibleForPromotion: enough && rate !== null && rate >= PROMOTION_MIN_RATE && tier !== "heavy",
-    belowDemotionThreshold: enough && rate !== null && rate < DEMOTION_BELOW_RATE,
+    reviewedSinceTierSet: c.reviewedRecent,
+    firstRoundSinceTierSet: c.firstRoundRecent,
+    eligibleForPromotion: enough && recentRate !== null && recentRate >= PROMOTION_MIN_RATE && tier !== "heavy",
+    belowDemotionThreshold: enough && recentRate !== null && recentRate < DEMOTION_BELOW_RATE,
   };
 }
 
