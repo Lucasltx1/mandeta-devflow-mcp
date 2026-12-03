@@ -581,6 +581,13 @@ export async function updateTask(
   }
   const reset = input.reset === true;
   if (reset) {
+    // A split parent must wait for its children; resetting it would let it close before them.
+    const openChild = await env.DB.prepare("SELECT seq_num FROM tasks WHERE parent_task_id = ?1 AND status <> 'COMPLETE' LIMIT 1")
+      .bind(task.id)
+      .first<{ seq_num: number }>();
+    if (openChild !== null) {
+      throw new ServiceError("conflict", `task ${task.seq} has open subtasks (e.g. ${openChild.seq_num}); finish or reset them first`);
+    }
     if (task.claimedBy !== null) await coord.releaseTaskLease({ taskId: task.id, agent: task.claimedBy });
     set("status", "PENDING");
     set("claimed_by", null);

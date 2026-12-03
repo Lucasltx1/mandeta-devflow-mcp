@@ -154,6 +154,7 @@ describe("split_task", () => {
       [4, "light", parent.id, "PENDING"],
     ]);
 
+    await expect(wf.updateTask(h.env, h.coord, { project_slug: slug, task: 1, reset: true })).rejects.toEqual(withCode("conflict"));
     await wf.claimTask(h.env, h.coord, { project_slug: slug, task: 3, agent: "antigravity" });
     await wf.completeTask(h.env, h.coord, { project_slug: slug, task: 3, agent: "antigravity", status: "COMPLETE", report: "a" });
     expect((await wf.getTask(h.env, projectId, 1)).status).toBe("BLOCKED");
