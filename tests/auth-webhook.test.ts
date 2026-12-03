@@ -411,7 +411,7 @@ corpo
       };
       const res = await deliver(pushPayload({ commits: [{ added: [path], modified: [], removed: [] }] }), { skillFiles });
       expect(res.status).toBe(202);
-      expect(reads).toEqual([`${path}@${AFTER}`]);
+      expect(reads).toContain(`${path}@${AFTER}`); // other APPROVED skills of this file may be checked too
       expect(await statusOf(name)).toBe("ACTIVE");
       expect(queue.sendBatch).toHaveBeenCalledTimes(1);
     });
@@ -499,6 +499,22 @@ describe("GitHubClient default-branch guardrail", () => {
     const result = await client.createBranch("feature/tests");
     expect(result.branch).toBe("feature/tests");
     expect(writes(calls)).toHaveLength(1);
+  });
+});
+
+describe("GitHubClient.listPullRequestFiles", () => {
+  const client = (fetcher: typeof fetch) =>
+    new GitHubClient({ ...env, GITHUB_TOKEN: "t".repeat(40), GITHUB_REPO_OWNER: "acme", GITHUB_REPO_NAME: "app" } as never, { fetcher });
+
+  it("lists the changed paths of a PR and flags a full page as truncated", async () => {
+    const urls: string[] = [];
+    const page = (n: number) => Array.from({ length: n }, (_, i) => ({ filename: `f${i}.ts`, status: "modified" }));
+    const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+    const one = await client(async (input) => (urls.push(String(input instanceof Request ? input.url : input)), json(page(1)))).listPullRequestFiles(7);
+    expect(one).toEqual({ files: [{ path: "f0.ts", status: "modified" }], truncated: false });
+    expect(urls[0]).toBe("https://api.github.com/repos/acme/app/pulls/7/files?per_page=100");
+    expect((await client(async () => json(page(100))).listPullRequestFiles(7)).truncated).toBe(true);
+    await expect(client(async () => json([])).listPullRequestFiles(0)).rejects.toThrow();
   });
 });
 

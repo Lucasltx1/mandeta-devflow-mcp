@@ -19,6 +19,7 @@ export const MAX_SKILL_BYTES = 20 * 1024;
 export const SKILL_NAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
 const VERSION_RE = /^\d{1,4}\.\d{1,4}\.\d{1,4}$/;
 const FRONTMATTER_RE = /^---\n([\s\S]*?)\n---\n/;
+const INVISIBLE_RE = /[­͏؜ᅟᅠ឴឵᠎​-‏‪-‮⁠-⁤⁦-⁯ㅤ︀-️﻿ﾠ]/;
 
 export const skillPath = (name: string): string => `skills/${name}/SKILL.md`;
 const SKILL_PATH_RE = /^skills\/([a-z0-9-]{1,64})\/SKILL\.md$/;
@@ -78,6 +79,8 @@ export function validateSkillContent(raw: unknown, expected: { name: string; aut
   if (bytes > MAX_SKILL_BYTES) throw invalid(`content is ${bytes} bytes; the limit is ${MAX_SKILL_BYTES}`);
   // eslint-disable-next-line no-control-regex
   if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(content)) throw invalid("content has control characters");
+  // Invisible and bidi characters hide text from reviewers and from the denylist.
+  if (INVISIBLE_RE.test(content)) throw invalid("content has invisible or bidirectional control characters");
 
   const fields = parseFrontmatter(content);
   const allowed = new Set(["name", "description", "version", "author_agent"]);
@@ -90,7 +93,9 @@ export function validateSkillContent(raw: unknown, expected: { name: string; aut
   const description = fields["description"] ?? "";
   if (description === "" || description.length > 1024) throw invalid("frontmatter description must have 1-1024 chars");
 
-  const hit = SKILL_DENYLIST.find((d) => d.pattern.test(content));
+  // NFKC folds compatibility look-alikes (fullwidth letters, non-breaking spaces) before matching.
+  const folded = content.normalize("NFKC");
+  const hit = SKILL_DENYLIST.find((d) => d.pattern.test(folded));
   if (hit !== undefined) throw invalid(`content refused by the denylist: ${hit.reason}`);
   return { name: expected.name, description, version, author_agent: expected.author };
 }

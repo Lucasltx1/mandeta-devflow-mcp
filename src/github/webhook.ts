@@ -173,9 +173,12 @@ async function enqueuePush(env: WebhookEnv, commitSha: string, changes: FileChan
   });
 }
 
-/** Skill activation (task 19) never blocks indexing: failures are logged and retried on a later push. */
+/**
+ * Skill activation (task 19) runs on every push to the default branch, so an approved skill whose
+ * activation failed earlier is reconciled. It never blocks indexing: failures are only logged.
+ */
 async function activateSkills(env: WebhookEnv, files: SkillFileReader | undefined, commitSha: string, changes: FileChanges): Promise<void> {
-  if (files === undefined || ![...changes.upserts, ...changes.deletes].some((p) => p.startsWith("skills/"))) return;
+  if (files === undefined) return;
   try {
     const result = await activateSkillsFromPush(env, files, commitSha, changes);
     log.info("webhook.skills", { commitSha, ...result });
