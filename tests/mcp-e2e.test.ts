@@ -157,6 +157,7 @@ describe("/mcp protocol surface", () => {
         "revoke_skill",
         "list_skills",
         "get_skill",
+        "agent_stats",
       ]),
     );
     expect(tools.every((t) => t.inputSchema !== undefined)).toBe(true);
@@ -248,6 +249,17 @@ describe("/mcp full workflow", () => {
     await ok("complete_task", { project_slug: slug, task: 2, agent: "antigravity", status: "COMPLETE", report: "ok" });
     const status = await ok<{ next: { seq: number; assignee: string }[] }>("project_status", { project_slug: slug });
     expect(status.next).toEqual([expect.objectContaining({ seq: 1, assignee: "claude" })]);
+  });
+
+  it("agent_stats reports per-family metrics and zeros for an agent without history", async () => {
+    const fresh = uniqueSlug("stats");
+    expect(await ok("agent_stats", { agent: fresh })).toEqual([
+      expect.objectContaining({ agent: fresh, tasksReviewed: 0, firstRoundApprovalRate: null, eligibleForPromotion: false }),
+    ]);
+    const all = await ok<{ agent: string }[]>("agent_stats");
+    expect(all.map((s) => s.agent)).toContain("claude");
+    const bad = await tool("agent_stats", { agent: "" });
+    expect(bad.isError).toBe(true);
   });
 
   it("complete_task → REVIEW → review_task posts the verdict on the PR and closes the task", async () => {

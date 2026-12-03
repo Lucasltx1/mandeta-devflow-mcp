@@ -50,7 +50,7 @@ Construir um servidor MCP remoto hospedado na Cloudflare (`mandeta-devflow-mcp`)
 ## Modelo de dados
 Tabelas no **Cloudflare D1** (`migrations/0001_init.sql`):
 - `projects`: `id`, `slug` (unique), `name`, `summary`, `spec_md`, `repo_owner`, `repo_name`, `default_branch`, `created_at`.
-- `tasks`: `id`, `project_id`, `seq_num`, `title`, `description`, `kind` (`build|ui|test`), `status` (`PENDING|IN_PROGRESS|REVIEW|COMPLETE|BLOCKED`), `assignee`, `claimed_by`, `lease_expires_at`, `files_json`, `acceptance_json`, `spec_sections_json`, `verify_cmd`, `depends_on_json`, `branch_name`, `pr_url`, `report`, `implemented_by`, `reviewer`, `review_feedback`, `review_rounds` (`migrations/0002_review.sql`), `weight` (`heavy|light`), `parent_task_id` (`migrations/0004_agent_layers.sql`), `created_at`, `updated_at`.
+- `tasks`: `id`, `project_id`, `seq_num`, `title`, `description`, `kind` (`build|ui|test`), `status` (`PENDING|IN_PROGRESS|REVIEW|COMPLETE|BLOCKED`), `assignee`, `claimed_by`, `lease_expires_at`, `files_json`, `acceptance_json`, `spec_sections_json`, `verify_cmd`, `depends_on_json`, `branch_name`, `pr_url`, `report`, `implemented_by`, `reviewer`, `review_feedback`, `review_rounds` (`migrations/0002_review.sql`), `weight` (`heavy|light`), `parent_task_id` (`migrations/0004_agent_layers.sql`), `reviewed_at` (`migrations/0007_task_reviewed_at.sql`: `review_task` registrou veredito), `created_at`, `updated_at`.
 - `task_handoffs`: `id`, `task_id`, `from_agent`, `to_agent`, `summary`, `files_touched_json`, `next_steps`, `kind` (`manual|rebalance|lease_expired`), `expired_lease_at` (único por tarefa quando preenchido; `migrations/0005_checkpoints.sql`), `created_at`.
 - `task_checkpoints` (`migrations/0005_checkpoints.sql`): `id`, `task_id`, `agent`, `checkpoint_json`, `created_at`; os 20 mais recentes por tarefa.
 - `agent_profiles`: `agent_id` (PK: `claude`, `antigravity`, `codex`, ou subagente), `display_name`, `capabilities_json`, `quota_status` (`available|throttled|exhausted`), `tier` (`heavy|light|probation`, `migrations/0004_agent_layers.sql`), `max_context_tokens`, `priority_order`, `updated_at`.
@@ -67,7 +67,7 @@ Estado transacional no **Durable Object (`AgentCoordinatorDO`)**:
 - `ALL /mcp` (autenticado via `Authorization: Bearer <MCP_AUTH_TOKEN>`): expõe as ferramentas MCP e Prompts:
   - Linguagem Padrão: `command` (roteador em linguagem natural) + MCP Prompts (`resumo-projeto`, `redistribuir-ia`, `handoff-subagente`, `buscar-contexto`)
   - Fluxo: `create_project`, `project_status`, `claim_task`, `heartbeat_task`, `handoff_task`, `complete_task`, `update_task`, `review_task`, `split_task`
-  - Coordenação & Contexto: `acquire_file_lock`, `release_file_lock`, `set_agent_quota`, `set_agent_tier`, `rebalance_tasks`, `get_context_pack`
+  - Coordenação & Contexto: `acquire_file_lock`, `release_file_lock`, `set_agent_quota`, `set_agent_tier`, `agent_stats`, `rebalance_tasks`, `get_context_pack`
   - Memória: `save_memory`, `query_memory`
   - GitHub & Vectorize: `semantic_search`, `get_tree`, `get_file`, `search_code`, `recent_commits`, `list_pull_requests`, `get_pr_diff`, `trigger_reindex` (`target`: `active`|`next`, backfill de memórias com `memory_after_id`), `index_status`, `vector_eval`
   - Escrita GitHub: `create_branch`, `commit_files`, `open_pull_request`, `comment_pr`
@@ -109,8 +109,9 @@ Decisões do operador em 2026-12-03 (ver `docs/DECISIONS.md`). Tarefas 16 a 21.
 - `list_skills()` e `get_skill(name)` servem só skills `ACTIVE`, com `content_sha`.
 
 ### Confiabilidade por agente
-- `agent_stats` (tool) calcula por agente, a partir de `tasks`, `task_handoffs` e `skills`: tarefas concluídas, aprovação na 1ª rodada, média de `review_rounds`, handoffs por lease expirado e skills revogadas.
-- Rebaixamento automático: aprovação na 1ª rodada < 50% em 10+ tarefas revisadas → `probation`. Promoção nunca é automática: `agent_stats` indica quem está elegível (≥ 10 revisadas e ≥ 80% aprovadas na 1ª rodada) e o operador aplica com `set_agent_tier`.
+- `agent_stats` (tool) calcula por família de agente (`claude:tests` conta para `claude`), a partir de `tasks`, `task_handoffs` e `skills`: tarefas concluídas, revisadas (com veredito de `review_task`, `reviewed_at`), aprovação na 1ª rodada (revisada, `COMPLETE` e `review_rounds = 0`), média de `review_rounds` das revisadas, handoffs `lease_expired` e skills revogadas (exceto as substituídas por versão nova, `revoked_by = system`). Sem histórico: contagens zero e taxas `null`.
+- O histórico anterior à migração 0007 conta como revisado só onde houve revisão com certeza: `review_rounds > 0`, ou tarefa `COMPLETE` com PR.
+- Rebaixamento automático: aprovação na 1ª rodada < 50% em 10+ tarefas revisadas → `probation`. Promoção nunca é automática: `agent_stats` indica quem está elegível (≥ 10 revisadas e ≥ 80% aprovadas na 1ª rodada) e o operador aplica com `set_agent_tier`. O rebaixamento é checado após cada veredito de `review_task` sobre a família de quem implementou; falha nessa checagem é registrada em log e não desfaz o veredito.
 
 ## Interface
 Não há painel web nem API REST (`/api/*`). Toda a interação do operador e das IAs acontece pelas ferramentas e prompts MCP do endpoint `/mcp` (ver `docs/DECISIONS.md`, 2026-12-02).
