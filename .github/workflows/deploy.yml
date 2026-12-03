@@ -40,11 +40,15 @@ jobs:
       - name: Resolve range start (last production deploy)
         id: range
         run: |
-          if sha=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${DEPLOYED_TAG}" --jq .object.sha 2>/dev/null); then
-            echo "before=${sha}" >> "$GITHUB_OUTPUT"
-          else
+          # Fall back only when the tag does not exist (HTTP 404); any other API failure blocks.
+          if out=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${DEPLOYED_TAG}" --jq .object.sha 2>&1); then
+            echo "before=${out}" >> "$GITHUB_OUTPUT"
+          elif printf '%s' "${out}" | grep -q 'HTTP 404'; then
             echo "::warning::tag ${DEPLOYED_TAG} not found; bootstrapping from the push's previous commit"
             echo "before=${EVENT_BEFORE}" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::could not read tag ${DEPLOYED_TAG}: ${out}"
+            exit 1
           fi
         env:
           GH_TOKEN: ${{ github.token }}
@@ -72,8 +76,6 @@ jobs:
     needs: [ci, release-gate]
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    permissions:
-      contents: write # only to move the deployed/production tag
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -91,6 +93,15 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
+  # Separate job so the write token never coexists with npm ci / wrangler and the Cloudflare secrets.
+  record-deploy:
+    needs: deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write # only to move the deployed/production tag
+    steps:
       - name: Record deployed commit
         run: |
           if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${DEPLOYED_TAG}" >/dev/null 2>&1; then
