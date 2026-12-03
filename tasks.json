@@ -427,7 +427,7 @@
       ],
       "kind": "build",
       "assignee": "claude",
-      "reviewer": "codex",
+      "reviewer": "antigravity",
       "acceptance": [
         "ci.yml roda typecheck e testes em todo PR",
         "deploy.yml so publica apos CI verde e release gate aprovado; migracoes D1 remotas antes do deploy",
@@ -503,7 +503,7 @@
       ],
       "kind": "build",
       "assignee": "claude",
-      "reviewer": "codex",
+      "reviewer": "antigravity",
       "acceptance": [
         "sem VECTORIZE_NEXT o comportamento atual nao muda",
         "com VECTORIZE_NEXT, upsert/delete vao para os dois indices e falha no candidato nao derruba o ativo",
@@ -527,5 +527,5 @@
       "finished_at": null
     }
   ],
-  "updated_at": "2026-12-03T09:22:31"
+  "updated_at": "2026-12-03T09:32:07"
 }
