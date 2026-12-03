@@ -23,6 +23,7 @@ import { ServiceError } from "../services/errors";
 import { backfillMemoryVectors, queryMemory, saveMemory } from "../services/memory";
 import { rebalanceTasks, setAgentQuota, setAgentTier } from "../services/rebalancer";
 import { reviewTask } from "../services/review";
+import { agentStats } from "../services/stats";
 import { getSkill, listSkills, proposeSkill, reviewSkill, revokeSkill } from "../services/skills";
 import { MAX_SUBTASKS, splitTask } from "../services/split";
 import * as workflow from "../services/workflow";
@@ -335,6 +336,16 @@ export function buildMcpServer({ env, coord }: McpDeps): McpServer {
       annotations: WRITE,
     },
     (a) => run(() => setAgentTier(env, a)),
+  );
+  server.registerTool(
+    "agent_stats",
+    {
+      description:
+        "Confiabilidade por família de agente: tarefas concluídas e revisadas, aprovação na 1ª rodada, média de rodadas, handoffs por lease expirado, skills revogadas. Mostra quem é elegível a promoção (>= 10 revisadas e >= 80%); promover é só com set_agent_tier. Abaixo de 50% com 10+ revisadas o rebaixamento para probation é automático.",
+      inputSchema: { agent: agent.optional() },
+      annotations: READ,
+    },
+    (a) => run(() => agentStats(env, a)),
   );
   server.registerTool(
     "rebalance_tasks",

@@ -9,6 +9,7 @@
  */
 import { logger } from "../logger";
 import { ServiceError, agentId, invalid, oneOf, optString, reqString } from "./errors";
+import { enforceDemotion } from "./stats";
 import { assertHeavy } from "./tiers";
 import { agentMatchesAssignee, getProject, getTask, getTaskById, resumeParentIfDone, rootAgent, type Task, type WorkflowEnv } from "./workflow";
 
@@ -68,13 +69,13 @@ async function recordVerdict(env: WorkflowEnv, task: Task, agent: string, verdic
   const stmt =
     verdict === "APPROVED"
       ? env.DB.prepare(
-          `UPDATE tasks SET status = 'COMPLETE', reviewer = COALESCE(reviewer, ?1), review_feedback = ?2, updated_at = ?3
+          `UPDATE tasks SET status = 'COMPLETE', reviewer = COALESCE(reviewer, ?1), review_feedback = ?2, updated_at = ?3, reviewed_at = ?3
             WHERE id = ?4 AND status = 'REVIEW' RETURNING id`,
         )
       : env.DB.prepare(
           `UPDATE tasks SET status = 'PENDING', assignee = COALESCE(implemented_by, assignee), claimed_by = NULL,
                             lease_expires_at = NULL, reviewer = COALESCE(reviewer, ?1), review_feedback = ?2,
-                            review_rounds = review_rounds + 1, updated_at = ?3
+                            review_rounds = review_rounds + 1, updated_at = ?3, reviewed_at = ?3
             WHERE id = ?4 AND status = 'REVIEW' RETURNING id`,
         );
   // Pin the reviewer's family (codex, not codex:a) so another subagent of it can review later rounds.
@@ -110,6 +111,15 @@ export async function reviewTask(
   await recordVerdict(env, task, agent, verdict, feedback);
   log.info("task.reviewed", { taskId: task.id, agent, verdict, pr: prNumber });
   if (verdict === "APPROVED") await resumeParentIfDone(env, task);
+  const implementer = task.implementedBy ?? task.assignee;
+  if (implementer !== null) {
+    // Automatic demotion never blocks a verdict that is already recorded.
+    try {
+      await enforceDemotion(env, implementer);
+    } catch (error) {
+      log.error("task.demotion_check_failed", { taskId: task.id, implementer, error });
+    }
+  }
   const reviewed = await getTaskById(env, task.id);
   if (prNumber === null || headSha === null) return { task: reviewed, comment: null, commentError: null };
 
