@@ -174,7 +174,7 @@ Cada `push` na branch padrão valida `X-Hub-Signature-256` e enfileira na `INDEX
 - **Fluxo multiagente**: `create_project`, `project_status`, `claim_task`, `heartbeat_task`, `handoff_task`, `complete_task`, `update_task`
 - **Coordenação & contexto**: `acquire_file_lock`, `release_file_lock`, `set_agent_quota`, `rebalance_tasks`, `get_context_pack`
 - **Memória compartilhada**: `save_memory`, `query_memory`
-- **GitHub & Vectorize**: `semantic_search`, `get_tree`, `get_file`, `search_code`, `recent_commits`, `list_pull_requests`, `get_pr_diff`, `trigger_reindex`, `index_status`
+- **GitHub & Vectorize**: `semantic_search`, `get_tree`, `get_file`, `search_code`, `recent_commits`, `list_pull_requests`, `get_pr_diff`, `trigger_reindex` (`target=next` + backfill de memórias), `index_status`, `vector_eval`
 - **Escrita protegida (bloqueada na branch padrão)**: `create_branch`, `commit_files`, `open_pull_request`, `comment_pr`
 
 ### Comandos em linguagem padrão (tool `command`)
@@ -211,3 +211,19 @@ Secrets do repositório (Settings → Secrets and variables → Actions, ou `gh 
 - `CLOUDFLARE_API_TOKEN`: token criado em My Profile → API Tokens a partir do modelo **Edit Cloudflare Workers**, acrescentando **D1: Edit** e **Queues: Edit**, restrito à sua conta. Se o deploy falhar com erro de autorização, o log do wrangler indica a permissão que falta.
 
 Rodar o gate localmente (ex.: conferir um commit): `GITHUB_TOKEN=$(gh auth token) GITHUB_REPOSITORY=<owner>/<repo> GITHUB_SHA=<sha> node scripts/release-gate.mjs`.
+
+### Blue/green do Vectorize
+Mudanças que afetam o banco vetorial (modelo de embedding, dimensões, metadados) nunca alteram o índice ativo no lugar. O índice ativo (`VECTORIZE`) continua servindo todas as buscas enquanto um índice candidato (`VECTORIZE_NEXT`) é preenchido e avaliado.
+
+1. **Criar o candidato**: Actions → **Vectorize provision** → Run workflow, com `index_name` (`mandeta-devflow-index-vN`) e o modelo. O workflow cria o índice e os metadata indexes (`scope`, `category`, `project_id`). O token precisa também de **Vectorize: Edit**.
+2. **PR de ligação** (passa pelas 3 camadas): em `wrangler.jsonc`, adicione `{ "binding": "VECTORIZE_NEXT", "index_name": "mandeta-devflow-index-vN" }` e, se o modelo mudar, `"EMBEDDING_MODEL_NEXT": "<modelo>"` em `vars`. Depois do deploy, toda escrita (webhook, `trigger_reindex`, `save_memory`) vai para os dois índices; falha no candidato só gera log `index.candidate_write_failed` e nunca derruba o ativo.
+3. **Preencher**: `trigger_reindex(mode="full", target="next")`. A resposta traz `memories.nextCursor`; enquanto não for `null`, repita com `memory_after_id=<nextCursor>` (as memórias de agentes moram no mesmo índice e precisam ir junto). Acompanhe com `index_status` (campo `candidate`) até `filesIndexed` do candidato igual ao ativo. Para reparar lacunas: `trigger_reindex(mode="incremental", target="next")`.
+4. **Avaliar**: `vector_eval` (padrão: `tests/fixtures/golden-queries.json` da branch padrão; ou `queries=[{query, expected_paths}]`). Compare `recallAtK` e `mrr` de `active` e `candidate`; `delta` positivo = candidato melhor. Cole o relatório no PR de promoção.
+5. **PR de promoção** (passa pelas 3 camadas): em `wrangler.jsonc`, troque o `index_name` de `VECTORIZE` para o candidato, defina `"EMBEDDING_MODEL"` com o modelo do candidato (se mudou) e remova `VECTORIZE_NEXT`/`EMBEDDING_MODEL_NEXT`. Inclua uma migração `migrations/000N_promote_index_vN.sql`:
+   ```sql
+   DELETE FROM indexed_files;
+   INSERT INTO indexed_files SELECT * FROM indexed_files_next;
+   DELETE FROM indexed_files_next;
+   ```
+   O deploy aplica a migração e publica o Worker. Por segurança, rode `trigger_reindex(mode="incremental")` depois.
+6. **Rollback**: PR revertendo a promoção (volta o `index_name` antigo e o modelo). O índice antigo não recebeu escritas depois da promoção, então em seguida rode `trigger_reindex(mode="full")` e o backfill de memórias no ativo (`trigger_reindex(mode="full", memories=true)`, repetindo com `memory_after_id`). Só apague o índice antigo (`npx wrangler vectorize delete <nome>`) quando não precisar mais de rollback.

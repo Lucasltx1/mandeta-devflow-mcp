@@ -5,7 +5,13 @@ import type { IndexJobMessage } from "../src/github/types";
 import { MAX_CHUNK_CHARS, MAX_CHUNK_LINES, chunkFile } from "../src/indexing/chunker";
 import { MAX_INDEX_FILE_BYTES, checkContent, checkPath, checkSize } from "../src/indexing/filter";
 import { enqueueReindex, handleIndexBatch, processIndexJob, type IndexingEnv } from "../src/indexing/queue-consumer";
-import { codeVectorIds, getIndexStatus, semanticSearch } from "../src/indexing/search";
+import { ConfigError } from "../src/env";
+import { parseGoldenQueries, scoreHits, vectorEval } from "../src/indexing/eval";
+import { codeVectorIds, getIndexStatus, SearchInputError, semanticSearch } from "../src/indexing/search";
+import { parseTargetName } from "../src/indexing/targets";
+import { backfillMemoryVectors, saveMemory } from "../src/services/memory";
+import { createProject } from "../src/services/workflow";
+import goldenFixture from "./fixtures/golden-queries.json";
 
 const enc = new TextEncoder();
 const COMMIT = "c".repeat(40);
@@ -103,8 +109,39 @@ const blobSha = (s: string): string =>
   `f${[...s].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7).toString(16).padStart(39, "0")}`;
 const b64 = (s: string): string => btoa(String.fromCharCode(...enc.encode(s)));
 
-function harness(files: Record<string, string>, opts: { aiFail?: boolean } = {}) {
+interface CandidateOptions {
+  readonly model?: string;
+  readonly failWrites?: boolean;
+}
+
+function fakeIndex(store: Map<string, StoredVector>, failWrites = false) {
+  const guard = (): void => {
+    if (failWrites) throw new Error("candidate index down");
+  };
+  return {
+    upsert: async (vs: StoredVector[]) => {
+      guard();
+      for (const v of vs) store.set(v.id, v);
+      return { mutationId: "m" };
+    },
+    deleteByIds: async (ids: string[]) => {
+      guard();
+      for (const id of ids) store.delete(id);
+      return { mutationId: "m" };
+    },
+    query: async (_v: number[], o: { topK: number; filter: { scope: string } }) => {
+      const matches = [...store.values()]
+        .filter((v) => v.metadata.scope === o.filter.scope)
+        .slice(0, o.topK)
+        .map((v) => ({ id: v.id, score: 0.9, metadata: v.metadata }));
+      return { count: matches.length, matches };
+    },
+  };
+}
+
+function harness(files: Record<string, string>, opts: { aiFail?: boolean; next?: CandidateOptions } = {}) {
   const vectors = new Map<string, StoredVector>();
+  const nextVectors = new Map<string, StoredVector>();
   const sent: IndexJobMessage[] = [];
   const json = (body: unknown, status = 200): Response => new Response(JSON.stringify(body), { status });
   const fetcher = (async (input: RequestInfo | URL) => {
@@ -130,28 +167,19 @@ function harness(files: Record<string, string>, opts: { aiFail?: boolean } = {})
   const testEnv = {
     ...env,
     AI: {
-      run: async (_model: string, input: { text: string[] }) => {
+      run: async (model: string, input: { text: string[] }) => {
         if (opts.aiFail === true) throw new Error("AI down");
-        return { data: input.text.map((s) => Array.from({ length: 1024 }, (_, i) => ((s.length + i) % 7) / 7)) };
+        const dims = model === "@cf/baai/bge-base-en-v1.5" ? 768 : 1024;
+        return { data: input.text.map((s) => Array.from({ length: dims }, (_, i) => ((s.length + i) % 7) / 7)) };
       },
     },
-    VECTORIZE: {
-      upsert: async (vs: StoredVector[]) => {
-        for (const v of vs) vectors.set(v.id, v);
-        return { mutationId: "m" };
-      },
-      deleteByIds: async (ids: string[]) => {
-        for (const id of ids) vectors.delete(id);
-        return { mutationId: "m" };
-      },
-      query: async (_v: number[], o: { topK: number; filter: { scope: string } }) => {
-        const matches = [...vectors.values()]
-          .filter((v) => v.metadata.scope === o.filter.scope)
-          .slice(0, o.topK)
-          .map((v) => ({ id: v.id, score: 0.9, metadata: v.metadata }));
-        return { count: matches.length, matches };
-      },
-    },
+    VECTORIZE: fakeIndex(vectors),
+    ...(opts.next === undefined
+      ? {}
+      : {
+          VECTORIZE_NEXT: fakeIndex(nextVectors, opts.next.failWrites === true),
+          ...(opts.next.model === undefined ? {} : { EMBEDDING_MODEL_NEXT: opts.next.model }),
+        }),
     INDEX_QUEUE: {
       sendBatch: async (batch: { body: IndexJobMessage }[]) => {
         sent.push(...batch.map((b) => b.body));
@@ -159,7 +187,7 @@ function harness(files: Record<string, string>, opts: { aiFail?: boolean } = {})
     },
   } as unknown as IndexingEnv;
 
-  return { env: testEnv, vectors, sent, fetcher, github: new GitHubClient(testEnv, { fetcher }) };
+  return { env: testEnv, vectors, nextVectors, sent, fetcher, github: new GitHubClient(testEnv, { fetcher }) };
 }
 
 async function indexedRows(): Promise<{ path: string; chunk_count: number }[]> {
@@ -170,7 +198,7 @@ async function indexedRows(): Promise<{ path: string; chunk_count: number }[]> {
 describe("indexing pipeline", () => {
   // indexed_files is only used by this file; start each test from an empty index.
   beforeEach(async () => {
-    await env.DB.prepare("DELETE FROM indexed_files").run();
+    await env.DB.batch([env.DB.prepare("DELETE FROM indexed_files"), env.DB.prepare("DELETE FROM indexed_files_next")]);
   });
   afterEach(() => {
     vi.unstubAllGlobals();
@@ -266,5 +294,150 @@ describe("indexing pipeline", () => {
     expect(hit.blobSha).toBe(blobSha(bigTs));
     await expect(semanticSearch(h.env, { query: " ", scope: "repo-code" })).rejects.toThrow();
     await expect(semanticSearch(h.env, { query: "x", scope: "other" as "repo-code" })).rejects.toThrow();
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Blue/green: candidate index (VECTORIZE_NEXT), memories, vector_eval
+// ---------------------------------------------------------------------------------------------
+
+async function nextRows(): Promise<{ path: string; chunk_count: number }[]> {
+  return (
+    await env.DB.prepare("SELECT path, chunk_count FROM indexed_files_next ORDER BY path").all<{ path: string; chunk_count: number }>()
+  ).results;
+}
+
+describe("blue/green candidate index", () => {
+  beforeEach(async () => {
+    await env.DB.batch([env.DB.prepare("DELETE FROM indexed_files"), env.DB.prepare("DELETE FROM indexed_files_next")]);
+  });
+
+  it("without a candidate nothing changes and index_status reports none", async () => {
+    const h = harness({ "src/a.ts": "export const a = 1;\n" });
+    await enqueueReindex(h.env, "full", h.github);
+    await processIndexJob(h.env, h.github, h.sent[0]!);
+    expect(h.nextVectors.size).toBe(0);
+    expect(await nextRows()).toEqual([]);
+    expect((await getIndexStatus(h.env)).candidate).toBeNull();
+    await expect(enqueueReindex(h.env, "full", h.github, "next")).rejects.toBeInstanceOf(SearchInputError);
+  });
+
+  it("writes and deletes in both indexes, each with its own bookkeeping", async () => {
+    const h = harness({ "src/a.ts": bigTs, "src/b.ts": "export const b = 1;\n" }, { next: {} });
+    await enqueueReindex(h.env, "full", h.github);
+    await processIndexJob(h.env, h.github, h.sent[0]!);
+    expect(h.nextVectors.size).toBe(h.vectors.size);
+    expect(await nextRows()).toEqual(await indexedRows());
+    const status = await getIndexStatus(h.env);
+    expect(status.candidate).toMatchObject({ model: "@cf/baai/bge-m3", dimensions: 1024, filesIndexed: 2, chunksTotal: h.vectors.size });
+
+    await processIndexJob(h.env, h.github, { type: "index_files", syncRunId: 0, commitSha: COMMIT, upserts: [], deletes: ["src/a.ts"] });
+    expect((await nextRows()).map((r) => r.path)).toEqual(["src/b.ts"]);
+    expect(h.nextVectors.size).toBe(h.vectors.size);
+  });
+
+  it("a candidate failure never fails the job; target=next repairs the candidate later", async () => {
+    const files = { "src/a.ts": bigTs, "README.md": "# Hi\nok\n" };
+    const broken = harness(files, { next: { failWrites: true } });
+    await enqueueReindex(broken.env, "full", broken.github);
+    expect(await processIndexJob(broken.env, broken.github, broken.sent[0]!)).toMatchObject({ indexed: 2 });
+    expect((await indexedRows()).map((r) => r.path)).toEqual(["README.md", "src/a.ts"]);
+    expect(await nextRows()).toEqual([]);
+
+    const healthy = harness(files, { next: {} });
+    const plan = await enqueueReindex(healthy.env, "incremental", healthy.github, "next");
+    expect(plan.upserts).toBe(2);
+    expect(healthy.sent.every((job) => job.target === "next")).toBe(true);
+    await processIndexJob(healthy.env, healthy.github, healthy.sent[0]!);
+    expect(await nextRows()).toEqual(await indexedRows());
+    expect(healthy.vectors.size).toBe(0); // the "next" job never touches the active index
+  });
+
+  it("a target=next job fails (and retries) when the candidate is down", async () => {
+    const h = harness({ "src/a.ts": "export const a = 1;\n" }, { next: { failWrites: true } });
+    await enqueueReindex(h.env, "full", h.github, "next");
+    await expect(processIndexJob(h.env, h.github, h.sent[0]!)).rejects.toThrow("candidate index down");
+  });
+
+  it("embeds the candidate with its own model and searches it on request", async () => {
+    const h = harness({ "src/a.ts": "export const a = 1;\n" }, { next: { model: "@cf/baai/bge-base-en-v1.5" } });
+    await enqueueReindex(h.env, "full", h.github);
+    await processIndexJob(h.env, h.github, h.sent[0]!);
+    expect([...h.vectors.values()][0]?.values).toHaveLength(1024);
+    expect([...h.nextVectors.values()][0]?.values).toHaveLength(768);
+    expect((await getIndexStatus(h.env)).candidate).toMatchObject({ model: "@cf/baai/bge-base-en-v1.5", dimensions: 768 });
+    const hits = await semanticSearch(h.env, { query: "a", scope: "repo-code", target: "next" });
+    expect(hits.map((x) => (x as { path: string }).path)).toEqual(["src/a.ts"]);
+  });
+
+  it("rejects an unknown embedding model and an invalid target", async () => {
+    const h = harness({}, { next: { model: "@cf/unknown/model" } });
+    await expect(semanticSearch(h.env, { query: "a", scope: "repo-code", target: "next" })).rejects.toBeInstanceOf(ConfigError);
+    expect(() => parseTargetName("blue")).toThrow(SearchInputError);
+    expect(parseTargetName(undefined)).toBe("active");
+  });
+
+  it("memories are mirrored into the candidate and can be backfilled in pages", async () => {
+    const broken = harness({}, { next: { failWrites: true } });
+    const slug = `bg-${Date.now().toString(36)}`;
+    await createProject(broken.env as unknown as Parameters<typeof createProject>[0], { slug, name: "BG" });
+    const memEnv = broken.env as unknown as Parameters<typeof saveMemory>[0];
+    const first = await saveMemory(memEnv, { project_slug: slug, category: "adr", title: "Usar D1", content: "estado no d1", author_agent: "claude" });
+    expect(broken.vectors.has(`m:${first.id}`)).toBe(true); // saved despite the candidate failure
+    expect(broken.nextVectors.size).toBe(0);
+
+    const healthy = harness({}, { next: {} });
+    const healthyEnv = healthy.env as unknown as Parameters<typeof saveMemory>[0];
+    const second = await saveMemory(healthyEnv, { project_slug: slug, category: "pitfall", title: "x", content: "y", author_agent: "codex" });
+    expect(healthy.nextVectors.has(`m:${second.id}`)).toBe(true);
+
+    const page1 = await backfillMemoryVectors(healthyEnv, "next", first.id - 1, 1);
+    expect(page1).toEqual({ target: "next", processed: 1, nextCursor: first.id });
+    expect(healthy.nextVectors.get(`m:${first.id}`)?.metadata).toMatchObject({ scope: "agent-memory", memory_id: first.id, category: "adr" });
+    const rest = await backfillMemoryVectors(healthyEnv, "next", second.id, 500);
+    expect(rest.nextCursor).toBeNull();
+  });
+});
+
+describe("vector_eval", () => {
+  beforeEach(async () => {
+    await env.DB.batch([env.DB.prepare("DELETE FROM indexed_files"), env.DB.prepare("DELETE FROM indexed_files_next")]);
+  });
+
+  it("scores recall@k and reciprocal rank", () => {
+    expect(scoreHits(["x", "a", "a", "b"], ["a", "b"], 2)).toEqual({ recall: 0.5, reciprocalRank: 0.5 });
+    expect(scoreHits(["a", "b"], ["a", "b"], 5)).toEqual({ recall: 1, reciprocalRank: 1 });
+    expect(scoreHits(["x"], ["a"], 5)).toEqual({ recall: 0, reciprocalRank: 0 });
+  });
+
+  it("validates golden queries, and the repository fixture is valid", () => {
+    expect(() => parseGoldenQueries([])).toThrow(SearchInputError);
+    expect(() => parseGoldenQueries([{ query: "q", expected_paths: [] }])).toThrow(SearchInputError);
+    expect(() => parseGoldenQueries([{ query: " ", expected_paths: ["a"] }])).toThrow(SearchInputError);
+    expect(() => parseGoldenQueries(Array.from({ length: 51 }, () => ({ query: "q", expected_paths: ["a"] })))).toThrow(SearchInputError);
+    const fixture = parseGoldenQueries(goldenFixture);
+    expect(fixture.length).toBeGreaterThanOrEqual(10);
+    expect(fixture.every((q) => q.expectedPaths.every((p) => /^(src|scripts)\//.test(p)))).toBe(true);
+  });
+
+  it("compares active and candidate and reports the delta", async () => {
+    const broken = harness({ "src/a.ts": "export const a = 1;\n", "src/b.ts": "export const b = 1;\n" }, { next: { failWrites: true } });
+    await enqueueReindex(broken.env, "full", broken.github);
+    await processIndexJob(broken.env, broken.github, broken.sent[0]!); // candidate stays empty
+    const queries = [{ query: "onde fica a", expected_paths: ["src/a.ts"] }];
+    const report = await vectorEval(broken.env, { k: 5, queries }, async () => {
+      throw new Error("must not load defaults when queries are given");
+    });
+    expect(report).toMatchObject({ k: 5, queryCount: 1, active: { target: "active", recallAtK: 1 }, candidate: { target: "next", recallAtK: 0, mrr: 0 } });
+    expect(report.delta).toEqual({ recallAtK: -1, mrr: -report.active.mrr });
+  });
+
+  it("without a candidate evaluates only the active index and loads default queries", async () => {
+    const h = harness({ "src/a.ts": "export const a = 1;\n" });
+    await enqueueReindex(h.env, "full", h.github);
+    await processIndexJob(h.env, h.github, h.sent[0]!);
+    const report = await vectorEval(h.env, {}, async () => ({ queries: [{ query: "a", expected_paths: ["src/a.ts"] }] }));
+    expect(report).toMatchObject({ k: 5, candidate: null, delta: null, active: { recallAtK: 1, mrr: 1 } });
+    await expect(vectorEval(h.env, { k: 0, queries: [{ query: "a", expected_paths: ["x"] }] }, async () => null)).rejects.toBeInstanceOf(SearchInputError);
   });
 });

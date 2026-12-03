@@ -1,0 +1,19 @@
+{
+  "description": "Consultas-ouro para vector_eval (blue/green do Vectorize). Cada consulta lista os arquivos que uma boa busca repo-code deve retornar. Mantenha os caminhos atualizados quando arquivos forem movidos.",
+  "queries": [
+    { "query": "validar assinatura HMAC do webhook do GitHub", "expected_paths": ["src/github/webhook.ts"] },
+    { "query": "bloquear escrita direta na branch padrão do repositório", "expected_paths": ["src/github/client.ts"] },
+    { "query": "lease de tarefa e locks de arquivo atômicos no Durable Object", "expected_paths": ["src/do/coordinator.ts"] },
+    { "query": "dividir arquivo em chunks preservando números de linha", "expected_paths": ["src/indexing/chunker.ts"] },
+    { "query": "lista de exclusão de segredos e binários na indexação", "expected_paths": ["src/indexing/filter.ts"] },
+    { "query": "redistribuir tarefas quando a cota de um agente acaba", "expected_paths": ["src/services/rebalancer.ts"] },
+    { "query": "montar pacote de contexto dentro do orçamento de tokens", "expected_paths": ["src/services/context-pack.ts"] },
+    { "query": "interpretar comandos em linguagem natural e rotear para ações", "expected_paths": ["src/services/command-interpreter.ts"] },
+    { "query": "autenticação Bearer e JWT do Cloudflare Access", "expected_paths": ["src/auth.ts"] },
+    { "query": "outro agente aprova ou pede mudanças numa tarefa em revisão", "expected_paths": ["src/services/review.ts"] },
+    { "query": "release gate que bloqueia deploy sem PR aprovado", "expected_paths": ["scripts/release-gate-core.ts", "scripts/release-gate.mjs"] },
+    { "query": "salvar decisão arquitetural na memória compartilhada", "expected_paths": ["src/services/memory.ts"] },
+    { "query": "consumidor da fila de indexação com retry", "expected_paths": ["src/indexing/queue-consumer.ts"] },
+    { "query": "índice candidato blue/green e modelo de embedding", "expected_paths": ["src/indexing/targets.ts"] }
+  ]
+}

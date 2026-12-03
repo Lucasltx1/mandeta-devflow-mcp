@@ -3,6 +3,7 @@
  * by the `scope` metadata (`repo-code` | `agent-memory`). Also index_status for the panel/MCP.
  */
 import type { Chunk } from "./chunker";
+import { getTarget, nextTarget, type TargetEnv, type TargetName } from "./targets";
 
 export const EMBEDDING_MODEL = "@cf/baai/bge-m3";
 export const EMBEDDING_DIMENSIONS = 1024;
@@ -21,9 +22,12 @@ export class SearchInputError extends Error {
 interface AiEnv {
   readonly AI: Ai;
 }
-interface VectorEnv {
-  readonly VECTORIZE: VectorizeIndex;
+/** Model + output size to embed with (a VectorTarget satisfies it). */
+export interface EmbeddingSpec {
+  readonly model: string;
+  readonly dimensions: number;
 }
+const DEFAULT_SPEC: EmbeddingSpec = { model: EMBEDDING_MODEL, dimensions: EMBEDDING_DIMENSIONS };
 
 // ---------------------------------------------------------------------------------------------
 // Vector ids (deterministic, <= 64 bytes, so a file's vectors can be deleted without a lookup)
@@ -53,18 +57,21 @@ export function memoryVectorId(memoryId: number): string {
 // ---------------------------------------------------------------------------------------------
 
 /** Embeds texts in batches of EMBED_BATCH_SIZE; validates the returned shape. */
-export async function embedTexts(env: AiEnv, texts: readonly string[]): Promise<number[][]> {
+export async function embedTexts(env: AiEnv, texts: readonly string[], spec: EmbeddingSpec = DEFAULT_SPEC): Promise<number[][]> {
   const vectors: number[][] = [];
   for (let i = 0; i < texts.length; i += EMBED_BATCH_SIZE) {
     const batch = texts.slice(i, i + EMBED_BATCH_SIZE);
-    const output = (await env.AI.run(EMBEDDING_MODEL, { text: batch })) as { data?: unknown };
+    // The model id comes from the EMBEDDING_MODELS allowlist (targets.ts), not from user input.
+    const output = (await (env.AI.run as (model: string, input: { text: string[] }) => Promise<unknown>)(spec.model, { text: batch })) as {
+      data?: unknown;
+    };
     const data = output.data;
     if (!Array.isArray(data) || data.length !== batch.length) {
       throw new Error(`embedding model returned ${Array.isArray(data) ? data.length : "no"} vectors for ${batch.length} inputs`);
     }
     for (const vector of data) {
-      if (!Array.isArray(vector) || vector.length !== EMBEDDING_DIMENSIONS) {
-        throw new Error(`embedding has unexpected dimensions (expected ${EMBEDDING_DIMENSIONS})`);
+      if (!Array.isArray(vector) || vector.length !== spec.dimensions) {
+        throw new Error(`embedding has unexpected dimensions (expected ${spec.dimensions} from ${spec.model})`);
       }
       vectors.push(vector as number[]);
     }
@@ -117,6 +124,8 @@ export interface SemanticSearchInput {
   readonly topK?: number;
   /** Extra exact-match metadata filters (e.g. { category: "adr" } or { project_id: 1 }). */
   readonly filter?: Readonly<Record<string, string | number>>;
+  /** Index to search (default: the active one). */
+  readonly target?: TargetName;
 }
 
 const str = (v: unknown): string => (typeof v === "string" ? v : "");
@@ -148,7 +157,7 @@ function toHit(match: VectorizeMatch, scope: VectorScope): SearchHit {
   };
 }
 
-export async function semanticSearch(env: AiEnv & VectorEnv, input: SemanticSearchInput): Promise<SearchHit[]> {
+export async function semanticSearch(env: AiEnv & TargetEnv, input: SemanticSearchInput): Promise<SearchHit[]> {
   const query = typeof input.query === "string" ? input.query.trim() : "";
   if (query === "" || query.length > MAX_QUERY_CHARS) {
     throw new SearchInputError(`query must have 1-${MAX_QUERY_CHARS} characters`);
@@ -157,8 +166,9 @@ export async function semanticSearch(env: AiEnv & VectorEnv, input: SemanticSear
     throw new SearchInputError("scope must be repo-code or agent-memory");
   }
   const topK = Math.min(Math.max(Math.trunc(input.topK ?? 8), 1), MAX_TOP_K);
-  const [vector] = await embedTexts(env, [query]);
-  const result = await env.VECTORIZE.query(vector ?? [], {
+  const target = getTarget(env, input.target ?? "active");
+  const [vector] = await embedTexts(env, [query], target);
+  const result = await target.index.query(vector ?? [], {
     topK,
     returnMetadata: "all",
     filter: { ...(input.filter ?? {}), scope: input.scope },
@@ -185,19 +195,36 @@ export interface IndexStatus {
     readonly startedAt: number;
     readonly finishedAt: number | null;
   } | null;
+  /** Candidate index (VECTORIZE_NEXT) while a blue/green change is in progress, else null. */
+  readonly candidate: {
+    readonly model: string;
+    readonly dimensions: number;
+    readonly filesIndexed: number;
+    readonly chunksTotal: number;
+    readonly lastIndexedAt: number | null;
+  } | null;
 }
 
-export async function getIndexStatus(env: { readonly DB: D1Database }): Promise<IndexStatus> {
-  const [totals, run] = await env.DB.batch([
-    env.DB.prepare(
-      "SELECT COUNT(*) AS files, COALESCE(SUM(chunk_count), 0) AS chunks, MAX(last_indexed_at) AS last FROM indexed_files",
-    ),
+type Totals = { files?: number; chunks?: number; last?: number | null };
+const TOTALS_SQL = (table: "indexed_files" | "indexed_files_next"): string =>
+  `SELECT COUNT(*) AS files, COALESCE(SUM(chunk_count), 0) AS chunks, MAX(last_indexed_at) AS last FROM ${table}`;
+
+export async function getIndexStatus(env: { readonly DB: D1Database } & TargetEnv): Promise<IndexStatus> {
+  const [totals, run, nextTotals] = await env.DB.batch([
+    env.DB.prepare(TOTALS_SQL("indexed_files")),
     env.DB.prepare(
       `SELECT id, "trigger", commit_sha, status, files_total, files_processed, error_message, started_at, finished_at
          FROM sync_runs ORDER BY started_at DESC, id DESC LIMIT 1`,
     ),
+    env.DB.prepare(TOTALS_SQL("indexed_files_next")),
   ]);
-  const t = (totals?.results[0] ?? {}) as { files?: number; chunks?: number; last?: number | null };
+  const t = (totals?.results[0] ?? {}) as Totals;
+  const next = nextTarget(env);
+  const n = (nextTotals?.results[0] ?? {}) as Totals;
+  const candidate =
+    next === null
+      ? null
+      : { model: next.model, dimensions: next.dimensions, filesIndexed: n.files ?? 0, chunksTotal: n.chunks ?? 0, lastIndexedAt: n.last ?? null };
   const r = run?.results[0] as
     | {
         id: number;
@@ -229,5 +256,6 @@ export async function getIndexStatus(env: { readonly DB: D1Database }): Promise<
             startedAt: r.started_at,
             finishedAt: r.finished_at,
           },
+    candidate,
   };
 }

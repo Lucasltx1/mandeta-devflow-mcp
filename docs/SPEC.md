@@ -22,7 +22,7 @@ Construir um servidor MCP remoto hospedado na Cloudflare (`mandeta-devflow-mcp`)
 4. **Contexto Semântico & Leitura Exata do GitHub**:
    - Indexação automática (inicial + incremental via webhook `push` + fila `INDEX_QUEUE`) no Cloudflare Vectorize (`repo-code`) usando embeddings Workers AI (`@cf/baai/bge-m3`).
    - `semantic_search` retorna trechos com `path`, `start_line`, `end_line`, `blob_sha` e `score`.
-   - Leitura exata: `get_tree`, `get_file` (com intervalo de linhas), `search_code`, `recent_commits`, `list_pull_requests`, `get_pr_diff`, `trigger_reindex`, `index_status`.
+   - Leitura exata: `get_tree`, `get_file` (com intervalo de linhas), `search_code`, `recent_commits`, `list_pull_requests`, `get_pr_diff`, `trigger_reindex`, `index_status`, `vector_eval` (consultas-ouro: recall@k e MRR do índice ativo × candidato).
 5. **Escrita Segura no GitHub**:
    - `create_branch`, `commit_files` (batch via Git Data API), `open_pull_request`, `comment_pr`.
    - Guardrail obrigatório: recusar escrita direta na branch padrão (`GITHUB_DEFAULT_BRANCH`).
@@ -43,7 +43,7 @@ Construir um servidor MCP remoto hospedado na Cloudflare (`mandeta-devflow-mcp`)
 - **Cloudflare Worker Principal (`src/index.ts`)**: Roteador HTTP que atende `/mcp` (Streamable HTTP MCP Server) e `/webhooks/github`; qualquer outro caminho responde `404`.
 - **Durable Object (`AgentCoordinatorDO`)**: Serializa `claim_task`, `heartbeat_task`, expiração automática de leases e `acquire_file_lock` / `release_file_lock`.
 - **Cloudflare D1 (`DB`)**: Persistência relacional de projetos, tarefas, histórico de handoffs, perfis/cotas de agentes, memórias/ADRs, registro de arquivos indexados (`blob_sha`) e execuções de sincronização.
-- **Cloudflare Vectorize (`VECTORIZE`) + Workers AI (`AI`)**: Índice vetorial de 1024 dimensões (`cosine`, modelo `@cf/baai/bge-m3`) segmentado por metadado `scope` (`repo-code` e `agent-memory`).
+- **Cloudflare Vectorize (`VECTORIZE`) + Workers AI (`AI`)**: Índice vetorial de 1024 dimensões (`cosine`, modelo `@cf/baai/bge-m3`) segmentado por metadado `scope` (`repo-code` e `agent-memory`). Modelo configurável por `EMBEDDING_MODEL` (lista fechada em `src/indexing/targets.ts`). Durante uma mudança blue/green, um índice candidato opcional (`VECTORIZE_NEXT`, modelo `EMBEDDING_MODEL_NEXT`) recebe as mesmas escritas, com falhas isoladas do ativo.
 - **Cloudflare Queues (`INDEX_QUEUE`)**: Processa lotes de arquivos modificados/removidos para chunking com preservação de linha, cálculo de embedding e upsert/delete no Vectorize sem estourar limites de CPU do Worker.
 - **Cliente GitHub (`src/github/`)**: Wrapper sobre GitHub REST & Git Data API com controle de rate-limit e bloqueio explícito de commit na branch padrão.
 
@@ -55,6 +55,7 @@ Tabelas no **Cloudflare D1** (`migrations/0001_init.sql`):
 - `agent_profiles`: `agent_id` (PK: `claude`, `antigravity`, `codex`, ou subagente), `display_name`, `capabilities_json`, `quota_status` (`available|throttled|exhausted`), `max_context_tokens`, `priority_order`, `updated_at`.
 - `memories`: `id`, `project_id`, `category` (`adr|pitfall|convention|handoff`), `title`, `content`, `tags_json`, `author_agent`, `vector_id`, `created_at`.
 - `indexed_files`: `path` (PK), `blob_sha`, `chunk_count`, `size_bytes`, `last_indexed_at`.
+- `indexed_files_next` (`migrations/0003_indexed_files_next.sql`): mesma forma, controle do índice candidato (`VECTORIZE_NEXT`); copiado para `indexed_files` no PR de promoção.
 - `sync_runs`: `id`, `trigger` (`manual|webhook`), `commit_sha`, `status` (`queued|running|done|error`), `files_total`, `files_processed`, `error_message`, `started_at`, `finished_at`.
 
 Estado transacional no **Durable Object (`AgentCoordinatorDO`)**:
@@ -67,7 +68,7 @@ Estado transacional no **Durable Object (`AgentCoordinatorDO`)**:
   - Fluxo: `create_project`, `project_status`, `claim_task`, `heartbeat_task`, `handoff_task`, `complete_task`, `update_task`, `review_task`
   - Coordenação & Contexto: `acquire_file_lock`, `release_file_lock`, `set_agent_quota`, `rebalance_tasks`, `get_context_pack`
   - Memória: `save_memory`, `query_memory`
-  - GitHub & Vectorize: `semantic_search`, `get_tree`, `get_file`, `search_code`, `recent_commits`, `list_pull_requests`, `get_pr_diff`, `trigger_reindex`, `index_status`
+  - GitHub & Vectorize: `semantic_search`, `get_tree`, `get_file`, `search_code`, `recent_commits`, `list_pull_requests`, `get_pr_diff`, `trigger_reindex` (`target`: `active`|`next`, backfill de memórias com `memory_after_id`), `index_status`, `vector_eval`
   - Escrita GitHub: `create_branch`, `commit_files`, `open_pull_request`, `comment_pr`
 
 ### Webhook

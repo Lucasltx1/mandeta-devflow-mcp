@@ -2,17 +2,23 @@
  * INDEX_QUEUE consumer and reindex producer (docs/SPEC.md "Arquitetura": Queues).
  *
  * Per message (IndexJobMessage): deletes vectors of removed paths, and for each upserted path runs
- * filter → download → content check → chunk → embed (bge-m3) → Vectorize upsert, then records
- * indexed_files and advances sync_runs. Unchanged blobs (same blob_sha) are skipped, so retries
- * and duplicate deliveries are idempotent.
+ * filter → download → content check → chunk → embed → Vectorize upsert, then records the file in
+ * the target's bookkeeping table and advances sync_runs. Unchanged blobs (same blob_sha in that
+ * table) are skipped, so retries and duplicate deliveries are idempotent.
+ *
+ * Blue/green (targets.ts): a job with target "all" writes the active index and, while it is bound,
+ * the candidate (VECTORIZE_NEXT); a candidate failure is logged and never fails the job, so the
+ * active index keeps serving. A job with target "next" fills only the candidate, and its failures
+ * retry like any job.
  */
 import { GitHubClient } from "../github/client";
 import { GitHubInputError, GitHubRateLimitError, type GitHubEnv, type IndexJobMessage } from "../github/types";
 import { buildIndexJobs, type FileChanges } from "../github/webhook";
 import { logger } from "../logger";
-import { chunkFile, embeddingText } from "./chunker";
+import { chunkFile, embeddingText, type Chunk } from "./chunker";
 import { checkContent, checkPath, checkSize, MAX_INDEX_FILE_BYTES } from "./filter";
 import { chunkMetadata, codeVectorIds, embedTexts } from "./search";
+import { getTarget, writeTargets, type TargetEnv, type TargetName, type VectorTarget } from "./targets";
 
 /** Matches wrangler.jsonc queues.consumers[0].max_retries. */
 export const MAX_QUEUE_RETRIES = 3;
@@ -23,93 +29,146 @@ const QUEUE_BATCH_LIMIT = 100;
 
 const log = logger.child({ component: "indexing" });
 
-export type IndexingEnv = GitHubEnv & {
-  readonly DB: D1Database;
-  readonly AI: Ai;
-  readonly VECTORIZE: VectorizeIndex;
-  readonly INDEX_QUEUE: Queue<IndexJobMessage>;
-};
+export type IndexingEnv = GitHubEnv &
+  TargetEnv & {
+    readonly DB: D1Database;
+    readonly AI: Ai;
+    readonly INDEX_QUEUE: Queue<IndexJobMessage>;
+  };
 
 type FileOutcome = "indexed" | "unchanged" | "skipped" | "deleted";
+type JobScope = NonNullable<IndexJobMessage["target"]>;
 
-// ---------------------------------------------------------------------------------------------
-// Vector + D1 bookkeeping
-// ---------------------------------------------------------------------------------------------
+/** The indexes a job writes, and whether candidate failures are isolated from the job. */
+interface JobTargets {
+  readonly targets: readonly VectorTarget[];
+  readonly isolateCandidate: boolean;
+}
 
-async function deleteVectors(env: IndexingEnv, path: string, count: number, from = 0): Promise<void> {
-  const ids = await codeVectorIds(path, count, from);
-  for (let i = 0; i < ids.length; i += VECTOR_WRITE_BATCH) {
-    await env.VECTORIZE.deleteByIds(ids.slice(i, i + VECTOR_WRITE_BATCH));
+function jobTargets(env: IndexingEnv, scope: JobScope): JobTargets {
+  return scope === "next" ? { targets: [getTarget(env, "next")], isolateCandidate: false } : { targets: writeTargets(env), isolateCandidate: true };
+}
+
+/** Runs `fn` on every target in order (active first); an isolated candidate failure is only logged. */
+async function forEachTarget(jt: JobTargets, path: string, fn: (target: VectorTarget) => Promise<void>): Promise<void> {
+  for (const target of jt.targets) {
+    if (target.name !== "next" || !jt.isolateCandidate) {
+      await fn(target);
+      continue;
+    }
+    try {
+      await fn(target);
+    } catch (error) {
+      log.warn("index.candidate_write_failed", { path, error });
+    }
   }
 }
 
-async function getIndexedFile(env: IndexingEnv, path: string): Promise<{ blob_sha: string; chunk_count: number } | null> {
-  return env.DB.prepare("SELECT blob_sha, chunk_count FROM indexed_files WHERE path = ?1")
+// ---------------------------------------------------------------------------------------------
+// Vector + D1 bookkeeping (per target; table names come from targets.ts, never from input)
+// ---------------------------------------------------------------------------------------------
+
+async function deleteVectors(target: VectorTarget, path: string, count: number, from = 0): Promise<void> {
+  const ids = await codeVectorIds(path, count, from);
+  for (let i = 0; i < ids.length; i += VECTOR_WRITE_BATCH) {
+    await target.index.deleteByIds(ids.slice(i, i + VECTOR_WRITE_BATCH));
+  }
+}
+
+async function getIndexedFile(env: IndexingEnv, target: VectorTarget, path: string): Promise<{ blob_sha: string; chunk_count: number } | null> {
+  return env.DB.prepare(`SELECT blob_sha, chunk_count FROM ${target.table} WHERE path = ?1`)
     .bind(path)
     .first<{ blob_sha: string; chunk_count: number }>();
 }
 
-async function removeFromIndex(env: IndexingEnv, path: string): Promise<FileOutcome> {
-  const existing = await getIndexedFile(env, path);
-  if (existing !== null) {
-    await deleteVectors(env, path, existing.chunk_count);
-    await env.DB.prepare("DELETE FROM indexed_files WHERE path = ?1").bind(path).run();
-  }
+async function removeFromTarget(env: IndexingEnv, target: VectorTarget, path: string): Promise<void> {
+  const existing = await getIndexedFile(env, target, path);
+  if (existing === null) return;
+  await deleteVectors(target, path, existing.chunk_count);
+  await env.DB.prepare(`DELETE FROM ${target.table} WHERE path = ?1`).bind(path).run();
+}
+
+async function removeFromIndex(env: IndexingEnv, jt: JobTargets, path: string): Promise<FileOutcome> {
+  await forEachTarget(jt, path, (target) => removeFromTarget(env, target, path));
   return "deleted";
 }
 
 /** Skips a file that must not be indexed, purging any vectors it had from an earlier run. */
-async function skipFile(env: IndexingEnv, path: string, reason: string): Promise<FileOutcome> {
+async function skipFile(env: IndexingEnv, jt: JobTargets, path: string, reason: string): Promise<FileOutcome> {
   log.info("index.file_skipped", { path, reason });
-  await removeFromIndex(env, path);
+  await removeFromIndex(env, jt, path);
   return "skipped";
 }
 
-// ---------------------------------------------------------------------------------------------
-// Per-file pipeline
-// ---------------------------------------------------------------------------------------------
+interface DownloadedFile {
+  readonly blobSha: string;
+  readonly sizeBytes: number;
+}
 
-async function indexFile(env: IndexingEnv, github: GitHubClient, path: string, ref: string): Promise<FileOutcome> {
-  const byPath = checkPath(path);
-  if (!byPath.ok) return skipFile(env, path, byPath.reason);
-
-  let file: Awaited<ReturnType<GitHubClient["getRawFile"]>>;
-  try {
-    file = await github.getRawFile(path, ref, MAX_INDEX_FILE_BYTES);
-  } catch (error) {
-    if (error instanceof GitHubInputError) return skipFile(env, path, "not_indexable");
-    throw error;
-  }
-  if (file === null) return removeFromIndex(env, path); // gone at this ref
-
-  const bySize = checkSize(file.sizeBytes);
-  if (!bySize.ok) return skipFile(env, path, bySize.reason);
-
-  const existing = await getIndexedFile(env, path);
-  if (existing !== null && existing.blob_sha === file.blobSha) return "unchanged";
-
-  const { result, text } = checkContent(file.bytes);
-  if (!result.ok || text === null) return skipFile(env, path, result.ok ? "unreadable" : result.reason);
-
-  const chunks = chunkFile({ path, blobSha: file.blobSha, content: text });
+async function writeFileToTarget(
+  env: IndexingEnv,
+  target: VectorTarget,
+  path: string,
+  file: DownloadedFile,
+  chunks: readonly Chunk[],
+  existing: { chunk_count: number } | null,
+): Promise<void> {
   if (chunks.length > 0) {
-    const vectors = await embedTexts(env, chunks.map(embeddingText));
+    const vectors = await embedTexts(env, chunks.map(embeddingText), target);
     const ids = await codeVectorIds(path, chunks.length);
     const payload = chunks.map((chunk, i) => ({ id: ids[i] ?? "", values: vectors[i] ?? [], metadata: chunkMetadata(chunk) }));
     for (let i = 0; i < payload.length; i += VECTOR_WRITE_BATCH) {
-      await env.VECTORIZE.upsert(payload.slice(i, i + VECTOR_WRITE_BATCH));
+      await target.index.upsert(payload.slice(i, i + VECTOR_WRITE_BATCH));
     }
   }
   if (existing !== null && existing.chunk_count > chunks.length) {
-    await deleteVectors(env, path, existing.chunk_count, chunks.length); // stale tail of a shrunk file
+    await deleteVectors(target, path, existing.chunk_count, chunks.length); // stale tail of a shrunk file
   }
   await env.DB.prepare(
-    `INSERT INTO indexed_files (path, blob_sha, chunk_count, size_bytes, last_indexed_at) VALUES (?1, ?2, ?3, ?4, ?5)
+    `INSERT INTO ${target.table} (path, blob_sha, chunk_count, size_bytes, last_indexed_at) VALUES (?1, ?2, ?3, ?4, ?5)
      ON CONFLICT(path) DO UPDATE SET blob_sha = excluded.blob_sha, chunk_count = excluded.chunk_count,
        size_bytes = excluded.size_bytes, last_indexed_at = excluded.last_indexed_at`,
   )
     .bind(path, file.blobSha, chunks.length, file.sizeBytes, Date.now())
     .run();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Per-file pipeline (download and chunk once, embed and write per target)
+// ---------------------------------------------------------------------------------------------
+
+async function indexFile(env: IndexingEnv, github: GitHubClient, jt: JobTargets, path: string, ref: string): Promise<FileOutcome> {
+  const byPath = checkPath(path);
+  if (!byPath.ok) return skipFile(env, jt, path, byPath.reason);
+
+  let file: Awaited<ReturnType<GitHubClient["getRawFile"]>>;
+  try {
+    file = await github.getRawFile(path, ref, MAX_INDEX_FILE_BYTES);
+  } catch (error) {
+    if (error instanceof GitHubInputError) return skipFile(env, jt, path, "not_indexable");
+    throw error;
+  }
+  if (file === null) return removeFromIndex(env, jt, path); // gone at this ref
+
+  const bySize = checkSize(file.sizeBytes);
+  if (!bySize.ok) return skipFile(env, jt, path, bySize.reason);
+
+  const stale: { target: VectorTarget; existing: { blob_sha: string; chunk_count: number } | null }[] = [];
+  for (const target of jt.targets) {
+    const existing = await getIndexedFile(env, target, path);
+    if (existing === null || existing.blob_sha !== file.blobSha) stale.push({ target, existing });
+  }
+  if (stale.length === 0) return "unchanged";
+
+  const { result, text } = checkContent(file.bytes);
+  if (!result.ok || text === null) return skipFile(env, jt, path, result.ok ? "unreadable" : result.reason);
+
+  const chunks = chunkFile({ path, blobSha: file.blobSha, content: text });
+  const downloaded = { blobSha: file.blobSha, sizeBytes: file.sizeBytes };
+  const pending = new Map(stale.map((s) => [s.target.name, s.existing]));
+  await forEachTarget({ ...jt, targets: stale.map((s) => s.target) }, path, (target) =>
+    writeFileToTarget(env, target, path, downloaded, chunks, pending.get(target.name) ?? null),
+  );
   return "indexed";
 }
 
@@ -144,15 +203,17 @@ function isIndexJob(body: unknown): body is IndexJobMessage {
   const b = body as Partial<IndexJobMessage> | null;
   return (
     typeof b === "object" && b !== null && b.type === "index_files" && Number.isSafeInteger(b.syncRunId) &&
-    typeof b.commitSha === "string" && Array.isArray(b.upserts) && Array.isArray(b.deletes)
+    typeof b.commitSha === "string" && Array.isArray(b.upserts) && Array.isArray(b.deletes) &&
+    (b.target === undefined || b.target === "all" || b.target === "next")
   );
 }
 
 export async function processIndexJob(env: IndexingEnv, github: GitHubClient, job: IndexJobMessage): Promise<Record<FileOutcome, number>> {
+  const jt = jobTargets(env, job.target ?? "all");
   await markRunning(env, job.syncRunId);
   const counts: Record<FileOutcome, number> = { indexed: 0, unchanged: 0, skipped: 0, deleted: 0 };
-  for (const path of job.deletes) counts[await removeFromIndex(env, path)]++;
-  for (const path of job.upserts) counts[await indexFile(env, github, path, job.commitSha)]++;
+  for (const path of job.deletes) counts[await removeFromIndex(env, jt, path)]++;
+  for (const path of job.upserts) counts[await indexFile(env, github, jt, path, job.commitSha)]++;
   await advanceRun(env, job.syncRunId, job.upserts.length + job.deletes.length);
   return counts;
 }
@@ -211,16 +272,25 @@ export interface ReindexResult {
  * Plans a reindex of the default branch from its git tree. `incremental` only enqueues blobs whose
  * sha differs from indexed_files; `full` enqueues every indexable blob. Paths indexed before but
  * absent from the tree are always deleted. Filtering by path/size happens here, before enqueueing.
+ *
+ * `target` "active" plans against indexed_files and writes every bound index; "next" plans against
+ * indexed_files_next and writes only the candidate (to fill or repair it during blue/green).
  */
-export async function enqueueReindex(env: IndexingEnv, mode: ReindexMode, github = new GitHubClient(env)): Promise<ReindexResult> {
+export async function enqueueReindex(
+  env: IndexingEnv,
+  mode: ReindexMode,
+  github = new GitHubClient(env),
+  targetName: TargetName = "active",
+): Promise<ReindexResult> {
   if (mode !== "full" && mode !== "incremental") throw new GitHubInputError("mode must be full or incremental");
+  const target = getTarget(env, targetName);
   const branch = await github.getDefaultBranch();
   const head = (await github.recentCommits({ ref: branch, limit: 1 }))[0];
   if (head === undefined) throw new GitHubInputError(`branch '${branch}' has no commits`);
   const tree = await github.getTree({ ref: head.sha });
   if (tree.truncated) log.warn("index.tree_truncated", { commitSha: head.sha });
 
-  const { results } = await env.DB.prepare("SELECT path, blob_sha FROM indexed_files").all<{ path: string; blob_sha: string }>();
+  const { results } = await env.DB.prepare(`SELECT path, blob_sha FROM ${target.table}`).all<{ path: string; blob_sha: string }>();
   const indexed = new Map(results.map((r) => [r.path, r.blob_sha]));
 
   const inTree = new Set<string>();
@@ -250,7 +320,8 @@ export async function enqueueReindex(env: IndexingEnv, mode: ReindexMode, github
     .first<{ id: number }>();
   if (run === null) throw new Error("sync_runs insert returned no row");
 
-  const jobs = buildIndexJobs(run.id, head.sha, changes);
+  const planned = buildIndexJobs(run.id, head.sha, changes);
+  const jobs: IndexJobMessage[] = targetName === "next" ? planned.map((job) => ({ ...job, target: "next" })) : planned;
   try {
     for (let i = 0; i < jobs.length; i += QUEUE_BATCH_LIMIT) {
       await env.INDEX_QUEUE.sendBatch(jobs.slice(i, i + QUEUE_BATCH_LIMIT).map((body) => ({ body })));
@@ -259,7 +330,7 @@ export async function enqueueReindex(env: IndexingEnv, mode: ReindexMode, github
     await failRun(env, run.id, "failed to enqueue index jobs");
     throw error;
   }
-  log.info("index.reindex_enqueued", { mode, syncRunId: run.id, upserts: upserts.length, deletes: changes.deletes.length });
+  log.info("index.reindex_enqueued", { mode, target: targetName, syncRunId: run.id, upserts: upserts.length, deletes: changes.deletes.length });
   return {
     syncRunId: run.id,
     commitSha: head.sha,

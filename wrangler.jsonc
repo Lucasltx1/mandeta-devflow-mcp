@@ -27,6 +27,9 @@
   //   npx wrangler vectorize create-metadata-index mandeta-devflow-index --property-name=project_id --type=number
   "vectorize": [
     { "binding": "VECTORIZE", "index_name": "mandeta-devflow-index" }
+    // Blue/green (README "Blue/green do Vectorize"): while a candidate is being validated, bind it
+    // here and set EMBEDDING_MODEL_NEXT in "vars" if it uses another model:
+    // , { "binding": "VECTORIZE_NEXT", "index_name": "mandeta-devflow-index-v2" }
   ],
 
   "ai": { "binding": "AI" },
