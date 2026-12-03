@@ -39,6 +39,11 @@ Critério eliminatório: conectar a MCP remoto Streamable HTTP com cabeçalho `A
 - **Sinal de limite:** nenhuma das docs lidas descreve um sinal padronizado de "limite de tokens atingido" que o cliente envie ao servidor. Isso confirma o desenho da tarefa 18: o gatilho é o lease expirado no servidor, não um aviso do cliente.
 - **Até a tarefa 17:** os `agent_id` acima ainda não têm nível no servidor. Não atribuir tarefas a eles antes de `tier` existir.
 
+## 2026-12-03 — Exceção: autorrevisão das tarefas 16 e 17 (codex sem cota)
+- **Decisão (do operador):** com o codex sem cota, o Claude revisa as tarefas 16 (PR #5) e 17 (PR #7), que ele mesmo implementou. A revisão é feita por um revisor em contexto separado, e os vereditos no PR dizem `by claude (self-review, exceção 2026-12-03)`.
+- **Motivo:** o PR #5 foi mergeado sem aprovação, o release gate bloqueou o deploy (issue #6) e as tarefas 18 a 21 dependem da 17.
+- **Consequência:** a camada 2 vira autorrevisão nessas duas tarefas; restam como controles independentes o CI e o merge do operador. A exceção não vale para as tarefas 18 a 21: cada nova exceção precisa de decisão do operador.
+
 ## 2026-12-03 — Exceção: Claude implementa e revisa as tarefas 13 a 15
 - **Decisão (do operador):** só desta vez, nada vai para o Codex; o Claude implementa e revisa as tarefas 13, 14 e 15. Depois da 15, os revisores voltam a ser outra IA.
 - **Consequência:** a camada 2 vira autorrevisão nessas tarefas; restam como controles independentes o CI e o merge do operador. Os vereditos no PR dizem `by claude (self-review, exceção 2026-12-03)`.
