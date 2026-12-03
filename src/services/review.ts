@@ -1,0 +1,117 @@
+/**
+ * Review layer on the server (docs/SPEC.md "Fluxo de revisão e entrega", camada 2).
+ *
+ * A task with a pull request ends its implementation in REVIEW (complete_task). review_task lets a
+ * different agent close it (APPROVED → COMPLETE) or send it back to the implementer
+ * (CHANGES_REQUESTED → PENDING with feedback). When the task has a PR in the configured repository,
+ * the verdict is also posted on the PR, bound to the PR head SHA, in the format the release gate
+ * reads: `devflow-review: <VERDICT> <head-sha> by <agent>`.
+ */
+import { logger } from "../logger";
+import { ServiceError, agentId, invalid, oneOf, optString, reqString } from "./errors";
+import { agentMatchesAssignee, getProject, getTask, getTaskById, type Task, type WorkflowEnv } from "./workflow";
+
+const log = logger.child({ component: "review" });
+
+export const REVIEW_VERDICTS = ["APPROVED", "CHANGES_REQUESTED"] as const;
+export type ReviewVerdict = (typeof REVIEW_VERDICTS)[number];
+const MAX_FEEDBACK = 20_000;
+
+/** The GitHub operations review_task needs (GitHubClient in production, fakes in tests). */
+export interface PullRequestPort {
+  getPullRequestHead(number: number): Promise<{ headSha: string }>;
+  commentPr(number: number, body: string): Promise<{ url: string }>;
+}
+
+export interface ReviewResult {
+  readonly task: Task;
+  /** The posted PR comment, or null when the task has no PR. */
+  readonly comment: { readonly url: string } | null;
+  /** Set when the verdict was recorded but the PR comment could not be posted. */
+  readonly commentError: string | null;
+}
+
+/** `claude:tests` and `claude.reviewer` are the same agent family as `claude`. */
+export function rootAgent(agent: string): string {
+  return agent.split(/[:.]/, 1)[0] ?? agent;
+}
+
+/** PR number of a pull request URL in the configured repository, or null for another repository. */
+export function prNumberInRepo(prUrl: string, owner: string, repo: string): number | null {
+  const match = /^https:\/\/github\.com\/([^/\s]+)\/([^/\s]+)\/pull\/(\d+)$/.exec(prUrl);
+  if (match === null) return null;
+  const sameRepo = match[1]!.toLowerCase() === owner.toLowerCase() && match[2]!.toLowerCase() === repo.toLowerCase();
+  return sameRepo ? Number(match[3]) : null;
+}
+
+export function formatVerdictComment(verdict: ReviewVerdict, headSha: string, agent: string, task: Task, feedback: string | null): string {
+  const lines = [`devflow-review: ${verdict} ${headSha} by ${agent}`, "", `Tarefa ${task.seq}: ${task.title}`];
+  if (feedback !== null && feedback.trim() !== "") lines.push("", feedback.trim());
+  return lines.join("\n");
+}
+
+function assertCanReview(task: Task, agent: string): void {
+  if (task.status !== "REVIEW") throw new ServiceError("conflict", `task ${task.seq} is ${task.status}, not REVIEW`);
+  const implementer = task.implementedBy ?? task.assignee;
+  if (implementer !== null && rootAgent(implementer) === rootAgent(agent)) {
+    throw new ServiceError("forbidden", `'${agent}' implemented task ${task.seq} and cannot review it`, { implementedBy: implementer });
+  }
+  if (task.reviewer !== null && !agentMatchesAssignee(agent, task.reviewer)) {
+    throw new ServiceError("forbidden", `task ${task.seq} must be reviewed by '${task.reviewer}'`, { reviewer: task.reviewer });
+  }
+}
+
+/** Records the verdict in D1 only if the task is still in REVIEW (two reviewers cannot both win). */
+async function recordVerdict(env: WorkflowEnv, task: Task, agent: string, verdict: ReviewVerdict, feedback: string | null): Promise<void> {
+  const now = Date.now();
+  const stmt =
+    verdict === "APPROVED"
+      ? env.DB.prepare(
+          `UPDATE tasks SET status = 'COMPLETE', reviewer = COALESCE(reviewer, ?1), review_feedback = ?2, updated_at = ?3
+            WHERE id = ?4 AND status = 'REVIEW' RETURNING id`,
+        )
+      : env.DB.prepare(
+          `UPDATE tasks SET status = 'PENDING', assignee = COALESCE(implemented_by, assignee), claimed_by = NULL,
+                            lease_expires_at = NULL, reviewer = COALESCE(reviewer, ?1), review_feedback = ?2,
+                            review_rounds = review_rounds + 1, updated_at = ?3
+            WHERE id = ?4 AND status = 'REVIEW' RETURNING id`,
+        );
+  const updated = await stmt.bind(agent, feedback, now, task.id).first<{ id: number }>();
+  if (updated === null) throw new ServiceError("conflict", `task ${task.seq} left REVIEW while it was being reviewed`);
+}
+
+export async function reviewTask(
+  env: WorkflowEnv,
+  pulls: PullRequestPort,
+  input: { project_slug: unknown; task?: unknown; agent: unknown; verdict: unknown; feedback?: unknown },
+): Promise<ReviewResult> {
+  const agent = agentId(input.agent);
+  const verdict = oneOf(input.verdict, "verdict", REVIEW_VERDICTS);
+  const feedback = verdict === "CHANGES_REQUESTED" ? reqString(input.feedback, "feedback", MAX_FEEDBACK) : optString(input.feedback, "feedback", MAX_FEEDBACK);
+  if (input.task === undefined || input.task === null) throw invalid("task is required");
+  const project = await getProject(env, input.project_slug);
+  const task = await getTask(env, project.id, input.task);
+  assertCanReview(task, agent);
+
+  // Resolve the PR before changing state: an unreachable PR leaves the task untouched in REVIEW.
+  const prNumber = task.prUrl === null ? null : prNumberInRepo(task.prUrl, env.GITHUB_REPO_OWNER, env.GITHUB_REPO_NAME);
+  if (task.prUrl !== null && prNumber === null) {
+    throw new ServiceError("conflict", `task ${task.seq} PR is not in ${env.GITHUB_REPO_OWNER}/${env.GITHUB_REPO_NAME}; review it there`, { prUrl: task.prUrl });
+  }
+  const headSha = prNumber === null ? null : (await pulls.getPullRequestHead(prNumber)).headSha;
+
+  await recordVerdict(env, task, agent, verdict, feedback);
+  log.info("task.reviewed", { taskId: task.id, agent, verdict, pr: prNumber });
+  const reviewed = await getTaskById(env, task.id);
+  if (prNumber === null || headSha === null) return { task: reviewed, comment: null, commentError: null };
+
+  try {
+    const comment = await pulls.commentPr(prNumber, formatVerdictComment(verdict, headSha, agent, task, feedback));
+    return { task: reviewed, comment: { url: comment.url }, commentError: null };
+  } catch (error) {
+    // The verdict stands; without the comment the release gate keeps blocking the deploy (fail closed).
+    log.warn("task.review_comment_failed", { taskId: task.id, pr: prNumber, error });
+    const reason = error instanceof Error ? error.message : "unknown error";
+    return { task: reviewed, comment: null, commentError: `verdict recorded but the PR comment failed (${reason}); post it with comment_pr` };
+  }
+}

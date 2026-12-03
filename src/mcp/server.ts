@@ -20,6 +20,7 @@ import { getContextPack } from "../services/context-pack";
 import { ServiceError } from "../services/errors";
 import { queryMemory, saveMemory } from "../services/memory";
 import { rebalanceTasks, setAgentQuota } from "../services/rebalancer";
+import { reviewTask } from "../services/review";
 import * as workflow from "../services/workflow";
 
 const log = logger.child({ component: "mcp" });
@@ -153,7 +154,7 @@ export function buildMcpServer({ env, coord }: McpDeps): McpServer {
   server.registerTool(
     "complete_task",
     {
-      description: "Conclui a tarefa reivindicada: COMPLETE, REVIEW ou BLOCKED, com relatório.",
+      description: "Conclui a tarefa reivindicada: COMPLETE, REVIEW ou BLOCKED, com relatório. Tarefa com PR deve ir para REVIEW (outra IA fecha com review_task).",
       inputSchema: {
         project_slug: project,
         task,
@@ -178,6 +179,7 @@ export function buildMcpServer({ env, coord }: McpDeps): McpServer {
         description: z.string().optional(),
         kind: z.enum(["build", "ui", "test"]).optional(),
         assignee: agent.nullable().optional(),
+        reviewer: agent.nullable().optional().describe("Agente que deve revisar (review_task)"),
         acceptance: z.array(z.string()).optional(),
         files: z.array(z.string()).optional(),
         verify: z.string().optional(),
@@ -187,6 +189,22 @@ export function buildMcpServer({ env, coord }: McpDeps): McpServer {
       annotations: WRITE,
     },
     (a) => run(() => workflow.updateTask(env, coord, a)),
+  );
+  server.registerTool(
+    "review_task",
+    {
+      description:
+        "Revisa uma tarefa em REVIEW (agente diferente do implementador). APPROVED → COMPLETE; CHANGES_REQUESTED (feedback obrigatório) → volta PENDING ao implementador. Com PR no repositório, publica o veredito no PR (devflow-review: <VEREDITO> <head-sha> by <agent>).",
+      inputSchema: {
+        project_slug: project,
+        task,
+        agent,
+        verdict: z.enum(["APPROVED", "CHANGES_REQUESTED"]),
+        feedback: z.string().optional(),
+      },
+      annotations: GITHUB_WRITE,
+    },
+    (a) => run(() => reviewTask(env, github(), a)),
   );
 
   // ------------------------------------------------------------------ coordination & context

@@ -90,6 +90,10 @@ export interface TaskRow {
   branch_name: string | null;
   pr_url: string | null;
   report: string | null;
+  implemented_by: string | null;
+  reviewer: string | null;
+  review_feedback: string | null;
+  review_rounds: number;
   created_at: number;
   updated_at: number;
 }
@@ -113,6 +117,10 @@ export interface Task {
   readonly branchName: string | null;
   readonly prUrl: string | null;
   readonly report: string | null;
+  readonly implementedBy: string | null;
+  readonly reviewer: string | null;
+  readonly reviewFeedback: string | null;
+  readonly reviewRounds: number;
   readonly createdAt: number;
   readonly updatedAt: number;
 }
@@ -137,6 +145,10 @@ export function toTask(row: TaskRow): Task {
     branchName: row.branch_name,
     prUrl: row.pr_url,
     report: row.report,
+    implementedBy: row.implemented_by,
+    reviewer: row.reviewer,
+    reviewFeedback: row.review_feedback,
+    reviewRounds: row.review_rounds,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -292,6 +304,8 @@ export interface ProjectStatus {
   readonly tasks: Task[];
   /** Ready-to-claim tasks (PENDING with all dependencies COMPLETE), grouped by assignee. */
   readonly next: { assignee: string | null; seq: number; title: string }[];
+  /** Tasks waiting for review_task, with who implemented them and who should review. */
+  readonly reviews: { seq: number; title: string; implementedBy: string | null; reviewer: string | null; prUrl: string | null }[];
 }
 
 export async function projectStatus(env: WorkflowEnv, slug: unknown): Promise<ProjectStatus> {
@@ -302,7 +316,10 @@ export async function projectStatus(env: WorkflowEnv, slug: unknown): Promise<Pr
   const next = tasks
     .filter((t) => t.status === "PENDING" && unmetDependencies(t, tasks).length === 0)
     .map((t) => ({ assignee: t.assignee, seq: t.seq, title: t.title }));
-  return { project: { id: project.id, slug: project.slug, name: project.name, summary: project.summary }, counts, tasks, next };
+  const reviews = tasks
+    .filter((t) => t.status === "REVIEW")
+    .map((t) => ({ seq: t.seq, title: t.title, implementedBy: t.implementedBy, reviewer: t.reviewer, prUrl: t.prUrl }));
+  return { project: { id: project.id, slug: project.slug, name: project.name, summary: project.summary }, counts, tasks, next, reviews };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -444,10 +461,14 @@ export async function completeTask(
   const branch = optString(input.branch_name, "branch_name", 255);
   const project = await getProject(env, input.project_slug);
   const task = await getTask(env, project.id, input.task);
+  // Work with a pull request goes through review_task; it cannot be closed directly.
+  if (status === "COMPLETE" && (prUrl ?? task.prUrl) !== null) {
+    throw new ServiceError("conflict", `task ${task.seq} has a pull request: complete it with status REVIEW and let another agent run review_task`);
+  }
 
   const updated = await env.DB.prepare(
     `UPDATE tasks SET status = ?1, report = ?2, pr_url = COALESCE(?3, pr_url), branch_name = COALESCE(?4, branch_name),
-                      updated_at = ?5
+                      updated_at = ?5, implemented_by = ?7
       WHERE id = ?6 AND status = 'IN_PROGRESS' AND claimed_by = ?7 RETURNING id`,
   )
     .bind(status, report, prUrl, branch, Date.now(), task.id, agent)
@@ -473,6 +494,7 @@ export async function updateTask(
     description?: unknown;
     kind?: unknown;
     assignee?: unknown;
+    reviewer?: unknown;
     acceptance?: unknown;
     files?: unknown;
     verify?: unknown;
@@ -494,6 +516,7 @@ export async function updateTask(
   if (input.description !== undefined) set("description", optString(input.description, "description", MAX_TEXT));
   if (input.kind !== undefined) set("kind", oneOf(input.kind, "kind", TASK_KINDS));
   if (input.assignee !== undefined) set("assignee", input.assignee === null ? null : agentId(input.assignee, "assignee"));
+  if (input.reviewer !== undefined) set("reviewer", input.reviewer === null ? null : agentId(input.reviewer, "reviewer"));
   if (input.acceptance !== undefined) set("acceptance_json", JSON.stringify(stringArray(input.acceptance, "acceptance", 50, 2000)));
   if (input.files !== undefined) set("files_json", JSON.stringify(stringArray(input.files, "files", 100, 1024)));
   if (input.verify !== undefined) set("verify_cmd", optString(input.verify, "verify", 1000));

@@ -50,7 +50,7 @@ Construir um servidor MCP remoto hospedado na Cloudflare (`mandeta-devflow-mcp`)
 ## Modelo de dados
 Tabelas no **Cloudflare D1** (`migrations/0001_init.sql`):
 - `projects`: `id`, `slug` (unique), `name`, `summary`, `spec_md`, `repo_owner`, `repo_name`, `default_branch`, `created_at`.
-- `tasks`: `id`, `project_id`, `seq_num`, `title`, `description`, `kind` (`build|ui|test`), `status` (`PENDING|IN_PROGRESS|REVIEW|COMPLETE|BLOCKED`), `assignee`, `claimed_by`, `lease_expires_at`, `files_json`, `acceptance_json`, `spec_sections_json`, `verify_cmd`, `depends_on_json`, `branch_name`, `pr_url`, `report`, `created_at`, `updated_at`.
+- `tasks`: `id`, `project_id`, `seq_num`, `title`, `description`, `kind` (`build|ui|test`), `status` (`PENDING|IN_PROGRESS|REVIEW|COMPLETE|BLOCKED`), `assignee`, `claimed_by`, `lease_expires_at`, `files_json`, `acceptance_json`, `spec_sections_json`, `verify_cmd`, `depends_on_json`, `branch_name`, `pr_url`, `report`, `implemented_by`, `reviewer`, `review_feedback`, `review_rounds` (`migrations/0002_review.sql`), `created_at`, `updated_at`.
 - `task_handoffs`: `id`, `task_id`, `from_agent`, `to_agent`, `summary`, `files_touched_json`, `next_steps`, `created_at`.
 - `agent_profiles`: `agent_id` (PK: `claude`, `antigravity`, `codex`, ou subagente), `display_name`, `capabilities_json`, `quota_status` (`available|throttled|exhausted`), `max_context_tokens`, `priority_order`, `updated_at`.
 - `memories`: `id`, `project_id`, `category` (`adr|pitfall|convention|handoff`), `title`, `content`, `tags_json`, `author_agent`, `vector_id`, `created_at`.
@@ -64,7 +64,7 @@ Estado transacional no **Durable Object (`AgentCoordinatorDO`)**:
 ### Endpoint MCP
 - `ALL /mcp` (autenticado via `Authorization: Bearer <MCP_AUTH_TOKEN>`): expõe as ferramentas MCP e Prompts:
   - Linguagem Padrão: `command` (roteador em linguagem natural) + MCP Prompts (`resumo-projeto`, `redistribuir-ia`, `handoff-subagente`, `buscar-contexto`)
-  - Fluxo: `create_project`, `project_status`, `claim_task`, `heartbeat_task`, `handoff_task`, `complete_task`, `update_task`
+  - Fluxo: `create_project`, `project_status`, `claim_task`, `heartbeat_task`, `handoff_task`, `complete_task`, `update_task`, `review_task`
   - Coordenação & Contexto: `acquire_file_lock`, `release_file_lock`, `set_agent_quota`, `rebalance_tasks`, `get_context_pack`
   - Memória: `save_memory`, `query_memory`
   - GitHub & Vectorize: `semantic_search`, `get_tree`, `get_file`, `search_code`, `recent_commits`, `list_pull_requests`, `get_pr_diff`, `trigger_reindex`, `index_status`

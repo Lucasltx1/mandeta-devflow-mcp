@@ -403,6 +403,17 @@ export class GitHubClient {
     }));
   }
 
+  /** Head commit and state of one PR (review_task binds its verdict to the head SHA). */
+  async getPullRequestHead(rawNumber: number): Promise<{ number: number; headSha: string; state: string; merged: boolean }> {
+    const number = validatePositiveInt(rawNumber, "number");
+    const pr = await this.request<{ number: number; state: string; merged?: boolean; head: { sha: string } }>(
+      "GET",
+      this.repoPath(`/pulls/${number}`),
+    );
+    if (!SHA_RE.test(pr.head.sha)) throw new GitHubApiError(502, "pull request head sha is malformed", `/pulls/${number}`);
+    return { number: pr.number, headSha: pr.head.sha.toLowerCase(), state: pr.state, merged: pr.merged ?? false };
+  }
+
   async getPrDiff(rawNumber: number, options: { maxBytes?: number } = {}): Promise<PrDiff> {
     const number = validatePositiveInt(rawNumber, "number");
     const maxBytes = options.maxBytes ?? DEFAULT_DIFF_MAX_BYTES;

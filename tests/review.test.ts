@@ -1,0 +1,239 @@
+import { afterEach, describe, expect, it } from "vitest";
+import { env } from "cloudflare:workers";
+import { parseVerdict } from "../scripts/release-gate-core";
+import { getContextPack } from "../src/services/context-pack";
+import { ServiceError } from "../src/services/errors";
+import { setAgentQuota } from "../src/services/rebalancer";
+import { formatVerdictComment, prNumberInRepo, reviewTask, rootAgent, type PullRequestPort } from "../src/services/review";
+import * as wf from "../src/services/workflow";
+import { harness, type Harness } from "./fakes";
+import { makeTask, uniqueSlug } from "./helpers";
+
+const HEAD = "e".repeat(40);
+const PR = "https://github.com/acme/app/pull/42";
+const withCode = (code: ServiceError["code"]) => expect.objectContaining({ name: "ServiceError", code });
+
+interface FakePulls extends PullRequestPort {
+  readonly comments: { number: number; body: string }[];
+  readonly heads: number[];
+}
+
+function fakePulls(opts: { headFails?: boolean; commentFails?: boolean } = {}): FakePulls {
+  const comments: { number: number; body: string }[] = [];
+  const heads: number[] = [];
+  return {
+    comments,
+    heads,
+    getPullRequestHead: async (number) => {
+      heads.push(number);
+      if (opts.headFails === true) throw new Error("GitHub down");
+      return { headSha: HEAD };
+    },
+    commentPr: async (number, body) => {
+      if (opts.commentFails === true) throw new Error("comment refused");
+      comments.push({ number, body });
+      return { url: `${PR}#issuecomment-${comments.length}` };
+    },
+  };
+}
+
+/** One task assigned to `claude`, claimed and completed into REVIEW (with a PR unless prUrl=null). */
+async function taskInReview(h: Harness, prUrl: string | null = PR, implementer = "claude"): Promise<string> {
+  const slug = uniqueSlug("rev");
+  await wf.createProject(h.env, { slug, name: "Rev", tasks: [{ title: "Feature", assignee: "claude" }, { title: "Next", assignee: "claude", depends_on: [1] }] });
+  await wf.claimTask(h.env, h.coord, { project_slug: slug, task: 1, agent: implementer });
+  await wf.completeTask(h.env, h.coord, {
+    project_slug: slug,
+    task: 1,
+    agent: implementer,
+    status: "REVIEW",
+    report: "pronto",
+    ...(prUrl === null ? {} : { pr_url: prUrl, branch_name: "feat/x" }),
+  });
+  return slug;
+}
+
+afterEach(async () => {
+  for (const agent_id of ["claude", "codex", "antigravity"]) await setAgentQuota(env, { agent_id, quota_status: "available" });
+});
+
+describe("review helpers", () => {
+  it("rootAgent groups subagents with their parent", () => {
+    expect(rootAgent("claude")).toBe("claude");
+    expect(rootAgent("claude:tests")).toBe("claude");
+    expect(rootAgent("claude.reviewer")).toBe("claude");
+  });
+
+  it("prNumberInRepo accepts only the configured repository (case-insensitive)", () => {
+    expect(prNumberInRepo(PR, "acme", "app")).toBe(42);
+    expect(prNumberInRepo("https://github.com/ACME/App/pull/7", "acme", "app")).toBe(7);
+    expect(prNumberInRepo("https://github.com/other/app/pull/7", "acme", "app")).toBeNull();
+    expect(prNumberInRepo("https://github.com/acme/app/issues/7", "acme", "app")).toBeNull();
+  });
+
+  it("formats the verdict in the release gate format, bound to the head sha", () => {
+    const body = formatVerdictComment("APPROVED", HEAD, "codex", makeTask({ id: 3, title: "X" }), "  ok  ");
+    expect(body.split("\n")[0]).toBe(`devflow-review: APPROVED ${HEAD} by codex`);
+    expect(body).toContain("Tarefa 3: X");
+    expect(body.endsWith("ok")).toBe(true);
+  });
+
+  it("produces comments the release gate parses with the head sha (contract with scripts/release-gate-core)", () => {
+    const task = makeTask({ id: 3, title: "X" });
+    expect(parseVerdict(formatVerdictComment("APPROVED", HEAD, "codex", task, null))).toEqual({ verdict: "APPROVED", sha: HEAD });
+    expect(parseVerdict(formatVerdictComment("CHANGES_REQUESTED", HEAD, "codex", task, "falta x"))).toEqual({ verdict: "CHANGES_REQUESTED", sha: HEAD });
+  });
+});
+
+describe("complete_task with a pull request", () => {
+  it("refuses COMPLETE (new or stored PR) and records the implementer on REVIEW", async () => {
+    const h = harness();
+    const slug = uniqueSlug("rev");
+    await wf.createProject(h.env, { slug, name: "Rev", tasks: [{ title: "Feature", assignee: "claude" }] });
+    await wf.claimTask(h.env, h.coord, { project_slug: slug, task: 1, agent: "claude" });
+    await expect(
+      wf.completeTask(h.env, h.coord, { project_slug: slug, task: 1, agent: "claude", status: "COMPLETE", report: "x", pr_url: PR }),
+    ).rejects.toEqual(withCode("conflict"));
+
+    const done = await wf.completeTask(h.env, h.coord, { project_slug: slug, task: 1, agent: "claude", status: "REVIEW", report: "x", pr_url: PR });
+    expect(done).toMatchObject({ status: "REVIEW", implementedBy: "claude", prUrl: PR, claimedBy: null });
+
+    // Sent back to PENDING, the stored PR still forbids closing it directly.
+    await wf.updateTask(h.env, h.coord, { project_slug: slug, task: 1, reset: true });
+    await wf.claimTask(h.env, h.coord, { project_slug: slug, task: 1, agent: "claude" });
+    await expect(wf.completeTask(h.env, h.coord, { project_slug: slug, task: 1, agent: "claude", status: "COMPLETE", report: "x" })).rejects.toEqual(
+      withCode("conflict"),
+    );
+  });
+
+  it("still allows COMPLETE for tasks without a pull request", async () => {
+    const h = harness();
+    const slug = uniqueSlug("rev");
+    await wf.createProject(h.env, { slug, name: "Rev", tasks: [{ title: "Doc", assignee: "claude" }] });
+    await wf.claimTask(h.env, h.coord, { project_slug: slug, task: 1, agent: "claude" });
+    const done = await wf.completeTask(h.env, h.coord, { project_slug: slug, task: 1, agent: "claude", status: "COMPLETE", report: "ok" });
+    expect(done).toMatchObject({ status: "COMPLETE", implementedBy: "claude" });
+  });
+});
+
+describe("review_task", () => {
+  it("refuses the implementer and its subagents", async () => {
+    const h = harness();
+    const slug = await taskInReview(h);
+    const pulls = fakePulls();
+    for (const agent of ["claude", "claude:tests", "claude.reviewer"]) {
+      await expect(reviewTask(h.env, pulls, { project_slug: slug, task: 1, agent, verdict: "APPROVED" })).rejects.toEqual(withCode("forbidden"));
+    }
+    expect(pulls.comments).toEqual([]);
+  });
+
+  it("refuses tasks that are not in REVIEW", async () => {
+    const h = harness();
+    const slug = await taskInReview(h);
+    await expect(reviewTask(h.env, fakePulls(), { project_slug: slug, task: 2, agent: "codex", verdict: "APPROVED" })).rejects.toEqual(withCode("conflict"));
+  });
+
+  it("enforces the designated reviewer", async () => {
+    const h = harness();
+    const slug = await taskInReview(h);
+    await wf.updateTask(h.env, h.coord, { project_slug: slug, task: 1, reviewer: "antigravity" });
+    await expect(reviewTask(h.env, fakePulls(), { project_slug: slug, task: 1, agent: "codex", verdict: "APPROVED" })).rejects.toEqual(withCode("forbidden"));
+    const ok = await reviewTask(h.env, fakePulls(), { project_slug: slug, task: 1, agent: "antigravity", verdict: "APPROVED" });
+    expect(ok.task).toMatchObject({ status: "COMPLETE", reviewer: "antigravity" });
+  });
+
+  it("APPROVED closes the task, unlocks dependents and posts the verdict on the PR head", async () => {
+    const h = harness();
+    const slug = await taskInReview(h);
+    const pulls = fakePulls();
+    const result = await reviewTask(h.env, pulls, { project_slug: slug, task: 1, agent: "codex", verdict: "APPROVED", feedback: "bom" });
+
+    expect(result.task).toMatchObject({ status: "COMPLETE", reviewer: "codex", reviewFeedback: "bom", reviewRounds: 0, implementedBy: "claude" });
+    expect(result.comment?.url).toContain("#issuecomment-1");
+    expect(result.commentError).toBeNull();
+    expect(pulls.heads).toEqual([42]);
+    expect(pulls.comments).toHaveLength(1);
+    expect(pulls.comments[0]?.number).toBe(42);
+    expect(pulls.comments[0]?.body.split("\n")[0]).toBe(`devflow-review: APPROVED ${HEAD} by codex`);
+    expect((await wf.projectStatus(h.env, slug)).next.map((t) => t.seq)).toEqual([2]);
+  });
+
+  it("CHANGES_REQUESTED requires feedback, returns the task to the implementer and counts rounds", async () => {
+    const h = harness();
+    const slug = await taskInReview(h, PR, "claude:impl");
+    const pulls = fakePulls();
+    await expect(reviewTask(h.env, pulls, { project_slug: slug, task: 1, agent: "codex", verdict: "CHANGES_REQUESTED" })).rejects.toEqual(
+      withCode("invalid_input"),
+    );
+
+    const back = await reviewTask(h.env, pulls, { project_slug: slug, task: 1, agent: "codex", verdict: "CHANGES_REQUESTED", feedback: "falta teste" });
+    expect(back.task).toMatchObject({ status: "PENDING", assignee: "claude:impl", claimedBy: null, reviewFeedback: "falta teste", reviewRounds: 1 });
+    expect(pulls.comments[0]?.body).toMatch(new RegExp(`^devflow-review: CHANGES_REQUESTED ${HEAD} by codex\\n[\\s\\S]*falta teste$`));
+
+    // Second round: the implementer fixes it and the reviewer approves.
+    await wf.claimTask(h.env, h.coord, { project_slug: slug, task: 1, agent: "claude:impl" });
+    await wf.completeTask(h.env, h.coord, { project_slug: slug, task: 1, agent: "claude:impl", status: "REVIEW", report: "corrigido" });
+    const approved = await reviewTask(h.env, pulls, { project_slug: slug, task: 1, agent: "codex", verdict: "APPROVED" });
+    expect(approved.task).toMatchObject({ status: "COMPLETE", reviewRounds: 1 });
+    expect(pulls.comments).toHaveLength(2);
+  });
+
+  it("a task without a PR is reviewed without touching GitHub", async () => {
+    const h = harness();
+    const slug = await taskInReview(h, null);
+    const pulls = fakePulls();
+    const result = await reviewTask(h.env, pulls, { project_slug: slug, task: 1, agent: "codex", verdict: "APPROVED" });
+    expect(result).toMatchObject({ comment: null, commentError: null, task: { status: "COMPLETE" } });
+    expect(pulls.heads).toEqual([]);
+  });
+
+  it("leaves the task in REVIEW when the PR cannot be read or belongs to another repository", async () => {
+    const h = harness();
+    const slug = await taskInReview(h);
+    await expect(reviewTask(h.env, fakePulls({ headFails: true }), { project_slug: slug, task: 1, agent: "codex", verdict: "APPROVED" })).rejects.toThrow(
+      "GitHub down",
+    );
+    expect((await wf.getTask(h.env, (await wf.getProject(h.env, slug)).id, 1)).status).toBe("REVIEW");
+
+    const other = await taskInReview(h, "https://github.com/other/app/pull/1");
+    await expect(reviewTask(h.env, fakePulls(), { project_slug: other, task: 1, agent: "codex", verdict: "APPROVED" })).rejects.toEqual(withCode("conflict"));
+  });
+
+  it("keeps the verdict and reports it when the PR comment fails (the release gate stays closed)", async () => {
+    const h = harness();
+    const slug = await taskInReview(h);
+    const result = await reviewTask(h.env, fakePulls({ commentFails: true }), { project_slug: slug, task: 1, agent: "codex", verdict: "APPROVED" });
+    expect(result.task.status).toBe("COMPLETE");
+    expect(result.comment).toBeNull();
+    expect(result.commentError).toContain("comment_pr");
+  });
+
+  it("only one of two concurrent reviews wins", async () => {
+    const h = harness();
+    const slug = await taskInReview(h);
+    const results = await Promise.allSettled([
+      reviewTask(h.env, fakePulls(), { project_slug: slug, task: 1, agent: "codex", verdict: "APPROVED" }),
+      reviewTask(h.env, fakePulls(), { project_slug: slug, task: 1, agent: "antigravity", verdict: "CHANGES_REQUESTED", feedback: "não" }),
+    ]);
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    expect(results.filter((r) => r.status === "rejected")).toHaveLength(1);
+  });
+
+  it("the context pack shows PR, implementer, reviewer and the last feedback", async () => {
+    const h = harness();
+    const slug = await taskInReview(h);
+    await reviewTask(h.env, fakePulls(), { project_slug: slug, task: 1, agent: "codex", verdict: "CHANGES_REQUESTED", feedback: "cobrir erro 500" });
+    const pack = await getContextPack(h.env, h.coord, { project_slug: slug, agent: "claude", task: 1, max_tokens: 4000 });
+    expect(pack.markdown).toContain(`PR: ${PR}`);
+    expect(pack.markdown).toContain("Implementer: claude · Reviewer: codex");
+    expect(pack.markdown).toContain("Review feedback (round 1):\ncobrir erro 500");
+  });
+
+  it("project_status lists tasks waiting for review", async () => {
+    const h = harness();
+    const slug = await taskInReview(h);
+    const status = await wf.projectStatus(h.env, slug);
+    expect(status.reviews).toEqual([{ seq: 1, title: "Feature", implementedBy: "claude", reviewer: null, prUrl: PR }]);
+    expect(status.counts.REVIEW).toBe(1);
+  });
+});
