@@ -341,7 +341,7 @@ export function buildMcpServer({ env, coord }: McpDeps): McpServer {
     "agent_stats",
     {
       description:
-        "Confiabilidade por família de agente: tarefas concluídas e revisadas, aprovação na 1ª rodada, média de rodadas, handoffs por lease expirado, skills revogadas. Mostra quem é elegível a promoção (>= 10 revisadas e >= 80%); promover é só com set_agent_tier. Abaixo de 50% com 10+ revisadas o rebaixamento para probation é automático.",
+        "Confiabilidade por família de agente: tarefas concluídas e revisadas, aprovação na 1ª rodada, média de rodadas, handoffs por lease expirado, skills revogadas. Mostra quem é elegível a promoção (>= 10 revisadas e >= 80%); promover é só com set_agent_tier. Abaixo de 50% com 10+ revisadas o rebaixamento para probation é automático. Elegibilidade e rebaixamento contam só as revisões desde a última mudança de nível (reviewedSinceTierSet/firstRoundSinceTierSet); as demais taxas cobrem todo o histórico.",
       inputSchema: { agent: agent.optional() },
       annotations: READ,
     },
