@@ -563,12 +563,12 @@
       "assignee": "claude",
       "reviewer": "codex",
       "verify": "npm run typecheck && npm test",
-      "status": "pending",
-      "report": "",
-      "started_by": null,
+      "status": "review",
+      "report": "PR #7 (feat/agent-tiers, 52e39b4), CI verde. Migracao 0004 (tier, weight, parent_task_id); src/services/tiers.ts (familia, canTake, assertCanTake/assertHeavy); claim (explicito e auto), handoff e rebalance respeitam tier x weight; review_task so heavy de outra familia; probation COMPLETE -> REVIEW; split_task (src/services/split.ts: heavy, 1-8 filhas light, sem netas, mae BLOCKED -> PENDING para quem dividiu quando filhas COMPLETE via complete ou review APPROVED); set_agent_tier; weight em create_project/update_task; SPEC atualizada. Verify: tsc ok, npm test 213/213 (12 novos + 1 E2E; 2 testes antigos ajustados a regra nova mantendo a intencao), migracao local ok, migracao sobre dados pre-v2 conferida com node:sqlite. Limites: reset de mae com filhas volta antes das filhas; mudar weight nao expulsa quem esta com a tarefa.",
+      "started_by": "claude",
       "rounds": 0,
       "feedback": "",
-      "finished_at": null,
+      "finished_at": "2026-12-03T10:49:15",
       "id": 17,
       "title": "Niveis de agente, peso de tarefa e split_task",
       "description": "Migracao 0004: agent_profiles.tier (heavy|light|probation), tasks.weight (heavy|light), tasks.parent_task_id. Defaults: claude/codex heavy, antigravity light, novos probation. claim_task, rebalance_tasks e handoff respeitam tier x weight. review_task so por heavy de outra familia. complete_task de probation sempre vai para REVIEW. Tool split_task (so heavy, ate 8 filhas, sem netas; mae BLOCKED ate filhas COMPLETE, depois PENDING para quem dividiu). Tool set_agent_tier.",
@@ -743,5 +743,5 @@
       ]
     }
   ],
-  "updated_at": "2026-12-03T10:38:53"
+  "updated_at": "2026-12-03T10:49:15"
 }

@@ -171,7 +171,7 @@ Criterios de aceitacao:
 Verificar: revisao do documento por codex; links conferidos
 Depende de: 15
 
-## 17. Niveis de agente, peso de tarefa e split_task  [pending] -> claude | revisao: codex  (build)
+## 17. Niveis de agente, peso de tarefa e split_task  [review] -> claude | revisao: codex  (build)
 Migracao 0004: agent_profiles.tier (heavy|light|probation), tasks.weight (heavy|light), tasks.parent_task_id. Defaults: claude/codex heavy, antigravity light, novos probation. claim_task, rebalance_tasks e handoff respeitam tier x weight. review_task so por heavy de outra familia. complete_task de probation sempre vai para REVIEW. Tool split_task (so heavy, ate 8 filhas, sem netas; mae BLOCKED ate filhas COMPLETE, depois PENDING para quem dividiu). Tool set_agent_tier.
 Arquivos: migrations/0004_agent_layers.sql, src/services/rebalancer.ts, src/services/workflow.ts, src/services/review.ts, src/do/coordinator.ts, src/mcp/server.ts, tests/
 Criterios de aceitacao:
