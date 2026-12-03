@@ -5,6 +5,7 @@
 import { authenticate, authErrorResponse } from "./auth";
 import { getCoordinator } from "./do/coordinator";
 import type { AppEnv } from "./env";
+import { GitHubClient } from "./github/client";
 import { handleGithubWebhook } from "./github/webhook";
 import { handleIndexBatch } from "./indexing/queue-consumer";
 import { logger } from "./logger";
@@ -38,7 +39,10 @@ async function route(request: Request, env: AppEnv): Promise<Response> {
     if (!auth.ok) return authErrorResponse(auth);
     return handleMcpRequest(request, { env, coord: coordinatorClient(env) });
   }
-  if (pathname === "/webhooks/github") return handleGithubWebhook(request, env);
+  if (pathname === "/webhooks/github") return handleGithubWebhook(request, env, {
+    // Built per call: a missing GITHUB_TOKEN only fails skill activation (logged), never the webhook.
+    getRawFile: (path, ref, maxBytes) => new GitHubClient(env).getRawFile(path, ref, maxBytes),
+  });
   return new Response(JSON.stringify({ success: false, data: null, error: "not_found" }), {
     status: 404,
     headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },

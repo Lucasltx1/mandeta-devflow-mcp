@@ -152,6 +152,11 @@ describe("/mcp protocol surface", () => {
         "commit_files",
         "open_pull_request",
         "comment_pr",
+        "propose_skill",
+        "review_skill",
+        "revoke_skill",
+        "list_skills",
+        "get_skill",
       ]),
     );
     expect(tools.every((t) => t.inputSchema !== undefined)).toBe(true);

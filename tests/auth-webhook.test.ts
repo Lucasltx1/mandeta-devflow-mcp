@@ -9,6 +9,8 @@ import {
 } from "../src/auth";
 import { GitHubClient } from "../src/github/client";
 import { ProtectedBranchError, type IndexJobMessage } from "../src/github/types";
+import { skillContentSha } from "../src/services/skill-format";
+import type { SkillFileReader } from "../src/services/skills";
 import {
   FILES_PER_MESSAGE,
   buildIndexJobs,
@@ -312,12 +314,12 @@ describe("handleGithubWebhook", () => {
     ...overrides,
   });
 
-  async function deliver(payload: unknown, opts: { event?: string; signature?: string | null } = {}): Promise<Response> {
+  async function deliver(payload: unknown, opts: { event?: string; signature?: string | null; skillFiles?: SkillFileReader } = {}): Promise<Response> {
     const body = JSON.stringify(payload);
     const headers: Record<string, string> = { "X-GitHub-Event": opts.event ?? "push", "Content-Type": "application/json" };
     const sig = opts.signature === undefined ? await sign(WEBHOOK_SECRET, body) : opts.signature;
     if (sig !== null) headers["X-Hub-Signature-256"] = sig;
-    return handleGithubWebhook(new Request("https://devflow.example.com/webhooks/github", { method: "POST", body, headers }), webhookEnv());
+    return handleGithubWebhook(new Request("https://devflow.example.com/webhooks/github", { method: "POST", body, headers }), webhookEnv(), opts.skillFiles);
   }
 
   const syncRunCount = async (): Promise<number> =>
@@ -378,6 +380,50 @@ describe("handleGithubWebhook", () => {
 
   it("rejects an invalid `after` sha with 400", async () => {
     expect((await deliver(pushPayload({ after: "not-a-sha" }))).status).toBe(400);
+  });
+
+  describe("skill activation (task 19)", () => {
+    async function approvedSkill(): Promise<{ name: string; path: string; content: string }> {
+      const name = `wh-${Date.now().toString(36)}-${Math.floor(Math.random() * 1e6)}`;
+      const content = `---
+name: ${name}
+description: d
+version: 1.0.0
+author_agent: grok
+---
+corpo
+`;
+      await env.DB.prepare(
+        "INSERT INTO skills (name, version, status, author_agent, description, content, content_sha) VALUES (?1, '1.0.0', 'APPROVED', 'grok', 'd', ?2, ?3)",
+      )
+        .bind(name, content, await skillContentSha(content))
+        .run();
+      return { name, path: `skills/${name}/SKILL.md`, content };
+    }
+    const statusOf = async (name: string) =>
+      (await env.DB.prepare("SELECT status FROM skills WHERE name = ?1").bind(name).first<{ status: string }>())?.status;
+
+    it("a merge into main with the approved content activates the skill and still indexes", async () => {
+      const { name, path, content } = await approvedSkill();
+      const reads: string[] = [];
+      const skillFiles: SkillFileReader = {
+        getRawFile: async (p, ref) => (reads.push(`${p}@${ref}`), p === path ? { bytes: new TextEncoder().encode(content) } : null),
+      };
+      const res = await deliver(pushPayload({ commits: [{ added: [path], modified: [], removed: [] }] }), { skillFiles });
+      expect(res.status).toBe(202);
+      expect(reads).toEqual([`${path}@${AFTER}`]);
+      expect(await statusOf(name)).toBe("ACTIVE");
+      expect(queue.sendBatch).toHaveBeenCalledTimes(1);
+    });
+
+    it("a failing GitHub read never activates nor breaks the webhook", async () => {
+      const { name, path } = await approvedSkill();
+      const skillFiles: SkillFileReader = { getRawFile: async () => { throw new Error("GITHUB_TOKEN missing"); } };
+      const res = await deliver(pushPayload({ commits: [{ added: [path], modified: [], removed: [] }] }), { skillFiles });
+      expect(res.status).toBe(202);
+      expect(await statusOf(name)).toBe("APPROVED");
+      expect(queue.sendBatch).toHaveBeenCalledTimes(1);
+    });
   });
 });
 

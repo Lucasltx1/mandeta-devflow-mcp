@@ -10,6 +10,7 @@
  */
 import { ConfigError, requireSecret, requireVar } from "../env";
 import { logger } from "../logger";
+import { activateSkillsFromPush, type SkillFileReader } from "../services/skills";
 import { validateRepoPath } from "./client";
 import { GitHubInputError, type IndexJobMessage } from "./types";
 
@@ -172,7 +173,18 @@ async function enqueuePush(env: WebhookEnv, commitSha: string, changes: FileChan
   });
 }
 
-async function handlePush(env: WebhookEnv, payload: PushPayload): Promise<Response> {
+/** Skill activation (task 19) never blocks indexing: failures are logged and retried on a later push. */
+async function activateSkills(env: WebhookEnv, files: SkillFileReader | undefined, commitSha: string, changes: FileChanges): Promise<void> {
+  if (files === undefined || ![...changes.upserts, ...changes.deletes].some((p) => p.startsWith("skills/"))) return;
+  try {
+    const result = await activateSkillsFromPush(env, files, commitSha, changes);
+    log.info("webhook.skills", { commitSha, ...result });
+  } catch (error) {
+    log.error("webhook.skills_failed", { commitSha, error });
+  }
+}
+
+async function handlePush(env: WebhookEnv, payload: PushPayload, skillFiles?: SkillFileReader): Promise<Response> {
   const owner = requireVar(env, "GITHUB_REPO_OWNER");
   const repo = requireVar(env, "GITHUB_REPO_NAME");
   const defaultBranch = requireVar(env, "GITHUB_DEFAULT_BRANCH");
@@ -191,10 +203,12 @@ async function handlePush(env: WebhookEnv, payload: PushPayload): Promise<Respon
   const commits = Array.isArray(payload.commits) ? (payload.commits as PushCommit[]) : [];
   const changes = collectFileChanges(commits);
   if (changes.upserts.length === 0 && changes.deletes.length === 0) return json(202, { ignored: "no_file_changes" });
+  await activateSkills(env, skillFiles, payload.after.toLowerCase(), changes);
   return enqueuePush(env, payload.after.toLowerCase(), changes);
 }
 
-export async function handleGithubWebhook(request: Request, env: WebhookEnv): Promise<Response> {
+/** `skillFiles` reads main to activate merged skills; without it skills are not activated. */
+export async function handleGithubWebhook(request: Request, env: WebhookEnv, skillFiles?: SkillFileReader): Promise<Response> {
   if (request.method !== "POST") return json(405, null, "method_not_allowed");
   try {
     const secret = requireSecret(env, "GITHUB_WEBHOOK_SECRET");
@@ -217,7 +231,7 @@ export async function handleGithubWebhook(request: Request, env: WebhookEnv): Pr
       return json(400, null, "invalid_json");
     }
     if (typeof payload !== "object" || payload === null) return json(400, null, "invalid_payload");
-    return await handlePush(env, payload);
+    return await handlePush(env, payload, skillFiles);
   } catch (error) {
     if (error instanceof ConfigError) {
       log.error("webhook.misconfigured", { error });
