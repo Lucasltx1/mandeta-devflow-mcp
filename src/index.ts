@@ -26,6 +26,7 @@ export function coordinatorClient(env: Pick<AppEnv, "COORDINATOR_DO">): Coordina
     acquireFileLock: (input) => stub.acquireFileLock(input) as unknown as ReturnType<CoordinatorApi["acquireFileLock"]>,
     releaseFileLock: (input) => stub.releaseFileLock(input) as unknown as ReturnType<CoordinatorApi["releaseFileLock"]>,
     listFileLocks: (filter) => stub.listFileLocks(filter ?? {}) as unknown as ReturnType<CoordinatorApi["listFileLocks"]>,
+    releaseExpiredLeases: (now) => stub.releaseExpiredLeases(now) as unknown as ReturnType<CoordinatorApi["releaseExpiredLeases"]>,
   };
 }
 

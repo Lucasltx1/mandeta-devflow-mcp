@@ -10,6 +10,7 @@ import type {
   AcquireFileLockResult,
   ClaimTaskInput,
   ClaimTaskResult,
+  ExpiredLeaseSweep,
   FileLock,
   HeartbeatResult,
   ReleaseFileLockResult,
@@ -28,6 +29,7 @@ import {
   reqString,
   stringArray,
 } from "./errors";
+import { latestCheckpoint, saveCheckpoint, validateCheckpoint, type StoredCheckpoint } from "./checkpoints";
 import { TASK_WEIGHTS, agentTier, assertCanTake, canTake, type TaskWeight } from "./tiers";
 
 const log = logger.child({ component: "workflow" });
@@ -54,6 +56,7 @@ export interface CoordinatorApi {
   acquireFileLock(input: AcquireFileLockInput): Promise<AcquireFileLockResult>;
   releaseFileLock(input: { path: string; agent: string }): Promise<ReleaseFileLockResult>;
   listFileLocks(filter?: { agent?: string }): Promise<FileLock[]>;
+  releaseExpiredLeases(now?: number): Promise<ExpiredLeaseSweep>;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -345,6 +348,26 @@ export interface TaskRef {
   task?: unknown;
 }
 
+export interface ClaimResult {
+  readonly task: Task;
+  readonly lease: Extract<ClaimTaskResult, { ok: true }>["lease"];
+  /** Where the previous holder stopped: last checkpoint and handoff of the task, if any. */
+  readonly checkpoint: StoredCheckpoint | null;
+  readonly handoff: Handoff | null;
+}
+
+/**
+ * Runs the reactive-handoff sweep (lease expiry) before reading tasks, so an expired lease is
+ * recovered and routed instead of being taken over silently. A failing sweep never blocks a claim.
+ */
+async function sweepExpiredLeases(coord: CoordinatorApi): Promise<void> {
+  try {
+    await coord.releaseExpiredLeases();
+  } catch (error) {
+    log.warn("claim.expired_sweep_failed", { error });
+  }
+}
+
 /**
  * Claims a task (or, without `task`, the lowest ready task assigned to the agent). Checks
  * assignee and dependencies, then delegates the atomic lease to the DO.
@@ -353,9 +376,10 @@ export async function claimTask(
   env: WorkflowEnv,
   coord: CoordinatorApi,
   input: TaskRef & { agent: unknown; lease_ttl_sec?: unknown },
-): Promise<{ task: Task; lease: Extract<ClaimTaskResult, { ok: true }>["lease"] }> {
+): Promise<ClaimResult> {
   const agent = agentId(input.agent);
   const project = await getProject(env, input.project_slug);
+  await sweepExpiredLeases(coord);
   const all = await listTasks(env, project.id);
   let task: Task | undefined;
   if (input.task === undefined || input.task === null) {
@@ -391,17 +415,25 @@ export async function claimTask(
         leaseExpiresAt: result.leaseExpiresAt,
       });
     }
+    if (result.reason === "lease_recovered") {
+      throw new ServiceError("conflict", `task ${task.seq}: the lease of '${result.previousHolder}' had expired and was just handed off; call claim_task again`, {
+        previousHolder: result.previousHolder,
+      });
+    }
     throw new ServiceError(result.reason === "not_found" ? "not_found" : "conflict", `task ${task.seq} is not claimable (${result.reason})`);
   }
-  return { task: await getTaskById(env, task.id), lease: result.lease };
+  const [handoff] = await listHandoffs(env, { taskId: task.id, limit: 1 });
+  return { task: await getTaskById(env, task.id), lease: result.lease, checkpoint: await latestCheckpoint(env, task.id), handoff: handoff ?? null };
 }
 
+/** Renews the lease; an optional checkpoint is validated first and stored only if the renewal succeeds. */
 export async function heartbeatTask(
   env: WorkflowEnv,
   coord: CoordinatorApi,
-  input: TaskRef & { agent: unknown; lease_ttl_sec?: unknown },
-): Promise<Extract<HeartbeatResult, { ok: true }>["lease"]> {
+  input: TaskRef & { agent: unknown; lease_ttl_sec?: unknown; checkpoint?: unknown },
+): Promise<Extract<HeartbeatResult, { ok: true }>["lease"] & { checkpointId: number | null }> {
   const agent = agentId(input.agent);
+  const checkpoint = input.checkpoint === undefined || input.checkpoint === null ? null : validateCheckpoint(input.checkpoint);
   const project = await getProject(env, input.project_slug);
   const task = await getTask(env, project.id, input.task);
   const result = await coord.heartbeatTask({
@@ -412,7 +444,8 @@ export async function heartbeatTask(
   if (!result.ok) {
     throw new ServiceError(result.reason === "not_found" ? "not_found" : "conflict", `heartbeat refused: ${result.reason}`);
   }
-  return result.lease;
+  const checkpointId = checkpoint === null ? null : await saveCheckpoint(env, task.id, agent, checkpoint);
+  return { ...result.lease, checkpointId };
 }
 
 /** The agent must hold the lease (IN_PROGRESS) or be the assignee of an unclaimed task. */
@@ -604,17 +637,27 @@ export async function updateTask(
   return getTaskById(env, task.id);
 }
 
-export async function listHandoffs(
-  env: WorkflowEnv,
-  filter: { taskId?: number; limit?: number } = {},
-): Promise<{ id: number; taskId: number; fromAgent: string; toAgent: string; summary: string; filesTouched: string[]; nextSteps: string | null; createdAt: number }[]> {
+export interface Handoff {
+  readonly id: number;
+  readonly taskId: number;
+  readonly fromAgent: string;
+  readonly toAgent: string;
+  readonly summary: string;
+  readonly filesTouched: string[];
+  readonly nextSteps: string | null;
+  readonly kind: "manual" | "rebalance" | "lease_expired";
+  readonly createdAt: number;
+}
+
+export async function listHandoffs(env: WorkflowEnv, filter: { taskId?: number; limit?: number } = {}): Promise<Handoff[]> {
   const limit = Math.min(Math.max(filter.limit ?? 20, 1), 200);
   const stmt =
     filter.taskId === undefined
       ? env.DB.prepare("SELECT * FROM task_handoffs ORDER BY created_at DESC, id DESC LIMIT ?1").bind(limit)
       : env.DB.prepare("SELECT * FROM task_handoffs WHERE task_id = ?1 ORDER BY created_at DESC, id DESC LIMIT ?2").bind(filter.taskId, limit);
   const { results } = await stmt.all<{
-    id: number; task_id: number; from_agent: string; to_agent: string; summary: string; files_touched_json: string; next_steps: string | null; created_at: number;
+    id: number; task_id: number; from_agent: string; to_agent: string; summary: string; files_touched_json: string; next_steps: string | null;
+    kind: Handoff["kind"]; created_at: number;
   }>();
   return results.map((r) => ({
     id: r.id,
@@ -624,6 +667,7 @@ export async function listHandoffs(
     summary: r.summary,
     filesTouched: parseJsonArray<string>(r.files_touched_json),
     nextSteps: r.next_steps,
+    kind: r.kind,
     createdAt: r.created_at,
   }));
 }

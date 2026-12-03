@@ -608,7 +608,7 @@
       "started_by": "claude",
       "rounds": 0,
       "feedback": "",
-      "finished_at": "2026-12-03T13:51:55",
+      "finished_at": "2026-12-03T13:42:50",
       "id": 18,
       "title": "Checkpoint no heartbeat e handoff reativo por lease expirado",
       "description": "heartbeat_task aceita checkpoint {step, files_touched[], decisions[], next_steps, branch?, head_sha?} (<= 8 KB), gravado em task_checkpoints (20 ultimas por tarefa). Lease expirado de tarefa IN_PROGRESS: devolve a tarefa, grava task_handoffs a partir do ultimo checkpoint (ou 'sem checkpoint'), marca o agente throttled e reatribui pelo roteamento da tarefa 17. claim_task/get_context_pack entregam o ultimo checkpoint e handoff ao novo agente.",
