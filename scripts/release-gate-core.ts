@@ -1,58 +1,107 @@
 /**
- * Release gate for production deploys (docs/DECISIONS.md, 2026-12-03).
+ * Release gate for production deploys (docs/SPEC.md "Fluxo de revisão e entrega").
  *
- * A push to main may deploy only when it came from a merged PR whose latest AI review verdict,
- * posted after the PR's last commit, is APPROVED. Reviewers post the verdict as a PR comment whose
- * first line is `devflow-review: APPROVED` or `devflow-review: CHANGES_REQUESTED` (MCP comment_pr).
+ * A push to the deploy branch may ship only when EVERY commit in the pushed range belongs to a PR
+ * merged into that branch, and every such PR has, as its latest trusted verdict, an approval of its
+ * exact head commit. Reviewers post the verdict as a PR comment whose first line is
+ * `devflow-review: APPROVED <head-sha>` or `devflow-review: CHANGES_REQUESTED [<head-sha>]`.
+ * Binding the approval to the head SHA (not to timestamps) means new commits always need a new
+ * review, whatever their committer date.
  *
  * Pure logic only (no I/O), so it runs in tests and in scripts/release-gate.mjs under Node.
  */
 
 export type Verdict = "APPROVED" | "CHANGES_REQUESTED";
 
+export interface ParsedVerdict {
+  readonly verdict: Verdict;
+  readonly sha: string | null;
+}
+
 export interface GateComment {
   readonly body: string;
-  readonly createdAt: string;
+  /** Last edit time: an edited comment counts as of its edit. */
+  readonly updatedAt: string;
+  readonly authorAssociation: string;
 }
 
 export interface GatePull {
   readonly number: number;
+  readonly baseRef: string;
   readonly mergedAt: string | null;
-  /** Committer date of the PR's last commit. */
-  readonly headCommittedAt: string;
+  readonly headSha: string;
   readonly comments: readonly GateComment[];
 }
 
-export type GateResult = { readonly ok: true; readonly pr: number } | { readonly ok: false; readonly reason: string };
-
-const VERDICT_RE = /^devflow-review:\s*(APPROVED|CHANGES_REQUESTED)(?![A-Za-z0-9_])/i;
-
-/** The verdict on the first line of a comment, or null when the comment is not a review verdict. */
-export function parseVerdict(body: string): Verdict | null {
-  const firstLine = body.split(/\r?\n/, 1)[0] ?? "";
-  const match = VERDICT_RE.exec(firstLine.trim());
-  return match === null ? null : (match[1]!.toUpperCase() as Verdict);
+export interface GateCommit {
+  readonly sha: string;
+  /** PRs GitHub associates with this commit (any base branch). */
+  readonly prNumbers: readonly number[];
 }
 
-/** Decides whether the pushed commit may be deployed. Fails closed on missing or invalid data. */
-export function evaluateRelease(pulls: readonly GatePull[]): GateResult {
-  const merged = pulls.find((p) => p.mergedAt !== null);
-  if (merged === undefined) {
-    return { ok: false, reason: "direct push to main: the commit is not part of a merged pull request" };
-  }
-  const headAt = Date.parse(merged.headCommittedAt);
-  if (Number.isNaN(headAt)) return { ok: false, reason: `PR #${merged.number}: invalid head commit date` };
+export interface ReleaseInput {
+  readonly branch: string;
+  readonly commits: readonly GateCommit[];
+  readonly pulls: readonly GatePull[];
+}
 
-  const verdicts = merged.comments
-    .map((c) => ({ verdict: parseVerdict(c.body), at: Date.parse(c.createdAt) }))
-    .filter((v): v is { verdict: Verdict; at: number } => v.verdict !== null && !Number.isNaN(v.at) && v.at >= headAt)
-    .sort((a, b) => a.at - b.at);
+export type PullResult = { readonly ok: true } | { readonly ok: false; readonly reason: string };
+export type GateResult = { readonly ok: true; readonly prs: readonly number[] } | { readonly ok: false; readonly reason: string };
+
+export const TRUSTED_ASSOCIATIONS: ReadonlySet<string> = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
+
+const VERDICT_RE = /^devflow-review:\s*(APPROVED|CHANGES_REQUESTED)(?![A-Za-z0-9_])(?:\s+([0-9a-f]{40})(?![0-9a-f]))?/i;
+
+/** The verdict on the first line of a comment, or null when the comment is not a review verdict. */
+export function parseVerdict(body: string): ParsedVerdict | null {
+  const firstLine = (body.split(/\r?\n/, 1)[0] ?? "").trim();
+  const match = VERDICT_RE.exec(firstLine);
+  if (match === null) return null;
+  return { verdict: match[1]!.toUpperCase() as Verdict, sha: match[2] === undefined ? null : match[2].toLowerCase() };
+}
+
+/** One PR: merged into `branch`, and its latest relevant trusted verdict approves its head SHA. */
+export function evaluatePull(pull: GatePull, branch: string): PullResult {
+  if (pull.mergedAt === null || pull.baseRef !== branch) {
+    return { ok: false, reason: `PR #${pull.number} is not merged into ${branch}` };
+  }
+  const head = pull.headSha.toLowerCase();
+  const verdicts: { parsed: ParsedVerdict; at: number }[] = [];
+  for (const c of pull.comments) {
+    if (!TRUSTED_ASSOCIATIONS.has(c.authorAssociation)) continue;
+    const parsed = parseVerdict(c.body);
+    if (parsed === null || (parsed.sha !== null && parsed.sha !== head)) continue;
+    const at = Date.parse(c.updatedAt);
+    if (Number.isNaN(at)) return { ok: false, reason: `PR #${pull.number}: invalid comment date` };
+    verdicts.push({ parsed, at });
+  }
+  verdicts.sort((a, b) => a.at - b.at);
   const latest = verdicts[verdicts.length - 1];
-  if (latest === undefined) {
-    return { ok: false, reason: `PR #${merged.number}: no AI review verdict after the last commit` };
+  if (latest === undefined) return { ok: false, reason: `PR #${pull.number}: no AI review verdict for head ${head.slice(0, 7)}` };
+  if (latest.parsed.verdict !== "APPROVED") return { ok: false, reason: `PR #${pull.number}: latest AI review is CHANGES_REQUESTED` };
+  if (latest.parsed.sha !== head) return { ok: false, reason: `PR #${pull.number}: no AI review verdict for head ${head.slice(0, 7)}` };
+  return { ok: true };
+}
+
+/** Decides whether the pushed range may be deployed. Fails closed on missing or invalid data. */
+export function evaluateRelease({ branch, commits, pulls }: ReleaseInput): GateResult {
+  if (commits.length === 0) return { ok: false, reason: "empty push range" };
+  const byNumber = new Map(pulls.map((p) => [p.number, p]));
+  const covering = new Set<number>();
+  for (const commit of commits) {
+    const merged = commit.prNumbers.filter((n) => {
+      const p = byNumber.get(n);
+      return p !== undefined && p.mergedAt !== null && p.baseRef === branch;
+    });
+    if (merged.length === 0) {
+      return { ok: false, reason: `direct push: commit ${commit.sha.slice(0, 7)} is not part of a PR merged into ${branch}` };
+    }
+    for (const n of merged) covering.add(n);
   }
-  if (latest.verdict !== "APPROVED") {
-    return { ok: false, reason: `PR #${merged.number}: latest AI review is CHANGES_REQUESTED` };
+  const prs = [...covering].sort((a, b) => a - b);
+  for (const n of prs) {
+    const result = evaluatePull(byNumber.get(n)!, branch);
+    if (!result.ok) return result;
   }
-  return { ok: true, pr: merged.number };
+  return { ok: true, prs };
 }

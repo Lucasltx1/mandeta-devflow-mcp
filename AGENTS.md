@@ -24,6 +24,6 @@ Stack: TypeScript, Cloudflare Workers, Durable Objects, Cloudflare D1, Cloudflar
 1. next_task(project="mandeta-devflow-mcp", agent="<seu agente>") devolve so a sua proxima tarefa
 2. Implemente somente essa tarefa e rode a verificacao indicada
 3. complete_task(...) com status COMPLETE, PARTIAL ou BLOCKED e relatorio curto
-3a. Mudanca de codigo sempre em branch + PR. Revisor (outra IA) comenta no PR com a 1a linha `devflow-review: APPROVED` ou `devflow-review: CHANGES_REQUESTED` + motivo. So o operador faz merge; o deploy e automatico e so ocorre com CI verde e aprovacao posterior ao ultimo commit (docs/SPEC.md "Fluxo de revisão e entrega").
+3a. Mudanca de codigo sempre em branch + PR. Revisor (outra IA) comenta no PR com a 1a linha `devflow-review: APPROVED <head-sha>` ou `devflow-review: CHANGES_REQUESTED <head-sha>` + motivo (head-sha = SHA completo do ultimo commit do PR: `gh pr view <n> --json headRefOid -q .headRefOid`). So o operador faz merge; o deploy e automatico e so ocorre com CI verde e aprovacao do head atual de cada PR desde o ultimo deploy (docs/SPEC.md "Fluxo de revisão e entrega").
 3b. Mudanca que afete o Vectorize (chunker, embedding, metadados, dimensoes): blue/green com indice novo, nunca alterar o indice ativo no lugar.
 4. Sem o MCP disponivel: leia docs/PLAN.md e docs/SPEC.md e siga a ordem do plano

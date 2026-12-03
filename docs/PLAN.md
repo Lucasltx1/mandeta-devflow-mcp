@@ -136,7 +136,7 @@ Criterios de aceitacao:
 Verificar: npm run typecheck && npm test
 Depende de: 12
 
-## 14. Revisao de tarefas no servidor MCP (review_task)  [pending] -> claude | revisao: claude  (build)
+## 14. Revisao de tarefas no servidor MCP (review_task)  [in_progress] -> claude | revisao: claude  (build)
 Camada 2 no servidor. Migracao 0002 (implemented_by, reviewer, review_feedback, review_rounds). complete_task de tarefa com PR vai para REVIEW. Nova tool review_task(project_slug, task, agent, verdict, feedback): exige status REVIEW e agent diferente do implementador; APPROVED -> COMPLETE e comenta 'devflow-review: APPROVED by <agent>' no PR; CHANGES_REQUESTED -> PENDING com feedback, devolvido ao implementador. project_status/context pack mostram tarefas em REVIEW ao revisor.
 Arquivos: migrations/0002_review.sql, src/services/workflow.ts, src/mcp/server.ts, src/services/context-pack.ts, tests/
 Criterios de aceitacao:

@@ -1,7 +1,8 @@
-# Production deploy on push to main, only after:
+# Production deploy on push to main (docs/SPEC.md "Fluxo de revisão e entrega"), only after:
 #   1. CI passes on the pushed commit, and
-#   2. the release gate confirms it came from a merged PR whose latest AI review (posted after the
-#      PR's last commit) is APPROVED. A direct push or an unreviewed PR opens an issue instead.
+#   2. the release gate confirms that EVERY commit since the last production deploy (tag
+#      deployed/production) belongs to a PR merged into main whose latest trusted AI verdict is
+#      `devflow-review: APPROVED <head-sha>`. Otherwise nothing ships and an issue is opened.
 # Layer 3 (the operator's merge) happens on GitHub before this runs.
 # Required repo secrets: CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID.
 name: Deploy
@@ -17,13 +18,16 @@ concurrency:
   group: deploy-production
   cancel-in-progress: false
 
+env:
+  DEPLOYED_TAG: deployed/production
+
 jobs:
   ci:
     uses: ./.github/workflows/ci.yml
 
   release-gate:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: read
       pull-requests: read
@@ -33,23 +37,43 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 24
-      - name: Check merged PR and AI review verdict
+      - name: Resolve range start (last production deploy)
+        id: range
+        run: |
+          if sha=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${DEPLOYED_TAG}" --jq .object.sha 2>/dev/null); then
+            echo "before=${sha}" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::tag ${DEPLOYED_TAG} not found; bootstrapping from the push's previous commit"
+            echo "before=${EVENT_BEFORE}" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_BEFORE: ${{ github.event.before }}
+      - name: Check every commit since the last deploy
         run: node scripts/release-gate.mjs
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          BEFORE_SHA: ${{ steps.range.outputs.before }}
+          GATE_BRANCH: main
+          GATE_REASON_FILE: ${{ runner.temp }}/gate-reason.txt
       - name: Alert on blocked release
         if: failure()
         run: |
-          gh issue create \
-            --title "Deploy bloqueado: ${GITHUB_SHA::7} no main sem PR revisado" \
-            --body "O push ${GITHUB_SHA} em main não passou no release gate (PR mergeado + \`devflow-review: APPROVED\` após o último commit). Nada foi publicado. Log: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          reason="(sem motivo registrado: falha antes do release gate)"
+          if [ -s "${REASON_FILE}" ]; then reason=$(cat "${REASON_FILE}"); fi
+          printf 'O push %s em main não passou no release gate e nada foi publicado.\n\nMotivo: %s\n\nRegra: todo commit desde a tag `%s` precisa estar em PR mergeado no main cujo último veredito confiável seja `devflow-review: APPROVED <head-sha>`.\n\nLog: %s/%s/actions/runs/%s\n' \
+            "${GITHUB_SHA}" "${reason}" "${DEPLOYED_TAG}" "${GITHUB_SERVER_URL}" "${GITHUB_REPOSITORY}" "${GITHUB_RUN_ID}" > "${RUNNER_TEMP}/issue.md"
+          gh issue create --title "Deploy bloqueado: ${GITHUB_SHA::7} em main" --body-file "${RUNNER_TEMP}/issue.md"
         env:
           GH_TOKEN: ${{ github.token }}
+          REASON_FILE: ${{ runner.temp }}/gate-reason.txt
 
   deploy:
     needs: [ci, release-gate]
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: write # only to move the deployed/production tag
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -67,3 +91,12 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      - name: Record deployed commit
+        run: |
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${DEPLOYED_TAG}" >/dev/null 2>&1; then
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${DEPLOYED_TAG}" -f sha="${GITHUB_SHA}" -F force=true >/dev/null
+          else
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" -f ref="refs/tags/${DEPLOYED_TAG}" -f sha="${GITHUB_SHA}" >/dev/null
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
