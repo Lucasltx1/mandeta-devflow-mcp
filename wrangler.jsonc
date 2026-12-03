@@ -42,7 +42,7 @@
     "consumers": [
       {
         "queue": "mandeta-devflow-index-queue",
-        // Each message carries up to 25 files (~4 subrequests each): keep one invocation well under
+        // Each message carries up to 25 files (~8 subrequests each with a candidate, ~400 per invocation): keep one invocation well under
         // the Workers subrequest limit.
         "max_batch_size": 2,
         "max_batch_timeout": 5,

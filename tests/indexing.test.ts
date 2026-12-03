@@ -399,6 +399,61 @@ describe("blue/green candidate index", () => {
   });
 });
 
+describe("blue/green hardening (independent review of task 15)", () => {
+  beforeEach(async () => {
+    await env.DB.batch([env.DB.prepare("DELETE FROM indexed_files"), env.DB.prepare("DELETE FROM indexed_files_next")]);
+  });
+
+  it("an invalid EMBEDDING_MODEL_NEXT never breaks active indexing, memories or index_status", async () => {
+    const h = harness({ "src/a.ts": "export const a = 1;\n" }, { next: { model: "@cf/unknown/model" } });
+    await enqueueReindex(h.env, "full", h.github);
+    expect(await processIndexJob(h.env, h.github, h.sent[0]!)).toMatchObject({ indexed: 1 });
+    expect((await indexedRows()).map((r) => r.path)).toEqual(["src/a.ts"]);
+    expect(h.nextVectors.size).toBe(0);
+
+    const slug = `bgh-${Date.now().toString(36)}`;
+    await createProject(h.env as unknown as Parameters<typeof createProject>[0], { slug, name: "BGH" });
+    const memEnv = h.env as unknown as Parameters<typeof saveMemory>[0];
+    const saved = await saveMemory(memEnv, { project_slug: slug, category: "adr", title: "t", content: "c", author_agent: "claude" });
+    expect(h.vectors.has(`m:${saved.id}`)).toBe(true);
+
+    const status = await getIndexStatus(h.env);
+    expect(status.candidate).toMatchObject({ error: expect.stringContaining("EMBEDDING_MODEL_NEXT") });
+    // Explicit candidate operations still surface the misconfiguration.
+    await expect(enqueueReindex(h.env, "full", h.github, "next")).rejects.toBeInstanceOf(ConfigError);
+    await expect(vectorEval(h.env, { queries: [{ query: "a", expected_paths: ["src/a.ts"] }] }, async () => [])).rejects.toBeInstanceOf(ConfigError);
+  });
+
+  it("full reindex re-embeds even when the bookkeeping already lists the blob (rollback / stale bookkeeping)", async () => {
+    const h = harness({ "src/a.ts": bigTs, "src/b.ts": "export const b = 1;\n" });
+    await enqueueReindex(h.env, "full", h.github);
+    await processIndexJob(h.env, h.github, h.sent[0]!);
+    const expected = h.vectors.size;
+    h.vectors.clear(); // the index lost its vectors but indexed_files still vouches for them
+
+    expect((await enqueueReindex(h.env, "incremental", h.github)).syncRunId).toBeNull();
+    h.sent.length = 0;
+    await enqueueReindex(h.env, "full", h.github);
+    expect(h.sent.every((job) => job.force === true)).toBe(true);
+    expect(await processIndexJob(h.env, h.github, h.sent[0]!)).toMatchObject({ indexed: 2, unchanged: 0 });
+    expect(h.vectors.size).toBe(expected);
+  });
+
+  it("full reindex of the candidate overrides stale candidate bookkeeping", async () => {
+    const h = harness({ "src/a.ts": "export const a = 1;\n" }, { next: {} });
+    await env.DB.prepare("INSERT INTO indexed_files_next (path, blob_sha, chunk_count, size_bytes, last_indexed_at) VALUES (?1, ?2, 1, 10, 0)")
+      .bind("src/a.ts", blobSha("export const a = 1;\n"))
+      .run();
+    await enqueueReindex(h.env, "full", h.github, "next");
+    expect(await processIndexJob(h.env, h.github, h.sent[0]!)).toMatchObject({ indexed: 1 });
+    expect(h.nextVectors.size).toBeGreaterThan(0);
+  });
+
+  it("the golden-query fixture is not indexed (it would match its own queries)", () => {
+    expect(checkPath("tests/fixtures/golden-queries.json").ok).toBe(false);
+  });
+});
+
 describe("vector_eval", () => {
   beforeEach(async () => {
     await env.DB.batch([env.DB.prepare("DELETE FROM indexed_files"), env.DB.prepare("DELETE FROM indexed_files_next")]);

@@ -137,7 +137,7 @@ async function writeFileToTarget(
 // Per-file pipeline (download and chunk once, embed and write per target)
 // ---------------------------------------------------------------------------------------------
 
-async function indexFile(env: IndexingEnv, github: GitHubClient, jt: JobTargets, path: string, ref: string): Promise<FileOutcome> {
+async function indexFile(env: IndexingEnv, github: GitHubClient, jt: JobTargets, path: string, ref: string, force: boolean): Promise<FileOutcome> {
   const byPath = checkPath(path);
   if (!byPath.ok) return skipFile(env, jt, path, byPath.reason);
 
@@ -157,7 +157,7 @@ async function indexFile(env: IndexingEnv, github: GitHubClient, jt: JobTargets,
   // The candidate's bookkeeping read is isolated too: if it fails, only the candidate is skipped.
   await forEachTarget(jt, path, async (target) => {
     const existing = await getIndexedFile(env, target, path);
-    if (existing === null || existing.blob_sha !== file.blobSha) stale.push({ target, existing });
+    if (force || existing === null || existing.blob_sha !== file.blobSha) stale.push({ target, existing });
   });
   if (stale.length === 0) return "unchanged";
 
@@ -205,7 +205,8 @@ function isIndexJob(body: unknown): body is IndexJobMessage {
   return (
     typeof b === "object" && b !== null && b.type === "index_files" && Number.isSafeInteger(b.syncRunId) &&
     typeof b.commitSha === "string" && Array.isArray(b.upserts) && Array.isArray(b.deletes) &&
-    (b.target === undefined || b.target === "all" || b.target === "next")
+    (b.target === undefined || b.target === "all" || b.target === "next") &&
+    (b.force === undefined || typeof b.force === "boolean")
   );
 }
 
@@ -214,7 +215,7 @@ export async function processIndexJob(env: IndexingEnv, github: GitHubClient, jo
   await markRunning(env, job.syncRunId);
   const counts: Record<FileOutcome, number> = { indexed: 0, unchanged: 0, skipped: 0, deleted: 0 };
   for (const path of job.deletes) counts[await removeFromIndex(env, jt, path)]++;
-  for (const path of job.upserts) counts[await indexFile(env, github, jt, path, job.commitSha)]++;
+  for (const path of job.upserts) counts[await indexFile(env, github, jt, path, job.commitSha, job.force === true)]++;
   await advanceRun(env, job.syncRunId, job.upserts.length + job.deletes.length);
   return counts;
 }
@@ -322,7 +323,13 @@ export async function enqueueReindex(
   if (run === null) throw new Error("sync_runs insert returned no row");
 
   const planned = buildIndexJobs(run.id, head.sha, changes);
-  const jobs: IndexJobMessage[] = targetName === "next" ? planned.map((job) => ({ ...job, target: "next" })) : planned;
+  // "full" really rebuilds: bookkeeping may vouch for vectors the index no longer has (rollback,
+  // stale candidate bookkeeping), so full jobs re-embed every file.
+  const jobs: IndexJobMessage[] = planned.map((job) => ({
+    ...job,
+    ...(targetName === "next" ? { target: "next" as const } : {}),
+    ...(mode === "full" ? { force: true } : {}),
+  }));
   try {
     for (let i = 0; i < jobs.length; i += QUEUE_BATCH_LIMIT) {
       await env.INDEX_QUEUE.sendBatch(jobs.slice(i, i + QUEUE_BATCH_LIMIT).map((body) => ({ body })));

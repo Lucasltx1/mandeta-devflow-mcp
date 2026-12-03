@@ -173,4 +173,6 @@ export interface IndexJobMessage {
    * isolated) or "next" (only the candidate, used to fill it during a blue/green change).
    */
   readonly target?: "all" | "next";
+  /** Re-embed even when the target's bookkeeping already lists the blob (full reindex). */
+  readonly force?: boolean;
 }

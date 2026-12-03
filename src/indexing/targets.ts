@@ -9,6 +9,7 @@
  *   promoted by a reviewed PR that swaps the bindings.
  */
 import { ConfigError } from "../env";
+import { logger } from "../logger";
 import { SearchInputError } from "./search";
 
 export type TargetName = "active" | "next";
@@ -53,17 +54,40 @@ export function activeTarget(env: TargetEnv): VectorTarget {
   return { name: "active", index: env.VECTORIZE, model, dimensions, table: TABLES.active };
 }
 
-/** The candidate index, or null when VECTORIZE_NEXT is not bound. */
-export function nextTarget(env: TargetEnv): VectorTarget | null {
+const log = logger.child({ component: "index.targets" });
+
+/** The candidate index (null when VECTORIZE_NEXT is not bound). Throws ConfigError if misconfigured. */
+function resolveNextTarget(env: TargetEnv): VectorTarget | null {
   if (env.VECTORIZE_NEXT === undefined) return null;
   const active = activeTarget(env);
   const { model, dimensions } = resolveModel(env.EMBEDDING_MODEL_NEXT, active.model, "EMBEDDING_MODEL_NEXT");
   return { name: "next", index: env.VECTORIZE_NEXT, model, dimensions, table: TABLES.next };
 }
 
+/** Candidate state for status reports: the target, or the configuration error that disables it. */
+export function inspectCandidate(env: TargetEnv): { target: VectorTarget | null; error: string | null } {
+  try {
+    return { target: resolveNextTarget(env), error: null };
+  } catch (error) {
+    if (!(error instanceof ConfigError)) throw error;
+    return { target: null, error: error.message };
+  }
+}
+
+/**
+ * The candidate for side writes (indexing, memories): a misconfigured candidate is logged and
+ * treated as absent, so it can never break the active index.
+ */
+export function nextTarget(env: TargetEnv): VectorTarget | null {
+  const { target, error } = inspectCandidate(env);
+  if (error !== null) log.error("index.candidate_misconfigured", { error });
+  return target;
+}
+
+/** Explicit target selection (search, reindex, eval): a misconfigured candidate is an error. */
 export function getTarget(env: TargetEnv, name: TargetName): VectorTarget {
   if (name === "active") return activeTarget(env);
-  const next = nextTarget(env);
+  const next = resolveNextTarget(env);
   if (next === null) throw new SearchInputError("there is no candidate index (VECTORIZE_NEXT is not bound)");
   return next;
 }

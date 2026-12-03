@@ -3,7 +3,7 @@
  * by the `scope` metadata (`repo-code` | `agent-memory`). Also index_status for the panel/MCP.
  */
 import type { Chunk } from "./chunker";
-import { getTarget, nextTarget, type TargetEnv, type TargetName } from "./targets";
+import { getTarget, inspectCandidate, type TargetEnv, type TargetName } from "./targets";
 
 export const EMBEDDING_MODEL = "@cf/baai/bge-m3";
 export const EMBEDDING_DIMENSIONS = 1024;
@@ -195,14 +195,20 @@ export interface IndexStatus {
     readonly startedAt: number;
     readonly finishedAt: number | null;
   } | null;
-  /** Candidate index (VECTORIZE_NEXT) while a blue/green change is in progress, else null. */
-  readonly candidate: {
-    readonly model: string;
-    readonly dimensions: number;
-    readonly filesIndexed: number;
-    readonly chunksTotal: number;
-    readonly lastIndexedAt: number | null;
-  } | null;
+  /**
+   * Candidate index (VECTORIZE_NEXT) while a blue/green change is in progress, else null. A bound
+   * but misconfigured candidate (e.g. unknown EMBEDDING_MODEL_NEXT) reports `{ error }` instead.
+   */
+  readonly candidate:
+    | {
+        readonly model: string;
+        readonly dimensions: number;
+        readonly filesIndexed: number;
+        readonly chunksTotal: number;
+        readonly lastIndexedAt: number | null;
+      }
+    | { readonly error: string }
+    | null;
 }
 
 type Totals = { files?: number; chunks?: number; last?: number | null };
@@ -219,12 +225,14 @@ export async function getIndexStatus(env: { readonly DB: D1Database } & TargetEn
     env.DB.prepare(TOTALS_SQL("indexed_files_next")),
   ]);
   const t = (totals?.results[0] ?? {}) as Totals;
-  const next = nextTarget(env);
+  const { target: next, error: candidateError } = inspectCandidate(env);
   const n = (nextTotals?.results[0] ?? {}) as Totals;
-  const candidate =
-    next === null
-      ? null
-      : { model: next.model, dimensions: next.dimensions, filesIndexed: n.files ?? 0, chunksTotal: n.chunks ?? 0, lastIndexedAt: n.last ?? null };
+  const candidate: IndexStatus["candidate"] =
+    candidateError !== null
+      ? { error: candidateError }
+      : next === null
+        ? null
+        : { model: next.model, dimensions: next.dimensions, filesIndexed: n.files ?? 0, chunksTotal: n.chunks ?? 0, lastIndexedAt: n.last ?? null };
   const r = run?.results[0] as
     | {
         id: number;

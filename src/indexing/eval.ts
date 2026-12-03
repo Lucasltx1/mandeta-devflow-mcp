@@ -9,7 +9,8 @@
  * GOLDEN_QUERIES_PATH so they are reviewed like code.
  */
 import { semanticSearch, SearchInputError, MAX_TOP_K, type CodeHit } from "./search";
-import { activeTarget, nextTarget, type TargetEnv, type TargetName } from "./targets";
+import { ConfigError } from "../env";
+import { activeTarget, inspectCandidate, type TargetEnv, type TargetName } from "./targets";
 
 export const GOLDEN_QUERIES_PATH = "tests/fixtures/golden-queries.json";
 /** Each query costs one embedding + one Vectorize query per index: keep a run well under limits. */
@@ -98,7 +99,9 @@ export async function vectorEval(
   const queries = parseGoldenQueries(input.queries === undefined ? await loadDefaultQueries() : input.queries);
 
   const active = await evaluateTarget(env, "active", activeTarget(env).model, queries, k);
-  const next = nextTarget(env);
+  // A bound but misconfigured candidate must fail loudly here, not silently evaluate only the active index.
+  const { target: next, error: candidateError } = inspectCandidate(env);
+  if (candidateError !== null) throw new ConfigError(candidateError);
   const candidate = next === null ? null : await evaluateTarget(env, "next", next.model, queries, k);
   const delta = candidate === null ? null : { recallAtK: round(candidate.recallAtK - active.recallAtK), mrr: round(candidate.mrr - active.mrr) };
   return { k, queryCount: queries.length, active, candidate, delta };
