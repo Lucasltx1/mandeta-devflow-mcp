@@ -130,6 +130,12 @@ export async function reviewTask(
     // The verdict stands; without the comment the release gate keeps blocking the deploy (fail closed).
     log.warn("task.review_comment_failed", { taskId: task.id, pr: prNumber, error });
     const reason = error instanceof Error ? error.message : "unknown error";
-    return { task: reviewed, comment: null, commentError: `verdict recorded but the PR comment failed (${reason}); post it with comment_pr` };
+    // comment_pr refuses verdicts, so only the operator can post this line by hand.
+    const verdictLine = formatVerdictComment(verdict, headSha, agent, task, feedback).split("\n", 1)[0] ?? "";
+    return {
+      task: reviewed,
+      comment: null,
+      commentError: `verdict recorded but the PR comment failed (${reason}); ask the operator to post on PR #${prNumber}: ${verdictLine}`,
+    };
   }
 }

@@ -10,7 +10,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { z } from "zod";
 import { ConfigError, type AppEnv } from "../env";
-import { GitHubClient } from "../github/client";
+import { GitHubClient, assertNoReviewVerdict } from "../github/client";
 import { GitHubApiError, GitHubInputError, GitHubRateLimitError, ProtectedBranchError, type FileChange } from "../github/types";
 import { enqueueReindex } from "../indexing/queue-consumer";
 import { GOLDEN_QUERIES_PATH, vectorEval } from "../indexing/eval";
@@ -544,8 +544,16 @@ export function buildMcpServer({ env, coord }: McpDeps): McpServer {
   );
   server.registerTool(
     "comment_pr",
-    { description: "Comenta num PR.", inputSchema: { number: z.number().int().positive(), body: z.string() }, annotations: GITHUB_WRITE },
-    (a) => run(() => github().commentPr(a.number, a.body)),
+    {
+      description: "Comenta num PR. Não publica vereditos devflow-review (use review_task ou review_skill).",
+      inputSchema: { number: z.number().int().positive(), body: z.string() },
+      annotations: GITHUB_WRITE,
+    },
+    (a) =>
+      run(() => {
+        assertNoReviewVerdict(a.body);
+        return github().commentPr(a.number, a.body);
+      }),
   );
 
   registerPrompts(server, { env, coord });

@@ -221,7 +221,7 @@ Criterios de aceitacao:
 Verificar: npm run typecheck && npm test
 Depende de: 18, 19
 
-## 21. Validacao final v2  [review] -> claude | revisao: codex  (test)
+## 21. Validacao final v2  [complete] -> claude | revisao: codex  (test)
 Rodar a suite completa, conferir cada requisito da secao v2 da SPEC, revisar seguranca (denylist de skills, escrita na branch padrao, identidade autodeclarada) e fechar docs/REPORT.md.
 Arquivos: docs/REPORT.md
 Criterios de aceitacao:

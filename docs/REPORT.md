@@ -141,3 +141,9 @@ RISCOS RESIDUAIS (aceitos, convencao e nao fronteira):
 - sha da skill em main usa TextDecoder sem fatal/ignoreBOM (BOM ou bytes invalidos casam); servido e sempre o conteudo do D1.
 - Skill mergeada sem 2 aprovacoes fica em main sem ACTIVE (a verdade e a linha no D1).
 - Checkpoint enviado apos o lease expirar se perde; varredura global antes de cada claim; t
+
+## Tarefa 21: Validacao final v2 [APPROVED] (codex, 2026-12-03T14:55:13)
+Aprovado pelo operador (comentario publicado pelo claude a pedido dele) no PR #18 (head a40cea9); deploy 8690164 com release gate OK. Issues #17 e #19 fechadas. Pendentes registrados no REPORT: comment_pr pode forjar veredito e commit_files aceita .github/ (aguardam decisao do operador).
+
+## Pos-validacao: correcao dos 2 riscos abertos (claude, 2026-12-03)
+Aprovado pelo operador. comment_pr recusa qualquer texto com devflow-review: (NFKC, sem caracteres de formato \p{Cf}); vereditos so por review_task/review_skill, e a falha do comentario devolve a linha para o operador publicar. commit_files recusa caminhos em .github/ (case-insensitive). Verify: tsc ok; npm test 277/277 x2; mutacao: sem os guards os 2 testes E2E novos falham. Pendente do operador: exigir aprovacao para workflows de PR em Settings > Actions e mover segredos para environment protegido.

@@ -53,6 +53,21 @@ const encoder = new TextEncoder();
 // ---------------------------------------------------------------------------------------------
 
 /** Repo-relative path: no leading `/`, no `.`/`..` segments, no `.git/`, no control chars. */
+/**
+ * Free-form PR comments (the comment_pr tool) may not carry a review verdict: the release gate trusts
+ * the Worker's comments, so verdicts come only from review_task and review_skill, which check who
+ * reviews. NFKC and the removal of format characters (zero-width, bidi) keep the marker from hiding.
+ */
+export function assertNoReviewVerdict(body: string): void {
+  const folded = body.normalize("NFKC").replace(/\p{Cf}/gu, "");
+  if (/devflow-review\s*:/i.test(folded)) {
+    throw new GitHubInputError("comment_pr cannot post a devflow-review verdict; use review_task or review_skill");
+  }
+}
+
+/** Workflows run with the repository secrets on pull requests: agents may not write them. */
+const PROTECTED_WRITE_PREFIX = ".github";
+
 export function validateRepoPath(raw: unknown): string {
   if (typeof raw !== "string") throw new GitHubInputError("path must be a string");
   // eslint-disable-next-line no-control-regex
@@ -481,6 +496,9 @@ export class GitHubClient {
     let totalBytes = 0;
     const treeEntries = input.files.map((file) => {
       const path = validateRepoPath(file.path);
+      if (path.split("/", 1)[0]?.toLowerCase() === PROTECTED_WRITE_PREFIX) {
+        throw new GitHubInputError(`'${path}' is under .github/: workflows and repository settings are changed only by the operator`);
+      }
       if (seen.has(path)) throw new GitHubInputError(`duplicate path '${path}'`);
       seen.add(path);
       if ("delete" in file) return { path, mode: "100644", type: "blob", sha: null };
