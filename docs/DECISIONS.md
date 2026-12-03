@@ -1,5 +1,10 @@
 # DECISIONS
 
+## 2026-12-03 — Agentes heavy não são rebaixados automaticamente
+- **Decisão (do operador, opção b):** abaixo do limite de rebaixamento, uma família heavy só é sinalizada (`belowDemotionThreshold` em `agent_stats` e log `stats.heavy_below_threshold`); light continua indo para probation sozinho.
+- **Motivo:** só heavy revisa; rebaixar um heavy, com o outro sem cota, travaria todas as revisões.
+- **Consequência:** a queda de um heavy é decisão do operador, com `set_agent_tier`.
+
 ## 2026-12-02 — Remover o painel web
 - **Decisão (do operador):** o projeto passa a ser só o servidor MCP. Foram removidos o painel estático (`public/`, binding `ASSETS`), a API REST `/api/*` (incluindo `POST /api/command`) e o login do painel (GitHub OAuth, chave mestra e cookie de sessão).
 - **Motivo:** o painel não servia ao fluxo desejado (fazer um pedido e ele seguir antigravity > codex > claude) e não permitia criar projetos; as IAs já usam Vectorize, D1, locks e GitHub direto pelo `/mcp`.

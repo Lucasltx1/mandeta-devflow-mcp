@@ -175,10 +175,20 @@ describe("automatic demotion", () => {
 
   it("is idempotent and only lowers the tier", async () => {
     const fam = uniqueSlug("low");
-    await setAgentTier(env, { agent_id: fam, tier: "heavy" });
+    await setAgentTier(env, { agent_id: fam, tier: "light" });
     await fixture(reviewedHistory(fam, 10, 2));
     expect(await enforceDemotion(env, `${fam}:x`)).toBe(true);
     expect(await agentTier(env, fam)).toBe("probation");
     expect(await enforceDemotion(env, fam)).toBe(false);
+  });
+
+  it("never demotes a heavy family by itself: it is only flagged", async () => {
+    const fam = uniqueSlug("hvy");
+    await setAgentTier(env, { agent_id: fam, tier: "heavy" });
+    const { slug } = await fixture([{ agent: fam, status: "REVIEW" }, ...reviewedHistory(fam, 9, 4)]);
+    await reviewTask(env, noPulls, { project_slug: slug, task: 1, agent: "codex", verdict: "CHANGES_REQUESTED", feedback: "faltam testes" });
+    expect(await statsOf(fam)).toMatchObject({ tier: "heavy", reviewedSinceTierSet: 10, belowDemotionThreshold: true });
+    expect(await enforceDemotion(env, fam)).toBe(false);
+    expect(await agentTier(env, fam)).toBe("heavy");
   });
 });

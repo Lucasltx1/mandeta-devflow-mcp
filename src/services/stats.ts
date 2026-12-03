@@ -154,10 +154,17 @@ export async function agentStats(env: WorkflowEnv, input: { agent?: unknown } = 
 /**
  * Demotes the family of `agent` to probation when it is below the threshold. Only ever lowers the
  * tier; returns true when it changed. Called after every review verdict.
+ *
+ * Heavy families are only flagged (belowDemotionThreshold + a warning log): demoting one would take
+ * away a reviewer and could stall every review. The operator decides with set_agent_tier.
  */
 export async function enforceDemotion(env: WorkflowEnv, agent: string): Promise<boolean> {
   const [stats] = await agentStats(env, { agent });
   if (stats === undefined || !stats.belowDemotionThreshold || stats.tier === "probation") return false;
+  if (stats.tier === "heavy") {
+    log.warn("stats.heavy_below_threshold", { agent: stats.agent, reviewed: stats.reviewedSinceTierSet, firstRound: stats.firstRoundSinceTierSet });
+    return false;
+  }
   await setAgentTier(env, { agent_id: stats.agent, tier: "probation" });
   log.warn("stats.demoted", { agent: stats.agent, from: stats.tier, reviewed: stats.tasksReviewed, rate: stats.firstRoundApprovalRate });
   return true;
