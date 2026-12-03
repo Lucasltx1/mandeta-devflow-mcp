@@ -603,12 +603,12 @@
       "assignee": "claude",
       "reviewer": "codex",
       "verify": "npm run typecheck && npm test",
-      "status": "pending",
-      "report": "",
-      "started_by": null,
+      "status": "review",
+      "report": "PR #8 (feat/checkpoints). Migracao 0005 (task_checkpoints; task_handoffs.kind + expired_lease_at com indice unico). heartbeat_task com checkpoint validado antes (chaves, limites, 8 KB) e gravado so se renovar; 20 ultimos por tarefa. lease-recovery.ts: lease expirado -> PENDING, 1 handoff lease_expired do ultimo checkpoint (ou 'sem checkpoint'), familia do holder throttled (exhausted mantido), reatribuicao por tier/weight/capacidade ou sem dono (aparece em project_status.next). Varredura no alarme do DO e antes de todo claim. claim_task devolve checkpoint+handoff; context pack mostra os dois. Verify: tsc ok, npm test 231/231 x3 (18 novos, relogio controlado, corrida concorrente), migracao local ok, 0005 sobre dados existentes conferida com node:sqlite. Limite: throttle por familia ate o operador voltar a available.",
+      "started_by": "claude",
       "rounds": 0,
       "feedback": "",
-      "finished_at": null,
+      "finished_at": "2026-12-03T13:42:50",
       "id": 18,
       "title": "Checkpoint no heartbeat e handoff reativo por lease expirado",
       "description": "heartbeat_task aceita checkpoint {step, files_touched[], decisions[], next_steps, branch?, head_sha?} (<= 8 KB), gravado em task_checkpoints (20 ultimas por tarefa). Lease expirado de tarefa IN_PROGRESS: devolve a tarefa, grava task_handoffs a partir do ultimo checkpoint (ou 'sem checkpoint'), marca o agente throttled e reatribui pelo roteamento da tarefa 17. claim_task/get_context_pack entregam o ultimo checkpoint e handoff ao novo agente.",
@@ -743,5 +743,5 @@
       ]
     }
   ],
-  "updated_at": "2026-12-03T10:53:30"
+  "updated_at": "2026-12-03T13:42:50"
 }
