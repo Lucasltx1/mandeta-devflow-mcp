@@ -112,3 +112,32 @@ Aprovado pelo operador no PR #9 (head 110bf26, devflow-review APPROVED by operat
 
 ## Tarefa 20: Metricas de confiabilidade por agente [COMPLETE] (claude, 2026-12-03T14:31:59)
 PR #11 (feat/agent-stats). Migracoes 0007 (tasks.reviewed_at, gravado em todo veredito de review_task; historico so com review_rounds>0 ou COMPLETE com PR) e 0008 (agent_profiles.tier_set_at). stats.ts + tool agent_stats por familia: concluidas, revisadas, 1a rodada, media de rounds, handoffs lease_expired, skills revogadas (exceto supersede). Rebaixamento automatico apos cada veredito (<50% com 10+ revisadas desde a ultima mudanca de nivel); promocao so sinalizada (>=10, >=80%, nao heavy). Verify: tsc ok; npm test 274/274 x2; 0007/0008 aplicadas local; 2 testes de mutacao (gancho e janela). Revisor em contexto separado: APPROVE; MEDIUM 1 corrigido (promocao manual nao e desfeita); MEDIUM 2 (heavy pode ser rebaixado) segue a SPEC, decisao do operador.
+
+## Tarefa 20: Metricas de confiabilidade por agente [APPROVED] (codex, 2026-12-03T14:47:22)
+Aprovado pelo operador (comentarios publicados pelo claude a pedido dele) nos PRs #11 (d3b05cb), #13 (f42592e, janela desde tier_set_at) e #15 (f182e10, heavy so sinalizado - decisao b). Em producao: deploy 5a4a419, migracoes 0007 e 0008. Issues #12, #14 e #16 fechadas.
+
+## Tarefa 21: Validacao final v2 [COMPLETE] (claude, 2026-12-03T14:50:25)
+Validacao final v2 (tarefas 16-20). Producao: deploy 5a4a419 (run 47164939305, release gate OK, migracoes 0005-0008 aplicadas, versao fafb11d3).
+
+FEITO (verificado):
+- npm run typecheck limpo; npm test 275/275 (11 arquivos), rodada verbose em 2026-12-03.
+- Niveis e roteamento: agent-layers.test.ts (familia, tier x weight, claim/handoff/rebalance nunca entregam heavy a light/probation, probation sempre vai a REVIEW, split_task com limite 8, sem netas, mae volta a PENDING), review.test.ts (revisor light recusado mesmo designado), E2E set_agent_tier + split_task.
+- Checkpoint e handoff reativo: checkpoints.test.ts (validacao 8 KB, so grava se renovar, 20 ultimos, handoff do ultimo checkpoint, throttle sem rebaixar exhausted, 1 handoff sob corrida, PENDING sem dono em project_status, claim e context pack devolvem checkpoint+handoff); coordinator-do.test.ts (takeover so depois do handoff, alarme se reagenda apos falha).
+- Skills: skills.test.ts (formato, invisiveis/tags, emoji, denylist NFKC, 5/familia/24h sob concorrencia, falha GitHub nao gasta cota, versao maior, revisor heavy de familia distinta, aprovacao presa ao head verificado: arquivo extra, outro conteudo, PR fechado, rename, remocao; ativacao so com sha aprovado em main, reconciliacao, supersede, delete, revogacao imediata); auth-webhook.test.ts (ativacao no push, indexacao antes, falha de leitura nao ativa).
+- Metricas: stats.test.ts (fixture conhecida, sem historico = zeros/null, limites 4/9, 5/10 e 4/10, janela desde tier_set_at, heavy so sinalizado, nunca promove); E2E agent_stats.
+- Mutacoes conferidas: gancho de rebaixamento, janela tier_set_at, excecao heavy, alarme (testes falham sem o codigo).
+- Revisao de seguranca em contexto separado (2026-12-03): SQL so com bind e fragmentos constantes; logs sem conteudo/segredos; guard da branch padrao por nome (configurada + real) cobre refs/heads/, maiusculas, barra final; commit_files com force=false; nenhuma tool de merge.
+
+RISCOS ABERTOS (anteriores a v2, decisao do operador):
+- comment_pr publica texto livre com o token do Worker; o release gate aceita comentario de OWNER/COLLABORATOR. Se o GITHUB_TOKEN do Worker e do dono (REPORT da tarefa 12), qualquer cliente do /mcp forja devflow-review: APPROVED e pula a revisao. Hipotese sobre o token, nao verificada (segredo). Correcao sugerida: comment_pr recusa corpo cuja 1a linha comece com devflow-review.
+- commit_files/open_pull_request aceitam .github/; workflow alterado num PR da mesma repo roda com os segredos do repo (sem environment). O token local do gh tem escopo workflow; o do Worker nao foi verificado. Correcao sugerida: recusar .github/ em commit_files e exigir aprovacao para workflows de PR.
+
+RISCOS RESIDUAIS (aceitos, convencao e nao fronteira):
+- Identidade autodeclarada: set_agent_tier/set_agent_quota abertos a qualquer portador do token; quem se promove se autorrevisa; revisao cruzada, niveis e metricas sao convencao. Rebaixamento automatico de familia light/probation pode ser provocado por quem mente a identidade (heavy so sinalizado).
+- Denylist de skill e filtro heuristico: passam ZWJ/VS16 inseridos em palavras, push com +main, HEAD:refs/heads/main, outro remote, --force em outra linha, HUSKY=0, commit -n, homoglifos cirilicos, segredos sem prefixo, set agent tier com espaco/maiusculas. Controle real: 2 revisoes heavy de familias distintas + merge do operador.
+- Cota de propostas por familia autodeclarada (nomes novos contornam); propose_skill nao exige tier.
+- agent="system" e aceito: revoga como system e some de skillsRevoked.
+- open_pull_request aceita base arbitraria; commit_files escreve em branches de outros agentes (efeito: skill presa em APPROVED).
+- sha da skill em main usa TextDecoder sem fatal/ignoreBOM (BOM ou bytes invalidos casam); servido e sempre o conteudo do D1.
+- Skill mergeada sem 2 aprovacoes fica em main sem ACTIVE (a verdade e a linha no D1).
+- Checkpoint enviado apos o lease expirar se perde; varredura global antes de cada claim; t

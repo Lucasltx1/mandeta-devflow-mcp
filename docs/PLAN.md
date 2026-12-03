@@ -210,7 +210,7 @@ Criterios de aceitacao:
 Verificar: npm run typecheck && npm test
 Depende de: 17
 
-## 20. Metricas de confiabilidade por agente  [review] -> claude | revisao: codex  (build)
+## 20. Metricas de confiabilidade por agente  [complete] -> claude | revisao: codex  (build)
 Tool agent_stats: por agente, tarefas concluidas, aprovacao na 1a rodada, media de review_rounds, handoffs por lease expirado, skills revogadas, e elegibilidade a promocao (>= 10 revisadas e >= 80% na 1a rodada). Rebaixamento automatico para probation abaixo de 50% com 10+ revisadas. Promocao so via set_agent_tier.
 Arquivos: src/services/stats.ts, src/services/rebalancer.ts, src/mcp/server.ts, tests/
 Criterios de aceitacao:
@@ -221,7 +221,7 @@ Criterios de aceitacao:
 Verificar: npm run typecheck && npm test
 Depende de: 18, 19
 
-## 21. Validacao final v2  [pending] -> claude | revisao: codex  (test)
+## 21. Validacao final v2  [review] -> claude | revisao: codex  (test)
 Rodar a suite completa, conferir cada requisito da secao v2 da SPEC, revisar seguranca (denylist de skills, escrita na branch padrao, identidade autodeclarada) e fechar docs/REPORT.md.
 Arquivos: docs/REPORT.md
 Criterios de aceitacao:
