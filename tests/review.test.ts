@@ -213,7 +213,8 @@ describe("review_task", () => {
     const result = await reviewTask(h.env, fakePulls({ commentFails: true }), { project_slug: slug, task: 1, agent: "codex", verdict: "APPROVED" });
     expect(result.task.status).toBe("COMPLETE");
     expect(result.comment).toBeNull();
-    expect(result.commentError).toContain("comment_pr");
+    expect(result.commentError).toContain(`ask the operator to post on PR #`);
+    expect(result.commentError).toMatch(/devflow-review: APPROVED [0-9a-f]{40} by codex$/);
   });
 
   it("only one of two concurrent reviews wins", async () => {
