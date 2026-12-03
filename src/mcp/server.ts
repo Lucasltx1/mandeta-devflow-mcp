@@ -21,8 +21,9 @@ import { executeCommand } from "../services/command-interpreter";
 import { getContextPack } from "../services/context-pack";
 import { ServiceError } from "../services/errors";
 import { backfillMemoryVectors, queryMemory, saveMemory } from "../services/memory";
-import { rebalanceTasks, setAgentQuota } from "../services/rebalancer";
+import { rebalanceTasks, setAgentQuota, setAgentTier } from "../services/rebalancer";
 import { reviewTask } from "../services/review";
+import { MAX_SUBTASKS, splitTask } from "../services/split";
 import * as workflow from "../services/workflow";
 
 const log = logger.child({ component: "mcp" });
@@ -66,6 +67,18 @@ const agent = z.string().describe("Agent id: claude, codex, antigravity or a sub
 const leaseTtl = z.number().int().min(30).max(86_400).optional().describe("Lease TTL in seconds (default 900)");
 const category = z.enum(["adr", "pitfall", "convention", "handoff"]);
 const quota = z.enum(["available", "throttled", "exhausted"]);
+const weight = z.enum(["heavy", "light"]).describe("heavy: só agentes heavy; light: qualquer agente");
+const newTaskFields = {
+  title: z.string(),
+  description: z.string().optional(),
+  kind: z.enum(["build", "ui", "test"]).optional(),
+  weight: weight.optional(),
+  assignee: agent.optional(),
+  files: z.array(z.string()).optional(),
+  acceptance: z.array(z.string()).optional(),
+  spec_sections: z.array(z.string()).optional(),
+  verify: z.string().optional(),
+};
 
 const indexTarget = z.enum(["active", "next"]).optional().describe("Índice: active (padrão) ou next (candidato blue/green)");
 
@@ -110,21 +123,7 @@ export function buildMcpServer({ env, coord }: McpDeps): McpServer {
         name: z.string(),
         summary: z.string().optional(),
         spec_md: z.string().optional(),
-        tasks: z
-          .array(
-            z.object({
-              title: z.string(),
-              description: z.string().optional(),
-              kind: z.enum(["build", "ui", "test"]).optional(),
-              assignee: agent.optional(),
-              files: z.array(z.string()).optional(),
-              acceptance: z.array(z.string()).optional(),
-              spec_sections: z.array(z.string()).optional(),
-              verify: z.string().optional(),
-              depends_on: z.array(z.number().int().positive()).optional(),
-            }),
-          )
-          .optional(),
+        tasks: z.array(z.object({ ...newTaskFields, depends_on: z.array(z.number().int().positive()).optional() })).optional(),
       },
       annotations: WRITE,
     },
@@ -193,6 +192,7 @@ export function buildMcpServer({ env, coord }: McpDeps): McpServer {
         title: z.string().optional(),
         description: z.string().optional(),
         kind: z.enum(["build", "ui", "test"]).optional(),
+        weight: weight.optional(),
         assignee: agent.nullable().optional(),
         reviewer: agent.nullable().optional().describe("Agente que deve revisar (review_task)"),
         acceptance: z.array(z.string()).optional(),
@@ -204,6 +204,15 @@ export function buildMcpServer({ env, coord }: McpDeps): McpServer {
       annotations: WRITE,
     },
     (a) => run(() => workflow.updateTask(env, coord, a)),
+  );
+  server.registerTool(
+    "split_task",
+    {
+      description: `Só agente heavy: divide uma tarefa que detém ou possui em até ${MAX_SUBTASKS} subtarefas (weight light por padrão, sem netas). A tarefa-mãe fica BLOCKED e volta PENDING para quem dividiu quando todas as filhas estiverem COMPLETE.`,
+      inputSchema: { project_slug: project, task, agent, subtasks: z.array(z.object(newTaskFields)).min(1).max(MAX_SUBTASKS) },
+      annotations: WRITE,
+    },
+    (a) => run(() => splitTask(env, coord, a)),
   );
   server.registerTool(
     "review_task",
@@ -252,6 +261,15 @@ export function buildMcpServer({ env, coord }: McpDeps): McpServer {
       annotations: WRITE,
     },
     (a) => run(() => setAgentQuota(env, a)),
+  );
+  server.registerTool(
+    "set_agent_tier",
+    {
+      description: "Operador: define o nível da família do agente. heavy faz tarefas pesadas, revisa e divide; light e probation só tarefas light (trabalho de probation sempre vai para REVIEW).",
+      inputSchema: { agent_id: agent, tier: z.enum(["heavy", "light", "probation"]) },
+      annotations: WRITE,
+    },
+    (a) => run(() => setAgentTier(env, a)),
   );
   server.registerTool(
     "rebalance_tasks",

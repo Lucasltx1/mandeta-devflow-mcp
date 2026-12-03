@@ -1,5 +1,6 @@
 /** Shared fixtures for D1-backed tests. All values are test-only placeholders. */
 import { env } from "cloudflare:workers";
+import type { TaskWeight } from "../src/services/tiers";
 import type { Task, TaskKind, TaskStatus } from "../src/services/workflow";
 
 let counter = 0;
@@ -13,6 +14,7 @@ export function uniqueSlug(prefix = "p"): string {
 export interface SeedTask {
   readonly title?: string;
   readonly kind?: TaskKind;
+  readonly weight?: TaskWeight;
   readonly status?: TaskStatus;
   readonly assignee?: string | null;
   readonly claimedBy?: string | null;
@@ -36,8 +38,8 @@ export async function seedProject(
   const taskIds: number[] = [];
   for (const [i, t] of tasks.entries()) {
     const row = await env.DB.prepare(
-      `INSERT INTO tasks (project_id, seq_num, title, kind, status, assignee, claimed_by, lease_expires_at, spec_sections_json)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) RETURNING id`,
+      `INSERT INTO tasks (project_id, seq_num, title, kind, status, assignee, claimed_by, lease_expires_at, spec_sections_json, weight)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) RETURNING id`,
     )
       .bind(
         project.id,
@@ -49,6 +51,7 @@ export async function seedProject(
         t.claimedBy ?? null,
         t.leaseExpiresAt ?? null,
         JSON.stringify(t.specSections ?? []),
+        t.weight ?? "heavy",
       )
       .first<{ id: number }>();
     if (row === null) throw new Error("task insert failed");
@@ -91,6 +94,8 @@ export function makeTask(overrides: Partial<Task> & Pick<Task, "id">): Task {
     reviewer: null,
     reviewFeedback: null,
     reviewRounds: 0,
+    weight: "heavy",
+    parentTaskId: null,
     createdAt: 0,
     updatedAt: 0,
     ...overrides,

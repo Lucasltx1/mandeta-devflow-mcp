@@ -4,10 +4,12 @@
  * rebalance_tasks moves PENDING/BLOCKED, unclaimed tasks away from agents that are not
  * `available` (or from an explicit `from_agent`) to the available agent whose capabilities include
  * the task kind, preferring the lowest open-task load, then the lowest priority_order. IN_PROGRESS
- * tasks are never moved: their lease must expire (or be handed off) first.
+ * tasks are never moved: their lease must expire (or be handed off) first. A heavy task only goes
+ * to a heavy agent (docs/SPEC.md "Camadas de agentes, checkpoints e skills (v2)").
  */
 import { logger } from "../logger";
 import { ServiceError, agentId, invalid, oneOf, parseJsonArray, reqInt } from "./errors";
+import { AGENT_TIERS, DEFAULT_TIERS, agentFamily, canTake, type AgentTier } from "./tiers";
 import { getProject, getTaskById, toTask, type Task, type TaskKind, type TaskRow, type WorkflowEnv } from "./workflow";
 
 const log = logger.child({ component: "rebalancer" });
@@ -20,6 +22,7 @@ export interface AgentProfile {
   readonly displayName: string;
   readonly capabilities: string[];
   readonly quotaStatus: QuotaStatus;
+  readonly tier: AgentTier;
   readonly maxContextTokens: number | null;
   readonly priorityOrder: number;
   readonly updatedAt: number;
@@ -27,9 +30,9 @@ export interface AgentProfile {
 
 /** Declarative defaults, inserted only when missing (INSERT OR IGNORE): user edits always win. */
 export const DEFAULT_AGENT_PROFILES: readonly Omit<AgentProfile, "quotaStatus" | "updatedAt">[] = [
-  { agentId: "claude", displayName: "Claude", capabilities: ["build", "test", "ui", "review"], maxContextTokens: 200_000, priorityOrder: 10 },
-  { agentId: "codex", displayName: "Codex", capabilities: ["build", "test", "review"], maxContextTokens: 200_000, priorityOrder: 20 },
-  { agentId: "antigravity", displayName: "Antigravity", capabilities: ["ui", "docs", "build"], maxContextTokens: 1_000_000, priorityOrder: 30 },
+  { agentId: "claude", displayName: "Claude", capabilities: ["build", "test", "ui", "review"], tier: DEFAULT_TIERS["claude"]!, maxContextTokens: 200_000, priorityOrder: 10 },
+  { agentId: "codex", displayName: "Codex", capabilities: ["build", "test", "review"], tier: DEFAULT_TIERS["codex"]!, maxContextTokens: 200_000, priorityOrder: 20 },
+  { agentId: "antigravity", displayName: "Antigravity", capabilities: ["ui", "docs", "build"], tier: DEFAULT_TIERS["antigravity"]!, maxContextTokens: 1_000_000, priorityOrder: 30 },
 ];
 
 interface ProfileRow {
@@ -37,6 +40,7 @@ interface ProfileRow {
   display_name: string;
   capabilities_json: string;
   quota_status: QuotaStatus;
+  tier: AgentTier;
   max_context_tokens: number | null;
   priority_order: number;
   updated_at: number;
@@ -47,6 +51,7 @@ const toProfile = (r: ProfileRow): AgentProfile => ({
   displayName: r.display_name,
   capabilities: parseJsonArray<string>(r.capabilities_json),
   quotaStatus: r.quota_status,
+  tier: r.tier,
   maxContextTokens: r.max_context_tokens,
   priorityOrder: r.priority_order,
   updatedAt: r.updated_at,
@@ -56,9 +61,9 @@ export async function ensureAgentProfiles(env: Pick<WorkflowEnv, "DB">): Promise
   await env.DB.batch(
     DEFAULT_AGENT_PROFILES.map((p) =>
       env.DB.prepare(
-        `INSERT OR IGNORE INTO agent_profiles (agent_id, display_name, capabilities_json, max_context_tokens, priority_order)
-         VALUES (?1, ?2, ?3, ?4, ?5)`,
-      ).bind(p.agentId, p.displayName, JSON.stringify(p.capabilities), p.maxContextTokens, p.priorityOrder),
+        `INSERT OR IGNORE INTO agent_profiles (agent_id, display_name, capabilities_json, max_context_tokens, priority_order, tier)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)`,
+      ).bind(p.agentId, p.displayName, JSON.stringify(p.capabilities), p.maxContextTokens, p.priorityOrder, p.tier),
     ),
   );
 }
@@ -107,7 +112,7 @@ export function agentLoad(tasks: readonly Task[], profiles: readonly AgentProfil
   return load;
 }
 
-/** Best available agent for `task`: has the capability, is not the current owner, lowest load then priority. */
+/** Best available agent for `task`: has the capability and the tier for its weight, is not the current owner, lowest load then priority. */
 export function pickTarget(
   task: Task,
   profiles: readonly AgentProfile[],
@@ -116,7 +121,7 @@ export function pickTarget(
 ): AgentProfile | undefined {
   const from = task.assignee === null ? null : rootAgent(task.assignee);
   return profiles
-    .filter((p) => p.quotaStatus === "available" && p.agentId !== from && p.capabilities.includes(task.kind))
+    .filter((p) => p.quotaStatus === "available" && p.agentId !== from && p.capabilities.includes(task.kind) && canTake(p.tier, task.weight))
     .filter((p) => toAgent === undefined || p.agentId === toAgent)
     .sort((a, b) => (load.get(a.agentId) ?? 0) - (load.get(b.agentId) ?? 0) || a.priorityOrder - b.priorityOrder)[0];
 }
@@ -236,8 +241,8 @@ export async function rebalanceTask(env: WorkflowEnv, input: { task_id: unknown;
     throw new ServiceError(
       "conflict",
       toAgent === undefined
-        ? `no available agent can take a '${task.kind}' task`
-        : `'${toAgent}' is unavailable, lacks '${task.kind}' or already owns the task`,
+        ? `no available agent can take a ${task.weight} '${task.kind}' task`
+        : `'${toAgent}' is unavailable, lacks '${task.kind}', cannot take a ${task.weight} task or already owns the task`,
     );
   }
   const move: TaskMove = {
@@ -268,4 +273,21 @@ export async function setAgentQuota(
   if (input.rebalance !== true) return { profile, rebalance: null };
   if (quota === "available") throw invalid("rebalance=true only makes sense when the agent is not available");
   return { profile, rebalance: await rebalanceTasks(env, { from_agent: id }) };
+}
+
+/** set_agent_tier (operator): sets the tier of an agent family (`claude:x` → `claude`). */
+export async function setAgentTier(env: WorkflowEnv, input: { agent_id: unknown; tier: unknown }): Promise<AgentProfile> {
+  const id = agentFamily(agentId(input.agent_id, "agent_id"));
+  const tier = oneOf(input.tier, "tier", AGENT_TIERS);
+  await ensureAgentProfiles(env);
+  await env.DB.prepare(
+    `INSERT INTO agent_profiles (agent_id, display_name, tier, updated_at) VALUES (?1, ?1, ?2, ?3)
+     ON CONFLICT(agent_id) DO UPDATE SET tier = excluded.tier, updated_at = excluded.updated_at`,
+  )
+    .bind(id, tier, Date.now())
+    .run();
+  const profile = await getAgentProfile(env, id);
+  if (profile === null) throw new Error(`profile '${id}' missing after upsert`);
+  log.info("agent.tier_set", { agent: id, tier });
+  return profile;
 }

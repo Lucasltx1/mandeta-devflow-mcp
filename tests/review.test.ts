@@ -136,10 +136,18 @@ describe("review_task", () => {
   it("enforces the designated reviewer", async () => {
     const h = harness();
     const slug = await taskInReview(h);
-    await wf.updateTask(h.env, h.coord, { project_slug: slug, task: 1, reviewer: "antigravity" });
+    await wf.updateTask(h.env, h.coord, { project_slug: slug, task: 1, reviewer: "codex:security" });
     await expect(reviewTask(h.env, fakePulls(), { project_slug: slug, task: 1, agent: "codex", verdict: "APPROVED" })).rejects.toEqual(withCode("forbidden"));
-    const ok = await reviewTask(h.env, fakePulls(), { project_slug: slug, task: 1, agent: "antigravity", verdict: "APPROVED" });
-    expect(ok.task).toMatchObject({ status: "COMPLETE", reviewer: "antigravity" });
+    const ok = await reviewTask(h.env, fakePulls(), { project_slug: slug, task: 1, agent: "codex:security", verdict: "APPROVED" });
+    expect(ok.task).toMatchObject({ status: "COMPLETE", reviewer: "codex:security" });
+  });
+
+  it("refuses a light reviewer even when designated", async () => {
+    const h = harness();
+    const slug = await taskInReview(h);
+    await wf.updateTask(h.env, h.coord, { project_slug: slug, task: 1, reviewer: "antigravity" });
+    await expect(reviewTask(h.env, fakePulls(), { project_slug: slug, task: 1, agent: "antigravity", verdict: "APPROVED" })).rejects.toEqual(withCode("forbidden"));
+    expect((await wf.getTask(h.env, (await wf.getProject(h.env, slug)).id, 1)).status).toBe("REVIEW");
   });
 
   it("APPROVED closes the task, unlocks dependents and posts the verdict on the PR head", async () => {

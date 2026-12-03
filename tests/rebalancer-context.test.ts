@@ -109,6 +109,9 @@ describe("rebalancer", () => {
 
     const t3 = await wf.getTask(h.env, projectId, 3);
     await expect(rebalanceTask(h.env, { task_id: t3.id, to_agent: "codex" })).rejects.toEqual(withCode("conflict"));
+    // antigravity is light: it cannot receive a heavy task, only a light one.
+    await expect(rebalanceTask(h.env, { task_id: t3.id, to_agent: "antigravity" })).rejects.toEqual(withCode("conflict"));
+    await wf.updateTask(h.env, h.coord, { project_slug: slug, task: 3, weight: "light" });
     expect(await rebalanceTask(h.env, { task_id: t3.id, to_agent: "antigravity" })).toMatchObject({ seq: 3, to: "antigravity" });
     await expect(setAgentQuota(h.env, { agent_id: "codex", quota_status: "full" })).rejects.toEqual(withCode("invalid_input"));
   });
