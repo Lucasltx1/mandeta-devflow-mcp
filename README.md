@@ -201,7 +201,7 @@ npm run deploy             # npx wrangler deploy
 ### Fluxo de revisão e deploy automático
 Toda mudança entra por branch + PR e passa por três camadas (detalhes em `docs/SPEC.md`, "Fluxo de revisão e entrega"):
 1. **CI** (`.github/workflows/ci.yml`): typecheck + testes no PR.
-2. **Revisão por IA**: o revisor comenta no PR com a 1ª linha `devflow-review: APPROVED` ou `devflow-review: CHANGES_REQUESTED` + motivo. Vale o último veredito posterior ao último commit.
+2. **Revisão por IA**: o revisor comenta no PR com a 1ª linha `devflow-review: APPROVED <head-sha>` ou `devflow-review: CHANGES_REQUESTED <head-sha>` + motivo, onde `<head-sha>` é o SHA completo do último commit do PR (`gh pr view <n> --json headRefOid -q .headRefOid`); a tool MCP `review_task` faz isso. Vale o veredito mais recente de OWNER/MEMBER/COLLABORATOR para o head atual: todo commit novo exige nova aprovação.
 3. **Merge pelo operador.**
 
 No push em `main`, `.github/workflows/deploy.yml` roda CI + release gate (`scripts/release-gate.mjs`) e, se ambos passam, aplica as migrações D1 remotas e faz `wrangler deploy`. Push direto ou PR sem aprovação não publica e abre uma issue.
@@ -210,7 +210,7 @@ Secrets do repositório (Settings → Secrets and variables → Actions, ou `gh 
 - `CLOUDFLARE_ACCOUNT_ID`: ID da conta (painel da Cloudflare, barra lateral de Workers & Pages).
 - `CLOUDFLARE_API_TOKEN`: token criado em My Profile → API Tokens a partir do modelo **Edit Cloudflare Workers**, acrescentando **D1: Edit** e **Queues: Edit**, restrito à sua conta. Se o deploy falhar com erro de autorização, o log do wrangler indica a permissão que falta.
 
-Rodar o gate localmente (ex.: conferir um commit): `GITHUB_TOKEN=$(gh auth token) GITHUB_REPOSITORY=<owner>/<repo> GITHUB_SHA=<sha> node scripts/release-gate.mjs`.
+Rodar o gate localmente (ex.: conferir um intervalo): `GITHUB_TOKEN=$(gh auth token) GITHUB_REPOSITORY=<owner>/<repo> GATE_BRANCH=main BEFORE_SHA=<último deploy> GITHUB_SHA=<sha> node scripts/release-gate.mjs`. No CI, `BEFORE_SHA` é a tag `deployed/production` (movida a cada deploy).
 
 ### Blue/green do Vectorize
 Mudanças que afetam o banco vetorial (modelo de embedding, dimensões, metadados) nunca alteram o índice ativo no lugar. O índice ativo (`VECTORIZE`) continua servindo todas as buscas enquanto um índice candidato (`VECTORIZE_NEXT`) é preenchido e avaliado.
