@@ -46,6 +46,34 @@ Defina a variável de ambiente `DEVFLOW_MCP_TOKEN` com o valor do `MCP_AUTH_TOKE
 
 > Claude Desktop / claude.ai: a tela de conector personalizado costuma exigir OAuth e não aceita token fixo no cabeçalho. Hoje o caminho suportado é um cliente que aceite o cabeçalho `Authorization`.
 
+#### Agentes em `probation` (v2)
+Aprovados na pesquisa da tarefa 16 (ver `docs/DECISIONS.md`, 2026-12-03). Entram só com tarefas leves e sempre revisados por `claude` ou `codex`. Em toda tool que pede `agent`, cada um usa o próprio `agent_id`. Nos exemplos, o token vem da variável de ambiente `DEVFLOW_MCP_TOKEN`; não cole o valor em arquivo versionado.
+
+**Grok Build** (`agent_id`: `grok`). As aspas simples deixam o Grok expandir a variável ao carregar a configuração, fora do histórico do shell:
+```bash
+grok mcp add --transport http devflow-cloud https://mandeta-devflow-mcp.mandetalucas.workers.dev/mcp --header 'Authorization: Bearer ${DEVFLOW_MCP_TOKEN}'
+grok mcp list
+```
+
+**DeepSeek Harness** (`agent_id`: `deepseek`). Use o plugin oficial `@deepseek-ai/dsh-mcp-client`. Linha de servidor conforme o README do plugin:
+```yaml
+transport: streamable-http
+url: https://mandeta-devflow-mcp.mandetalucas.workers.dev/mcp
+headers:
+  Authorization: !!js '`Bearer ${process.env.DEVFLOW_MCP_TOKEN}`'
+```
+O DSH está em *developer preview*, com mudanças incompatíveis anunciadas. Confira o README do plugin a cada atualização.
+
+**Qwen Code** (`agent_id`: `qwen`). A documentação não mostra variável de ambiente em `headers`, então o token fica gravado nas configurações do usuário do Qwen. Mantenha esse arquivo fora de qualquer repositório.
+```bash
+qwen mcp add --transport http devflow-cloud https://mandeta-devflow-mcp.mandetalucas.workers.dev/mcp --header "Authorization: Bearer <MCP_AUTH_TOKEN>"
+```
+
+**Kimi Code CLI** (`agent_id`: `kimi`). Use o Kimi Code; o antigo `kimi-cli` foi arquivado. Na configuração MCP, ou por `/mcp-config`:
+```json
+{ "mcpServers": { "devflow-cloud": { "url": "https://mandeta-devflow-mcp.mandetalucas.workers.dev/mcp", "bearerTokenEnvVar": "DEVFLOW_MCP_TOKEN" } } }
+```
+
 ### Fluxo de trabalho pelo MCP
 
 1. **Criar o projeto**: peça a uma IA conectada para chamar `create_project` com `slug`, `name`, `spec_md` e a lista de `tasks` (cada uma com `assignee`, `kind`, `depends_on`, `files`, `acceptance`).
