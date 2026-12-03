@@ -11,3 +11,7 @@
 - **Proteção do `main`:** sem branch protection (repo privado no plano Free). Fica por convenção + alerta: o workflow de deploy só publica se o commit vier de PR mergeado com aprovação de IA posterior ao último commit; caso contrário não publica e abre uma issue.
 - **Banco vetorial:** mudanças que afetam o Vectorize (chunker, modelo de embedding, metadados, dimensões) usam blue/green: índice novo versionado, reindex completo, avaliação com consultas-ouro e troca do binding via PR revisado; o índice anterior fica para rollback.
 - **Limite conhecido:** todos os agentes usam a mesma conta GitHub, então o gate não prova *quem* revisou; a separação implementador ≠ revisor é garantida no servidor MCP (tarefa 14), não no GitHub.
+
+## 2026-12-03 — Exceção: Claude implementa e revisa as tarefas 13 a 15
+- **Decisão (do operador):** só desta vez, nada vai para o Codex; o Claude implementa e revisa as tarefas 13, 14 e 15. Depois da 15, os revisores voltam a ser outra IA.
+- **Consequência:** a camada 2 vira autorrevisão nessas tarefas; restam como controles independentes o CI e o merge do operador. Os vereditos no PR dizem `by claude (self-review, exceção 2026-12-03)`.

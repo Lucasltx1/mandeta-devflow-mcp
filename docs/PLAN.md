@@ -124,7 +124,7 @@ Criterios de aceitacao:
 Verificar: npm test
 Depende de: 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11
 
-## 13. Pipeline de revisao: CI, release gate e deploy automatico  [review] -> claude | revisao: antigravity  (build)
+## 13. Pipeline de revisao: CI, release gate e deploy automatico  [review] -> claude | revisao: claude  (build)
 Camadas 1 e 3 do fluxo de revisao + deploy. CI em PR, release gate (PR mergeado + devflow-review: APPROVED apos o ultimo commit) e deploy Cloudflare no push em main; push direto abre issue e nao publica.
 Arquivos: .github/workflows/ci.yml, .github/workflows/deploy.yml, scripts/release-gate-core.ts, scripts/release-gate.mjs, tests/release-gate.test.ts, tsconfig.json, docs/SPEC.md, docs/DECISIONS.md, AGENTS.md
 Criterios de aceitacao:
@@ -136,7 +136,7 @@ Criterios de aceitacao:
 Verificar: npm run typecheck && npm test
 Depende de: 12
 
-## 14. Revisao de tarefas no servidor MCP (review_task)  [pending] -> claude | revisao: codex  (build)
+## 14. Revisao de tarefas no servidor MCP (review_task)  [pending] -> claude | revisao: claude  (build)
 Camada 2 no servidor. Migracao 0002 (implemented_by, reviewer, review_feedback, review_rounds). complete_task de tarefa com PR vai para REVIEW. Nova tool review_task(project_slug, task, agent, verdict, feedback): exige status REVIEW e agent diferente do implementador; APPROVED -> COMPLETE e comenta 'devflow-review: APPROVED by <agent>' no PR; CHANGES_REQUESTED -> PENDING com feedback, devolvido ao implementador. project_status/context pack mostram tarefas em REVIEW ao revisor.
 Arquivos: migrations/0002_review.sql, src/services/workflow.ts, src/mcp/server.ts, src/services/context-pack.ts, tests/
 Criterios de aceitacao:
@@ -148,7 +148,7 @@ Criterios de aceitacao:
 Verificar: npm run typecheck && npm test
 Depende de: 13
 
-## 15. Vectorize blue/green com avaliacao por consultas-ouro  [pending] -> claude | revisao: antigravity  (build)
+## 15. Vectorize blue/green com avaliacao por consultas-ouro  [pending] -> claude | revisao: claude  (build)
 Binding opcional VECTORIZE_NEXT (indice candidato versionado). Fila grava no ativo e no candidato; trigger_reindex(target=next) preenche so o candidato; index_status por indice; tool vector_eval roda consultas-ouro (tests/fixtures/golden-queries.json) nos dois indices e reporta recall@k e MRR. Workflow manual (workflow_dispatch) para criar indice candidato e metadata indexes. Promocao = PR que troca index_name, passando pelas 3 camadas.
 Arquivos: wrangler.jsonc, src/env.ts, src/indexing/queue-consumer.ts, src/indexing/search.ts, src/mcp/server.ts, .github/workflows/vectorize-provision.yml, tests/fixtures/golden-queries.json, tests/indexing.test.ts, README.md
 Criterios de aceitacao:
