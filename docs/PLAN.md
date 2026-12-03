@@ -197,7 +197,7 @@ Criterios de aceitacao:
 Verificar: npm run typecheck && npm test
 Depende de: 17
 
-## 19. Ciclo de vida das skills propostas por agentes  [pending] -> claude | revisao: codex  (build)
+## 19. Ciclo de vida das skills propostas por agentes  [review] -> claude | revisao: codex  (build)
 Migracao 0006 tabela skills. Tools propose_skill (validacao de formato, denylist, limite 20 KB, 5/dia por agente; cria branch+commit+PR, nunca main), review_skill (heavy, familia diferente do autor e dos revisores anteriores; 2 aprovacoes de familias distintas -> APPROVED + comentario no formato do release gate; reprovacao -> REJECTED), revoke_skill (qualquer agente, imediato, abre PR de remocao), list_skills/get_skill (so ACTIVE). Webhook push em main tocando skills/ ativa APPROVED cujo content_sha confere.
 Arquivos: migrations/0006_skills.sql, src/services/skills.ts, src/github/webhook.ts, src/mcp/server.ts, skills/README.md, tests/
 Criterios de aceitacao:

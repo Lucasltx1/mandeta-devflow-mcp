@@ -9,6 +9,8 @@ import {
 } from "../src/auth";
 import { GitHubClient } from "../src/github/client";
 import { ProtectedBranchError, type IndexJobMessage } from "../src/github/types";
+import { skillContentSha } from "../src/services/skill-format";
+import type { SkillFileReader } from "../src/services/skills";
 import {
   FILES_PER_MESSAGE,
   buildIndexJobs,
@@ -312,12 +314,12 @@ describe("handleGithubWebhook", () => {
     ...overrides,
   });
 
-  async function deliver(payload: unknown, opts: { event?: string; signature?: string | null } = {}): Promise<Response> {
+  async function deliver(payload: unknown, opts: { event?: string; signature?: string | null; skillFiles?: SkillFileReader } = {}): Promise<Response> {
     const body = JSON.stringify(payload);
     const headers: Record<string, string> = { "X-GitHub-Event": opts.event ?? "push", "Content-Type": "application/json" };
     const sig = opts.signature === undefined ? await sign(WEBHOOK_SECRET, body) : opts.signature;
     if (sig !== null) headers["X-Hub-Signature-256"] = sig;
-    return handleGithubWebhook(new Request("https://devflow.example.com/webhooks/github", { method: "POST", body, headers }), webhookEnv());
+    return handleGithubWebhook(new Request("https://devflow.example.com/webhooks/github", { method: "POST", body, headers }), webhookEnv(), opts.skillFiles);
   }
 
   const syncRunCount = async (): Promise<number> =>
@@ -378,6 +380,59 @@ describe("handleGithubWebhook", () => {
 
   it("rejects an invalid `after` sha with 400", async () => {
     expect((await deliver(pushPayload({ after: "not-a-sha" }))).status).toBe(400);
+  });
+
+  describe("skill activation (task 19)", () => {
+    async function approvedSkill(): Promise<{ name: string; path: string; content: string }> {
+      const name = `wh-${Date.now().toString(36)}-${Math.floor(Math.random() * 1e6)}`;
+      const content = `---
+name: ${name}
+description: d
+version: 1.0.0
+author_agent: grok
+---
+corpo
+`;
+      await env.DB.prepare(
+        "INSERT INTO skills (name, version, status, author_agent, description, content, content_sha) VALUES (?1, '1.0.0', 'APPROVED', 'grok', 'd', ?2, ?3)",
+      )
+        .bind(name, content, await skillContentSha(content))
+        .run();
+      return { name, path: `skills/${name}/SKILL.md`, content };
+    }
+    const statusOf = async (name: string) =>
+      (await env.DB.prepare("SELECT status FROM skills WHERE name = ?1").bind(name).first<{ status: string }>())?.status;
+
+    it("a merge into main with the approved content activates the skill and still indexes", async () => {
+      const { name, path, content } = await approvedSkill();
+      const reads: string[] = [];
+      const skillFiles: SkillFileReader = {
+        getRawFile: async (p, ref) => (reads.push(`${p}@${ref}`), p === path ? { bytes: new TextEncoder().encode(content) } : null),
+      };
+      const res = await deliver(pushPayload({ commits: [{ added: [path], modified: [], removed: [] }] }), { skillFiles });
+      expect(res.status).toBe(202);
+      expect(reads).toContain(`${path}@${AFTER}`); // other APPROVED skills of this file may be checked too
+      expect(await statusOf(name)).toBe("ACTIVE");
+      expect(queue.sendBatch).toHaveBeenCalledTimes(1);
+    });
+
+    it("a failing GitHub read never activates nor breaks the webhook", async () => {
+      const { name, path } = await approvedSkill();
+      const enqueuedAtRead: number[] = [];
+      const skillFiles: SkillFileReader = {
+        getRawFile: async () => {
+          enqueuedAtRead.push((queue.sendBatch as ReturnType<typeof vi.fn>).mock.calls.length);
+          throw new Error("GITHUB_TOKEN missing");
+        },
+      };
+      const res = await deliver(pushPayload({ commits: [{ added: [path], modified: [], removed: [] }] }), { skillFiles });
+      expect(res.status).toBe(202);
+      expect(await statusOf(name)).toBe("APPROVED");
+      expect(queue.sendBatch).toHaveBeenCalledTimes(1);
+      // Indexing was already enqueued when the skill checks ran.
+      expect(enqueuedAtRead.length).toBeGreaterThan(0);
+      expect(enqueuedAtRead.every((n) => n === 1)).toBe(true);
+    });
   });
 });
 
@@ -453,6 +508,24 @@ describe("GitHubClient default-branch guardrail", () => {
     const result = await client.createBranch("feature/tests");
     expect(result.branch).toBe("feature/tests");
     expect(writes(calls)).toHaveLength(1);
+  });
+});
+
+describe("GitHubClient.listPullRequestFiles", () => {
+  const client = (fetcher: typeof fetch) =>
+    new GitHubClient({ ...env, GITHUB_TOKEN: "t".repeat(40), GITHUB_REPO_OWNER: "acme", GITHUB_REPO_NAME: "app" } as never, { fetcher });
+
+  it("lists the changed paths of a PR and flags a full page as truncated", async () => {
+    const urls: string[] = [];
+    const page = (n: number) => Array.from({ length: n }, (_, i) => ({ filename: `f${i}.ts`, status: "modified" }));
+    const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+    const one = await client(async (input) => (urls.push(String(input instanceof Request ? input.url : input)), json(page(1)))).listPullRequestFiles(7);
+    expect(one).toEqual({ files: [{ path: "f0.ts", status: "modified", previousPath: null }], truncated: false });
+    const renamed = await client(async () => json([{ filename: "b.md", status: "renamed", previous_filename: "a.md" }])).listPullRequestFiles(7);
+    expect(renamed.files).toEqual([{ path: "b.md", status: "renamed", previousPath: "a.md" }]);
+    expect(urls[0]).toBe("https://api.github.com/repos/acme/app/pulls/7/files?per_page=100");
+    expect((await client(async () => json(page(100))).listPullRequestFiles(7)).truncated).toBe(true);
+    await expect(client(async () => json([])).listPullRequestFiles(0)).rejects.toThrow();
   });
 });
 

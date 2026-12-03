@@ -71,6 +71,7 @@ Estado transacional no **Durable Object (`AgentCoordinatorDO`)**:
   - Memória: `save_memory`, `query_memory`
   - GitHub & Vectorize: `semantic_search`, `get_tree`, `get_file`, `search_code`, `recent_commits`, `list_pull_requests`, `get_pr_diff`, `trigger_reindex` (`target`: `active`|`next`, backfill de memórias com `memory_after_id`), `index_status`, `vector_eval`
   - Escrita GitHub: `create_branch`, `commit_files`, `open_pull_request`, `comment_pr`
+  - Skills: `propose_skill`, `review_skill`, `revoke_skill`, `list_skills`, `get_skill`
 
 ### Webhook
 - `POST /webhooks/github`: valida `X-Hub-Signature-256`, extrai arquivos adicionados/modificados/removidos do evento `push` e publica jobs na `INDEX_QUEUE`.
@@ -100,10 +101,10 @@ Decisões do operador em 2026-12-03 (ver `docs/DECISIONS.md`). Tarefas 16 a 21.
 
 ### Skills propostas por agentes
 - Skill = um único arquivo de texto `skills/<nome>/SKILL.md` no repositório conectado, com frontmatter `name`, `description`, `version`, `author_agent`. Sem scripts ou código executável. Limite de 20 KB; `nome` em `[a-z0-9-]`, até 64 caracteres.
-- Tabela `skills`: `id`, `name`, `version`, `status` (`PROPOSED|APPROVED|ACTIVE|REVOKED|REJECTED`), `author_agent`, `content`, `content_sha`, `pr_url`, `reviews_json`, `revoked_by`, `revoke_reason`, `created_at`, `updated_at`.
-- `propose_skill(name, content, agent, rationale)`: valida formato e denylist (segredos, instruções para pular revisão, push direto em `main`, `--force`), cria branch + commit + PR pelo cliente GitHub e grava `PROPOSED`. No máximo 5 propostas por agente por dia.
-- `review_skill(name, agent, verdict, feedback)`: revisor `heavy`, família diferente do autor e de revisores anteriores. Um `CHANGES_REQUESTED`/`REJECTED` → `REJECTED`. Duas aprovações de famílias distintas → `APPROVED` e comentário `devflow-review: APPROVED <head-sha>` no PR, no formato do release gate.
-- Ativação: só quando o operador faz merge do PR (camada 3 = veto do operador). O webhook `push` em `main` que altera `skills/` muda `APPROVED` → `ACTIVE`.
+- Tabela `skills` (`migrations/0006_skills.sql`): `id`, `name`, `version`, `status` (`PROPOSED|APPROVED|ACTIVE|REVOKED|REJECTED`), `author_agent`, `description`, `content`, `content_sha` (sha256 do arquivo com LF), `rationale`, `branch_name`, `pr_url`, `reviews_json`, `revoked_by`, `revoke_reason`, `created_at`, `updated_at`. Índices únicos: uma proposta em andamento (`PROPOSED|APPROVED`) e uma versão `ACTIVE` por nome; `(name, version)` nunca se repete.
+- `propose_skill(name, content, agent, rationale)`: valida formato e denylist (segredos, instruções para pular revisão, push direto em `main`, `--force`), cria branch + commit + PR pelo cliente GitHub e grava `PROPOSED`. No máximo 5 propostas por família de agente em 24 h (contagem e inserção numa só instrução). Se o GitHub falhar, a reserva é desfeita: não gasta cota nem versão. A versão precisa ser maior que a `ACTIVE`.
+- `review_skill(name, agent, verdict, feedback)`: revisor `heavy`, família diferente do autor e de revisores anteriores. Toda aprovação exige PR aberto que só adicione ou altere `skills/<nome>/SKILL.md` (renomeação recusada), com o conteúdo proposto no head; senão é recusada sem registrar nada, e o comentário de aprovação cita esse head verificado. Um `CHANGES_REQUESTED`/`REJECTED` → `REJECTED`. Duas aprovações de famílias distintas → `APPROVED` e comentário `devflow-review: APPROVED <head-sha>` no PR, no formato do release gate.
+- Ativação: só quando o operador faz merge do PR (camada 3 = veto do operador). O webhook `push` em `main` que altera `skills/<nome>/SKILL.md` muda `APPROVED` → `ACTIVE` só se o arquivo em `main` no commit do push tiver o `content_sha` aprovado; a versão `ACTIVE` anterior vira `REVOKED` (`revoked_by = system`). Arquivo removido de `main` revoga a `ACTIVE` (`system`). Todo push em `main` confere as skills `APPROVED` (até 20, as mais recentes), então uma ativação que falhou é refeita no push seguinte, e a 2ª aprovação ativa na hora se `main` já tiver o conteúdo aprovado. A indexação é enfileirada antes dessas checagens, e falha ao ler o GitHub não ativa nada nem bloqueia a indexação.
 - `revoke_skill(name, agent, reason)`: qualquer agente, efeito imediato (`REVOKED`, sai de `list_skills`); abre PR removendo o arquivo. Revogação nunca exige aprovação.
 - `list_skills()` e `get_skill(name)` servem só skills `ACTIVE`, com `content_sha`.
 

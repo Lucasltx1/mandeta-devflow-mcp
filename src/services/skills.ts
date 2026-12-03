@@ -1,0 +1,455 @@
+/**
+ * Lifecycle of agent-proposed skills (docs/SPEC.md "Camadas de agentes, checkpoints e skills (v2)",
+ * task 19): PROPOSED -> APPROVED (two heavy reviewers of distinct families, none from the author's
+ * family) -> ACTIVE (operator merged the PR and main has the approved content) -> REVOKED.
+ * Any agent revokes immediately. The server never writes to the default branch: proposals and
+ * removals go through a work branch and a pull request (GitHubClient refuses the default branch).
+ */
+import { logger } from "../logger";
+import type { CommitFilesInput } from "../github/types";
+import { agentId, oneOf, optString, reqString, ServiceError } from "./errors";
+import { prNumberInRepo } from "./review";
+import { skillContentSha, skillNameFromPath, skillPath, validateSkillContent, validateSkillName } from "./skill-format";
+import { agentFamily, assertHeavy } from "./tiers";
+import type { WorkflowEnv } from "./workflow";
+
+const log = logger.child({ component: "skills" });
+
+export const MAX_PROPOSALS_PER_DAY = 5;
+export const REQUIRED_APPROVALS = 2;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const MAX_RATIONALE = 4_000;
+const MAX_FEEDBACK = 8_000;
+/** A little above MAX_SKILL_BYTES: a merged file over the limit cannot match the approved sha anyway. */
+const MAX_SKILL_FETCH_BYTES = 64 * 1024;
+export const SKILL_VERDICTS = ["APPROVED", "CHANGES_REQUESTED", "REJECTED"] as const;
+export type SkillVerdict = (typeof SKILL_VERDICTS)[number];
+/** revoked_by for rows the server retires itself (superseded or removed from main). */
+export const SYSTEM_AGENT = "system";
+/** APPROVED skills checked against main on each push, newest first (reconciles merges that a webhook missed). */
+const MAX_APPROVED_CHECKED = 20;
+
+/** The GitHub operations the skill lifecycle needs (GitHubClient in production, fakes in tests). */
+export interface SkillRepoPort {
+  createBranch(name: string): Promise<{ branch: string }>;
+  commitFiles(input: CommitFilesInput): Promise<{ commitSha: string }>;
+  openPullRequest(input: { head: string; title: string; body?: string }): Promise<{ number: number; url: string }>;
+  getPullRequestHead(number: number): Promise<{ headSha: string; state: string }>;
+  listPullRequestFiles(number: number): Promise<{ files: { path: string; status: string; previousPath: string | null }[]; truncated: boolean }>;
+  commentPr(number: number, body: string): Promise<{ url: string }>;
+  getRawFile(path: string, ref: string, maxBytes?: number): Promise<{ bytes: Uint8Array } | null>;
+}
+
+/** Reads a file of the repository at a ref (null when absent). */
+export type SkillFileReader = Pick<SkillRepoPort, "getRawFile">;
+
+export interface SkillReview {
+  readonly agent: string;
+  readonly family: string;
+  readonly verdict: SkillVerdict;
+  readonly feedback: string | null;
+  readonly at: number;
+}
+
+export interface Skill {
+  readonly id: number;
+  readonly name: string;
+  readonly version: string;
+  readonly status: "PROPOSED" | "APPROVED" | "ACTIVE" | "REVOKED" | "REJECTED";
+  readonly authorAgent: string;
+  readonly description: string;
+  readonly contentSha: string;
+  readonly prUrl: string | null;
+  readonly reviews: SkillReview[];
+  readonly revokedBy: string | null;
+  readonly revokeReason: string | null;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+interface SkillRow {
+  id: number; name: string; version: string; status: Skill["status"]; author_agent: string; description: string;
+  content: string; content_sha: string; pr_url: string | null; reviews_json: string; revoked_by: string | null;
+  revoke_reason: string | null; created_at: number; updated_at: number;
+}
+
+const COLUMNS =
+  "id, name, version, status, author_agent, description, content, content_sha, pr_url, reviews_json, revoked_by, revoke_reason, created_at, updated_at";
+
+function toSkill(r: SkillRow): Skill {
+  return {
+    id: r.id, name: r.name, version: r.version, status: r.status, authorAgent: r.author_agent, description: r.description,
+    contentSha: r.content_sha, prUrl: r.pr_url, reviews: JSON.parse(r.reviews_json) as SkillReview[], revokedBy: r.revoked_by,
+    revokeReason: r.revoke_reason, createdAt: r.created_at, updatedAt: r.updated_at,
+  };
+}
+
+const errorMessage = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
+async function inFlight(env: WorkflowEnv, name: string): Promise<SkillRow | null> {
+  return env.DB.prepare(`SELECT ${COLUMNS} FROM skills WHERE name = ?1 AND status IN ('PROPOSED', 'APPROVED')`).bind(name).first<SkillRow>();
+}
+
+async function active(env: WorkflowEnv, name: string): Promise<SkillRow | null> {
+  return env.DB.prepare(`SELECT ${COLUMNS} FROM skills WHERE name = ?1 AND status = 'ACTIVE'`).bind(name).first<SkillRow>();
+}
+
+function prNumber(env: WorkflowEnv, url: string | null): number | null {
+  return url === null ? null : prNumberInRepo(url, env.GITHUB_REPO_OWNER, env.GITHUB_REPO_NAME);
+}
+
+/** Exact family match in SQL (`claude`, `claude:x`, `claude.x`), case-sensitive like agentFamily. */
+const FAMILY_SQL = "(author_agent = ?1 OR substr(author_agent, 1, length(?1) + 1) IN (?1 || ':', ?1 || '.'))";
+
+const versionParts = (v: string): number[] => v.split(".").map(Number);
+/** Semantic version comparison of `major.minor.patch` strings (validated by skill-format). */
+export function compareVersions(a: string, b: string): number {
+  const [pa, pb] = [versionParts(a), versionParts(b)];
+  for (let i = 0; i < 3; i++) if ((pa[i] ?? 0) !== (pb[i] ?? 0)) return (pa[i] ?? 0) - (pb[i] ?? 0);
+  return 0;
+}
+
+/** sha256 of a file at `ref`, or null when it does not exist there. */
+async function fileSha(files: SkillFileReader, path: string, ref: string): Promise<string | null> {
+  const file = await files.getRawFile(path, ref, MAX_SKILL_FETCH_BYTES);
+  return file === null ? null : skillContentSha(new TextDecoder().decode(file.bytes));
+}
+
+// ---------------------------------------------------------------------------------- propose
+
+async function assertProposalAllowed(env: WorkflowEnv, name: string, version: string, sha: string): Promise<void> {
+  if ((await inFlight(env, name)) !== null) throw new ServiceError("conflict", `skill '${name}' already has a proposal under review`);
+  const current = await active(env, name);
+  if (current?.content_sha === sha) throw new ServiceError("conflict", `skill '${name}' is already active with this content`);
+  if (current !== null && compareVersions(version, current.version) <= 0) {
+    throw new ServiceError("conflict", `skill '${name}' is active at ${current.version}; propose a higher version`);
+  }
+  const sameVersion = await env.DB.prepare("SELECT 1 AS x FROM skills WHERE name = ?1 AND version = ?2").bind(name, version).first();
+  if (sameVersion !== null) throw new ServiceError("conflict", `skill '${name}' version ${version} was already proposed; bump the version`);
+}
+
+/** Inserts the proposal only if the family is under the daily limit (count and insert in one statement). */
+async function insertProposal(
+  env: WorkflowEnv,
+  values: { name: string; version: string; agent: string; description: string; content: string; sha: string; rationale: string | null },
+): Promise<SkillRow> {
+  const family = agentFamily(values.agent);
+  let row: SkillRow | null;
+  try {
+    row = await env.DB.prepare(
+      `INSERT INTO skills (name, version, author_agent, description, content, content_sha, rationale)
+       SELECT ?2, ?3, ?4, ?5, ?6, ?7, ?8
+        WHERE (SELECT count(*) FROM skills WHERE ${FAMILY_SQL} AND created_at > ?9) < ?10
+       RETURNING ${COLUMNS}`,
+    )
+      .bind(family, values.name, values.version, values.agent, values.description, values.content, values.sha, values.rationale, Date.now() - DAY_MS, MAX_PROPOSALS_PER_DAY)
+      .first<SkillRow>();
+  } catch (error) {
+    // Unique indexes: a concurrent proposal of the same name or version won the race.
+    throw new ServiceError("conflict", `skill '${values.name}' proposal conflicts with another one: ${errorMessage(error)}`);
+  }
+  if (row === null) throw new ServiceError("forbidden", `'${family}' already proposed ${MAX_PROPOSALS_PER_DAY} skills in the last 24h`);
+  return row;
+}
+
+export interface ProposeResult {
+  readonly skill: Skill;
+  readonly branch: string;
+  readonly pullRequest: { readonly number: number; readonly url: string };
+}
+
+/**
+ * Validates the skill, reserves the proposal in D1 (atomic daily limit) and opens a PR from a work
+ * branch. If GitHub fails, the reservation is undone (no quota or version burnt) and the error is
+ * raised; a branch already created is left behind and named in the log.
+ */
+export async function proposeSkill(
+  env: WorkflowEnv,
+  repo: SkillRepoPort,
+  input: { name: unknown; content: unknown; agent: unknown; rationale?: unknown },
+): Promise<ProposeResult> {
+  const agent = agentId(input.agent);
+  const name = validateSkillName(input.name);
+  const meta = validateSkillContent(input.content, { name, author: agent });
+  const content = (input.content as string).replace(/\r\n/g, "\n");
+  const rationale = optString(input.rationale, "rationale", MAX_RATIONALE);
+  const sha = await skillContentSha(content);
+  await assertProposalAllowed(env, name, meta.version, sha);
+  const row = await insertProposal(env, { name, version: meta.version, agent, description: meta.description, content, sha, rationale });
+
+  // Unique suffix: a branch left by a failed attempt never blocks the next one.
+  const branch = `skill/${name}-v${meta.version}-${Date.now().toString(36)}`;
+  let pr: { number: number; url: string } | null = null;
+  try {
+    await repo.createBranch(branch);
+    await repo.commitFiles({ branch, message: `feat(skills): propose ${name} v${meta.version}`, files: [{ path: skillPath(name), content }] });
+    const body = [
+      `Skill proposta por \`${agent}\` pelo devflow (\`propose_skill\`).`,
+      "",
+      rationale ?? "",
+      "",
+      `Precisa de ${REQUIRED_APPROVALS} aprovações (\`review_skill\`) de agentes heavy de famílias distintas da de \`${agentFamily(agent)}\`. O PR deve mudar só \`${skillPath(name)}\`, com o conteúdo proposto (sha256 \`${sha}\`); só vira ACTIVE após o merge do operador.`,
+    ].join("\n");
+    pr = await repo.openPullRequest({ head: branch, title: `skill: ${name} v${meta.version}`, body });
+    const updated = await env.DB.prepare(`UPDATE skills SET branch_name = ?1, pr_url = ?2, updated_at = ?3 WHERE id = ?4 RETURNING ${COLUMNS}`)
+      .bind(branch, pr.url, Date.now(), row.id)
+      .first<SkillRow>();
+    log.info("skills.proposed", { name, version: meta.version, agent, pr: pr.number });
+    return { skill: toSkill(updated ?? row), branch, pullRequest: { number: pr.number, url: pr.url } };
+  } catch (error) {
+    if (pr === null) {
+      // Compensates the reservation made above by this same call (the proposal never reached GitHub).
+      await env.DB.prepare("DELETE FROM skills WHERE id = ?1 AND status = 'PROPOSED' AND pr_url IS NULL").bind(row.id).run();
+      log.error("skills.propose_github_failed", { name, agent, branch, error });
+    } else {
+      // The PR exists: keep the reservation so the server still knows the proposal; report the PR.
+      log.error("skills.propose_record_failed", { name, agent, branch, pr: pr.url, error });
+    }
+    throw error;
+  }
+}
+
+// ----------------------------------------------------------------------------------- review
+
+export interface SkillReviewResult {
+  readonly skill: Skill;
+  readonly comment: { readonly url: string } | null;
+  /** Set when the verdict was recorded but the PR comment could not be posted. */
+  readonly commentError: string | null;
+  /** True when the PR was already merged with the approved content and the skill went ACTIVE. */
+  readonly activated: boolean;
+}
+
+function assertReviewer(row: SkillRow, reviews: readonly SkillReview[], agent: string): void {
+  const family = agentFamily(agent);
+  if (family === agentFamily(row.author_agent)) {
+    throw new ServiceError("forbidden", `'${agent}' is in the author's family (${row.author_agent}) and cannot review skill '${row.name}'`);
+  }
+  if (reviews.some((r) => r.family === family)) {
+    throw new ServiceError("forbidden", `family '${family}' already reviewed skill '${row.name}'; a different family must review`);
+  }
+}
+
+/**
+ * An approval is bound to a PR head that changes only skills/<name>/SKILL.md, with exactly the
+ * proposed content. Returns that head; any extra file, other content or a moving head is refused,
+ * so the release-gate comment can never approve code the reviewers did not see.
+ */
+async function verifiedHead(repo: SkillRepoPort, number: number, row: SkillRow): Promise<string> {
+  const path = skillPath(row.name);
+  const head = await repo.getPullRequestHead(number);
+  if (head.state !== "open") throw new ServiceError("conflict", `PR #${number} of skill '${row.name}' is ${head.state}, not open`);
+  const { files, truncated } = await repo.listPullRequestFiles(number);
+  const only = files[0];
+  // Only an added or modified SKILL.md: a rename would also delete another file under this approval.
+  if (truncated || files.length !== 1 || only?.path !== path || !["added", "modified"].includes(only.status) || only.previousPath !== null) {
+    const changed = files.map((f) => `${f.path} (${f.status}${f.previousPath === null ? "" : ` from ${f.previousPath}`})`).slice(0, 10).join(", ");
+    throw new ServiceError("conflict", `PR #${number} must change only ${path}; it changes: ${changed}${truncated ? ", ..." : ""}`);
+  }
+  if ((await fileSha(repo, path, head.headSha)) !== row.content_sha) {
+    throw new ServiceError("conflict", `PR #${number} head ${head.headSha} does not carry the proposed content (sha256 ${row.content_sha})`);
+  }
+  const again = await repo.getPullRequestHead(number);
+  if (again.headSha !== head.headSha) throw new ServiceError("conflict", `PR #${number} moved while it was being checked; retry`);
+  return head.headSha;
+}
+
+export async function reviewSkill(
+  env: WorkflowEnv,
+  repo: SkillRepoPort,
+  input: { name: unknown; agent: unknown; verdict: unknown; feedback?: unknown },
+): Promise<SkillReviewResult> {
+  const agent = agentId(input.agent);
+  const name = validateSkillName(input.name);
+  const verdict = oneOf(input.verdict, "verdict", SKILL_VERDICTS);
+  const feedback = verdict === "APPROVED" ? optString(input.feedback, "feedback", MAX_FEEDBACK) : reqString(input.feedback, "feedback", MAX_FEEDBACK);
+  const row = await inFlight(env, name);
+  if (row === null || row.status !== "PROPOSED") throw new ServiceError("not_found", `skill '${name}' has no proposal awaiting review`);
+  const reviews = JSON.parse(row.reviews_json) as SkillReview[];
+  assertReviewer(row, reviews, agent);
+  await assertHeavy(env, agent, "review skills");
+  const number = prNumber(env, row.pr_url);
+  if (verdict === "APPROVED" && number === null) throw new ServiceError("conflict", `skill '${name}' has no PR in this repository to approve`);
+  // Approvals are checked against the PR before anything is recorded.
+  const approvedHead = verdict === "APPROVED" && number !== null ? await verifiedHead(repo, number, row) : null;
+
+  const next = [...reviews, { agent, family: agentFamily(agent), verdict, feedback, at: Date.now() }];
+  const approvals = new Set(next.filter((r) => r.verdict === "APPROVED").map((r) => r.family)).size;
+  const status = verdict !== "APPROVED" ? "REJECTED" : approvals >= REQUIRED_APPROVALS ? "APPROVED" : "PROPOSED";
+  // Optimistic: only applies if nobody reviewed in between (same reviews_json).
+  const updated = await env.DB.prepare(
+    `UPDATE skills SET status = ?1, reviews_json = ?2, updated_at = ?3
+      WHERE id = ?4 AND status = 'PROPOSED' AND reviews_json = ?5 RETURNING ${COLUMNS}`,
+  )
+    .bind(status, JSON.stringify(next), Date.now(), row.id, row.reviews_json)
+    .first<SkillRow>();
+  if (updated === null) throw new ServiceError("conflict", `skill '${name}' changed while it was being reviewed; retry`);
+  log.info("skills.reviewed", { name, version: row.version, agent, verdict, status });
+  if (status === "PROPOSED" || number === null) return { skill: toSkill(updated), comment: null, commentError: null, activated: false };
+
+  let comment: { url: string } | null = null;
+  let commentError: string | null = null;
+  try {
+    const sha = approvedHead ?? (await repo.getPullRequestHead(number)).headSha;
+    const firstLine = status === "APPROVED" ? `devflow-review: APPROVED ${sha}` : `devflow-review: CHANGES_REQUESTED ${sha}`;
+    const body = [`${firstLine} by ${next.map((r) => r.agent).join(", ")}`, "", `Skill ${name} v${row.version} (sha256 ${row.content_sha})`, ...(feedback === null ? [] : ["", feedback])];
+    comment = await repo.commentPr(number, body.join("\n"));
+  } catch (error) {
+    log.warn("skills.review_comment_failed", { name, pr: number, error });
+    commentError = errorMessage(error);
+  }
+  // main may already hold the approved content (same file merged by another PR while this one is open).
+  // A PR merged before its 2nd approval is closed, so verifiedHead refuses that approval: skills need
+  // both reviews before the merge, and such a proposal is revoked and proposed again.
+  const activated = status === "APPROVED" && (await tryActivate(env, repo, updated, env.GITHUB_DEFAULT_BRANCH)) === "activated";
+  return { skill: toSkill(activated ? { ...updated, status: "ACTIVE" } : updated), comment, commentError, activated };
+}
+
+// ----------------------------------------------------------------------------------- revoke
+
+export interface RevokeResult {
+  readonly revoked: Skill[];
+  readonly removalPr: { readonly number: number; readonly url: string } | null;
+  /** Set when the skill was revoked but the removal PR could not be opened. */
+  readonly prError: string | null;
+}
+
+/** Any agent; takes effect in D1 at once. An active skill also gets a PR removing its file. */
+export async function revokeSkill(env: WorkflowEnv, repo: SkillRepoPort, input: { name: unknown; agent: unknown; reason: unknown }): Promise<RevokeResult> {
+  const agent = agentId(input.agent);
+  const name = validateSkillName(input.name);
+  const reason = reqString(input.reason, "reason", MAX_FEEDBACK);
+  const revoke = (statuses: string) =>
+    env.DB.prepare(
+      `UPDATE skills SET status = 'REVOKED', revoked_by = ?1, revoke_reason = ?2, updated_at = ?3
+        WHERE name = ?4 AND status IN (${statuses}) RETURNING ${COLUMNS}`,
+    ).bind(agent, reason, Date.now(), name);
+  // One transaction; the first statement tells which row was ACTIVE (RETURNING shows new values).
+  const [wasActive, inReview] = await env.DB.batch<SkillRow>([revoke("'ACTIVE'"), revoke("'PROPOSED', 'APPROVED'")]);
+  const results = [...(wasActive?.results ?? []), ...(inReview?.results ?? [])];
+  if (results.length === 0) throw new ServiceError("not_found", `skill '${name}' has nothing to revoke`);
+  log.warn("skills.revoked", { name, agent, versions: results.map((r) => r.version) });
+  const revoked = results.map(toSkill);
+  // Only an ACTIVE skill is in main; a proposal is simply dropped (its PR can be closed).
+  if ((wasActive?.results ?? []).length === 0) return { revoked, removalPr: null, prError: null };
+
+  const branch = `skill/${name}-revoke-${Date.now().toString(36)}`;
+  try {
+    await repo.createBranch(branch);
+    await repo.commitFiles({ branch, message: `chore(skills): remove revoked ${name}`, files: [{ path: skillPath(name), delete: true }] });
+    const pr = await repo.openPullRequest({ head: branch, title: `skill: remove ${name} (revoked)`, body: `Revogada por \`${agent}\`.\n\n${reason}` });
+    return { revoked, removalPr: { number: pr.number, url: pr.url }, prError: null };
+  } catch (error) {
+    log.error("skills.removal_pr_failed", { name, agent, error });
+    return { revoked, removalPr: null, prError: errorMessage(error) };
+  }
+}
+
+// ------------------------------------------------------------------------------- list / get
+
+export interface ActiveSkill {
+  readonly name: string;
+  readonly version: string;
+  readonly description: string;
+  readonly authorAgent: string;
+  readonly contentSha: string;
+  readonly prUrl: string | null;
+  readonly activatedAt: number;
+}
+
+const toActive = (r: SkillRow): ActiveSkill => ({
+  name: r.name, version: r.version, description: r.description, authorAgent: r.author_agent,
+  contentSha: r.content_sha, prUrl: r.pr_url, activatedAt: r.updated_at,
+});
+
+/** Only ACTIVE skills are served. */
+export async function listSkills(env: WorkflowEnv): Promise<ActiveSkill[]> {
+  const { results } = await env.DB.prepare(`SELECT ${COLUMNS} FROM skills WHERE status = 'ACTIVE' ORDER BY name`).all<SkillRow>();
+  return results.map(toActive);
+}
+
+export async function getSkill(env: WorkflowEnv, input: { name: unknown }): Promise<ActiveSkill & { content: string }> {
+  const name = validateSkillName(input.name);
+  const row = await active(env, name);
+  if (row === null) throw new ServiceError("not_found", `skill '${name}' is not active`);
+  return { ...toActive(row), content: row.content };
+}
+
+// ------------------------------------------------------------------------------- activation
+
+type ActivationOutcome = "activated" | "absent" | "mismatch" | "failed";
+
+/**
+ * Activates an APPROVED skill if the file at `ref` hashes to the approved content_sha; the previous
+ * ACTIVE version is retired in the same transaction, and only if the approved row is still APPROVED.
+ * Never throws: read or D1 errors are logged as "failed" (a later push retries).
+ */
+async function tryActivate(env: WorkflowEnv, files: SkillFileReader, row: SkillRow, ref: string): Promise<ActivationOutcome> {
+  try {
+    const sha = await fileSha(files, skillPath(row.name), ref);
+    if (sha === null) return "absent";
+    if (sha !== row.content_sha) {
+      log.warn("skills.activation_mismatch", { name: row.name, version: row.version, ref });
+      return "mismatch";
+    }
+    const now = Date.now();
+    const still = "EXISTS (SELECT 1 FROM skills WHERE id = ?1 AND status = 'APPROVED')";
+    const [, promoted] = await env.DB.batch([
+      env.DB.prepare(
+        `UPDATE skills SET status = 'REVOKED', revoked_by = ?2, revoke_reason = ?3, updated_at = ?4 WHERE name = ?5 AND status = 'ACTIVE' AND ${still}`,
+      ).bind(row.id, SYSTEM_AGENT, `superseded by ${row.version}`, now, row.name),
+      env.DB.prepare(`UPDATE skills SET status = 'ACTIVE', updated_at = ?2 WHERE id = ?1 AND status = 'APPROVED' RETURNING id`).bind(row.id, now),
+    ]);
+    if ((promoted?.results ?? []).length === 0) return "absent";
+    log.info("skills.activated", { name: row.name, version: row.version, ref });
+    return "activated";
+  } catch (error) {
+    log.warn("skills.activation_failed", { name: row.name, ref, error });
+    return "failed";
+  }
+}
+
+export interface SkillActivation {
+  readonly activated: string[];
+  /** Approved skills whose file in main differs from the approved content (stay APPROVED). */
+  readonly mismatched: string[];
+  /** Approved skills that could not be checked now (retried on the next push). */
+  readonly failed: string[];
+  /** Active skills whose file was deleted from main (revoked by the system). */
+  readonly removed: string[];
+}
+
+/**
+ * Called for every push to the default branch: an ACTIVE skill whose file was deleted is revoked,
+ * and every APPROVED skill is checked against main at `commitSha` (not only the paths of this
+ * push), so a merge whose activation failed or came before the 2nd approval is reconciled later.
+ */
+export async function activateSkillsFromPush(
+  env: WorkflowEnv,
+  files: SkillFileReader,
+  commitSha: string,
+  changes: { readonly upserts: readonly string[]; readonly deletes: readonly string[] },
+): Promise<SkillActivation> {
+  const result = { activated: [] as string[], mismatched: [] as string[], failed: [] as string[], removed: [] as string[] };
+  for (const path of changes.deletes) {
+    const name = skillNameFromPath(path);
+    if (name === null) continue;
+    const { results } = await env.DB.prepare(
+      `UPDATE skills SET status = 'REVOKED', revoked_by = ?1, revoke_reason = 'removed from main', updated_at = ?2
+        WHERE name = ?3 AND status = 'ACTIVE' RETURNING id`,
+    )
+      .bind(SYSTEM_AGENT, Date.now(), name)
+      .all<{ id: number }>();
+    if (results.length > 0) result.removed.push(name);
+  }
+  const { results: approved } = await env.DB.prepare(
+    `SELECT ${COLUMNS} FROM skills WHERE status = 'APPROVED' ORDER BY updated_at DESC LIMIT ${MAX_APPROVED_CHECKED}`,
+  ).all<SkillRow>();
+  const outcomes = await Promise.all(approved.map(async (row) => [row, await tryActivate(env, files, row, commitSha)] as const));
+  for (const [row, outcome] of outcomes) {
+    if (outcome === "activated") result.activated.push(row.name);
+    if (outcome === "mismatch") result.mismatched.push(row.name);
+    if (outcome === "failed") result.failed.push(row.name);
+  }
+  return result;
+}

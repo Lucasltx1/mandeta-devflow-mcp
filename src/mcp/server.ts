@@ -23,6 +23,7 @@ import { ServiceError } from "../services/errors";
 import { backfillMemoryVectors, queryMemory, saveMemory } from "../services/memory";
 import { rebalanceTasks, setAgentQuota, setAgentTier } from "../services/rebalancer";
 import { reviewTask } from "../services/review";
+import { getSkill, listSkills, proposeSkill, reviewSkill, revokeSkill } from "../services/skills";
 import { MAX_SUBTASKS, splitTask } from "../services/split";
 import * as workflow from "../services/workflow";
 
@@ -251,6 +252,48 @@ export function buildMcpServer({ env, coord }: McpDeps): McpServer {
       annotations: GITHUB_WRITE,
     },
     (a) => run(() => reviewTask(env, github(), a)),
+  );
+
+  // ------------------------------------------------------------------ skills (v2, task 19)
+  const skillName = z.string().describe("Nome da skill: [a-z0-9-], até 64 caracteres");
+  server.registerTool(
+    "propose_skill",
+    {
+      description:
+        "Propõe uma skill (skills/<nome>/SKILL.md, até 20 KB, frontmatter name/description/version/author_agent). Abre branch + PR; vira ACTIVE só com 2 aprovações heavy de famílias distintas e o merge do operador. Até 5 propostas por família por dia.",
+      inputSchema: { name: skillName, content: z.string(), agent, rationale: z.string().optional() },
+      annotations: GITHUB_WRITE,
+    },
+    (a) => run(() => proposeSkill(env, github(), a)),
+  );
+  server.registerTool(
+    "review_skill",
+    {
+      description:
+        "Revisa a proposta pendente de uma skill (agente heavy de família diferente do autor e dos revisores anteriores). CHANGES_REQUESTED/REJECTED (feedback obrigatório) → REJECTED. A 2ª aprovação → APPROVED e comentário devflow-review no PR.",
+      inputSchema: { name: skillName, agent, verdict: z.enum(["APPROVED", "CHANGES_REQUESTED", "REJECTED"]), feedback: z.string().optional() },
+      annotations: GITHUB_WRITE,
+    },
+    (a) => run(() => reviewSkill(env, github(), a)),
+  );
+  server.registerTool(
+    "revoke_skill",
+    {
+      description: "Qualquer agente: revoga a skill na hora (sai de list_skills). Se estava ACTIVE, abre um PR removendo o arquivo; falha nesse PR é reportada sem desfazer a revogação.",
+      inputSchema: { name: skillName, agent, reason: z.string() },
+      annotations: GITHUB_WRITE,
+    },
+    (a) => run(() => revokeSkill(env, github(), a)),
+  );
+  server.registerTool(
+    "list_skills",
+    { description: "Lista as skills ACTIVE (nome, versão, descrição, autor, content_sha).", inputSchema: {}, annotations: READ },
+    () => run(() => listSkills(env)),
+  );
+  server.registerTool(
+    "get_skill",
+    { description: "Conteúdo de uma skill ACTIVE, com content_sha.", inputSchema: { name: skillName }, annotations: READ },
+    (a) => run(() => getSkill(env, a)),
   );
 
   // ------------------------------------------------------------------ coordination & context
