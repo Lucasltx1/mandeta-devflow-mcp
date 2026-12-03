@@ -197,6 +197,11 @@ export function unmetDependencies(task: Task, all: readonly Task[]): number[] {
   return task.dependsOn.filter((seq) => status.get(seq) !== "COMPLETE");
 }
 
+/** `claude:tests` and `claude.reviewer` are the same agent family as `claude`. */
+export function rootAgent(agent: string): string {
+  return agent.split(/[:.]/, 1)[0] ?? agent;
+}
+
 /** Subagents (`claude:tests`, `claude.reviewer`) may act on tasks assigned to their parent. */
 export function agentMatchesAssignee(agent: string, assignee: string | null): boolean {
   return assignee === null || agent === assignee || agent.startsWith(`${assignee}:`) || agent.startsWith(`${assignee}.`);
@@ -516,7 +521,15 @@ export async function updateTask(
   if (input.description !== undefined) set("description", optString(input.description, "description", MAX_TEXT));
   if (input.kind !== undefined) set("kind", oneOf(input.kind, "kind", TASK_KINDS));
   if (input.assignee !== undefined) set("assignee", input.assignee === null ? null : agentId(input.assignee, "assignee"));
-  if (input.reviewer !== undefined) set("reviewer", input.reviewer === null ? null : agentId(input.reviewer, "reviewer"));
+  if (input.reviewer !== undefined) {
+    const reviewer = input.reviewer === null ? null : agentId(input.reviewer, "reviewer");
+    const assignee = input.assignee === undefined ? task.assignee : input.assignee === null ? null : agentId(input.assignee, "assignee");
+    const implementer = task.implementedBy ?? assignee;
+    if (reviewer !== null && implementer !== null && rootAgent(reviewer) === rootAgent(implementer)) {
+      throw invalid(`reviewer '${reviewer}' is in the same agent family as the implementer '${implementer}'`);
+    }
+    set("reviewer", reviewer);
+  }
   if (input.acceptance !== undefined) set("acceptance_json", JSON.stringify(stringArray(input.acceptance, "acceptance", 50, 2000)));
   if (input.files !== undefined) set("files_json", JSON.stringify(stringArray(input.files, "files", 100, 1024)));
   if (input.verify !== undefined) set("verify_cmd", optString(input.verify, "verify", 1000));

@@ -9,7 +9,9 @@
  */
 import { logger } from "../logger";
 import { ServiceError, agentId, invalid, oneOf, optString, reqString } from "./errors";
-import { agentMatchesAssignee, getProject, getTask, getTaskById, type Task, type WorkflowEnv } from "./workflow";
+import { agentMatchesAssignee, getProject, getTask, getTaskById, rootAgent, type Task, type WorkflowEnv } from "./workflow";
+
+export { rootAgent };
 
 const log = logger.child({ component: "review" });
 
@@ -19,7 +21,7 @@ const MAX_FEEDBACK = 20_000;
 
 /** The GitHub operations review_task needs (GitHubClient in production, fakes in tests). */
 export interface PullRequestPort {
-  getPullRequestHead(number: number): Promise<{ headSha: string }>;
+  getPullRequestHead(number: number): Promise<{ headSha: string; state: string }>;
   commentPr(number: number, body: string): Promise<{ url: string }>;
 }
 
@@ -29,11 +31,6 @@ export interface ReviewResult {
   readonly comment: { readonly url: string } | null;
   /** Set when the verdict was recorded but the PR comment could not be posted. */
   readonly commentError: string | null;
-}
-
-/** `claude:tests` and `claude.reviewer` are the same agent family as `claude`. */
-export function rootAgent(agent: string): string {
-  return agent.split(/[:.]/, 1)[0] ?? agent;
 }
 
 /** PR number of a pull request URL in the configured repository, or null for another repository. */
@@ -53,7 +50,10 @@ export function formatVerdictComment(verdict: ReviewVerdict, headSha: string, ag
 function assertCanReview(task: Task, agent: string): void {
   if (task.status !== "REVIEW") throw new ServiceError("conflict", `task ${task.seq} is ${task.status}, not REVIEW`);
   const implementer = task.implementedBy ?? task.assignee;
-  if (implementer !== null && rootAgent(implementer) === rootAgent(agent)) {
+  if (implementer === null) {
+    throw new ServiceError("conflict", `task ${task.seq} has no known implementer; set its assignee with update_task before reviewing`);
+  }
+  if (rootAgent(implementer) === rootAgent(agent)) {
     throw new ServiceError("forbidden", `'${agent}' implemented task ${task.seq} and cannot review it`, { implementedBy: implementer });
   }
   if (task.reviewer !== null && !agentMatchesAssignee(agent, task.reviewer)) {
@@ -76,7 +76,8 @@ async function recordVerdict(env: WorkflowEnv, task: Task, agent: string, verdic
                             review_rounds = review_rounds + 1, updated_at = ?3
             WHERE id = ?4 AND status = 'REVIEW' RETURNING id`,
         );
-  const updated = await stmt.bind(agent, feedback, now, task.id).first<{ id: number }>();
+  // Pin the reviewer's family (codex, not codex:a) so another subagent of it can review later rounds.
+  const updated = await stmt.bind(rootAgent(agent), feedback, now, task.id).first<{ id: number }>();
   if (updated === null) throw new ServiceError("conflict", `task ${task.seq} left REVIEW while it was being reviewed`);
 }
 
@@ -98,7 +99,11 @@ export async function reviewTask(
   if (task.prUrl !== null && prNumber === null) {
     throw new ServiceError("conflict", `task ${task.seq} PR is not in ${env.GITHUB_REPO_OWNER}/${env.GITHUB_REPO_NAME}; review it there`, { prUrl: task.prUrl });
   }
-  const headSha = prNumber === null ? null : (await pulls.getPullRequestHead(prNumber)).headSha;
+  const head = prNumber === null ? null : await pulls.getPullRequestHead(prNumber);
+  if (head !== null && head.state !== "open") {
+    throw new ServiceError("conflict", `task ${task.seq} PR #${prNumber} is ${head.state}; review only open pull requests`);
+  }
+  const headSha = head === null ? null : head.headSha;
 
   await recordVerdict(env, task, agent, verdict, feedback);
   log.info("task.reviewed", { taskId: task.id, agent, verdict, pr: prNumber });

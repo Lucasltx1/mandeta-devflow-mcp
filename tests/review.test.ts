@@ -18,7 +18,7 @@ interface FakePulls extends PullRequestPort {
   readonly heads: number[];
 }
 
-function fakePulls(opts: { headFails?: boolean; commentFails?: boolean } = {}): FakePulls {
+function fakePulls(opts: { headFails?: boolean; commentFails?: boolean; state?: string } = {}): FakePulls {
   const comments: { number: number; body: string }[] = [];
   const heads: number[] = [];
   return {
@@ -27,7 +27,7 @@ function fakePulls(opts: { headFails?: boolean; commentFails?: boolean } = {}): 
     getPullRequestHead: async (number) => {
       heads.push(number);
       if (opts.headFails === true) throw new Error("GitHub down");
-      return { headSha: HEAD };
+      return { headSha: HEAD, state: opts.state ?? "open" };
     },
     commentPr: async (number, body) => {
       if (opts.commentFails === true) throw new Error("comment refused");
@@ -235,5 +235,45 @@ describe("review_task", () => {
     const status = await wf.projectStatus(h.env, slug);
     expect(status.reviews).toEqual([{ seq: 1, title: "Feature", implementedBy: "claude", reviewer: null, prUrl: PR }]);
     expect(status.counts.REVIEW).toBe(1);
+  });
+});
+
+describe("review hardening (independent review of task 14)", () => {
+  it("refuses to review a PR that is no longer open, leaving the task in REVIEW", async () => {
+    const h = harness();
+    const slug = await taskInReview(h);
+    const pulls = fakePulls({ state: "closed" });
+    await expect(reviewTask(h.env, pulls, { project_slug: slug, task: 1, agent: "codex", verdict: "APPROVED" })).rejects.toEqual(withCode("conflict"));
+    expect(pulls.comments).toEqual([]);
+    expect((await wf.getTask(h.env, (await wf.getProject(h.env, slug)).id, 1)).status).toBe("REVIEW");
+  });
+
+  it("refuses a REVIEW task whose implementer is unknown (legacy row)", async () => {
+    const h = harness();
+    const slug = await taskInReview(h);
+    const project = await wf.getProject(h.env, slug);
+    await env.DB.prepare("UPDATE tasks SET implemented_by = NULL, assignee = NULL WHERE project_id = ?1 AND seq_num = 1").bind(project.id).run();
+    await expect(reviewTask(h.env, fakePulls(), { project_slug: slug, task: 1, agent: "codex", verdict: "APPROVED" })).rejects.toEqual(withCode("conflict"));
+  });
+
+  it("pins the reviewer family, not the exact subagent, after changes are requested", async () => {
+    const h = harness();
+    const slug = await taskInReview(h);
+    await reviewTask(h.env, fakePulls(), { project_slug: slug, task: 1, agent: "codex:a", verdict: "CHANGES_REQUESTED", feedback: "falta teste" });
+    const project = await wf.getProject(h.env, slug);
+    expect((await wf.getTask(h.env, project.id, 1)).reviewer).toBe("codex");
+    await wf.claimTask(h.env, h.coord, { project_slug: slug, task: 1, agent: "claude" });
+    await wf.completeTask(h.env, h.coord, { project_slug: slug, task: 1, agent: "claude", status: "REVIEW", report: "corrigido" });
+    const result = await reviewTask(h.env, fakePulls(), { project_slug: slug, task: 1, agent: "codex:b", verdict: "APPROVED" });
+    expect(result.task.status).toBe("COMPLETE");
+  });
+
+  it("update_task refuses a reviewer from the implementer's family", async () => {
+    const h = harness();
+    const slug = await taskInReview(h);
+    await expect(wf.updateTask(h.env, h.coord, { project_slug: slug, task: 1, reviewer: "claude:rev" })).rejects.toEqual(withCode("invalid_input"));
+    await expect(wf.updateTask(h.env, h.coord, { project_slug: slug, task: 2, reviewer: "claude" })).rejects.toEqual(withCode("invalid_input"));
+    const ok = await wf.updateTask(h.env, h.coord, { project_slug: slug, task: 2, reviewer: "codex" });
+    expect(ok.reviewer).toBe("codex");
   });
 });
