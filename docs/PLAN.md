@@ -184,7 +184,7 @@ Criterios de aceitacao:
 Verificar: npm run typecheck && npm test
 Depende de: 15
 
-## 18. Checkpoint no heartbeat e handoff reativo por lease expirado  [pending] -> claude | revisao: codex  (build)
+## 18. Checkpoint no heartbeat e handoff reativo por lease expirado  [review] -> claude | revisao: codex  (build)
 heartbeat_task aceita checkpoint {step, files_touched[], decisions[], next_steps, branch?, head_sha?} (<= 8 KB), gravado em task_checkpoints (20 ultimas por tarefa). Lease expirado de tarefa IN_PROGRESS: devolve a tarefa, grava task_handoffs a partir do ultimo checkpoint (ou 'sem checkpoint'), marca o agente throttled e reatribui pelo roteamento da tarefa 17. claim_task/get_context_pack entregam o ultimo checkpoint e handoff ao novo agente.
 Arquivos: migrations/0005_checkpoints.sql, src/do/coordinator.ts, src/services/workflow.ts, src/services/rebalancer.ts, src/services/context-pack.ts, src/mcp/server.ts, tests/
 Criterios de aceitacao:
@@ -197,7 +197,7 @@ Criterios de aceitacao:
 Verificar: npm run typecheck && npm test
 Depende de: 17
 
-## 19. Ciclo de vida das skills propostas por agentes  [pending] -> claude | revisao: codex  (build)
+## 19. Ciclo de vida das skills propostas por agentes  [review] -> claude | revisao: codex  (build)
 Migracao 0006 tabela skills. Tools propose_skill (validacao de formato, denylist, limite 20 KB, 5/dia por agente; cria branch+commit+PR, nunca main), review_skill (heavy, familia diferente do autor e dos revisores anteriores; 2 aprovacoes de familias distintas -> APPROVED + comentario no formato do release gate; reprovacao -> REJECTED), revoke_skill (qualquer agente, imediato, abre PR de remocao), list_skills/get_skill (so ACTIVE). Webhook push em main tocando skills/ ativa APPROVED cujo content_sha confere.
 Arquivos: migrations/0006_skills.sql, src/services/skills.ts, src/github/webhook.ts, src/mcp/server.ts, skills/README.md, tests/
 Criterios de aceitacao:
