@@ -30,12 +30,10 @@ export function coordinatorClient(env: Pick<AppEnv, "COORDINATOR_DO">): Coordina
   };
 }
 
-const isPath = (pathname: string, prefix: string): boolean => pathname === prefix || pathname.startsWith(`${prefix}/`);
-
 async function route(request: Request, env: AppEnv): Promise<Response> {
   const { pathname } = new URL(request.url);
 
-  if (isPath(pathname, "/mcp")) {
+  if (pathname === "/mcp") {
     const auth = await authenticate(request, env);
     if (!auth.ok) return authErrorResponse(auth);
     return handleMcpRequest(request, { env, coord: coordinatorClient(env) });
@@ -67,8 +65,3 @@ export default {
     await handleIndexBatch(batch, env);
   },
 } satisfies ExportedHandler<AppEnv>;
-export default {
-  async fetch(request, env, ctx) {
-    return env.MCP.handle(request);
-  }
-}

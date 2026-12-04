@@ -87,11 +87,14 @@ describe("/mcp authentication", () => {
 });
 
 describe("router without the web panel", () => {
-  it.each(["/", "/index.html", "/app.js", "/api/dashboard", "/api/auth/me", "/api/auth/github/login"])("returns 404 for %s", async (path) => {
-    const res = await send(new Request(`${ORIGIN}${path}`));
-    expect(res.status).toBe(404);
-    expect(await res.json()).toEqual({ success: false, data: null, error: "not_found" });
-  });
+  it.each(["/", "/index.html", "/app.js", "/api/dashboard", "/api/auth/me", "/api/auth/github/login", "/mcp/", "/mcp/child"])(
+    "returns 404 for %s",
+    async (path) => {
+      const res = await send(new Request(`${ORIGIN}${path}`));
+      expect(res.status).toBe(404);
+      expect(await res.json()).toEqual({ success: false, data: null, error: "not_found" });
+    },
+  );
 
   it("returns 404 for POST /api/command even with a valid MCP token", async () => {
     const res = await send(
@@ -170,6 +173,24 @@ describe("/mcp protocol surface", () => {
     await ok("create_project", { slug, name: "Prompted", tasks: [{ title: "Only task", assignee: "claude" }] });
     const prompt = await rpc<{ messages: { content: { text: string } }[] }>("prompts/get", { name: "resumo-projeto", arguments: { project_slug: slug } });
     expect(prompt.messages[0]?.content.text).toContain("Only task");
+
+    const handoff = await rpc<{ messages: { content: { text: string } }[] }>("prompts/get", {
+      name: "handoff-subagente",
+      arguments: { project_slug: slug, task: "1", from_agent: "claude", to_agent: "codex" },
+    });
+    expect(handoff.messages[0]?.content.text).toContain("tarefa 1");
+
+    const invalidId = ++rpcId;
+    const invalidHandoff = await send(
+      mcpRequest({
+        jsonrpc: "2.0",
+        id: invalidId,
+        method: "prompts/get",
+        params: { name: "handoff-subagente", arguments: { project_slug: slug, task: "1;invalid", from_agent: "claude", to_agent: "codex" } },
+      }),
+    );
+    expect(invalidHandoff.status).toBe(200);
+    expect(await invalidHandoff.json()).toHaveProperty("error");
   });
 });
 

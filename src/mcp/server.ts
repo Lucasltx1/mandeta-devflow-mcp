@@ -589,12 +589,19 @@ function registerPrompts(server: McpServer, { env }: McpDeps): void {
     "handoff-subagente",
     {
       description: "Transferir uma tarefa para um subagente com contexto compacto.",
-      argsSchema: { project_slug: z.string(), task: z.string(), from_agent: z.string(), to_agent: z.string() },
+      argsSchema: {
+        project_slug: z.string(),
+        task: z.string().regex(/^[1-9]\d*$/).refine((value) => Number.isSafeInteger(Number(value)), "task must be a positive safe integer"),
+        from_agent: z.string(),
+        to_agent: z.string(),
+      },
     },
-    ({ project_slug, task, from_agent, to_agent }) =>
-      userMessage(
-        `Prepare o handoff da tarefa ${task} do projeto '${project_slug}' de '${from_agent}' para '${to_agent}': 1) get_context_pack(project_slug='${project_slug}', agent='${to_agent}', task=${task}, max_tokens=4000); 2) liste arquivos tocados e próximos passos concretos; 3) chame handoff_task com summary, files_touched e next_steps; 4) se houver decisão importante, save_memory(category='handoff').`,
-      ),
+    ({ project_slug, task, from_agent, to_agent }) => {
+      const taskSeq = Number(task);
+      return userMessage(
+        `Prepare o handoff da tarefa ${taskSeq} do projeto '${project_slug}' de '${from_agent}' para '${to_agent}': 1) get_context_pack(project_slug='${project_slug}', agent='${to_agent}', task=${taskSeq}, max_tokens=4000); 2) liste arquivos tocados e próximos passos concretos; 3) chame handoff_task com summary, files_touched e next_steps; 4) se houver decisão importante, save_memory(category='handoff').`,
+      );
+    },
   );
   server.registerPrompt(
     "buscar-contexto",
