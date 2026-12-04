@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { evaluatePull, evaluateRelease, parseVerdict, type GateComment, type GatePull } from "../scripts/release-gate-core";
+import {
+  evaluatePull,
+  evaluateRecovery,
+  evaluateRelease,
+  parseVerdict,
+  type GateComment,
+  type GatePull,
+  type RecoveryInput,
+} from "../scripts/release-gate-core";
 
 const HEAD = "a".repeat(40);
 const OTHER = "b".repeat(40);
@@ -100,5 +108,78 @@ describe("evaluateRelease", () => {
 
   it("fails an empty push range", () => {
     expect(evaluateRelease({ branch: BRANCH, commits: [], pulls: [] })).toMatchObject({ ok: false });
+  });
+});
+
+describe("evaluateRecovery", () => {
+  const recoverySha = "c".repeat(40);
+  const recoveryComment = (body: string, updatedAt = "2026-12-04T15:00:00Z", authorAssociation = "OWNER", authorLogin = "operator") => ({
+    body,
+    updatedAt,
+    authorAssociation,
+    authorLogin,
+  });
+  const recovery = (overrides: Partial<RecoveryInput> = {}): RecoveryInput => ({
+    ref: "refs/heads/main",
+    actor: "operator",
+    triggeringActor: "operator",
+    targetSha: recoverySha,
+    workflowSha: recoverySha,
+    currentMainSha: recoverySha,
+    issue: { title: `Deploy bloqueado: ${recoverySha.slice(0, 7)} em main`, state: "open", blockedRunVerified: true },
+    comments: [recoveryComment(`devflow-recovery: APPROVED ${recoverySha}\nRecuperar a árvore revisada.`)],
+    headPulls: [
+      pull({
+        number: 9,
+        headSha: recoverySha,
+        comments: [comment(`devflow-review: APPROVED ${recoverySha}`)],
+      }),
+    ],
+    ...overrides,
+  });
+
+  it("allows an owner-approved open blocked-release issue for the exact current main head", () => {
+    expect(evaluateRecovery(recovery())).toEqual({ ok: true });
+  });
+
+  it("fails closed for a non-main ref, stale head, or non-blocked issue", () => {
+    expect(evaluateRecovery(recovery({ ref: "refs/heads/feature" }))).toMatchObject({ ok: false });
+    expect(evaluateRecovery(recovery({ currentMainSha: OTHER }))).toMatchObject({ ok: false, reason: expect.stringContaining("current main HEAD") });
+    expect(evaluateRecovery(recovery({ triggeringActor: "another" }))).toMatchObject({ ok: false });
+    expect(evaluateRecovery(recovery({ issue: { title: "Other issue", state: "open", blockedRunVerified: true } }))).toMatchObject({ ok: false });
+    expect(evaluateRecovery(recovery({ issue: { title: `Deploy bloqueado: ${recoverySha.slice(0, 7)} em main`, state: "open", blockedRunVerified: false } }))).toMatchObject({ ok: false });
+    expect(evaluateRecovery(recovery({ issue: { title: `Deploy bloqueado: ${OTHER.slice(0, 7)} em main`, state: "open", blockedRunVerified: true } }))).toMatchObject({
+      ok: false,
+    });
+  });
+
+  it("requires the current main commit to belong to an approved merged PR", () => {
+    expect(evaluateRecovery(recovery({ headPulls: [] }))).toMatchObject({ ok: false, reason: expect.stringContaining("not part of a merged PR") });
+    expect(
+      evaluateRecovery(
+        recovery({
+          headPulls: [pull({ number: 9, headSha: recoverySha, comments: [] })],
+        }),
+      ),
+    ).toMatchObject({ ok: false, reason: expect.stringContaining("no AI review verdict") });
+  });
+
+  it("requires a trusted OWNER approval with a reason and the exact SHA", () => {
+    for (const comments of [
+      [recoveryComment(`devflow-recovery: APPROVED ${OTHER}\nreason`)],
+      [recoveryComment(`devflow-recovery: APPROVED ${recoverySha}\nreason`, undefined, "MEMBER")],
+      [recoveryComment(`devflow-recovery: APPROVED ${recoverySha}\nreason`, undefined, "OWNER", "another-owner")],
+      [recoveryComment(`devflow-recovery: APPROVED ${recoverySha}`)],
+    ]) {
+      expect(evaluateRecovery(recovery({ comments }))).toMatchObject({ ok: false, reason: expect.stringContaining("no operator recovery approval") });
+    }
+  });
+
+  it("uses the latest owner verdict for the exact SHA", () => {
+    const comments = [
+      recoveryComment(`devflow-recovery: APPROVED ${recoverySha}\nreason`, "2026-12-04T15:00:00Z"),
+      recoveryComment(`devflow-recovery: REJECTED ${recoverySha}\nstop`, "2026-12-04T15:01:00Z"),
+    ];
+    expect(evaluateRecovery(recovery({ comments }))).toMatchObject({ ok: false, reason: expect.stringContaining("REJECTED") });
   });
 });

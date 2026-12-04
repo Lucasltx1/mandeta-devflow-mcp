@@ -545,7 +545,7 @@ export function buildMcpServer({ env, coord }: McpDeps): McpServer {
   server.registerTool(
     "comment_pr",
     {
-      description: "Comenta num PR. Não publica vereditos devflow-review (use review_task ou review_skill).",
+      description: "Comenta num PR. Não publica vereditos devflow-review ou devflow-recovery.",
       inputSchema: { number: z.number().int().positive(), body: z.string() },
       annotations: GITHUB_WRITE,
     },

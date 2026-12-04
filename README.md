@@ -234,6 +234,25 @@ Toda mudança entra por branch + PR e passa por três camadas (detalhes em `docs
 
 No push em `main`, `.github/workflows/deploy.yml` roda CI + release gate (`scripts/release-gate.mjs`) e, se ambos passam, aplica as migrações D1 remotas e faz `wrangler deploy`. Push direto ou PR sem aprovação não publica e abre uma issue.
 
+Se uma falha histórica impedir o gate de reconhecer a proveniência do código, não mova a tag nem rode `wrangler deploy` manualmente. Depois de verificar a árvore final de `main`, o operador pode comentar na issue aberta pelo gate:
+
+```text
+devflow-recovery: APPROVED <sha-completo-do-main>
+<motivo da recuperação>
+```
+
+Então o mesmo `OWNER` deve executar o workflow manual **Recover blocked production deploy** (ref `main`), informando o número da issue e o mesmo SHA completo. O workflow exige que a issue corresponda ao head bloqueado, que esse head pertença a um PR mergeado com aprovação de IA, que o comentário seja de `OWNER` e corresponda ao head atual, que quem dispara seja o autor desse comentário e que CI passe; só então aplica migrações, publica e atualiza `deployed/production`. Exemplo:
+
+```sh
+ISSUE_NUMBER=24 # substitua pelo numero da issue de deploy bloqueado
+MAIN_SHA=$(gh api repos/Lucasltx1/mandeta-devflow-mcp/commits/main --jq .sha)
+gh workflow run recover-deploy.yml --ref main -f issue_number="$ISSUE_NUMBER" -f expected_sha="$MAIN_SHA"
+```
+
+O run do workflow e o comentário de aprovação ficam como trilha auditável. A recuperação não altera o gate automático normal.
+
+Não faça merge em `main` durante a recuperação: o head é revalidado antes das migrações, mas o workflow não impede novos pushes. Se falhar, inicie um novo dispatch; reexecuções de jobs são bloqueadas. Antes do primeiro recovery, o Worker em produção ainda não contém o bloqueio do marcador `devflow-recovery` em `comment_pr`: o operador deve conferir pessoalmente a aprovação e não compartilhar sua credencial GitHub com o Worker.
+
 Secrets do repositório (Settings → Secrets and variables → Actions, ou `gh secret set <NOME>` no PowerShell):
 - `CLOUDFLARE_ACCOUNT_ID`: ID da conta (painel da Cloudflare, barra lateral de Workers & Pages).
 - `CLOUDFLARE_API_TOKEN`: token criado em My Profile → API Tokens a partir do modelo **Edit Cloudflare Workers**, acrescentando **D1: Edit** e **Queues: Edit**, restrito à sua conta. Se o deploy falhar com erro de autorização, o log do wrangler indica a permissão que falta.
