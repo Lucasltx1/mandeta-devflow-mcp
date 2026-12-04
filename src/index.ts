@@ -67,3 +67,8 @@ export default {
     await handleIndexBatch(batch, env);
   },
 } satisfies ExportedHandler<AppEnv>;
+export default {
+  async fetch(request, env, ctx) {
+    return env.MCP.handle(request);
+  }
+}
