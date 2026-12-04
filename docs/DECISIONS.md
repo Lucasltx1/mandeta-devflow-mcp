@@ -1,5 +1,10 @@
 # DECISIONS
 
+## 2026-12-04 — Recuperação auditada de deploy bloqueado
+- **Decisão (do operador):** preservar o histórico e adicionar um workflow manual de recuperação, separado do deploy automático normal.
+- **Autorização:** somente uma issue aberta criada pelo release gate, com comentário de `OWNER` começando `devflow-recovery: APPROVED <head-sha>` e motivo, pode autorizar o recovery. O SHA deve coincidir com o `GITHUB_SHA` do workflow e o head atual de `main`, cuja associação de commit precisa apontar para PR mergeado com aprovação de IA; quem dispara deve ser o mesmo autor do comentário; CI precisa passar. O workflow aplica as migrações e publica, e só então move `deployed/production`.
+- **Consequência:** recovery não enfraquece nem contorna o gate do push normal; não usar deploy manual nem avançar a tag à mão.
+
 ## 2026-12-03 — Agentes heavy não são rebaixados automaticamente
 - **Decisão (do operador, opção b):** abaixo do limite de rebaixamento, uma família heavy só é sinalizada (`belowDemotionThreshold` em `agent_stats` e log `stats.heavy_below_threshold`); light continua indo para probation sozinho.
 - **Motivo:** só heavy revisa; rebaixar um heavy, com o outro sem cota, travaria todas as revisões.

@@ -63,6 +63,9 @@ export function assertNoReviewVerdict(body: string): void {
   if (/devflow-review\s*:/i.test(folded)) {
     throw new GitHubInputError("comment_pr cannot post a devflow-review verdict; use review_task or review_skill");
   }
+  if (/devflow-recovery\s*:/i.test(folded)) {
+    throw new GitHubInputError("comment_pr cannot post a devflow-recovery verdict; only the operator can authorize recovery");
+  }
 }
 
 /** Workflows run with the repository secrets on pull requests: agents may not write them. */

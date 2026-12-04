@@ -1,0 +1,113 @@
+# Manual, audited exception for a blocked release whose history cannot satisfy the normal PR gate.
+# An open "Deploy bloqueado: <sha> em main" issue must contain an OWNER comment:
+#   devflow-recovery: APPROVED <current-main-sha>
+#   <reason for approving this exact tree>
+name: Recover blocked production deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: Open blocked-deploy issue containing the operator approval
+        required: true
+        type: string
+      expected_sha:
+        description: Full current main HEAD SHA approved in the issue comment
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    if: github.run_attempt == 1
+    uses: ./.github/workflows/ci.yml
+
+  recovery-gate:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: Validate operator approval for current main HEAD
+        run: node scripts/release-recovery.mjs
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          GITHUB_SHA: ${{ github.sha }}
+          RECOVERY_ISSUE_NUMBER: ${{ inputs.issue_number }}
+          RECOVERY_EXPECTED_SHA: ${{ inputs.expected_sha }}
+
+  deploy:
+    if: github.run_attempt == 1
+    needs: [ci, recovery-gate]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Revalidate recovery authorization
+        run: node scripts/release-recovery.mjs
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          GITHUB_SHA: ${{ github.sha }}
+          RECOVERY_ISSUE_NUMBER: ${{ inputs.issue_number }}
+          RECOVERY_EXPECTED_SHA: ${{ inputs.expected_sha }}
+      - name: Apply D1 migrations
+        run: npx wrangler d1 migrations apply mandeta-devflow-db --remote
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      - name: Deploy Worker
+        run: npx wrangler deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
+  record-deploy:
+    if: github.run_attempt == 1
+    needs: deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Record deployed commit
+        run: |
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${DEPLOYED_TAG}" >/dev/null 2>&1; then
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${DEPLOYED_TAG}" -f sha="${GITHUB_SHA}" -F force=true >/dev/null
+          else
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" -f ref="refs/tags/${DEPLOYED_TAG}" -f sha="${GITHUB_SHA}" >/dev/null
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEPLOYED_TAG: deployed/production
