@@ -70,8 +70,3 @@
     "GITHUB_DEFAULT_BRANCH": "main"
   }
 }
-"mcp": {
-  "bindings": [
-    { "name": "MCP", "service": "mandeta-devflow-mcp" }
-  ]
-}
