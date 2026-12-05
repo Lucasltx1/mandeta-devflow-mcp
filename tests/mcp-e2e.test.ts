@@ -290,6 +290,27 @@ describe("/mcp full workflow", () => {
     expect(status.next).toEqual([expect.objectContaining({ seq: 1, assignee: "claude" })]);
   });
 
+  it("routes new agent families only after explicit activation and respects task weight", async () => {
+    const id = uniqueSlug("routing");
+    const input = { agent_id: id, display_name: "Fixture agent", capabilities: ["docs", "review"], priority_order: 1 };
+    const configure = (routing_enabled?: boolean) => ok("configure_agent_profile", {
+      ...input, ...(routing_enabled === undefined ? {} : { routing_enabled }),
+    });
+    const shortlist = (capability: string, weight: string) => ok<{ agentId: string }[]>("recommend_agents", { capability, weight, limit: 10 });
+    try {
+      expect(await configure()).toMatchObject({ routingEnabled: false, tier: "probation" });
+      expect((await shortlist("docs", "light")).map((item) => item.agentId)).not.toContain(id);
+      expect(await configure(true)).toMatchObject({ routingEnabled: true });
+      expect((await shortlist("docs", "light")).map((item) => item.agentId)).toContain(id);
+      expect((await shortlist("docs", "heavy")).map((item) => item.agentId)).not.toContain(id);
+      expect((await shortlist("review", "light")).map((item) => item.agentId)).not.toContain(id);
+      expect(await configure()).toMatchObject({ routingEnabled: true });
+      expect(await configure(false)).toMatchObject({ routingEnabled: false });
+    } finally {
+      await h.env.DB.prepare("DELETE FROM agent_profiles WHERE agent_id = ?1").bind(id).run();
+    }
+  });
+
   it("agent_stats reports per-family metrics and zeros for an agent without history", async () => {
     const fresh = uniqueSlug("stats");
     expect(await ok("agent_stats", { agent: fresh })).toEqual([
