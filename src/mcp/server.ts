@@ -414,13 +414,19 @@ export function buildMcpServer({ env, coord, readOnly }: McpDeps): McpServer {
         query: z.string(),
         scope: z.enum(["repo-code", "agent-memory"]).optional(),
         top_k: z.number().int().min(1).max(20).optional(),
+        distinct_paths: z.boolean().optional().describe("No máximo um trecho por arquivo em repo-code."),
+        include_snippets: z.boolean().optional().describe("Use false para receber apenas referências e pontuações."),
         target: indexTarget,
       },
       annotations: READ,
     },
     (a) =>
       run(() =>
-        semanticSearch(env, { query: a.query, scope: a.scope ?? "repo-code", target: parseTargetName(a.target), ...(a.top_k === undefined ? {} : { topK: a.top_k }) }),
+        semanticSearch(env, {
+          query: a.query, scope: a.scope ?? "repo-code", target: parseTargetName(a.target),
+          distinctPaths: a.distinct_paths === true, includeSnippets: a.include_snippets !== false,
+          ...(a.top_k === undefined ? {} : { topK: a.top_k }),
+        }),
       ),
   );
   server.registerTool(
