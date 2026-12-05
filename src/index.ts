@@ -23,6 +23,7 @@ export function coordinatorClient(env: Pick<AppEnv, "COORDINATOR_DO">): Coordina
     claimTask: (input) => stub.claimTask(input) as unknown as ReturnType<CoordinatorApi["claimTask"]>,
     heartbeatTask: (input) => stub.heartbeatTask(input) as unknown as ReturnType<CoordinatorApi["heartbeatTask"]>,
     releaseTaskLease: (input) => stub.releaseTaskLease(input) as unknown as ReturnType<CoordinatorApi["releaseTaskLease"]>,
+    releaseTaskFileLocks: (input) => stub.releaseTaskFileLocks(input),
     acquireFileLock: (input) => stub.acquireFileLock(input) as unknown as ReturnType<CoordinatorApi["acquireFileLock"]>,
     releaseFileLock: (input) => stub.releaseFileLock(input) as unknown as ReturnType<CoordinatorApi["releaseFileLock"]>,
     listFileLocks: (filter) => stub.listFileLocks(filter ?? {}) as unknown as ReturnType<CoordinatorApi["listFileLocks"]>,
@@ -36,7 +37,7 @@ async function route(request: Request, env: AppEnv): Promise<Response> {
   if (pathname === "/mcp") {
     const auth = await authenticate(request, env);
     if (!auth.ok) return authErrorResponse(auth);
-    return handleMcpRequest(request, { env, coord: coordinatorClient(env) });
+    return handleMcpRequest(request, { env, coord: coordinatorClient(env), readOnly: auth.principal.kind === "read_only_bearer" });
   }
   if (pathname === "/webhooks/github") return handleGithubWebhook(request, env, {
     // Built per call: a missing GITHUB_TOKEN only fails skill activation (logged), never the webhook.

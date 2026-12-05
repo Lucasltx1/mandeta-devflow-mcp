@@ -53,6 +53,7 @@ export interface CoordinatorApi {
   claimTask(input: ClaimTaskInput): Promise<ClaimTaskResult>;
   heartbeatTask(input: ClaimTaskInput): Promise<HeartbeatResult>;
   releaseTaskLease(input: { taskId: number; agent: string }): Promise<ReleaseTaskResult>;
+  releaseTaskFileLocks(input: { taskId: number; agent: string }): Promise<void>;
   acquireFileLock(input: AcquireFileLockInput): Promise<AcquireFileLockResult>;
   releaseFileLock(input: { path: string; agent: string }): Promise<ReleaseFileLockResult>;
   listFileLocks(filter?: { agent?: string }): Promise<FileLock[]>;
@@ -406,6 +407,7 @@ export async function claimTask(
   const result = await coord.claimTask({
     taskId: task.id,
     agent,
+    expectedAssignee: task.assignee,
     ...(input.lease_ttl_sec === undefined ? {} : { leaseTtlSec: reqInt(input.lease_ttl_sec, "lease_ttl_sec", 30, 86_400) }),
   });
   if (!result.ok) {
@@ -478,22 +480,30 @@ export async function handoffTask(
   assertActsOn(task, from);
   await assertCanTake(env, to, task.weight, `task ${task.seq}`);
 
-  if (task.claimedBy !== null) {
-    const released = await coord.releaseTaskLease({ taskId: task.id, agent: from });
-    if (!released.ok) throw new ServiceError("conflict", `could not release lease: ${released.reason}`);
-  }
   const now = Date.now();
-  const [inserted] = await env.DB.batch([
+  const expected = `id = ?1 AND assignee IS ?2 AND claimed_by IS ?3 AND status = ?4 AND updated_at = ?6
+    AND (claimed_by IS NULL OR lease_expires_at > ?5)`;
+  const snapshot = [task.id, task.assignee, task.claimedBy, task.status, now, task.updatedAt] as const;
+  const [inserted] = await env.DB.batch<{ id: number }>([
     env.DB.prepare(
       `INSERT INTO task_handoffs (task_id, from_agent, to_agent, summary, files_touched_json, next_steps)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING id`,
-    ).bind(task.id, from, to, summary, JSON.stringify(files), nextSteps),
+       SELECT id, ?7, ?8, ?9, ?10, ?11 FROM tasks WHERE ${expected} RETURNING id`,
+    ).bind(...snapshot, from, to, summary, JSON.stringify(files), nextSteps),
     env.DB.prepare(
-      `UPDATE tasks SET assignee = ?1, status = 'PENDING', claimed_by = NULL, lease_expires_at = NULL, updated_at = ?2
-        WHERE id = ?3 AND status <> 'COMPLETE'`,
-    ).bind(to, now, task.id),
+      `UPDATE tasks SET assignee = ?7, status = 'PENDING', claimed_by = NULL, lease_expires_at = NULL, updated_at = ?5
+        WHERE ${expected}`,
+    ).bind(...snapshot, to),
   ]);
-  const handoffId = (inserted?.results[0] as { id?: number } | undefined)?.id ?? 0;
+  const handoffId = inserted?.results[0]?.id;
+  if (handoffId === undefined) throw new ServiceError("conflict", `task ${task.seq} changed or its lease expired before handoff`);
+  if (task.claimedBy !== null) {
+    try {
+      await coord.releaseTaskFileLocks({ taskId: task.id, agent: from });
+    } catch (error) {
+      // The task is already reassigned. The coordinator expires any remaining locks on their existing TTL.
+      log.warn("task.handoff_lock_cleanup_failed", { taskId: task.id, error });
+    }
+  }
   log.info("task.handoff", { taskId: task.id, from, to });
   return { task: await getTaskById(env, task.id), handoffId };
 }

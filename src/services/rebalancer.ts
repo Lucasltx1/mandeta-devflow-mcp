@@ -260,6 +260,7 @@ export async function setAgentQuota(
 ): Promise<{ profile: AgentProfile; rebalance: RebalanceResult | null }> {
   const id = agentId(input.agent_id, "agent_id");
   const quota = oneOf(input.quota_status, "quota_status", QUOTA_STATUSES);
+  if (input.rebalance === true && quota === "available") throw invalid("rebalance=true only makes sense when the agent is not available");
   await ensureAgentProfiles(env);
   await env.DB.prepare(
     `INSERT INTO agent_profiles (agent_id, display_name, quota_status, updated_at) VALUES (?1, ?1, ?2, ?3)
@@ -271,7 +272,6 @@ export async function setAgentQuota(
   if (profile === null) throw new Error(`profile '${id}' missing after upsert`);
   log.info("agent.quota_set", { agent: id, quota });
   if (input.rebalance !== true) return { profile, rebalance: null };
-  if (quota === "available") throw invalid("rebalance=true only makes sense when the agent is not available");
   return { profile, rebalance: await rebalanceTasks(env, { from_agent: id }) };
 }
 

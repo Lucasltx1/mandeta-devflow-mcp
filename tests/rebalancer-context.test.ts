@@ -70,9 +70,28 @@ describe("workflow service", () => {
       next_steps: "terminar",
     });
     expect(handoff.task).toMatchObject({ status: "PENDING", assignee: "codex", claimedBy: null });
+    const stale = await h.coord.claimTask({ taskId: handoff.task.id, agent: "claude", expectedAssignee: "claude" });
+    expect(stale).toMatchObject({ ok: false, reason: "not_claimable" });
+    const next = await wf.claimTask(h.env, h.coord, { project_slug: slug, task: 1, agent: "codex" });
+    expect(next.task.claimedBy).toBe("codex");
     const [record] = await wf.listHandoffs(h.env, { taskId: handoff.task.id });
     expect(record).toMatchObject({ summary: "metade feita", filesTouched: ["package.json"] });
   });
+  it("rejects a handoff whose lease has already expired without recording a transfer", async () => {
+    const h = harness();
+    const { slug, projectId } = await seed(h.env);
+    const { task } = await wf.claimTask(h.env, h.coord, { project_slug: slug, task: 1, agent: "claude" });
+    await h.env.DB.prepare("UPDATE tasks SET lease_expires_at = ?1 WHERE id = ?2").bind(Date.now() - 1, task.id).run();
+
+    await expect(wf.handoffTask(h.env, h.coord, {
+      project_slug: slug, task: 1, from_agent: "claude", to_agent: "codex", summary: "expired",
+    })).rejects.toEqual(withCode("conflict"));
+    expect(await wf.getTask(h.env, projectId, 1)).toMatchObject({ assignee: "claude", claimedBy: "claude" });
+    expect(await wf.listHandoffs(h.env, { taskId: task.id })).toEqual([]);
+    await h.env.DB.prepare("UPDATE tasks SET lease_expires_at = ?1 WHERE id = ?2").bind(task.leaseExpiresAt, task.id).run();
+    await wf.completeTask(h.env, h.coord, { project_slug: slug, task: 1, agent: "claude", status: "COMPLETE", report: "fixture cleanup" });
+  });
+
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -95,6 +114,14 @@ describe("rebalancer", () => {
     expect((await wf.getTask(h.env, projectId, 5)).assignee).toBe("codex");
     expect((await wf.getTask(h.env, projectId, 4)).assignee).toBe("claude");
     for (const m of mine) expect((await wf.listHandoffs(h.env, { taskId: m.taskId }))[0]).toMatchObject({ fromAgent: "codex", toAgent: m.to });
+  });
+
+  it("rejects an available quota with rebalancing before persisting it", async () => {
+    const h = harness();
+    await setAgentQuota(h.env, { agent_id: "codex", quota_status: "exhausted" });
+    await expect(setAgentQuota(h.env, { agent_id: "codex", quota_status: "available", rebalance: true })).rejects.toEqual(withCode("invalid_input"));
+    const saved = await h.env.DB.prepare("SELECT quota_status FROM agent_profiles WHERE agent_id = 'codex'").first();
+    expect(saved?.quota_status).toBe("exhausted");
   });
 
   it("dry_run plans without writing; manual moves refuse unavailable targets", async () => {

@@ -12,7 +12,8 @@ import { logger } from "./logger";
 export type Principal =
   | { readonly kind: "access_user"; readonly email: string }
   | { readonly kind: "access_service_token"; readonly clientId: string }
-  | { readonly kind: "bearer" };
+  | { readonly kind: "bearer" }
+  | { readonly kind: "read_only_bearer" };
 
 export type AuthFailureStatus = 401 | 403 | 500;
 
@@ -27,7 +28,7 @@ export interface AuthOptions {
   readonly fetcher?: typeof fetch;
 }
 
-type AuthEnv = Pick<AppEnv, "ALLOWED_USER_EMAIL" | "CF_ACCESS_TEAM_DOMAIN" | "CF_ACCESS_AUD" | "MCP_AUTH_TOKEN">;
+type AuthEnv = Pick<AppEnv, "ALLOWED_USER_EMAIL" | "CF_ACCESS_TEAM_DOMAIN" | "CF_ACCESS_AUD" | "MCP_AUTH_TOKEN" | "MCP_READ_ONLY_TOKEN">;
 
 export const ACCESS_JWT_HEADER = "Cf-Access-Jwt-Assertion";
 const CLOCK_SKEW_SEC = 60;
@@ -261,11 +262,18 @@ async function authenticateBearer(env: AuthEnv, authorization: string): Promise<
   const match = /^Bearer\s+(\S+)\s*$/i.exec(authorization);
   if (match === null) return { ok: false, status: 401, error: "unauthorized" };
   const expected = requireSecret(env, "MCP_AUTH_TOKEN");
-  if (!(await timingSafeEqualString(match[1] ?? "", expected))) {
-    logger.warn("auth.bearer_rejected");
-    return { ok: false, status: 401, error: "unauthorized" };
+  if (env.MCP_READ_ONLY_TOKEN !== undefined) {
+    const readOnly = requireSecret(env, "MCP_READ_ONLY_TOKEN");
+    if (await timingSafeEqualString(expected, readOnly)) throw new ConfigError("MCP bearer tokens must be distinct");
+    if (await timingSafeEqualString(match[1] ?? "", readOnly)) {
+      return { ok: true, principal: { kind: "read_only_bearer" } };
+    }
   }
-  return { ok: true, principal: { kind: "bearer" } };
+  if (await timingSafeEqualString(match[1] ?? "", expected)) {
+    return { ok: true, principal: { kind: "bearer" } };
+  }
+  logger.warn("auth.bearer_rejected");
+  return { ok: false, status: 401, error: "unauthorized" };
 }
 
 /**

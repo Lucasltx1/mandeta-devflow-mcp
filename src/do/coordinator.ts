@@ -43,6 +43,7 @@ export class CoordinatorInputError extends Error {
 export interface ClaimTaskInput {
   readonly taskId: number;
   readonly agent: string;
+  readonly expectedAssignee?: string | null;
   readonly leaseTtlSec?: number;
 }
 
@@ -197,6 +198,7 @@ export class AgentCoordinatorDO extends DurableObject<AppEnv> {
       `UPDATE tasks
           SET claimed_by = ?1, lease_expires_at = ?2, status = 'IN_PROGRESS', updated_at = ?3
         WHERE id = ?4
+          AND (?5 = 0 OR assignee IS ?6)
           AND (
             status = 'PENDING'
             OR (status = 'IN_PROGRESS'
@@ -204,7 +206,7 @@ export class AgentCoordinatorDO extends DurableObject<AppEnv> {
           )
        RETURNING id, claimed_by, lease_expires_at, status`,
     )
-      .bind(agent, expiresAt, now, taskId)
+      .bind(agent, expiresAt, now, taskId, input.expectedAssignee === undefined ? 0 : 1, input.expectedAssignee ?? null)
       .first<{ id: number; claimed_by: string; lease_expires_at: number; status: string }>();
 
     if (claimed !== null) {
@@ -217,11 +219,14 @@ export class AgentCoordinatorDO extends DurableObject<AppEnv> {
     }
 
     const current = await this.env.DB.prepare(
-      "SELECT status, claimed_by, lease_expires_at FROM tasks WHERE id = ?1",
+      "SELECT status, assignee, claimed_by, lease_expires_at FROM tasks WHERE id = ?1",
     )
       .bind(taskId)
-      .first<{ status: string; claimed_by: string | null; lease_expires_at: number | null }>();
+      .first<{ status: string; assignee: string | null; claimed_by: string | null; lease_expires_at: number | null }>();
     if (current === null) return { ok: false, reason: "not_found" };
+    if (input.expectedAssignee !== undefined && current.assignee !== input.expectedAssignee) {
+      return { ok: false, reason: "not_claimable", status: current.status };
+    }
     if (current.status === "IN_PROGRESS" && current.claimed_by !== null && current.lease_expires_at !== null && current.lease_expires_at <= now) {
       const lease = { taskId, holder: current.claimed_by, leaseExpiresAt: current.lease_expires_at };
       if ((await recoverExpiredLease(this.env, lease, now)) !== null) {
@@ -285,8 +290,14 @@ export class AgentCoordinatorDO extends DurableObject<AppEnv> {
       const exists = await this.env.DB.prepare("SELECT id FROM tasks WHERE id = ?1").bind(taskId).first();
       return { ok: false, reason: exists === null ? "not_found" : "not_holder" };
     }
-    this.ctx.storage.sql.exec("DELETE FROM file_locks WHERE holder_agent = ? AND task_id = ?", agent, taskId);
+    await this.releaseTaskFileLocks({ taskId, agent });
     return { ok: true };
+  }
+
+  async releaseTaskFileLocks(input: { readonly taskId: number; readonly agent: string }): Promise<void> {
+    const taskId = validateTaskId(input.taskId);
+    const agent = validateAgentId(input.agent);
+    this.ctx.storage.sql.exec("DELETE FROM file_locks WHERE holder_agent = ? AND task_id = ?", agent, taskId);
   }
 
   /**

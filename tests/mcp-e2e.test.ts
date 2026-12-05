@@ -25,9 +25,9 @@ afterEach(async () => {
   for (const agent_id of ["claude", "codex", "antigravity"]) await setAgentQuota(env, { agent_id, quota_status: "available" });
 });
 
-async function send(request: Request): Promise<Response> {
+async function send(request: Request, workerEnv = h.env): Promise<Response> {
   // Test requests carry no edge `cf` metadata; the handler never reads it.
-  return worker.fetch(request as Parameters<typeof worker.fetch>[0], h.env);
+  return worker.fetch(request as Parameters<typeof worker.fetch>[0], workerEnv);
 }
 
 function mcpRequest(body: unknown, token: string | null = testSecrets.MCP_AUTH_TOKEN): Request {
@@ -83,6 +83,20 @@ describe("/mcp authentication", () => {
       expect(res.status).toBe(401);
       expect(res.headers.get("WWW-Authenticate")).toContain("Bearer");
     }
+  });
+  it("exposes only status tools with the read-only token and rejects direct writes", async () => {
+    const token = "test-reader-token-distinct-from-admin";
+    const readonlyEnv = { ...h.env, MCP_READ_ONLY_TOKEN: token };
+    const request = (method: string, params?: unknown) =>
+      send(mcpRequest({ jsonrpc: "2.0", id: 1, method, params }, token), readonlyEnv);
+    const listed = await request("tools/list");
+    const list = await listed.json<{ result: { tools: { name: string }[] } }>();
+    expect(list.result.tools.map((tool) => tool.name).sort()).toEqual(["index_status", "project_status"]);
+    const write = await request("tools/call", { name: "create_project", arguments: { slug: uniqueSlug(), name: "Blocked" } });
+    const outcome = await write.json<{ result?: { isError?: boolean }; error?: unknown }>();
+    expect(outcome.error !== undefined || outcome.result?.isError === true).toBe(true);
+    const read = await request("tools/call", { name: "index_status", arguments: {} });
+    expect((await read.json<{ result: { isError?: boolean } }>()).result.isError).toBeUndefined();
   });
 });
 
@@ -219,6 +233,10 @@ describe("/mcp full workflow", () => {
     expect(await ok("acquire_file_lock", { path: "src", agent: "codex" })).toMatchObject({ ok: false, reason: "conflict" });
 
     const pack = await ok<{ markdown: string; tokensUsed: number }>("get_context_pack", { project_slug: slug, agent: "claude", task: 1, max_tokens: 1000 });
+    const compact = await ok("get_context_pack", { project_slug: slug, agent: "claude", task: 1, format: "markdown", include_retrieval: false });
+    expect(compact).toHaveProperty("markdown");
+    expect(compact).not.toHaveProperty("sections");
+    expect(compact.markdown).not.toContain("Trechos de código relevantes");
     expect(pack.tokensUsed).toBeLessThanOrEqual(1000);
     expect(pack.markdown).toContain("GET /x");
 

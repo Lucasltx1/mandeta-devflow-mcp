@@ -36,6 +36,7 @@ export const MCP_SERVER_VERSION = "0.1.0";
 export interface McpDeps {
   readonly env: AppEnv;
   readonly coord: workflow.CoordinatorApi;
+  readonly readOnly?: boolean;
 }
 
 type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean };
@@ -99,8 +100,20 @@ const READ = { readOnlyHint: true, openWorldHint: false } as const;
 const WRITE = { readOnlyHint: false, destructiveHint: false } as const;
 const GITHUB_WRITE = { readOnlyHint: false, destructiveHint: false, openWorldHint: true } as const;
 
-export function buildMcpServer({ env, coord }: McpDeps): McpServer {
+export function buildMcpServer({ env, coord, readOnly }: McpDeps): McpServer {
   const server = new McpServer({ name: MCP_SERVER_NAME, version: MCP_SERVER_VERSION });
+  server.registerTool(
+    "project_status",
+    { description: "Contagem por status, tarefas e próximas tarefas prontas.", inputSchema: { project_slug: project }, annotations: READ },
+    (a) => run(() => workflow.projectStatus(env, a.project_slug)),
+  );
+  server.registerTool(
+    "index_status",
+    { description: "Arquivos e chunks indexados + último sync_run (+ índice candidato, se houver).", inputSchema: {}, annotations: READ },
+    () => run(() => getIndexStatus(env)),
+  );
+  if (readOnly === true) return server;
+
   const github = (): GitHubClient => new GitHubClient(env);
 
   // ------------------------------------------------------------------ natural language
@@ -130,11 +143,6 @@ export function buildMcpServer({ env, coord }: McpDeps): McpServer {
       annotations: WRITE,
     },
     (a) => run(() => workflow.createProject(env, a)),
-  );
-  server.registerTool(
-    "project_status",
-    { description: "Contagem por status, tarefas e próximas tarefas prontas.", inputSchema: { project_slug: project }, annotations: READ },
-    (a) => run(() => workflow.projectStatus(env, a.project_slug)),
   );
   server.registerTool(
     "claim_task",
@@ -360,10 +368,21 @@ export function buildMcpServer({ env, coord }: McpDeps): McpServer {
     "get_context_pack",
     {
       description: "Pacote compacto (tarefa, spec, ADRs, trechos de código, locks) dentro de max_tokens.",
-      inputSchema: { project_slug: project, agent, task: task.optional(), query: z.string().optional(), max_tokens: z.number().int().min(300).max(32_000).optional() },
+      inputSchema: { project_slug: project, agent, task: task.optional(), query: z.string().optional(), max_tokens: z.number().int().min(300).max(32_000).optional(), format: z.enum(["full", "markdown", "sections"]).optional(), include_retrieval: z.boolean().optional() },
       annotations: READ,
     },
-    (a) => run(() => getContextPack(env, coord, a)),
+    (a) => run(async () => {
+      const pack = await getContextPack(env, coord, a);
+      if (a.format === "markdown") {
+        const { sections: _sections, ...result } = pack;
+        return result;
+      }
+      if (a.format === "sections") {
+        const { markdown: _markdown, ...result } = pack;
+        return result;
+      }
+      return pack;
+    }),
   );
 
   // ------------------------------------------------------------------ memory
@@ -472,11 +491,6 @@ export function buildMcpServer({ env, coord }: McpDeps): McpServer {
         const withMemories = a.memories ?? target === "next";
         return { ...files, target, memories: withMemories ? await backfillMemoryVectors(env, target, a.memory_after_id ?? 0) : null };
       }),
-  );
-  server.registerTool(
-    "index_status",
-    { description: "Arquivos e chunks indexados + último sync_run (+ índice candidato, se houver).", inputSchema: {}, annotations: READ },
-    () => run(() => getIndexStatus(env)),
   );
   server.registerTool(
     "vector_eval",
@@ -599,7 +613,7 @@ function registerPrompts(server: McpServer, { env }: McpDeps): void {
     ({ project_slug, task, from_agent, to_agent }) => {
       const taskSeq = Number(task);
       return userMessage(
-        `Prepare o handoff da tarefa ${taskSeq} do projeto '${project_slug}' de '${from_agent}' para '${to_agent}': 1) get_context_pack(project_slug='${project_slug}', agent='${to_agent}', task=${taskSeq}, max_tokens=4000); 2) liste arquivos tocados e próximos passos concretos; 3) chame handoff_task com summary, files_touched e next_steps; 4) se houver decisão importante, save_memory(category='handoff').`,
+        `Prepare o handoff da tarefa ${taskSeq} do projeto '${project_slug}' de '${from_agent}' para '${to_agent}': 1) liste arquivos tocados e próximos passos concretos; 2) chame handoff_task com summary, files_touched e next_steps; 3) o destinatário pode usar get_context_pack(project_slug='${project_slug}', agent='${to_agent}', task=${taskSeq}, max_tokens=1200, format='markdown', include_retrieval=false) e buscar código ou memória se faltar contexto.`,
       );
     },
   );

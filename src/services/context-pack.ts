@@ -141,7 +141,7 @@ async function tryRetrieve<T>(what: string, fn: () => Promise<T>, fallback: T): 
 export async function getContextPack(
   env: MemoryEnv,
   coord: CoordinatorApi,
-  input: { project_slug: unknown; agent: unknown; task?: unknown; query?: unknown; max_tokens?: unknown },
+  input: { project_slug: unknown; agent: unknown; task?: unknown; query?: unknown; max_tokens?: unknown; include_retrieval?: boolean | undefined },
 ): Promise<ContextPack> {
   const agent = agentId(input.agent);
   const project = await getProject(env, input.project_slug);
@@ -161,8 +161,8 @@ export async function getContextPack(
         : project.summary ?? project.name;
 
   const [memories, code, locks] = await Promise.all([
-    tryRetrieve("memories", () => queryMemory(env, { query, project_slug: project.slug, limit: 5 }), []),
-    tryRetrieve("code search", async () => (await semanticSearch(env, { query, scope: "repo-code", topK: 6 })) as CodeHit[], []),
+    input.include_retrieval === false ? { value: [], note: undefined } : tryRetrieve("memories", () => queryMemory(env, { query, project_slug: project.slug, limit: 5 }), []),
+    input.include_retrieval === false ? { value: [], note: undefined } : tryRetrieve("code search", async () => (await semanticSearch(env, { query, scope: "repo-code", topK: 6 })) as CodeHit[], []),
     tryRetrieve("locks", () => coord.listFileLocks(), []),
   ]);
 
