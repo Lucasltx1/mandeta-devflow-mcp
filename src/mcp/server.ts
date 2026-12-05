@@ -21,7 +21,7 @@ import { executeCommand } from "../services/command-interpreter";
 import { getContextPack } from "../services/context-pack";
 import { ServiceError } from "../services/errors";
 import { backfillMemoryVectors, queryMemory, saveMemory } from "../services/memory";
-import { rebalanceTasks, setAgentQuota, setAgentTier } from "../services/rebalancer";
+import { AGENT_CAPABILITIES, configureAgentProfile, listAgentProfiles, recommendAgents, rebalanceTasks, setAgentQuota, setAgentTier } from "../services/rebalancer";
 import { reviewTask } from "../services/review";
 import { agentStats } from "../services/stats";
 import { getSkill, listSkills, proposeSkill, reviewSkill, revokeSkill } from "../services/skills";
@@ -354,6 +354,32 @@ export function buildMcpServer({ env, coord, readOnly }: McpDeps): McpServer {
       annotations: READ,
     },
     (a) => run(() => agentStats(env, a)),
+  );
+  server.registerTool(
+    "list_agent_profiles",
+    { description: "Lista famílias cadastradas, capacidades, cota e elegibilidade para roteamento.", inputSchema: {}, annotations: READ },
+    () => run(() => listAgentProfiles(env)),
+  );
+  server.registerTool(
+    "configure_agent_profile",
+    {
+      description: "Cadastra ou atualiza uma família de agentes. Perfis novos só recebem tarefas automaticamente com routing_enabled=true.",
+      inputSchema: {
+        agent_id: agent, display_name: z.string(), capabilities: z.array(z.enum(AGENT_CAPABILITIES)),
+        routing_enabled: z.boolean().optional(), max_context_tokens: z.number().int().optional(), priority_order: z.number().int().optional(),
+      },
+      annotations: WRITE,
+    },
+    (a) => run(() => configureAgentProfile(env, a)),
+  );
+  server.registerTool(
+    "recommend_agents",
+    {
+      description: "Sugere candidatos disponíveis por capacidade, peso e carga, sem redistribuir tarefas.",
+      inputSchema: { capability: z.enum(AGENT_CAPABILITIES), project_slug: project.optional(), weight: z.enum(["light", "heavy"]).optional(), limit: z.number().int().min(1).max(10).optional() },
+      annotations: READ,
+    },
+    (a) => run(() => recommendAgents(env, a)),
   );
   server.registerTool(
     "rebalance_tasks",

@@ -8,12 +8,13 @@
  * to a heavy agent (docs/SPEC.md "Camadas de agentes, checkpoints e skills (v2)").
  */
 import { logger } from "../logger";
-import { ServiceError, agentId, invalid, oneOf, parseJsonArray, reqInt } from "./errors";
+import { ServiceError, agentId, invalid, oneOf, parseJsonArray, reqInt, reqString, stringArray } from "./errors";
 import { AGENT_TIERS, DEFAULT_TIERS, agentFamily, canTake, type AgentTier } from "./tiers";
 import { getProject, getTaskById, toTask, type Task, type TaskKind, type TaskRow, type WorkflowEnv } from "./workflow";
 
 const log = logger.child({ component: "rebalancer" });
 
+export const AGENT_CAPABILITIES = ["build", "ui", "test", "review", "docs"] as const;
 export const QUOTA_STATUSES = ["available", "throttled", "exhausted"] as const;
 export type QuotaStatus = (typeof QUOTA_STATUSES)[number];
 
@@ -25,11 +26,12 @@ export interface AgentProfile {
   readonly tier: AgentTier;
   readonly maxContextTokens: number | null;
   readonly priorityOrder: number;
+  readonly routingEnabled: boolean;
   readonly updatedAt: number;
 }
 
 /** Declarative defaults, inserted only when missing (INSERT OR IGNORE): user edits always win. */
-export const DEFAULT_AGENT_PROFILES: readonly Omit<AgentProfile, "quotaStatus" | "updatedAt">[] = [
+export const DEFAULT_AGENT_PROFILES: readonly Omit<AgentProfile, "quotaStatus" | "updatedAt" | "routingEnabled">[] = [
   { agentId: "claude", displayName: "Claude", capabilities: ["build", "test", "ui", "review"], tier: DEFAULT_TIERS["claude"]!, maxContextTokens: 200_000, priorityOrder: 10 },
   { agentId: "codex", displayName: "Codex", capabilities: ["build", "test", "review"], tier: DEFAULT_TIERS["codex"]!, maxContextTokens: 200_000, priorityOrder: 20 },
   { agentId: "antigravity", displayName: "Antigravity", capabilities: ["ui", "docs", "build"], tier: DEFAULT_TIERS["antigravity"]!, maxContextTokens: 1_000_000, priorityOrder: 30 },
@@ -43,6 +45,7 @@ interface ProfileRow {
   tier: AgentTier;
   max_context_tokens: number | null;
   priority_order: number;
+  routing_enabled: number;
   updated_at: number;
 }
 
@@ -54,6 +57,7 @@ const toProfile = (r: ProfileRow): AgentProfile => ({
   tier: r.tier,
   maxContextTokens: r.max_context_tokens,
   priorityOrder: r.priority_order,
+  routingEnabled: r.routing_enabled === 1,
   updatedAt: r.updated_at,
 });
 
@@ -112,6 +116,21 @@ export function agentLoad(tasks: readonly Task[], profiles: readonly AgentProfil
   return load;
 }
 
+function routingAvailable(profile: AgentProfile): boolean {
+  return profile.routingEnabled && profile.quotaStatus === "available";
+}
+
+function rankAgents(
+  profiles: readonly AgentProfile[],
+  load: ReadonlyMap<string, number>,
+  capability: string,
+  weight: Task["weight"],
+): AgentProfile[] {
+  return profiles
+    .filter((p) => routingAvailable(p) && p.capabilities.includes(capability) && canTake(p.tier, weight))
+    .sort((a, b) => (load.get(a.agentId) ?? 0) - (load.get(b.agentId) ?? 0) || a.priorityOrder - b.priorityOrder || a.agentId.localeCompare(b.agentId));
+}
+
 /** Best available agent for `task`: has the capability and the tier for its weight, is not the current owner, lowest load then priority. */
 export function pickTarget(
   task: Task,
@@ -120,10 +139,8 @@ export function pickTarget(
   toAgent?: string,
 ): AgentProfile | undefined {
   const from = task.assignee === null ? null : rootAgent(task.assignee);
-  return profiles
-    .filter((p) => p.quotaStatus === "available" && p.agentId !== from && p.capabilities.includes(task.kind) && canTake(p.tier, task.weight))
-    .filter((p) => toAgent === undefined || p.agentId === toAgent)
-    .sort((a, b) => (load.get(a.agentId) ?? 0) - (load.get(b.agentId) ?? 0) || a.priorityOrder - b.priorityOrder)[0];
+  return rankAgents(profiles, load, task.kind, task.weight)
+    .find((p) => p.agentId !== from && (toAgent === undefined || p.agentId === toAgent));
 }
 
 export function planRebalance(
@@ -139,7 +156,8 @@ export function planRebalance(
     if (t.assignee === null) return options.fromAgent === undefined;
     const owner = rootAgent(t.assignee);
     if (options.fromAgent !== undefined) return owner === options.fromAgent;
-    return byId.get(owner)?.quotaStatus !== "available";
+    const profile = byId.get(owner);
+    return profile === undefined || !routingAvailable(profile);
   };
 
   const moves: TaskMove[] = [];
@@ -215,7 +233,7 @@ export async function rebalanceTasks(
   if (toAgent !== undefined) {
     const target = profiles.find((p) => p.agentId === toAgent);
     if (target === undefined) throw new ServiceError("not_found", `agent '${toAgent}' has no profile`);
-    if (target.quotaStatus !== "available") throw new ServiceError("conflict", `agent '${toAgent}' is ${target.quotaStatus}`);
+    if (!routingAvailable(target)) throw new ServiceError("conflict", `agent '${toAgent}' is not available for routing`);
   }
   const plan = planRebalance(await loadOpenTasks(env, projectId), profiles, {
     ...(fromAgent === undefined ? {} : { fromAgent }),
@@ -290,4 +308,49 @@ export async function setAgentTier(env: WorkflowEnv, input: { agent_id: unknown;
   if (profile === null) throw new Error(`profile '${id}' missing after upsert`);
   log.info("agent.tier_set", { agent: id, tier });
   return profile;
+}
+
+/** Register a family without making it eligible for routing until explicitly enabled. */
+export async function configureAgentProfile(
+  env: WorkflowEnv,
+  input: { agent_id: unknown; display_name: unknown; capabilities: unknown; routing_enabled?: unknown; max_context_tokens?: unknown; priority_order?: unknown },
+): Promise<AgentProfile> {
+  const id = agentId(input.agent_id, "agent_id");
+  if (!/^[a-z0-9][a-z0-9_-]*$/.test(id)) throw invalid("agent_id must be a lowercase family id without subagent separators");
+  const display = reqString(input.display_name, "display_name", 100);
+  const capabilities = [...new Set(stringArray(input.capabilities, "capabilities", AGENT_CAPABILITIES.length, 20)
+    .map((capability) => oneOf(capability, "capability", AGENT_CAPABILITIES)))];
+  if (capabilities.length === 0) throw invalid("capabilities must not be empty");
+  if (input.routing_enabled !== undefined && typeof input.routing_enabled !== "boolean") throw invalid("routing_enabled must be a boolean");
+  const enabled = input.routing_enabled === undefined ? null : Number(input.routing_enabled);
+  const context = input.max_context_tokens === undefined ? null : reqInt(input.max_context_tokens, "max_context_tokens", 300, 2_000_000);
+  const priority = input.priority_order === undefined ? null : reqInt(input.priority_order, "priority_order", 1, 1_000);
+  await ensureAgentProfiles(env);
+  const row = await env.DB.prepare(
+    `INSERT INTO agent_profiles (agent_id, display_name, capabilities_json, max_context_tokens, priority_order, routing_enabled, updated_at)
+     VALUES (?1, ?2, ?3, ?4, COALESCE(?5, 100), COALESCE(?6, 0), ?7)
+     ON CONFLICT(agent_id) DO UPDATE SET display_name = excluded.display_name, capabilities_json = excluded.capabilities_json,
+       max_context_tokens = COALESCE(?4, agent_profiles.max_context_tokens),
+       priority_order = COALESCE(?5, agent_profiles.priority_order),
+       routing_enabled = COALESCE(?6, agent_profiles.routing_enabled), updated_at = excluded.updated_at
+     RETURNING *`,
+  ).bind(id, display, JSON.stringify(capabilities), context, priority, enabled, Date.now()).first<ProfileRow>();
+  if (row === null) throw new Error("agent profile upsert returned no row");
+  return toProfile(row);
+}
+
+export async function recommendAgents(
+  env: WorkflowEnv,
+  input: { capability: unknown; project_slug?: unknown; weight?: unknown; limit?: unknown },
+): Promise<{ agentId: string; tier: AgentTier; openTasks: number; maxContextTokens: number | null }[]> {
+  const capability = oneOf(input.capability, "capability", AGENT_CAPABILITIES);
+  const requestedWeight = input.weight === undefined ? "light" : oneOf(input.weight, "weight", ["light", "heavy"] as const);
+  const weight = capability === "review" ? "heavy" : requestedWeight;
+  const limit = input.limit === undefined ? 3 : reqInt(input.limit, "limit", 1, 10);
+  const projectId = input.project_slug === undefined ? null : (await getProject(env, input.project_slug)).id;
+  const profiles = await listAgentProfiles(env);
+  const load = agentLoad(await loadOpenTasks(env, projectId), profiles);
+  return rankAgents(profiles, load, capability, weight).slice(0, limit).map((profile) => ({
+    agentId: profile.agentId, tier: profile.tier, openTasks: load.get(profile.agentId) ?? 0, maxContextTokens: profile.maxContextTokens,
+  }));
 }
