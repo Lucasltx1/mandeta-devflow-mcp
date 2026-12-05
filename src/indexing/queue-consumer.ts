@@ -181,11 +181,16 @@ async function markRunning(env: IndexingEnv, syncRunId: number): Promise<void> {
   await env.DB.prepare("UPDATE sync_runs SET status = 'running' WHERE id = ?1 AND status = 'queued'").bind(syncRunId).run();
 }
 
-async function advanceRun(env: IndexingEnv, syncRunId: number, processed: number): Promise<void> {
+async function advanceRun(env: IndexingEnv, syncRunId: number, processed: number, deliveryId?: string): Promise<void> {
   await env.DB.batch([
     env.DB.prepare(
-      "UPDATE sync_runs SET files_processed = MIN(files_total, files_processed + ?1) WHERE id = ?2 AND status IN ('queued', 'running')",
-    ).bind(processed, syncRunId),
+      `UPDATE sync_runs
+          SET files_processed = MIN(files_total, files_processed + ?1),
+              completed_delivery_ids = CASE WHEN ?3 IS NULL THEN completed_delivery_ids
+                                            ELSE json_insert(completed_delivery_ids, '$[#]', ?3) END
+        WHERE id = ?2 AND status IN ('queued', 'running')
+          AND (?3 IS NULL OR NOT EXISTS (SELECT 1 FROM json_each(completed_delivery_ids) WHERE value = ?3))`,
+    ).bind(processed, syncRunId, deliveryId ?? null),
     env.DB.prepare(
       "UPDATE sync_runs SET status = 'done', finished_at = ?1 WHERE id = ?2 AND status = 'running' AND files_processed >= files_total",
     ).bind(Date.now(), syncRunId),
@@ -210,13 +215,21 @@ function isIndexJob(body: unknown): body is IndexJobMessage {
   );
 }
 
-export async function processIndexJob(env: IndexingEnv, github: GitHubClient, job: IndexJobMessage): Promise<Record<FileOutcome, number>> {
+export async function processIndexJob(
+  env: IndexingEnv, github: GitHubClient, job: IndexJobMessage, deliveryId?: string,
+): Promise<Record<FileOutcome, number>> {
+  const counts: Record<FileOutcome, number> = { indexed: 0, unchanged: 0, skipped: 0, deleted: 0 };
+  if (deliveryId !== undefined) {
+    const completed = await env.DB.prepare(
+      "SELECT 1 FROM sync_runs, json_each(completed_delivery_ids) WHERE sync_runs.id = ?1 AND value = ?2",
+    ).bind(job.syncRunId, deliveryId).first();
+    if (completed !== null) return counts;
+  }
   const jt = jobTargets(env, job.target ?? "all");
   await markRunning(env, job.syncRunId);
-  const counts: Record<FileOutcome, number> = { indexed: 0, unchanged: 0, skipped: 0, deleted: 0 };
   for (const path of job.deletes) counts[await removeFromIndex(env, jt, path)]++;
   for (const path of job.upserts) counts[await indexFile(env, github, jt, path, job.commitSha, job.force === true)]++;
-  await advanceRun(env, job.syncRunId, job.upserts.length + job.deletes.length);
+  await advanceRun(env, job.syncRunId, job.upserts.length + job.deletes.length, deliveryId);
   return counts;
 }
 
@@ -238,7 +251,7 @@ export async function handleIndexBatch(batch: MessageBatch<unknown>, env: Indexi
     }
     const job = message.body;
     try {
-      const counts = await processIndexJob(env, github, job);
+      const counts = await processIndexJob(env, github, job, message.id);
       log.info("index.job_done", { syncRunId: job.syncRunId, attempt: message.attempts, ...counts });
       message.ack();
     } catch (error) {
@@ -295,19 +308,17 @@ export async function enqueueReindex(
   const { results } = await env.DB.prepare(`SELECT path, blob_sha FROM ${target.table}`).all<{ path: string; blob_sha: string }>();
   const indexed = new Map(results.map((r) => [r.path, r.blob_sha]));
 
-  const inTree = new Set<string>();
+  const eligible = new Set<string>();
   const upserts: string[] = [];
   for (const entry of tree.entries) {
     if (entry.type !== "blob") continue;
-    inTree.add(entry.path);
     if (!checkPath(entry.path).ok || !checkSize(entry.size ?? 0).ok) continue;
+    eligible.add(entry.path);
     if (mode === "incremental" && indexed.get(entry.path) === entry.sha) continue;
     upserts.push(entry.path);
   }
   // Also purge files that are now filtered out (e.g. denylist tightened) but still indexed.
-  const deletes = [...indexed.keys()].filter(
-    (path) => !inTree.has(path) || !checkPath(path).ok,
-  );
+  const deletes = [...indexed.keys()].filter((path) => !eligible.has(path));
   // A truncated tree would make every missing path look deleted; never delete on partial data.
   const changes: FileChanges = { upserts, deletes: tree.truncated ? [] : deletes };
   const total = changes.upserts.length + changes.deletes.length;

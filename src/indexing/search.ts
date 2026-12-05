@@ -122,6 +122,8 @@ export interface SemanticSearchInput {
   readonly query: string;
   readonly scope: VectorScope;
   readonly topK?: number;
+  readonly distinctPaths?: boolean;
+  readonly includeSnippets?: boolean;
   /** Extra exact-match metadata filters (e.g. { category: "adr" } or { project_id: 1 }). */
   readonly filter?: Readonly<Record<string, string | number>>;
   /** Index to search (default: the active one). */
@@ -166,14 +168,22 @@ export async function semanticSearch(env: AiEnv & TargetEnv, input: SemanticSear
     throw new SearchInputError("scope must be repo-code or agent-memory");
   }
   const topK = Math.min(Math.max(Math.trunc(input.topK ?? 8), 1), MAX_TOP_K);
+  const distinctPaths = input.scope === "repo-code" && input.distinctPaths === true;
   const target = getTarget(env, input.target ?? "active");
   const [vector] = await embedTexts(env, [query], target);
   const result = await target.index.query(vector ?? [], {
-    topK,
+    topK: distinctPaths ? Math.min(topK * 3, MAX_TOP_K) : topK,
     returnMetadata: "all",
     filter: { ...(input.filter ?? {}), scope: input.scope },
   });
-  return result.matches.map((match) => toHit(match, input.scope));
+  const hits = result.matches.map((match) => toHit(match, input.scope));
+  const paths = new Set<string>();
+  const selected = distinctPaths ? hits.filter((hit) => {
+    if (hit.scope !== "repo-code" || paths.has(hit.path)) return false;
+    paths.add(hit.path);
+    return true;
+  }).slice(0, topK) : hits;
+  return input.includeSnippets === false ? selected.map((hit) => ({ ...hit, snippet: "" })) : selected;
 }
 
 // ---------------------------------------------------------------------------------------------

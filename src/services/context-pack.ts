@@ -162,7 +162,7 @@ export async function getContextPack(
 
   const [memories, code, locks] = await Promise.all([
     input.include_retrieval === false ? { value: [], note: undefined } : tryRetrieve("memories", () => queryMemory(env, { query, project_slug: project.slug, limit: 5 }), []),
-    input.include_retrieval === false ? { value: [], note: undefined } : tryRetrieve("code search", async () => (await semanticSearch(env, { query, scope: "repo-code", topK: 6 })) as CodeHit[], []),
+    input.include_retrieval === false ? { value: [], note: undefined } : tryRetrieve("code search", async () => (await semanticSearch(env, { query, scope: "repo-code", topK: 6, distinctPaths: true })) as CodeHit[], []),
     tryRetrieve("locks", () => coord.listFileLocks(), []),
   ]);
 

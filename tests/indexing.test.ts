@@ -282,6 +282,40 @@ describe("indexing pipeline", () => {
     expect(run?.error_message).toMatch(/AI down/);
   });
 
+  it("does not count or reprocess a redelivery before the other jobs in a run complete", async () => {
+    const h = harness({ "src/a.ts": "export const a = 1;", "src/b.ts": "export const b = 2;" });
+    const plan = await enqueueReindex(h.env, "full", h.github);
+    const job = h.sent[0]!;
+    await processIndexJob(h.env, h.github, { ...job, upserts: ["src/a.ts"] }, "message-a");
+    expect(await processIndexJob(h.env, h.github, { ...job, upserts: ["src/a.ts"] }, "message-a"))
+      .toEqual({ indexed: 0, unchanged: 0, skipped: 0, deleted: 0 });
+    const progress = () => h.env.DB.prepare("SELECT status, files_processed FROM sync_runs WHERE id = ?1").bind(plan.syncRunId).first();
+    expect(await progress()).toMatchObject({ status: "running", files_processed: 1 });
+    await processIndexJob(h.env, h.github, { ...job, upserts: ["src/b.ts"] }, "message-b");
+    expect(await progress()).toMatchObject({ status: "done", files_processed: 2 });
+  });
+
+  it("removes old vectors when a previously indexed file becomes too large", async () => {
+    const files = { "src/a.ts": "export const a = 1;" };
+    const h = harness(files);
+    await enqueueReindex(h.env, "full", h.github);
+    await processIndexJob(h.env, h.github, h.sent[0]!);
+    expect(h.vectors.size).toBeGreaterThan(0);
+    files["src/a.ts"] = "x".repeat(512 * 1024 + 1);
+    const repair = await enqueueReindex(h.env, "incremental", h.github);
+    expect(repair).toMatchObject({ upserts: 0, deletes: 1 });
+    await processIndexJob(h.env, h.github, h.sent[1]!);
+    expect(h.vectors.size).toBe(0);
+  });
+
+  it("returns references to distinct files without sending their snippets", async () => {
+    const h = harness({ "src/a.ts": bigTs, "src/b.ts": "export const b = 2;" });
+    await enqueueReindex(h.env, "full", h.github);
+    await processIndexJob(h.env, h.github, h.sent[0]!);
+    const hits = await semanticSearch(h.env, { query: "export", scope: "repo-code", topK: 2, distinctPaths: true, includeSnippets: false });
+    expect(hits).toMatchObject([{ path: "src/a.ts", snippet: "" }, { path: "src/b.ts", snippet: "" }]);
+  });
+
   it("semanticSearch returns path, line range and blob_sha, and validates input", async () => {
     const h = harness({ "src/a.ts": bigTs });
     await enqueueReindex(h.env, "full", h.github);

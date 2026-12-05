@@ -209,6 +209,7 @@ Cada `push` na branch padrão valida `X-Hub-Signature-256` e enfileira na `INDEX
 - **Coordenação & contexto**: `acquire_file_lock`, `release_file_lock`, `set_agent_quota`, `rebalance_tasks`, `get_context_pack`
 - **Memória compartilhada**: `save_memory`, `query_memory`
 - **GitHub & Vectorize**: `semantic_search`, `get_tree`, `get_file`, `search_code`, `recent_commits`, `list_pull_requests`, `get_pr_diff`, `trigger_reindex` (`target=next` + backfill de memórias), `index_status`, `vector_eval`
+  - Para descoberta de arquivos com pouco contexto, use `semantic_search(scope='repo-code', distinct_paths=true, include_snippets=false)`. Leia os intervalos relevantes com `get_file`; para um símbolo ou termo exato, use `search_code`.
 - **Escrita protegida (bloqueada na branch padrão)**: `create_branch`, `commit_files` (nunca em `.github/`), `open_pull_request`, `comment_pr` (nunca com veredito `devflow-review:`)
 
 ### Comandos em linguagem padrão (tool `command`)
