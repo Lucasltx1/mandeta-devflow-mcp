@@ -42,6 +42,9 @@ async function main() {
   const sha = requireEnv("GITHUB_SHA");
   const before = requireEnv("BEFORE_SHA");
   const branch = requireEnv("GATE_BRANCH");
+  const reviewMode = process.env.GATE_REQUIRE_REVIEW ?? "true";
+  if (reviewMode !== "true" && reviewMode !== "false") throw new Error("invalid GATE_REQUIRE_REVIEW");
+  const requireReview = reviewMode === "true";
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !SHA_RE.test(sha) || !SHA_RE.test(before) || !/^[\w./-]+$/.test(branch)) {
     throw new Error("invalid GITHUB_REPOSITORY, GITHUB_SHA, BEFORE_SHA or GATE_BRANCH");
   }
@@ -78,7 +81,7 @@ async function main() {
       comments: await allComments(token, repo, number),
     });
   }
-  return evaluateRelease({ branch, commits, pulls });
+  return evaluateRelease({ branch, commits, pulls, requireReview });
 }
 
 async function allComments(token, repo, number) {

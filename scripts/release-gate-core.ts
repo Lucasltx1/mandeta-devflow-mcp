@@ -2,7 +2,7 @@
  * Release gate for production deploys (docs/SPEC.md "Fluxo de revisão e entrega").
  *
  * A push to the deploy branch may ship only when EVERY commit in the pushed range belongs to a PR
- * merged into that branch, and every such PR has, as its latest trusted verdict, an approval of its
+ * merged into that branch. When review is required, every such PR needs a trusted approval of its
  * exact head commit. Reviewers post the verdict as a PR comment whose first line is
  * `devflow-review: APPROVED <head-sha>` or `devflow-review: CHANGES_REQUESTED [<head-sha>]`.
  * Binding the approval to the head SHA (not to timestamps) means new commits always need a new
@@ -43,6 +43,7 @@ export interface ReleaseInput {
   readonly branch: string;
   readonly commits: readonly GateCommit[];
   readonly pulls: readonly GatePull[];
+  readonly requireReview?: boolean;
 }
 
 export interface RecoveryInput {
@@ -73,7 +74,7 @@ export function parseVerdict(body: string): ParsedVerdict | null {
 }
 
 /** One PR: merged into `branch`, and its latest relevant trusted verdict approves its head SHA. */
-export function evaluatePull(pull: GatePull, branch: string): PullResult {
+export function evaluatePull(pull: GatePull, branch: string, requireReview = true): PullResult {
   if (pull.mergedAt === null || pull.baseRef !== branch) {
     return { ok: false, reason: `PR #${pull.number} is not merged into ${branch}` };
   }
@@ -89,14 +90,15 @@ export function evaluatePull(pull: GatePull, branch: string): PullResult {
   }
   verdicts.sort((a, b) => a.at - b.at);
   const latest = verdicts[verdicts.length - 1];
+  if (latest === undefined && !requireReview) return { ok: true };
   if (latest === undefined) return { ok: false, reason: `PR #${pull.number}: no AI review verdict for head ${head.slice(0, 7)}` };
   if (latest.parsed.verdict !== "APPROVED") return { ok: false, reason: `PR #${pull.number}: latest AI review is CHANGES_REQUESTED` };
-  if (latest.parsed.sha !== head) return { ok: false, reason: `PR #${pull.number}: no AI review verdict for head ${head.slice(0, 7)}` };
+  if (requireReview && latest.parsed.sha !== head) return { ok: false, reason: `PR #${pull.number}: no AI review verdict for head ${head.slice(0, 7)}` };
   return { ok: true };
 }
 
 /** Decides whether the pushed range may be deployed. Fails closed on missing or invalid data. */
-export function evaluateRelease({ branch, commits, pulls }: ReleaseInput): GateResult {
+export function evaluateRelease({ branch, commits, pulls, requireReview = true }: ReleaseInput): GateResult {
   if (commits.length === 0) return { ok: false, reason: "empty push range" };
   const byNumber = new Map(pulls.map((p) => [p.number, p]));
   const covering = new Set<number>();
@@ -112,7 +114,7 @@ export function evaluateRelease({ branch, commits, pulls }: ReleaseInput): GateR
   }
   const prs = [...covering].sort((a, b) => a - b);
   for (const n of prs) {
-    const result = evaluatePull(byNumber.get(n)!, branch);
+    const result = evaluatePull(byNumber.get(n)!, branch, requireReview);
     if (!result.ok) return result;
   }
   return { ok: true, prs };

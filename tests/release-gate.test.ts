@@ -42,6 +42,16 @@ describe("parseVerdict", () => {
   });
 });
 
+describe("automatic deploy without mandatory approval", () => {
+  it("accepts merged PRs without a verdict, still blocking direct pushes and trusted changes requested", () => {
+    const input = { branch: BRANCH, requireReview: false, commits: [{ sha: HEAD, prNumbers: [7] }] };
+    expect(evaluateRelease({ ...input, pulls: [pull({ comments: [] })] })).toEqual({ ok: true, prs: [7] });
+    expect(evaluateRelease({ ...input, commits: [{ sha: HEAD, prNumbers: [] }], pulls: [] })).toMatchObject({ ok: false, reason: expect.stringContaining("direct push") });
+    expect(evaluateRelease({ ...input, pulls: [pull({ comments: [comment(`devflow-review: CHANGES_REQUESTED ${HEAD}`)] })] }))
+      .toMatchObject({ ok: false, reason: expect.stringContaining("CHANGES_REQUESTED") });
+  });
+});
+
 describe("evaluatePull", () => {
   it("passes when the latest trusted verdict approves the exact head sha", () => {
     expect(evaluatePull(pull(), BRANCH)).toEqual({ ok: true });
