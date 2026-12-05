@@ -17,6 +17,12 @@ Qualquer outro caminho responde `404`. Tudo roda na Cloudflare; não é preciso 
 
 Toda IA se autentica no `/mcp` com o mesmo `MCP_AUTH_TOKEN` (veja [Onde encontrar cada item](#onde-encontrar-cada-item)). Guarde-o num gerenciador de senhas; nunca o envie por chat ou e-mail nem o commite.
 
+**Acesso de consulta para clientes externos**
+
+Configure um segredo opcional `MCP_READ_ONLY_TOKEN`, distinto do `MCP_AUTH_TOKEN`.
+Esse token só disponibiliza `project_status` e `index_status`. Reserve-o para clientes
+autorizados a ler o estado do workflow e use uma credencial própria para o acesso administrativo.
+
 **Claude Code**
 ```bash
 claude mcp add --transport http --scope user devflow-cloud https://mandeta-devflow-mcp.mandetalucas.workers.dev/mcp --header "Authorization: Bearer <MCP_AUTH_TOKEN>"

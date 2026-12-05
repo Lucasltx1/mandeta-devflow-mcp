@@ -7,6 +7,7 @@ import type { AgentCoordinatorDO } from "./do/coordinator";
  */
 export interface AppSecrets {
   readonly MCP_AUTH_TOKEN?: string;
+  readonly MCP_READ_ONLY_TOKEN?: string;
   readonly GITHUB_TOKEN?: string;
   readonly GITHUB_WEBHOOK_SECRET?: string;
 }
