@@ -77,6 +77,7 @@ Estado transacional no **Durable Object (`AgentCoordinatorDO`)**:
 - `POST /webhooks/github`: valida `X-Hub-Signature-256`, extrai arquivos adicionados/modificados/removidos do evento `push` e publica jobs na `INDEX_QUEUE`.
 
 ## Fluxo de revisão e entrega
+
 - **Camada 1 — CI** (`.github/workflows/ci.yml`): `npm run typecheck` e `npm test` em todo PR.
 - **Revisão por IA**: `review_task` e `review_skill` registram os vereditos e preservam as regras do workflow de tarefas e skills. O deploy automático dispensa aprovação, mas um veredito confiável e vigente de CHANGES_REQUESTED ainda bloqueia.
 - **Limites da revisão**: o identificador `agent` é autodeclarado por clientes com acesso administrativo. O Worker continua bloqueando marcadores de revisão em `comment_pr` e alterações em `.github/` via `commit_files`.
@@ -86,6 +87,20 @@ Estado transacional no **Durable Object (`AgentCoordinatorDO`)**:
 - O recovery verifica a issue criada pelo Actions e o run de deploy com release gate reprovado; revalida a autorização no job de deploy e não permite reexecutar jobs: falhas exigem novo dispatch. O operador não deve fazer merges durante o recovery, pois a revalidação não bloqueia pushes concorrentes. Antes do primeiro recovery, o Worker antigo ainda pode permitir o marcador no `comment_pr`; não compartilhar a credencial GitHub do operador com o Worker e conferir pessoalmente a autorização.
 - Secrets do repositório: `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`.
 - **Mudanças no Vectorize (blue/green, tarefa 15)**: índice candidato versionado (`mandeta-devflow-index-vN`) ligado como `VECTORIZE_NEXT`; a fila grava nos dois enquanto o candidato existir; `trigger_reindex` pode preencher só o candidato; avaliação com consultas-ouro compara ativo × candidato; a promoção é um PR que troca o `index_name` de `VECTORIZE` e passa pelo CI e pela verificação de procedência. O índice anterior é mantido até o operador apagá-lo.
+
+### Segurança de sites
+
+Ao planejar um site com `create_project`, envie `website_security: true` no projeto para cobrir todas as tarefas ou use o mesmo campo em tarefas específicas. Subtarefas herdam a exigência da tarefa-mãe. Os critérios chegam ao agente no contexto de trabalho e continuam presentes depois de editar os critérios livres da tarefa.
+
+Uma tarefa protegida deve seguir para `REVIEW`, inclusive sem pull request. Para aprovar em `review_task`, um revisor heavy de outra família registra `website_security_evidence` com cinco campos:
+
+- `input_output`: validação de entradas e tratamento seguro da saída.
+- `access_control`: autorização no servidor, isolamento de dados e proteção de sessão.
+- `privacy`: segredos, coleta mínima e exposição de dados.
+- `browser`: transporte HTTPS, origem e cabeçalhos aplicáveis.
+- `delivery`: dependências e testes de regressão dos controles.
+
+O revisor confere o teste, artefato ou trecho de código que sustenta cada resultado. Se um controle não se aplicar, explique o motivo. Quando faltar evidência ou houver falha pendente, use `CHANGES_REQUESTED`. A API verifica o preenchimento dos campos e registra a evidência no histórico da tarefa. O comentário no PR contém o veredito e o feedback público, quando informado. Use apenas informações sanitizadas. Projetos anteriores mantêm o fluxo existente.
 
 ## Camadas de agentes, checkpoints e skills (v2)
 Decisões do operador em 2026-12-03 (ver `docs/DECISIONS.md`). Tarefas 16 a 21.

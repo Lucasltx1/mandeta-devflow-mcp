@@ -79,6 +79,7 @@ const newTaskFields = {
   assignee: agent.optional(),
   files: z.array(z.string()).optional(),
   acceptance: z.array(z.string()).optional(),
+  website_security: z.boolean().optional().describe("Exige critérios e revisão de segurança em tarefas de sites"),
   spec_sections: z.array(z.string()).optional(),
   verify: z.string().optional(),
 };
@@ -138,6 +139,7 @@ export function buildMcpServer({ env, coord, readOnly }: McpDeps): McpServer {
         name: z.string(),
         summary: z.string().optional(),
         spec_md: z.string().optional(),
+        website_security: z.boolean().optional().describe("Ativa os critérios de segurança em todas as tarefas de um projeto de site"),
         tasks: z.array(z.object({ ...newTaskFields, depends_on: z.array(z.number().int().positive()).optional() })).optional(),
       },
       annotations: WRITE,
@@ -200,7 +202,7 @@ export function buildMcpServer({ env, coord, readOnly }: McpDeps): McpServer {
   server.registerTool(
     "complete_task",
     {
-      description: "Conclui a tarefa reivindicada: COMPLETE, REVIEW ou BLOCKED, com relatório. Tarefa com PR deve ir para REVIEW (outra IA fecha com review_task).",
+      description: "Conclui a tarefa reivindicada com relatório. Tarefas com PR ou com segurança de sites exigem REVIEW por outra família.",
       inputSchema: {
         project_slug: project,
         task,
@@ -257,6 +259,13 @@ export function buildMcpServer({ env, coord, readOnly }: McpDeps): McpServer {
         agent,
         verdict: z.enum(["APPROVED", "CHANGES_REQUESTED"]),
         feedback: z.string().optional(),
+        website_security_evidence: z.object({
+          input_output: z.string(),
+          access_control: z.string(),
+          privacy: z.string(),
+          browser: z.string(),
+          delivery: z.string(),
+        }).optional().describe("Obrigatório para aprovar tarefas de sites. Por categoria, cite a verificação e seu resultado ou justifique a inaplicabilidade. Nunca inclua segredos."),
       },
       annotations: GITHUB_WRITE,
     },

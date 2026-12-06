@@ -88,12 +88,12 @@ export async function splitTask(
     ...subtasks.map((s) =>
       env.DB.prepare(
         `INSERT INTO tasks (project_id, seq_num, title, description, kind, weight, assignee, files_json, acceptance_json,
-                            spec_sections_json, verify_cmd, depends_on_json, parent_task_id)
-         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, '[]', ?12
+                            spec_sections_json, verify_cmd, depends_on_json, parent_task_id, website_security)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, '[]', ?12, ?14
           WHERE EXISTS (SELECT 1 FROM tasks WHERE id = ?12 AND status = 'BLOCKED' AND updated_at = ?13)`,
       ).bind(
         project.id, s.seq, s.title, s.description, s.kind, s.weight, s.assignee, JSON.stringify(s.files),
-        JSON.stringify(s.acceptance), JSON.stringify(s.specSections), s.verify, parent.id, now,
+        JSON.stringify(s.acceptance), JSON.stringify(s.specSections), s.verify, parent.id, now, Number(parent.websiteSecurity || s.websiteSecurity || false),
       ),
     ),
   ]);

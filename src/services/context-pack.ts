@@ -102,10 +102,12 @@ function describeTask(
   checkpoint: StoredCheckpoint | null,
 ): string {
   const unmet = unmetDependencies(task, all);
+  const acceptance = task.acceptance.length > 0 ? `Acceptance:\n${task.acceptance.map((a) => `- ${a}`).join("\n")}` : "";
   const lines = [
     `#${task.seq} ${task.title} [${task.status}] kind=${task.kind} assignee=${task.assignee ?? "-"}`,
+    task.websiteSecurity === true ? acceptance : "",
     task.description ?? "",
-    task.acceptance.length > 0 ? `Acceptance:\n${task.acceptance.map((a) => `- ${a}`).join("\n")}` : "",
+    task.websiteSecurity === true ? "" : acceptance,
     task.files.length > 0 ? `Files: ${task.files.join(", ")}` : "",
     task.verify === null ? "" : `Verify: ${task.verify}`,
     task.prUrl === null ? "" : `PR: ${task.prUrl}`,
