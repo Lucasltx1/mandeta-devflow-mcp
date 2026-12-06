@@ -31,6 +31,7 @@ import {
 } from "./errors";
 import { latestCheckpoint, saveCheckpoint, validateCheckpoint, type StoredCheckpoint } from "./checkpoints";
 import { TASK_WEIGHTS, agentTier, assertCanTake, canTake, type TaskWeight } from "./tiers";
+import { WEBSITE_SECURITY_CRITERIA, websiteSecurityFlag } from "./website-security";
 
 const log = logger.child({ component: "workflow" });
 
@@ -89,6 +90,7 @@ export interface TaskRow {
   lease_expires_at: number | null;
   files_json: string;
   acceptance_json: string;
+  website_security: number;
   spec_sections_json: string;
   verify_cmd: string | null;
   depends_on_json: string;
@@ -118,6 +120,7 @@ export interface Task {
   readonly leaseExpiresAt: number | null;
   readonly files: string[];
   readonly acceptance: string[];
+  readonly websiteSecurity?: true;
   readonly specSections: string[];
   readonly verify: string | null;
   readonly dependsOn: number[];
@@ -135,6 +138,8 @@ export interface Task {
 }
 
 export function toTask(row: TaskRow): Task {
+  const acceptance = parseJsonArray<string>(row.acceptance_json);
+  const websiteSecurity = row.website_security === 1;
   return {
     id: row.id,
     projectId: row.project_id,
@@ -147,7 +152,8 @@ export function toTask(row: TaskRow): Task {
     claimedBy: row.claimed_by,
     leaseExpiresAt: row.lease_expires_at,
     files: parseJsonArray<string>(row.files_json),
-    acceptance: parseJsonArray<string>(row.acceptance_json),
+    acceptance: websiteSecurity ? [...new Set([...Object.values(WEBSITE_SECURITY_CRITERIA), ...acceptance])] : acceptance,
+    ...(websiteSecurity ? { websiteSecurity: true } : {}),
     specSections: parseJsonArray<string>(row.spec_sections_json),
     verify: row.verify_cmd,
     dependsOn: parseJsonArray<number>(row.depends_on_json),
@@ -247,6 +253,7 @@ export interface NewTaskInput {
   assignee?: unknown;
   files?: unknown;
   acceptance?: unknown;
+  website_security?: unknown;
   spec_sections?: unknown;
   verify?: unknown;
   depends_on?: unknown;
@@ -269,6 +276,7 @@ export function normalizeNewTask(raw: NewTaskInput, seq: number) {
     assignee: raw.assignee === undefined || raw.assignee === null ? null : agentId(raw.assignee, `tasks[${seq}].assignee`),
     files: stringArray(raw.files, `tasks[${seq}].files`, 100, 1024),
     acceptance: stringArray(raw.acceptance, `tasks[${seq}].acceptance`, 50, 2000),
+    websiteSecurity: websiteSecurityFlag(raw.website_security, `tasks[${seq}].website_security`),
     specSections: stringArray(raw.spec_sections, `tasks[${seq}].spec_sections`, 50, 200),
     verify: optString(raw.verify, `tasks[${seq}].verify`, 1000),
     dependsOn: [...new Set(dependsOn)],
@@ -277,12 +285,13 @@ export function normalizeNewTask(raw: NewTaskInput, seq: number) {
 
 export async function createProject(
   env: WorkflowEnv,
-  input: { slug: unknown; name: unknown; summary?: unknown; spec_md?: unknown; tasks?: unknown },
+  input: { slug: unknown; name: unknown; summary?: unknown; spec_md?: unknown; tasks?: unknown; website_security?: unknown },
 ): Promise<{ project: ProjectRow; tasks: Task[] }> {
   const slug = projectSlug(input.slug);
   const name = reqString(input.name, "name", 200);
   const summary = optString(input.summary, "summary", 5_000);
   const specMd = optString(input.spec_md, "spec_md", 500_000);
+  const websiteSecurity = websiteSecurityFlag(input.website_security, "website_security");
   const rawTasks = input.tasks === undefined ? [] : input.tasks;
   if (!Array.isArray(rawTasks) || rawTasks.length > MAX_TASKS_PER_PROJECT) {
     throw invalid(`tasks must be an array of at most ${MAX_TASKS_PER_PROJECT} items`);
@@ -302,11 +311,11 @@ export async function createProject(
     ...tasks.map((t) =>
       env.DB.prepare(
         `INSERT INTO tasks (project_id, seq_num, title, description, kind, assignee, files_json, acceptance_json,
-                            spec_sections_json, verify_cmd, depends_on_json, weight)
-         VALUES ((SELECT id FROM projects WHERE slug = ?1), ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)`,
+                            spec_sections_json, verify_cmd, depends_on_json, weight, website_security)
+         VALUES ((SELECT id FROM projects WHERE slug = ?1), ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)`,
       ).bind(
         slug, t.seq, t.title, t.description, t.kind, t.assignee, JSON.stringify(t.files), JSON.stringify(t.acceptance),
-        JSON.stringify(t.specSections), t.verify, JSON.stringify(t.dependsOn), t.weight,
+        JSON.stringify(t.specSections), t.verify, JSON.stringify(t.dependsOn), t.weight, Number(websiteSecurity || t.websiteSecurity),
       ),
     ),
   ];
@@ -546,6 +555,9 @@ export async function completeTask(
   const project = await getProject(env, input.project_slug);
   const task = await getTask(env, project.id, input.task);
   // Work with a pull request goes through review_task; it cannot be closed directly.
+  if (requested === "COMPLETE" && task.websiteSecurity === true) {
+    throw new ServiceError("conflict", `task ${task.seq} requires website security evidence: submit it with status REVIEW`);
+  }
   if (requested === "COMPLETE" && (prUrl ?? task.prUrl) !== null) {
     throw new ServiceError("conflict", `task ${task.seq} has a pull request: complete it with status REVIEW and let another agent run review_task`);
   }

@@ -209,6 +209,49 @@ describe("/mcp protocol surface", () => {
 });
 
 describe("/mcp full workflow", () => {
+  it("carries website security criteria into subtasks and requires evidence from an independent reviewer", async () => {
+    const slug = uniqueSlug("website");
+    const created = await ok<{ tasks: { websiteSecurity?: true; acceptance: string[] }[] }>("create_project", {
+      slug, name: "Website", website_security: true,
+      tasks: [{ title: "Website work", assignee: "claude", website_security: false, acceptance: ["Keep the user flow working"] }],
+    });
+    expect(created.tasks[0]).toMatchObject({ websiteSecurity: true });
+    expect(created.tasks[0]?.acceptance).toContain("Keep the user flow working");
+    expect(created.tasks[0]?.acceptance).toHaveLength(6);
+
+    const split = await ok<{ children: { seq: number; websiteSecurity?: true }[] }>("split_task", {
+      project_slug: slug, task: 1, agent: "claude",
+      subtasks: [{ title: "Implement the form", assignee: "claude", website_security: false }],
+    });
+    expect(split.children[0]).toMatchObject({ seq: 2, websiteSecurity: true });
+    await ok("update_task", { project_slug: slug, task: 2, acceptance: [], description: "Long description. ".repeat(400) });
+    await ok("claim_task", { project_slug: slug, task: 2, agent: "claude" });
+    const pack = await ok("get_context_pack", { project_slug: slug, task: 2, agent: "claude", include_retrieval: false, max_tokens: 300 });
+    expect(pack.markdown).toContain("Valide entradas no servidor");
+    expect(pack.markdown).toContain("Verifique dependências");
+    const completion = { project_slug: slug, task: 2, agent: "claude", report: "Verification results are attached." };
+    expect((await tool("complete_task", { ...completion, status: "COMPLETE" })).text).toMatch(/^conflict: .*website security/);
+    await ok("complete_task", { ...completion, status: "REVIEW", pr_url: "https://github.com/acme/app/pull/9" });
+
+    const review = { project_slug: slug, task: 2, agent: "codex", verdict: "APPROVED" };
+    expect((await tool("review_task", review)).text).toMatch(/^invalid_input: .*website_security_evidence/);
+    const evidence = {
+      input_output: "Form validation tests passed.",
+      access_control: "No accounts or private resources in this task.",
+      privacy: "Reviewed the client bundle and configuration for secrets.",
+      browser: "Verified headers on the production-equivalent preview.",
+      delivery: "The dependency check and form regression tests passed.",
+    };
+    expect((await tool("review_task", { ...review, website_security_evidence: { ...evidence, privacy: " " } })).isError).toBe(true);
+    const approved = await ok<{ task: { status: string; reviewFeedback: string } }>("review_task", {
+      ...review, website_security_evidence: evidence,
+    });
+    expect(approved.task.status).toBe("COMPLETE");
+    expect(approved.task.reviewFeedback).toContain(evidence.privacy);
+    expect(gh.prComments).toHaveLength(1);
+    expect(gh.prComments[0]?.body).not.toContain(evidence.privacy);
+  });
+
   it("create → claim → lock → handoff → claim by new agent → complete", async () => {
     const slug = uniqueSlug("flow");
     const created = await ok<{ tasks: { seq: number }[] }>("create_project", {

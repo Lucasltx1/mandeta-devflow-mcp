@@ -11,6 +11,7 @@ import { logger } from "../logger";
 import { ServiceError, agentId, invalid, oneOf, optString, reqString } from "./errors";
 import { enforceDemotion } from "./stats";
 import { assertHeavy } from "./tiers";
+import { formatWebsiteSecurityEvidence } from "./website-security";
 import { agentMatchesAssignee, getProject, getTask, getTaskById, resumeParentIfDone, rootAgent, type Task, type WorkflowEnv } from "./workflow";
 
 export { rootAgent };
@@ -86,16 +87,19 @@ async function recordVerdict(env: WorkflowEnv, task: Task, agent: string, verdic
 export async function reviewTask(
   env: WorkflowEnv,
   pulls: PullRequestPort,
-  input: { project_slug: unknown; task?: unknown; agent: unknown; verdict: unknown; feedback?: unknown },
+  input: { project_slug: unknown; task?: unknown; agent: unknown; verdict: unknown; feedback?: unknown; website_security_evidence?: unknown },
 ): Promise<ReviewResult> {
   const agent = agentId(input.agent);
   const verdict = oneOf(input.verdict, "verdict", REVIEW_VERDICTS);
-  const feedback = verdict === "CHANGES_REQUESTED" ? reqString(input.feedback, "feedback", MAX_FEEDBACK) : optString(input.feedback, "feedback", MAX_FEEDBACK);
+  const notes = verdict === "CHANGES_REQUESTED" ? reqString(input.feedback, "feedback", MAX_FEEDBACK) : optString(input.feedback, "feedback", MAX_FEEDBACK);
   if (input.task === undefined || input.task === null) throw invalid("task is required");
   const project = await getProject(env, input.project_slug);
   const task = await getTask(env, project.id, input.task);
   assertCanReview(task, agent);
   await assertHeavy(env, agent, "review tasks");
+  const feedback = verdict === "APPROVED" && task.websiteSecurity === true
+    ? [notes, formatWebsiteSecurityEvidence(input.website_security_evidence)].filter(Boolean).join("\n\n")
+    : notes;
 
   // Resolve the PR before changing state: an unreachable PR leaves the task untouched in REVIEW.
   const prNumber = task.prUrl === null ? null : prNumberInRepo(task.prUrl, env.GITHUB_REPO_OWNER, env.GITHUB_REPO_NAME);
@@ -124,7 +128,8 @@ export async function reviewTask(
   if (prNumber === null || headSha === null) return { task: reviewed, comment: null, commentError: null };
 
   try {
-    const comment = await pulls.commentPr(prNumber, formatVerdictComment(verdict, headSha, agent, task, feedback));
+    // Keep detailed website evidence in the task record, out of the GitHub comment.
+    const comment = await pulls.commentPr(prNumber, formatVerdictComment(verdict, headSha, agent, task, notes));
     return { task: reviewed, comment: { url: comment.url }, commentError: null };
   } catch (error) {
     // The verdict stands; without the comment the release gate keeps blocking the deploy (fail closed).
