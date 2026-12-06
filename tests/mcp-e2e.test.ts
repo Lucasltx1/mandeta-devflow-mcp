@@ -84,14 +84,14 @@ describe("/mcp authentication", () => {
       expect(res.headers.get("WWW-Authenticate")).toContain("Bearer");
     }
   });
-  it("exposes only status tools with the read-only token and rejects direct writes", async () => {
+  it("exposes status and routing with the read-only token and rejects direct writes", async () => {
     const token = "test-reader-token-distinct-from-admin";
     const readonlyEnv = { ...h.env, MCP_READ_ONLY_TOKEN: token };
     const request = (method: string, params?: unknown) =>
       send(mcpRequest({ jsonrpc: "2.0", id: 1, method, params }, token), readonlyEnv);
     const listed = await request("tools/list");
     const list = await listed.json<{ result: { tools: { name: string }[] } }>();
-    expect(list.result.tools.map((tool) => tool.name).sort()).toEqual(["index_status", "project_status"]);
+    expect(list.result.tools.map((tool) => tool.name).sort()).toEqual(["index_status", "project_status", "route_specialist"]);
     const write = await request("tools/call", { name: "create_project", arguments: { slug: uniqueSlug(), name: "Blocked" } });
     const outcome = await write.json<{ result?: { isError?: boolean }; error?: unknown }>();
     expect(outcome.error !== undefined || outcome.result?.isError === true).toBe(true);
@@ -141,6 +141,7 @@ describe("/mcp protocol surface", () => {
         "command",
         "create_project",
         "project_status",
+        "route_specialist",
         "claim_task",
         "heartbeat_task",
         "handoff_task",
@@ -178,6 +179,22 @@ describe("/mcp protocol surface", () => {
       ]),
     );
     expect(tools.every((t) => t.inputSchema !== undefined)).toBe(true);
+  });
+
+  it("selects a declared local family while preserving sensitive and unavailable native routes", async () => {
+    const route = (role: string, available_families: string[]) =>
+      ok("route_specialist", { role, available_families });
+    expect(await route("devflow-ci-first-error", ["nano", "bolt"]))
+      .toMatchObject({ route: "client_local", preferred: "bolt", family: "bolt" });
+    expect(await route("devflow_status", ["nano", "bolt"]))
+      .toMatchObject({ route: "client_local", preferred: "lightning", family: "bolt" });
+    expect(await route("devflow_sqlite_d1_semantics", ["bolt", "nano"]))
+      .toMatchObject({ route: "client_local", preferred: "nano", family: "nano" });
+    expect(await route("devflow_data_migration", ["nano"]))
+      .toMatchObject({ route: "native", preferred: "super" });
+    expect(await route("devflow_security_review_evidence", []))
+      .toMatchObject({ route: "native", preferred: "ultra" });
+    expect(await route("other_specialist", ["nano"])).toMatchObject({ route: "native" });
   });
 
   it("serves the four prompts, with live project data in resumo-projeto", async () => {
