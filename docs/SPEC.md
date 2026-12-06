@@ -88,6 +88,12 @@ Estado transacional no **Durable Object (`AgentCoordinatorDO`)**:
 - Secrets do repositório: `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`.
 - **Mudanças no Vectorize (blue/green, tarefa 15)**: índice candidato versionado (`mandeta-devflow-index-vN`) ligado como `VECTORIZE_NEXT`; a fila grava nos dois enquanto o candidato existir; `trigger_reindex` pode preencher só o candidato; avaliação com consultas-ouro compara ativo × candidato; a promoção é um PR que troca o `index_name` de `VECTORIZE` e passa pelo CI e pela verificação de procedência. O índice anterior é mantido até o operador apagá-lo.
 
+### Roteamento de especialistas Nemotron
+
+`route_specialist` é uma ferramenta de leitura compartilhada pelo MCP. Recebe o nome de um perfil DevFlow e as famílias locais validadas pelo cliente. Devolve `client_local` e a família selecionada ou `native`. Tarefas rápidas preferem Bolt, análises especializadas preferem Nano e verificações recorrentes preferem Lightning. Os perfis de alta complexidade e veredito usam Super ou Ultra quando a família correspondente está validada. Sem ela, mantêm a delegação nativa.
+
+A ponte Windows em `scripts/devflow-readonly-mcp.ps1` adiciona a ferramenta `run_specialist_local`. Ela valida o inventário do Ollama, consulta o MCP com o perfil e as famílias disponíveis e executa a rota no Ollama em `127.0.0.1`. Envie um breve resumo sanitizado em `brief` para executar ou omita o campo para consultar a rota. O resumo e a resposta local ficam no cliente. A configuração do cliente deve apontar para a ponte e ter um modelo local validado. Clientes HTTP diretos também podem consultar `route_specialist` e usar seu próprio executor. Nenhum modelo remoto é selecionado pelo servidor.
+
 ### Segurança de sites
 
 Ao planejar um site com `create_project`, envie `website_security: true` no projeto para cobrir todas as tarefas ou use o mesmo campo em tarefas específicas. Subtarefas herdam a exigência da tarefa-mãe. Os critérios chegam ao agente no contexto de trabalho e continuam presentes depois de editar os critérios livres da tarefa.

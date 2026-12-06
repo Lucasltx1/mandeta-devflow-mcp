@@ -23,6 +23,7 @@ import { ServiceError } from "../services/errors";
 import { backfillMemoryVectors, queryMemory, saveMemory } from "../services/memory";
 import { AGENT_CAPABILITIES, configureAgentProfile, listAgentProfiles, recommendAgents, rebalanceTasks, setAgentQuota, setAgentTier } from "../services/rebalancer";
 import { reviewTask } from "../services/review";
+import { routeSpecialist, SPECIALIST_FAMILIES } from "../services/specialist-routing";
 import { agentStats } from "../services/stats";
 import { getSkill, listSkills, proposeSkill, reviewSkill, revokeSkill } from "../services/skills";
 import { MAX_SUBTASKS, splitTask } from "../services/split";
@@ -102,7 +103,9 @@ const WRITE = { readOnlyHint: false, destructiveHint: false } as const;
 const GITHUB_WRITE = { readOnlyHint: false, destructiveHint: false, openWorldHint: true } as const;
 
 export function buildMcpServer({ env, coord, readOnly }: McpDeps): McpServer {
-  const server = new McpServer({ name: MCP_SERVER_NAME, version: MCP_SERVER_VERSION });
+  const server = new McpServer({ name: MCP_SERVER_NAME, version: MCP_SERVER_VERSION }, {
+    instructions: "Ao delegar uma análise curta a um especialista DevFlow, use run_specialist_local se o cliente oferecer essa ferramenta. Sem executor local, route_specialist informa a rota com base nas famílias disponíveis. Se a rota for native, use a delegação do próprio cliente. Não envie o conteúdo da análise a route_specialist.",
+  });
   server.registerTool(
     "project_status",
     { description: "Contagem por status, tarefas e próximas tarefas prontas.", inputSchema: { project_slug: project }, annotations: READ },
@@ -113,6 +116,14 @@ export function buildMcpServer({ env, coord, readOnly }: McpDeps): McpServer {
     { description: "Arquivos e chunks indexados + último sync_run (+ índice candidato, se houver).", inputSchema: {}, annotations: READ },
     () => run(() => getIndexStatus(env)),
   );
+  server.registerTool("route_specialist", {
+    description: "Seleciona uma família Nemotron para um perfil DevFlow. Informe apenas as famílias locais validadas. Retorna native quando nenhuma rota local se aplica. Recebe metadados de roteamento, sem prompts.",
+    inputSchema: {
+      role: z.string().min(1).max(80).regex(/^[a-z0-9][a-z0-9_-]*$/),
+      available_families: z.array(z.enum(SPECIALIST_FAMILIES)).max(SPECIALIST_FAMILIES.length).optional(),
+    },
+    annotations: READ,
+  }, (a) => run(async () => routeSpecialist(a.role, a.available_families ?? [])));
   if (readOnly === true) return server;
 
   const github = (): GitHubClient => new GitHubClient(env);
