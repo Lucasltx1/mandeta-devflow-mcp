@@ -1,5 +1,7 @@
 # Read-only stdio transport with a loopback-only specialist runner.
 $ErrorActionPreference = 'Stop'
+[Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $tokenPath = Join-Path $env:LOCALAPPDATA 'MandetaDevFlow/mcp-read-only.dpapi'
 $secure = Get-Content -Raw -LiteralPath $tokenPath | ConvertTo-SecureString
 $headers = @{
