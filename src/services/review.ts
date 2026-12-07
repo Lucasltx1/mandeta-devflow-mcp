@@ -44,8 +44,21 @@ export function prNumberInRepo(prUrl: string, owner: string, repo: string): numb
   return sameRepo ? Number(match[3]) : null;
 }
 
-export function formatVerdictComment(verdict: ReviewVerdict, headSha: string, agent: string, task: Task, feedback: string | null): string {
-  const lines = [`devflow-review: ${verdict} ${headSha} by ${agent}`, "", `Tarefa ${task.seq}: ${task.title}`];
+/**
+ * The verdict comment. On an open PR it is the `devflow-review:` line the release gate reads. On a
+ * merged PR it is a record only (`devflow-postmerge-review:`), which the gate ignores: a post-merge
+ * approval must not clear a PR nobody reviewed before it shipped, and a post-merge veto must not
+ * block deploys that include it (the fix ships in a new PR, reviewed on its own).
+ */
+export function formatVerdictComment(
+  verdict: ReviewVerdict,
+  headSha: string,
+  agent: string,
+  task: Task,
+  feedback: string | null,
+  postMerge = false,
+): string {
+  const lines = [`${postMerge ? "devflow-postmerge-review" : "devflow-review"}: ${verdict} ${headSha} by ${agent}`, "", `Tarefa ${task.seq}: ${task.title}`];
   if (feedback !== null && feedback.trim() !== "") lines.push("", feedback.trim());
   return lines.join("\n");
 }
@@ -118,6 +131,7 @@ export async function reviewTask(
     throw new ServiceError("conflict", `task ${task.seq} PR #${prNumber} was closed without merge; review open or merged pull requests`);
   }
   const headSha = head === null ? null : head.headSha;
+  const postMerge = head !== null && head.state !== "open";
 
   await recordVerdict(env, task, agent, verdict, feedback);
   log.info("task.reviewed", { taskId: task.id, agent, verdict, pr: prNumber });
@@ -135,7 +149,7 @@ export async function reviewTask(
 
   try {
     // Keep detailed website evidence in the task record, out of the GitHub comment.
-    const comment = await pulls.commentPr(prNumber, formatVerdictComment(verdict, headSha, agent, task, notes));
+    const comment = await pulls.commentPr(prNumber, formatVerdictComment(verdict, headSha, agent, task, notes, postMerge));
     return { task: reviewed, comment: { url: comment.url }, commentError: null };
   } catch (error) {
     // The verdict stands; without the comment the release gate keeps blocking the deploy (fail closed).

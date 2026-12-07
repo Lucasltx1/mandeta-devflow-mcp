@@ -81,6 +81,7 @@ Estado transacional no **Durable Object (`AgentCoordinatorDO`)**:
 
 - **Camada 1 — CI** (`.github/workflows/ci.yml`): `npm run typecheck` e `npm test` em todo PR.
 - **Revisão por IA**: `review_task` e `review_skill` registram os vereditos e preservam as regras do workflow de tarefas e skills. O deploy automático dispensa aprovação, mas um veredito confiável e vigente de CHANGES_REQUESTED ainda bloqueia.
+- **Só conta o que veio antes do merge**: o release gate (inclusive a checagem do head no recovery) ignora vereditos `devflow-review:` publicados ou editados depois do `merged_at` do PR. Um veredito que corre com o merge, ou chega depois, não libera nem bloqueia; vale como registro pós-merge.
 - **Limites da revisão**: o identificador `agent` é autodeclarado por clientes com acesso administrativo. O Worker continua bloqueando marcadores de revisão em `comment_pr` e alterações em `.github/` via `commit_files`.
 - **Merge**: o operador ou agente autorizado pode fazer merge após CI verde.
 - **Deploy** (`.github/workflows/deploy.yml`): ao atualizar `main`, executa CI no SHA publicado e verifica que todos os commits desde `deployed/production` vieram de PRs incorporados em `main`. As verificações não exigem comentário de aprovação. Com ambas verdes, aplica as migrações D1, publica o Worker e atualiza a tag.
@@ -116,7 +117,7 @@ Decisões do operador em 2026-12-03 (ver `docs/DECISIONS.md`). Tarefas 16 a 21.
 - `agent_profiles` ganha `tier` (`heavy|light|probation`). Padrões: `claude` e `codex` = `heavy`; `antigravity` = `light`; agentes novos (ex.: `deepseek`, `grok`) entram como `probation`. A família do agente é o prefixo antes de `:` ou `.` (regra já usada por `review_task`).
 - `tasks` ganha `weight` (`heavy|light`, padrão `heavy`) e `parent_task_id`. `claim_task`, `rebalance_tasks` e o handoff automático só entregam tarefa `heavy` a agente `heavy`; `light` e `probation` recebem só tarefas `light`.
 - Revisão (`review_task`) só por agente `heavy` de família diferente da do implementador. Tarefa concluída por agente `probation` sempre vai para `REVIEW`, com ou sem PR.
-- O PR da tarefa precisa estar aberto ou mergeado (revisão pós-merge, com o veredito preso ao head SHA do PR); PR fechado sem merge é recusado com `conflict` e a tarefa fica em `REVIEW`.
+- O PR da tarefa precisa estar aberto ou mergeado; PR fechado sem merge é recusado com `conflict` e a tarefa fica em `REVIEW`. Em PR aberto o comentário é `devflow-review: <VEREDITO> <head-sha> by <agente>`, que o release gate lê. Em PR mergeado é só registro, `devflow-postmerge-review: <VEREDITO> <head-sha> by <agente>`, que o gate ignora: não libera nem bloqueia deploy. `comment_pr` recusa os dois formatos.
 - Profundidade máxima 2: um agente `heavy` pode dividir uma tarefa com `split_task(project_slug, task, agent, subtasks[])` em subtarefas (`parent_task_id` preenchido, sem netas). A tarefa-mãe fica `BLOCKED` até todas as filhas estarem `COMPLETE`, e então volta a `PENDING` para o agente que a dividiu consolidar. Limite de 8 subtarefas por divisão. Subagentes internos de um cliente (ex.: agents do Claude Code) não são camada do servidor: aparecem só como `familia:nome`.
 
 ### Checkpoint e handoff reativo

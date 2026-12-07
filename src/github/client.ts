@@ -60,7 +60,7 @@ const encoder = new TextEncoder();
  */
 export function assertNoReviewVerdict(body: string): void {
   const folded = body.normalize("NFKC").replace(/\p{Cf}/gu, "");
-  if (/devflow-review\s*:/i.test(folded)) {
+  if (/devflow-(?:postmerge-)?review\s*:/i.test(folded)) {
     throw new GitHubInputError("comment_pr cannot post a devflow-review verdict; use review_task or review_skill");
   }
   if (/devflow-recovery\s*:/i.test(folded)) {
