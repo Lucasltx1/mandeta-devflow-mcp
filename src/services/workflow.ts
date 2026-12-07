@@ -30,7 +30,7 @@ import {
   stringArray,
 } from "./errors";
 import { latestCheckpoint, saveCheckpoint, validateCheckpoint, type StoredCheckpoint } from "./checkpoints";
-import { TASK_WEIGHTS, agentTier, assertCanTake, canTake, type TaskWeight } from "./tiers";
+import { TASK_WEIGHTS, agentFamily, agentTier, assertCanTake, canTake, type TaskWeight } from "./tiers";
 import { WEBSITE_SECURITY_CRITERIA, websiteSecurityFlag } from "./website-security";
 
 const log = logger.child({ component: "workflow" });
@@ -433,6 +433,7 @@ export async function claimTask(
     }
     throw new ServiceError(result.reason === "not_found" ? "not_found" : "conflict", `task ${task.seq} is not claimable (${result.reason})`);
   }
+  await liftThrottle(env, agent);
   const [handoff] = await listHandoffs(env, { taskId: task.id, limit: 1 });
   return { task: await getTaskById(env, task.id), lease: result.lease, checkpoint: await latestCheckpoint(env, task.id), handoff: handoff ?? null };
 }
@@ -455,8 +456,38 @@ export async function heartbeatTask(
   if (!result.ok) {
     throw new ServiceError(result.reason === "not_found" ? "not_found" : "conflict", `heartbeat refused: ${result.reason}`);
   }
+  await liftThrottle(env, agent);
   const checkpointId = checkpoint === null ? null : await saveCheckpoint(env, task.id, agent, checkpoint);
   return { ...result.lease, checkpointId };
+}
+
+/** An agent that claims or heartbeats has tokens again: lift its family's throttle (never exhausted). */
+async function liftThrottle(env: WorkflowEnv, agent: string): Promise<void> {
+  await env.DB.prepare("UPDATE agent_profiles SET quota_status = 'available', updated_at = ?1 WHERE agent_id = ?2 AND quota_status = 'throttled'")
+    .bind(Date.now(), agentFamily(agent))
+    .run();
+}
+
+/**
+ * Agent-facing file lock: the agent must hold the task (IN_PROGRESS, claimed by it), so every lock
+ * belongs to a claim and is released or renewed with it.
+ */
+export async function acquireTaskFileLock(
+  env: WorkflowEnv,
+  coord: CoordinatorApi,
+  input: TaskRef & { agent: unknown; path: unknown; ttl_sec?: unknown },
+): Promise<Awaited<ReturnType<CoordinatorApi["acquireFileLock"]>>> {
+  const agent = agentId(input.agent);
+  const ttlSec = input.ttl_sec === undefined ? undefined : reqInt(input.ttl_sec, "ttl_sec", 30, 86_400);
+  const project = await getProject(env, input.project_slug);
+  const task = await getTask(env, project.id, input.task);
+  if (task.status !== "IN_PROGRESS" || task.claimedBy !== agent) {
+    throw new ServiceError("forbidden", `'${agent}' does not hold task ${task.seq}; claim it before locking files`, {
+      status: task.status,
+      claimedBy: task.claimedBy,
+    });
+  }
+  return coord.acquireFileLock({ path: input.path as string, agent, taskId: task.id, ...(ttlSec === undefined ? {} : { ttlSec }) });
 }
 
 /** The agent must hold the lease (IN_PROGRESS) or be the assignee of an unclaimed task. */

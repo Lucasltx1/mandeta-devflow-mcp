@@ -61,15 +61,27 @@ const toProfile = (r: ProfileRow): AgentProfile => ({
   updatedAt: r.updated_at,
 });
 
+/**
+ * A throttle (set by lease recovery when an agent runs out of tokens, or by the operator) lifts on
+ * its own after this long; a claim or heartbeat by the family lifts it earlier. `exhausted` never
+ * lifts by itself.
+ */
+export const THROTTLE_TTL_MS = 30 * 60 * 1000;
+
+/** Seeds the default profiles and expires stale throttles; runs before every profile read. */
 export async function ensureAgentProfiles(env: Pick<WorkflowEnv, "DB">): Promise<void> {
-  await env.DB.batch(
-    DEFAULT_AGENT_PROFILES.map((p) =>
+  const now = Date.now();
+  await env.DB.batch([
+    ...DEFAULT_AGENT_PROFILES.map((p) =>
       env.DB.prepare(
         `INSERT OR IGNORE INTO agent_profiles (agent_id, display_name, capabilities_json, max_context_tokens, priority_order, tier)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)`,
       ).bind(p.agentId, p.displayName, JSON.stringify(p.capabilities), p.maxContextTokens, p.priorityOrder, p.tier),
     ),
-  );
+    env.DB.prepare(
+      "UPDATE agent_profiles SET quota_status = 'available', updated_at = ?1 WHERE quota_status = 'throttled' AND updated_at <= ?2",
+    ).bind(now, now - THROTTLE_TTL_MS),
+  ]);
 }
 
 export async function listAgentProfiles(env: Pick<WorkflowEnv, "DB">): Promise<AgentProfile[]> {
