@@ -376,12 +376,15 @@ describe("handleGithubWebhook", () => {
     ...overrides,
   });
 
-  async function deliver(payload: unknown, opts: { event?: string; signature?: string | null; skillFiles?: SkillFileReader } = {}): Promise<Response> {
+  async function deliver(
+    payload: unknown,
+    opts: { event?: string; signature?: string | null; skillFiles?: SkillFileReader; defer?: (work: Promise<unknown>) => void } = {},
+  ): Promise<Response> {
     const body = JSON.stringify(payload);
     const headers: Record<string, string> = { "X-GitHub-Event": opts.event ?? "push", "Content-Type": "application/json" };
     const sig = opts.signature === undefined ? await sign(WEBHOOK_SECRET, body) : opts.signature;
     if (sig !== null) headers["X-Hub-Signature-256"] = sig;
-    return handleGithubWebhook(new Request("https://devflow.example.com/webhooks/github", { method: "POST", body, headers }), webhookEnv(), opts.skillFiles);
+    return handleGithubWebhook(new Request("https://devflow.example.com/webhooks/github", { method: "POST", body, headers }), webhookEnv(), opts.skillFiles, opts.defer);
   }
 
   const syncRunCount = async (): Promise<number> =>
@@ -494,6 +497,24 @@ corpo
       // Indexing was already enqueued when the skill checks ran.
       expect(enqueuedAtRead.length).toBeGreaterThan(0);
       expect(enqueuedAtRead.every((n) => n === 1)).toBe(true);
+    });
+
+    it("with defer, the 202 goes out before skill activation finishes, and activation still completes", async () => {
+      const { name, path, content } = await approvedSkill();
+      let release: () => void = () => {};
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const skillFiles: SkillFileReader = {
+        getRawFile: async (p) => (await gate, p === path ? { bytes: new TextEncoder().encode(content) } : null),
+      };
+      const deferred: Promise<unknown>[] = [];
+      const res = await deliver(pushPayload({ commits: [{ added: [path], modified: [], removed: [] }] }), { skillFiles, defer: (w) => deferred.push(w) });
+      expect(res.status).toBe(202);
+      expect(queue.sendBatch).toHaveBeenCalledTimes(1);
+      expect(deferred).toHaveLength(1);
+      expect(await statusOf(name)).toBe("APPROVED"); // still blocked on the GitHub read
+      release();
+      await Promise.all(deferred);
+      expect(await statusOf(name)).toBe("ACTIVE");
     });
   });
 });

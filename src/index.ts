@@ -31,7 +31,7 @@ export function coordinatorClient(env: Pick<AppEnv, "COORDINATOR_DO">): Coordina
   };
 }
 
-async function route(request: Request, env: AppEnv): Promise<Response> {
+async function route(request: Request, env: AppEnv, ctx: ExecutionContext): Promise<Response> {
   const { pathname } = new URL(request.url);
 
   if (pathname === "/mcp") {
@@ -45,10 +45,17 @@ async function route(request: Request, env: AppEnv): Promise<Response> {
       ...(principal.kind === "agent_bearer" ? { agent: principal.agent } : {}),
     });
   }
-  if (pathname === "/webhooks/github") return handleGithubWebhook(request, env, {
-    // Built per call: a missing GITHUB_TOKEN only fails skill activation (logged), never the webhook.
-    getRawFile: (path, ref, maxBytes) => new GitHubClient(env).getRawFile(path, ref, maxBytes),
-  });
+  if (pathname === "/webhooks/github") {
+    return handleGithubWebhook(
+      request,
+      env,
+      {
+        // Built per call: a missing GITHUB_TOKEN only fails skill activation (logged), never the webhook.
+        getRawFile: (path, ref, maxBytes) => new GitHubClient(env).getRawFile(path, ref, maxBytes),
+      },
+      (work) => ctx.waitUntil(work),
+    );
+  }
   return new Response(JSON.stringify({ success: false, data: null, error: "not_found" }), {
     status: 404,
     headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
@@ -56,9 +63,9 @@ async function route(request: Request, env: AppEnv): Promise<Response> {
 }
 
 export default {
-  async fetch(request, env): Promise<Response> {
+  async fetch(request, env, ctx): Promise<Response> {
     try {
-      return await route(request, env);
+      return await route(request, env, ctx);
     } catch (error) {
       log.error("request.unhandled", { method: request.method, path: new URL(request.url).pathname, error });
       return new Response(JSON.stringify({ success: false, data: null, error: "internal_error" }), {

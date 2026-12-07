@@ -2,6 +2,7 @@
  * End-to-end through the Worker's real fetch handler (router → auth → MCP SDK transport → tools →
  * services → D1 / Durable Object). Only Workers AI, Vectorize and the GitHub API are faked.
  */
+import { createExecutionContext, waitOnExecutionContext } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import worker from "../src/index";
@@ -27,7 +28,10 @@ afterEach(async () => {
 
 async function send(request: Request, workerEnv = h.env): Promise<Response> {
   // Test requests carry no edge `cf` metadata; the handler never reads it.
-  return worker.fetch(request as Parameters<typeof worker.fetch>[0], workerEnv);
+  const ctx = createExecutionContext();
+  const response = await worker.fetch(request as Parameters<typeof worker.fetch>[0], workerEnv, ctx);
+  await waitOnExecutionContext(ctx);
+  return response;
 }
 
 function mcpRequest(body: unknown, token: string | null = testSecrets.MCP_AUTH_TOKEN): Request {
