@@ -67,12 +67,14 @@ describe("update_task reset", () => {
     const { slug, projectId } = await project(h, [{ title: "Feature", assignee: "claude" }]);
     await wf.claimTask(h.env, h.coord, { project_slug: slug, task: 1, agent: "claude" });
     await wf.completeTask(h.env, h.coord, { project_slug: slug, task: 1, agent: "claude", status: "REVIEW", report: "x", pr_url: PR });
-    await env.DB.prepare("UPDATE tasks SET review_feedback = 'fix it', review_rounds = 1 WHERE project_id = ?1 AND seq_num = 1")
+    await env.DB.prepare("UPDATE tasks SET review_feedback = 'fix it', review_rounds = 1, reviewed_at = 1 WHERE project_id = ?1 AND seq_num = 1")
       .bind(projectId)
       .run();
 
     const reset = await wf.updateTask(h.env, h.coord, { project_slug: slug, task: 1, reset: true });
     expect(reset).toMatchObject({ status: "PENDING", claimedBy: null, report: null, reviewFeedback: null, reviewRounds: 0, implementedBy: null });
+    const row = await env.DB.prepare("SELECT reviewed_at FROM tasks WHERE id = ?1").bind(reset.id).first<{ reviewed_at: number | null }>();
+    expect(row?.reviewed_at).toBeNull();
   });
 
   it("releases the claimant's file locks and clears the lease", async () => {
@@ -81,8 +83,18 @@ describe("update_task reset", () => {
     const { task } = await wf.claimTask(h.env, h.coord, { project_slug: slug, task: 1, agent: "claude" });
     await h.coord.acquireFileLock({ path: "a.ts", agent: "claude", taskId: task.id });
 
-    const reset = await wf.updateTask(h.env, h.coord, { project_slug: slug, task: 1, reset: true });
+    // The cleanup runs while the old claim is still stored, so it can never hit a newer claim's locks.
+    const holderAtCleanup: (string | null)[] = [];
+    const coord: wf.CoordinatorApi = {
+      ...h.coord,
+      releaseTaskFileLocks: async (input) => {
+        holderAtCleanup.push((await wf.getTask(h.env, task.projectId, 1)).claimedBy);
+        return h.coord.releaseTaskFileLocks(input);
+      },
+    };
+    const reset = await wf.updateTask(h.env, coord, { project_slug: slug, task: 1, reset: true });
     expect(reset).toMatchObject({ status: "PENDING", claimedBy: null, leaseExpiresAt: null });
+    expect(holderAtCleanup).toEqual(["claude"]);
     expect(await h.coord.listFileLocks()).toEqual([]);
   });
 
@@ -97,13 +109,13 @@ describe("update_task reset", () => {
           get(target, prop, receiver) {
             if (prop !== "prepare") return Reflect.get(target, prop, receiver);
             return (sql: string) => {
-              // Simulate a concurrent claim right before the reset is written.
+              // A concurrent claim lands in the same millisecond: updated_at does not change.
               if (sql.startsWith("UPDATE tasks SET") && sql.includes("status = ?")) {
                 return {
                   bind: (...args: unknown[]) => ({
                     run: async () => {
                       await target
-                        .prepare("UPDATE tasks SET status = 'IN_PROGRESS', claimed_by = 'claude', updated_at = updated_at + 1 WHERE project_id = ?1")
+                        .prepare("UPDATE tasks SET status = 'IN_PROGRESS', claimed_by = 'claude' WHERE project_id = ?1")
                         .bind(projectId)
                         .run();
                       return target.prepare(sql).bind(...args).run();
