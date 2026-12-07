@@ -132,6 +132,24 @@ export function sanitizeSearchQuery(raw: unknown): string {
   return query;
 }
 
+/** Git modes of regular files; symlinks (120000) and submodules (160000) are never indexed. */
+const REGULAR_FILE_MODES: ReadonlySet<string> = new Set(["100644", "100755"]);
+
+interface GitTreeEntry {
+  readonly path: string;
+  readonly mode: string;
+  readonly type: string;
+  readonly sha: string;
+  readonly size?: number;
+}
+
+/** What the indexer may read at a path, resolved from the commit's Git tree (never the Contents API). */
+export type IndexableFile =
+  | { readonly kind: "file"; readonly path: string; readonly blobSha: string; readonly sizeBytes: number; readonly bytes: Uint8Array }
+  | { readonly kind: "absent" }
+  | { readonly kind: "not_regular"; readonly mode: string }
+  | { readonly kind: "too_large"; readonly sizeBytes: number };
+
 function encodePath(path: string): string {
   return path.split("/").map(encodeURIComponent).join("/");
 }
@@ -333,6 +351,55 @@ export class GitHubClient {
       base64 = blob.encoding === "base64" ? blob.content : "";
     }
     return { path, blobSha: meta.sha, sizeBytes: meta.size, bytes: decodeBase64(base64) };
+  }
+
+  /**
+   * File for indexing at `ref`. Unlike getRawFile (Contents API, which follows symlinks and serves
+   * the target), it resolves the entry in the Git tree and only downloads regular files, by blob SHA.
+   * `absent` is returned only when a readable tree proves it; a 404 that could mean lost access
+   * throws, so the caller retries instead of deleting vectors.
+   */
+  async getIndexableFile(rawPath: string, ref: string, maxBytes: number = MAX_FILE_BYTES): Promise<IndexableFile> {
+    const path = validateRepoPath(rawPath);
+    const segments = path.split("/");
+    const name = segments.pop() ?? path;
+    const entry = await this.findTreeEntry(ref, segments, name, path);
+    if (entry === null) return { kind: "absent" };
+    if (entry.type !== "blob" || !REGULAR_FILE_MODES.has(entry.mode)) return { kind: "not_regular", mode: entry.mode };
+    const sizeBytes = entry.size ?? 0;
+    if (sizeBytes > maxBytes) return { kind: "too_large", sizeBytes };
+    const blob = await this.request<{ content: string; encoding: string }>("GET", this.repoPath(`/git/blobs/${entry.sha}`));
+    return { kind: "file", path, blobSha: entry.sha, sizeBytes, bytes: decodeBase64(blob.encoding === "base64" ? blob.content : "") };
+  }
+
+  /**
+   * Entry `name` under directory `segments`, or null when provably absent. Walks down from the
+   * commit's root tree by the SHAs of each subtree (documented Get-a-tree calls only). Absence is
+   * proven only by a complete (non-truncated) listing that lacks the next segment, or has it as a
+   * non-directory; any 404 on the way (lost access, missing commit) throws instead.
+   */
+  private async findTreeEntry(ref: string, segments: readonly string[], name: string, path: string): Promise<GitTreeEntry | null> {
+    const unconfirmed = (why: string): GitHubApiError =>
+      new GitHubApiError(404, `cannot confirm whether '${path}' exists at ${ref} (${why})`, "git/trees");
+    let treeSha = ref;
+    for (const step of [...segments, name]) {
+      let listing: { truncated: boolean; tree: GitTreeEntry[] };
+      try {
+        listing = await this.request<{ truncated: boolean; tree: GitTreeEntry[] }>("GET", this.repoPath(`/git/trees/${encodeURIComponent(treeSha)}`));
+      } catch (error) {
+        if (error instanceof GitHubApiError && error.status === 404) throw unconfirmed("tree not readable");
+        throw error;
+      }
+      const entry = listing.tree.find((e) => e.path === step);
+      if (entry === undefined) {
+        if (listing.truncated) throw unconfirmed("truncated tree");
+        return null;
+      }
+      if (step === name) return entry;
+      if (entry.type !== "tree") return null; // a file where a directory was expected
+      treeSha = entry.sha;
+    }
+    return null;
   }
 
   async getFile(rawPath: string, options: { ref?: string; startLine?: number; endLine?: number } = {}): Promise<FileSlice> {
