@@ -214,7 +214,10 @@ export async function queryMemory(env: MemoryEnv, input: QueryMemoryInput = {}):
     .slice(0, limit);
 }
 
-/** Most recent tagged memories ranked per query (one embedding call: the query plus these). */
+/**
+ * Most recent tagged memories ranked per query (one embedding call: the query plus these). Older
+ * tagged memories are not considered: accepted limit, see docs/DECISIONS.md (2026-12-07).
+ */
 const TAGGED_RANK_CANDIDATES = 49;
 
 function cosine(a: readonly number[], b: readonly number[]): number {

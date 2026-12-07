@@ -472,7 +472,8 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
   tools.registerTool(
     "query_memory",
     {
-      description: "Busca semântica em memórias/ADRs (sem query: mais recentes), com filtros.",
+      description:
+        "Busca semântica em memórias/ADRs (sem query: mais recentes), com filtros. Com query e tags, ranqueia só as 49 memórias mais recentes que têm todas as tags.",
       inputSchema: { query: z.string().optional(), project_slug: project.optional(), category: category.optional(), tags: z.array(z.string()).optional(), limit: z.number().int().min(1).max(50).optional() },
       annotations: READ,
     },
