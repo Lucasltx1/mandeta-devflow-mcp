@@ -83,7 +83,7 @@ describe("update_task reset", () => {
     const { task } = await wf.claimTask(h.env, h.coord, { project_slug: slug, task: 1, agent: "claude" });
     await h.coord.acquireFileLock({ path: "a.ts", agent: "claude", taskId: task.id });
 
-    // The cleanup runs while the old claim is still stored, so it can never hit a newer claim's locks.
+    // The cleanup runs only after the reset is stored (a rejected reset keeps the locks; see atomicity.test.ts).
     const holderAtCleanup: (string | null)[] = [];
     const coord: wf.CoordinatorApi = {
       ...h.coord,
@@ -94,7 +94,7 @@ describe("update_task reset", () => {
     };
     const reset = await wf.updateTask(h.env, coord, { project_slug: slug, task: 1, reset: true });
     expect(reset).toMatchObject({ status: "PENDING", claimedBy: null, leaseExpiresAt: null });
-    expect(holderAtCleanup).toEqual(["claude"]);
+    expect(holderAtCleanup).toEqual([null]);
     expect(await h.coord.listFileLocks()).toEqual([]);
   });
 

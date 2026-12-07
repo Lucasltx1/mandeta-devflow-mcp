@@ -12,7 +12,7 @@ import { ServiceError, agentId, invalid, oneOf, optString, reqString } from "./e
 import { enforceDemotion } from "./stats";
 import { assertHeavy } from "./tiers";
 import { formatWebsiteSecurityEvidence } from "./website-security";
-import { agentMatchesAssignee, getProject, getTask, getTaskById, resumeParentIfDone, rootAgent, type Task, type WorkflowEnv } from "./workflow";
+import { agentMatchesAssignee, getProject, getTask, getTaskById, resumeParentStatement, rootAgent, type Task, type WorkflowEnv } from "./workflow";
 
 export { rootAgent };
 
@@ -80,8 +80,12 @@ async function recordVerdict(env: WorkflowEnv, task: Task, agent: string, verdic
             WHERE id = ?4 AND status = 'REVIEW' RETURNING id`,
         );
   // Pin the reviewer's family (codex, not codex:a) so another subagent of it can review later rounds.
-  const updated = await stmt.bind(rootAgent(agent), feedback, now, task.id).first<{ id: number }>();
-  if (updated === null) throw new ServiceError("conflict", `task ${task.seq} left REVIEW while it was being reviewed`);
+  // An approved last child resumes its split parent in the same transaction.
+  const [updated] = await env.DB.batch<{ id: number }>([
+    stmt.bind(rootAgent(agent), feedback, now, task.id),
+    ...(verdict === "APPROVED" && task.parentTaskId !== null ? [resumeParentStatement(env, task.parentTaskId, now)] : []),
+  ]);
+  if ((updated?.results.length ?? 0) === 0) throw new ServiceError("conflict", `task ${task.seq} left REVIEW while it was being reviewed`);
 }
 
 export async function reviewTask(
@@ -114,7 +118,6 @@ export async function reviewTask(
 
   await recordVerdict(env, task, agent, verdict, feedback);
   log.info("task.reviewed", { taskId: task.id, agent, verdict, pr: prNumber });
-  if (verdict === "APPROVED") await resumeParentIfDone(env, task);
   const implementer = task.implementedBy ?? task.assignee;
   if (implementer !== null) {
     // Automatic demotion never blocks a verdict that is already recorded.
