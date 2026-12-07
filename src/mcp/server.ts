@@ -20,6 +20,7 @@ import { logger } from "../logger";
 import { executeCommand } from "../services/command-interpreter";
 import { getContextPack } from "../services/context-pack";
 import { ServiceError } from "../services/errors";
+import { accessDenial, isGuardedTool } from "./access";
 import { backfillMemoryVectors, queryMemory, saveMemory } from "../services/memory";
 import { AGENT_CAPABILITIES, configureAgentProfile, listAgentProfiles, recommendAgents, rebalanceTasks, setAgentQuota, setAgentTier } from "../services/rebalancer";
 import { reviewTask } from "../services/review";
@@ -38,6 +39,8 @@ export interface McpDeps {
   readonly env: AppEnv;
   readonly coord: workflow.CoordinatorApi;
   readonly readOnly?: boolean;
+  /** Agent family of an agent-bound credential; undefined for operator credentials. */
+  readonly agent?: string;
 }
 
 type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean };
@@ -53,6 +56,28 @@ export function toolError(error: unknown): ToolResult {
   if (error instanceof ConfigError) return message("not_configured: a required secret or variable is missing on the server");
   log.error("mcp.tool_failed", { error });
   return message("internal_error: unexpected failure (see server logs)");
+}
+
+type ToolCallback = (...args: unknown[]) => unknown;
+
+/**
+ * Registrar for an agent-bound credential: guarded tools first check src/mcp/access.ts; `command`
+ * without `agent` runs as the credential's family instead of the anonymous "user".
+ */
+function agentRegistrar(server: McpServer, family: string): Pick<McpServer, "registerTool"> {
+  const wrap = (name: string, cb: ToolCallback): ToolCallback => {
+    if (!isGuardedTool(name)) return cb;
+    return (args: unknown, ...rest: unknown[]) => {
+      const input = (args ?? {}) as Record<string, unknown>;
+      const denial = accessDenial(name, input, family);
+      if (denial !== null) return toolError(denial);
+      const scoped = name === "command" && input.agent === undefined ? { ...input, agent: family } : input;
+      return cb(scoped, ...rest);
+    };
+  };
+  const registerTool = (name: string, config: unknown, cb: ToolCallback) =>
+    server.registerTool(name, config as never, wrap(name, cb) as never);
+  return { registerTool: registerTool as unknown as McpServer["registerTool"] };
 }
 
 async function run(fn: () => Promise<unknown>): Promise<ToolResult> {
@@ -102,7 +127,7 @@ const READ = { readOnlyHint: true, openWorldHint: false } as const;
 const WRITE = { readOnlyHint: false, destructiveHint: false } as const;
 const GITHUB_WRITE = { readOnlyHint: false, destructiveHint: false, openWorldHint: true } as const;
 
-export function buildMcpServer({ env, coord, readOnly }: McpDeps): McpServer {
+export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpDeps): McpServer {
   const server = new McpServer({ name: MCP_SERVER_NAME, version: MCP_SERVER_VERSION }, {
     instructions: "Ao delegar uma análise curta a um especialista DevFlow, use run_specialist_local se o cliente oferecer essa ferramenta. Sem executor local, route_specialist informa a rota com base nas famílias disponíveis. Se a rota for native, use a delegação do próprio cliente. Não envie o conteúdo da análise a route_specialist.",
   });
@@ -125,11 +150,12 @@ export function buildMcpServer({ env, coord, readOnly }: McpDeps): McpServer {
     annotations: READ,
   }, (a) => run(async () => routeSpecialist(a.role, a.available_families ?? [])));
   if (readOnly === true) return server;
+  const tools = boundAgent === undefined ? server : agentRegistrar(server, boundAgent);
 
   const github = (): GitHubClient => new GitHubClient(env);
 
   // ------------------------------------------------------------------ natural language
-  server.registerTool(
+  tools.registerTool(
     "command",
     {
       description:
@@ -137,11 +163,11 @@ export function buildMcpServer({ env, coord, readOnly }: McpDeps): McpServer {
       inputSchema: { text: z.string().max(2000), project_slug: project.optional(), confirm: z.boolean().optional(), agent: agent.optional() },
       annotations: WRITE,
     },
-    (a) => run(() => executeCommand(env, coord, a)),
+    (a) => run(() => executeCommand(env, coord, a, { operator: boundAgent === undefined })),
   );
 
   // ------------------------------------------------------------------ workflow
-  server.registerTool(
+  tools.registerTool(
     "create_project",
     {
       description: "Cria projeto com tarefas (depends_on usa o número da tarefa, 1-based).",
@@ -157,7 +183,7 @@ export function buildMcpServer({ env, coord, readOnly }: McpDeps): McpServer {
     },
     (a) => run(() => workflow.createProject(env, a)),
   );
-  server.registerTool(
+  tools.registerTool(
     "claim_task",
     {
       description: "Reivindica atomicamente uma tarefa (sem 'task': a próxima pronta do agente). Valida assignee e dependências.",
@@ -166,7 +192,7 @@ export function buildMcpServer({ env, coord, readOnly }: McpDeps): McpServer {
     },
     (a) => run(() => workflow.claimTask(env, coord, a)),
   );
-  server.registerTool(
+  tools.registerTool(
     "heartbeat_task",
     {
       description:
@@ -193,7 +219,7 @@ export function buildMcpServer({ env, coord, readOnly }: McpDeps): McpServer {
     },
     (a) => run(() => workflow.heartbeatTask(env, coord, a)),
   );
-  server.registerTool(
+  tools.registerTool(
     "handoff_task",
     {
       description: "Transfere a tarefa para outro agente com resumo estruturado (volta a PENDING, libera lease e locks).",
@@ -210,7 +236,7 @@ export function buildMcpServer({ env, coord, readOnly }: McpDeps): McpServer {
     },
     (a) => run(() => workflow.handoffTask(env, coord, a)),
   );
-  server.registerTool(
+  tools.registerTool(
     "complete_task",
     {
       description: "Conclui a tarefa reivindicada com relatório. Tarefas com PR ou com segurança de sites exigem REVIEW por outra família.",
@@ -227,7 +253,7 @@ export function buildMcpServer({ env, coord, readOnly }: McpDeps): McpServer {
     },
     (a) => run(() => workflow.completeTask(env, coord, a)),
   );
-  server.registerTool(
+  tools.registerTool(
     "update_task",
     {
       description: "Edita tarefa não concluída (texto, assignee, dependências) ou reset=true para refazer.",
@@ -250,7 +276,7 @@ export function buildMcpServer({ env, coord, readOnly }: McpDeps): McpServer {
     },
     (a) => run(() => workflow.updateTask(env, coord, a)),
   );
-  server.registerTool(
+  tools.registerTool(
     "split_task",
     {
       description: `Só agente heavy: divide uma tarefa que detém ou possui em até ${MAX_SUBTASKS} subtarefas (weight light por padrão, sem netas). A tarefa-mãe fica BLOCKED e volta PENDING para quem dividiu quando todas as filhas estiverem COMPLETE.`,
@@ -259,7 +285,7 @@ export function buildMcpServer({ env, coord, readOnly }: McpDeps): McpServer {
     },
     (a) => run(() => splitTask(env, coord, a)),
   );
-  server.registerTool(
+  tools.registerTool(
     "review_task",
     {
       description:
@@ -285,7 +311,7 @@ export function buildMcpServer({ env, coord, readOnly }: McpDeps): McpServer {
 
   // ------------------------------------------------------------------ skills (v2, task 19)
   const skillName = z.string().describe("Nome da skill: [a-z0-9-], até 64 caracteres");
-  server.registerTool(
+  tools.registerTool(
     "propose_skill",
     {
       description:
@@ -295,7 +321,7 @@ export function buildMcpServer({ env, coord, readOnly }: McpDeps): McpServer {
     },
     (a) => run(() => proposeSkill(env, github(), a)),
   );
-  server.registerTool(
+  tools.registerTool(
     "review_skill",
     {
       description:
@@ -305,7 +331,7 @@ export function buildMcpServer({ env, coord, readOnly }: McpDeps): McpServer {
     },
     (a) => run(() => reviewSkill(env, github(), a)),
   );
-  server.registerTool(
+  tools.registerTool(
     "revoke_skill",
     {
       description: "Qualquer agente: revoga a skill na hora (sai de list_skills). Se estava ACTIVE, abre um PR removendo o arquivo; falha nesse PR é reportada sem desfazer a revogação.",
@@ -314,19 +340,19 @@ export function buildMcpServer({ env, coord, readOnly }: McpDeps): McpServer {
     },
     (a) => run(() => revokeSkill(env, github(), a)),
   );
-  server.registerTool(
+  tools.registerTool(
     "list_skills",
     { description: "Lista as skills ACTIVE (nome, versão, descrição, autor, content_sha).", inputSchema: {}, annotations: READ },
     () => run(() => listSkills(env)),
   );
-  server.registerTool(
+  tools.registerTool(
     "get_skill",
     { description: "Conteúdo de uma skill ACTIVE, com content_sha.", inputSchema: { name: skillName }, annotations: READ },
     (a) => run(() => getSkill(env, a)),
   );
 
   // ------------------------------------------------------------------ coordination & context
-  server.registerTool(
+  tools.registerTool(
     "acquire_file_lock",
     {
       description: "Trava um caminho (arquivo ou diretório) para o agente; conflita com locks de outros agentes no mesmo path, ancestral ou descendente.",
@@ -342,12 +368,12 @@ export function buildMcpServer({ env, coord, readOnly }: McpDeps): McpServer {
         return coord.acquireFileLock({ path: a.path, agent: a.agent, taskId, ...(a.ttl_sec === undefined ? {} : { ttlSec: a.ttl_sec }) });
       }),
   );
-  server.registerTool(
+  tools.registerTool(
     "release_file_lock",
     { description: "Libera um lock que o agente detém.", inputSchema: { path: z.string(), agent }, annotations: WRITE },
     (a) => run(() => coord.releaseFileLock(a)),
   );
-  server.registerTool(
+  tools.registerTool(
     "set_agent_quota",
     {
       description: "Define a cota do agente; com rebalance=true move as tarefas pendentes/bloqueadas dele.",
@@ -356,7 +382,7 @@ export function buildMcpServer({ env, coord, readOnly }: McpDeps): McpServer {
     },
     (a) => run(() => setAgentQuota(env, a)),
   );
-  server.registerTool(
+  tools.registerTool(
     "set_agent_tier",
     {
       description: "Operador: define o nível da família do agente. heavy faz tarefas pesadas, revisa e divide; light e probation só tarefas light (trabalho de probation sempre vai para REVIEW).",
@@ -365,7 +391,7 @@ export function buildMcpServer({ env, coord, readOnly }: McpDeps): McpServer {
     },
     (a) => run(() => setAgentTier(env, a)),
   );
-  server.registerTool(
+  tools.registerTool(
     "agent_stats",
     {
       description:
@@ -375,12 +401,12 @@ export function buildMcpServer({ env, coord, readOnly }: McpDeps): McpServer {
     },
     (a) => run(() => agentStats(env, a)),
   );
-  server.registerTool(
+  tools.registerTool(
     "list_agent_profiles",
     { description: "Lista famílias cadastradas, capacidades, cota e elegibilidade para roteamento.", inputSchema: {}, annotations: READ },
     () => run(() => listAgentProfiles(env)),
   );
-  server.registerTool(
+  tools.registerTool(
     "configure_agent_profile",
     {
       description: "Cadastra ou atualiza uma família de agentes. Perfis novos só recebem tarefas automaticamente com routing_enabled=true.",
@@ -392,7 +418,7 @@ export function buildMcpServer({ env, coord, readOnly }: McpDeps): McpServer {
     },
     (a) => run(() => configureAgentProfile(env, a)),
   );
-  server.registerTool(
+  tools.registerTool(
     "recommend_agents",
     {
       description: "Sugere candidatos disponíveis por capacidade, peso e carga, sem redistribuir tarefas.",
@@ -401,7 +427,7 @@ export function buildMcpServer({ env, coord, readOnly }: McpDeps): McpServer {
     },
     (a) => run(() => recommendAgents(env, a)),
   );
-  server.registerTool(
+  tools.registerTool(
     "rebalance_tasks",
     {
       description: "Redistribui tarefas pendentes/bloqueadas para agentes disponíveis e capazes. Use dry_run=true para ver o plano.",
@@ -410,7 +436,7 @@ export function buildMcpServer({ env, coord, readOnly }: McpDeps): McpServer {
     },
     (a) => run(() => rebalanceTasks(env, a)),
   );
-  server.registerTool(
+  tools.registerTool(
     "get_context_pack",
     {
       description: "Pacote compacto (tarefa, spec, ADRs, trechos de código, locks) dentro de max_tokens.",
@@ -432,7 +458,7 @@ export function buildMcpServer({ env, coord, readOnly }: McpDeps): McpServer {
   );
 
   // ------------------------------------------------------------------ memory
-  server.registerTool(
+  tools.registerTool(
     "save_memory",
     {
       description: "Salva ADR, armadilha, convenção ou nota de handoff (D1 + Vectorize).",
@@ -441,7 +467,7 @@ export function buildMcpServer({ env, coord, readOnly }: McpDeps): McpServer {
     },
     (a) => run(() => saveMemory(env, a)),
   );
-  server.registerTool(
+  tools.registerTool(
     "query_memory",
     {
       description: "Busca semântica em memórias/ADRs (sem query: mais recentes), com filtros.",
@@ -452,7 +478,7 @@ export function buildMcpServer({ env, coord, readOnly }: McpDeps): McpServer {
   );
 
   // ------------------------------------------------------------------ GitHub & index (read)
-  server.registerTool(
+  tools.registerTool(
     "semantic_search",
     {
       description: "Busca semântica no repositório (repo-code) ou memórias (agent-memory): path, start_line, end_line, blob_sha, score.",
@@ -475,12 +501,12 @@ export function buildMcpServer({ env, coord, readOnly }: McpDeps): McpServer {
         }),
       ),
   );
-  server.registerTool(
+  tools.registerTool(
     "get_tree",
     { description: "Árvore de arquivos (filtro opcional por diretório).", inputSchema: { ref: z.string().optional(), path: z.string().optional() }, annotations: READ },
     (a) => run(() => github().getTree({ ...(a.ref === undefined ? {} : { ref: a.ref }), ...(a.path === undefined ? {} : { path: a.path }) })),
   );
-  server.registerTool(
+  tools.registerTool(
     "get_file",
     {
       description: "Lê um arquivo exato, opcionalmente só o intervalo de linhas (1-based, inclusivo).",
@@ -496,12 +522,12 @@ export function buildMcpServer({ env, coord, readOnly }: McpDeps): McpServer {
         }),
       ),
   );
-  server.registerTool(
+  tools.registerTool(
     "search_code",
     { description: "Busca textual do GitHub restrita ao repositório configurado.", inputSchema: { query: z.string(), limit: z.number().int().min(1).max(50).optional() }, annotations: READ },
     (a) => run(() => github().searchCode(a.query, a.limit === undefined ? {} : { limit: a.limit })),
   );
-  server.registerTool(
+  tools.registerTool(
     "recent_commits",
     { description: "Commits recentes (opcional: ref, path).", inputSchema: { ref: z.string().optional(), path: z.string().optional(), limit: z.number().int().min(1).max(100).optional() }, annotations: READ },
     (a) =>
@@ -513,17 +539,17 @@ export function buildMcpServer({ env, coord, readOnly }: McpDeps): McpServer {
         }),
       ),
   );
-  server.registerTool(
+  tools.registerTool(
     "list_pull_requests",
     { description: "Lista PRs.", inputSchema: { state: z.enum(["open", "closed", "all"]).optional(), limit: z.number().int().min(1).max(100).optional() }, annotations: READ },
     (a) => run(() => github().listPullRequests({ ...(a.state === undefined ? {} : { state: a.state }), ...(a.limit === undefined ? {} : { limit: a.limit }) })),
   );
-  server.registerTool(
+  tools.registerTool(
     "get_pr_diff",
     { description: "Diff de um PR (truncado em max_bytes).", inputSchema: { number: z.number().int().positive(), max_bytes: z.number().int().min(1024).max(1_000_000).optional() }, annotations: READ },
     (a) => run(() => github().getPrDiff(a.number, a.max_bytes === undefined ? {} : { maxBytes: a.max_bytes })),
   );
-  server.registerTool(
+  tools.registerTool(
     "trigger_reindex",
     {
       description:
@@ -544,7 +570,7 @@ export function buildMcpServer({ env, coord, readOnly }: McpDeps): McpServer {
         return { ...files, target, memories: withMemories ? await backfillMemoryVectors(env, target, a.memory_after_id ?? 0) : null };
       }),
   );
-  server.registerTool(
+  tools.registerTool(
     "vector_eval",
     {
       description: `Compara índice ativo × candidato em consultas-ouro (recall@k e MRR). Sem queries, usa ${GOLDEN_QUERIES_PATH} da branch padrão.`,
@@ -558,12 +584,12 @@ export function buildMcpServer({ env, coord, readOnly }: McpDeps): McpServer {
   );
 
   // ------------------------------------------------------------------ GitHub (guarded writes)
-  server.registerTool(
+  tools.registerTool(
     "create_branch",
     { description: "Cria branch de trabalho (nunca a branch padrão).", inputSchema: { name: z.string(), from_ref: z.string().optional() }, annotations: GITHUB_WRITE },
     (a) => run(() => github().createBranch(a.name, a.from_ref)),
   );
-  server.registerTool(
+  tools.registerTool(
     "commit_files",
     {
       description: "Commit em lote via Git Data API numa branch de trabalho (escrita na branch padrão é recusada).",
@@ -590,7 +616,7 @@ export function buildMcpServer({ env, coord, readOnly }: McpDeps): McpServer {
         });
       }),
   );
-  server.registerTool(
+  tools.registerTool(
     "open_pull_request",
     {
       description: "Abre PR da branch de trabalho para a base (padrão: branch padrão).",
@@ -608,7 +634,7 @@ export function buildMcpServer({ env, coord, readOnly }: McpDeps): McpServer {
         }),
       ),
   );
-  server.registerTool(
+  tools.registerTool(
     "comment_pr",
     {
       description: "Comenta num PR. Não publica vereditos devflow-review ou devflow-recovery.",

@@ -8,6 +8,8 @@ import type { AgentCoordinatorDO } from "./do/coordinator";
 export interface AppSecrets {
   readonly MCP_AUTH_TOKEN?: string;
   readonly MCP_READ_ONLY_TOKEN?: string;
+  /** JSON object `{ "<family>": "<token>" }`: one bearer per agent family (see src/auth.ts). */
+  readonly MCP_AGENT_TOKENS?: string;
   readonly GITHUB_TOKEN?: string;
   readonly GITHUB_WEBHOOK_SECRET?: string;
 }

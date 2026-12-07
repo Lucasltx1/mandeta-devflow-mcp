@@ -15,7 +15,15 @@ Qualquer outro caminho responde `404`. Tudo roda na Cloudflare; não é preciso 
 
 ### Conectar uma IA ao MCP (uma vez por computador)
 
-Toda IA se autentica no `/mcp` com o mesmo `MCP_AUTH_TOKEN` (veja [Onde encontrar cada item](#onde-encontrar-cada-item)). Guarde-o num gerenciador de senhas; nunca o envie por chat ou e-mail nem o commite.
+Sem `MCP_AGENT_TOKENS`, toda IA se autentica no `/mcp` com o mesmo `MCP_AUTH_TOKEN` (veja [Onde encontrar cada item](#onde-encontrar-cada-item)). Guarde-o num gerenciador de senhas; nunca o envie por chat ou e-mail nem o commite.
+
+**Um token por família de agente (recomendado)**
+
+Configure o segredo opcional `MCP_AGENT_TOKENS` com um JSON `{"claude": "<token>", "codex": "<token>"}`
+(tokens de 32+ caracteres, distintos entre si e do `MCP_AUTH_TOKEN`). Cada IA usa o token da própria família:
+ela só consegue agir como essa família (e seus subagentes) e não acessa as tools de operador
+(`set_agent_tier`, `set_agent_quota`, `configure_agent_profile`, `rebalance_tasks`, `update_task`, `trigger_reindex`).
+Com isso uma IA não aprova a própria tarefa nem se promove. Guarde o `MCP_AUTH_TOKEN` só para você (operador).
 
 **Acesso de consulta para clientes externos**
 

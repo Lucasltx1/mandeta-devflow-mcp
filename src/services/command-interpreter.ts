@@ -40,6 +40,8 @@ export type CommandEnv = MemoryEnv & IndexingEnv & { readonly INDEX_QUEUE: Queue
 
 const SENSITIVE_ACTIONS = new Set<CommandIntent["action"]>(["reassign_agent", "rebalance"]);
 export const isSensitive = (intent: CommandIntent): boolean => SENSITIVE_ACTIONS.has(intent.action);
+/** Actions that mirror operator-only tools (src/mcp/access.ts); agent credentials cannot run them. */
+const OPERATOR_ACTIONS = new Set<CommandIntent["action"]>(["set_quota", "reassign_agent", "rebalance", "reindex"]);
 
 // ---------------------------------------------------------------------------------------------
 // Deterministic rules (pure, exported for tests)
@@ -324,6 +326,7 @@ export async function executeCommand(
   env: CommandEnv,
   coord: CoordinatorApi,
   input: { text: unknown; project_slug?: unknown; confirm?: unknown; agent?: unknown },
+  options: { readonly operator?: boolean } = {},
 ): Promise<CommandResult> {
   const raw = reqString(input.text, "text", MAX_COMMAND_CHARS);
   const agent = typeof input.agent === "string" && input.agent !== "" ? input.agent : "user";
@@ -332,6 +335,9 @@ export async function executeCommand(
 
   if (intent.action === "unknown") {
     return { status: "unknown", intent, source, message: "Não entendi o comando.", examples: COMMAND_EXAMPLES };
+  }
+  if (options.operator === false && OPERATOR_ACTIONS.has(intent.action)) {
+    throw new ServiceError("forbidden", `'${intent.action}' is an operator action; agent credentials cannot run it`);
   }
   if (input.confirm !== undefined && typeof input.confirm !== "boolean") throw invalid("confirm must be a boolean");
   if (isSensitive(intent) && input.confirm !== true) {

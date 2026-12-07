@@ -37,7 +37,13 @@ async function route(request: Request, env: AppEnv): Promise<Response> {
   if (pathname === "/mcp") {
     const auth = await authenticate(request, env);
     if (!auth.ok) return authErrorResponse(auth);
-    return handleMcpRequest(request, { env, coord: coordinatorClient(env), readOnly: auth.principal.kind === "read_only_bearer" });
+    const { principal } = auth;
+    return handleMcpRequest(request, {
+      env,
+      coord: coordinatorClient(env),
+      readOnly: principal.kind === "read_only_bearer",
+      ...(principal.kind === "agent_bearer" ? { agent: principal.agent } : {}),
+    });
   }
   if (pathname === "/webhooks/github") return handleGithubWebhook(request, env, {
     // Built per call: a missing GITHUB_TOKEN only fails skill activation (logged), never the webhook.

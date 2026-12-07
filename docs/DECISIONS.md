@@ -1,5 +1,10 @@
 # DECISIONS
 
+## 2026-12-07 — Identidade do agente vinculada à credencial (v3, tarefa 1)
+- **Decisão (do operador, aprovada na auditoria cruzada):** cada família de agente recebe um bearer próprio em `MCP_AGENT_TOKENS`. Com ele, o argumento `agent` deixa de ser autodeclarado: só vale a família do token (e seus subagentes), e as tools de operador ficam vedadas.
+- **Motivo:** com um bearer único, qualquer agente podia aprovar a própria tarefa (`review_task(agent="codex")`), registrar duas aprovações de skill e se promover com `set_agent_tier`.
+- **Consequência:** a proteção só vale para clientes migrados para o token da própria família; `MCP_AUTH_TOKEN` continua com poder total e deve ficar só com o operador. Reportar a própria cota pelo MCP passa a exigir o operador.
+
 ## 2026-12-04 — Recuperação auditada de deploy bloqueado
 - **Decisão (do operador):** preservar o histórico e adicionar um workflow manual de recuperação, separado do deploy automático normal.
 - **Autorização:** somente uma issue aberta criada pelo release gate, com comentário de `OWNER` começando `devflow-recovery: APPROVED <head-sha>` e motivo, pode autorizar o recovery. O SHA deve coincidir com o `GITHUB_SHA` do workflow e o head atual de `main`, cuja associação de commit precisa apontar para PR mergeado com aprovação de IA; quem dispara deve ser o mesmo autor do comentário; CI precisa passar. O workflow aplica as migrações e publica, e só então move `deployed/production`.
