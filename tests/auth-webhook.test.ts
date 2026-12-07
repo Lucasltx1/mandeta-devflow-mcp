@@ -591,6 +591,38 @@ describe("GitHubClient.listPullRequestFiles", () => {
   });
 });
 
+describe("GitHubClient.listPullRequests", () => {
+  const client = (fetcher: typeof fetch) =>
+    new GitHubClient({ ...env, GITHUB_TOKEN: "t".repeat(40), GITHUB_REPO_OWNER: "acme", GITHUB_REPO_NAME: "app" } as never, { fetcher });
+  const pr = (n: number) => ({
+    number: n, title: `pr ${n}`, state: "open", html_url: `u${n}`, updated_at: "2026-01-01T00:00:00Z",
+    user: { login: "a" }, head: { ref: `h${n}` }, base: { ref: "main" },
+  });
+  const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+
+  it("pages: a full page points to the next one, a short page ends the listing", async () => {
+    const urls: string[] = [];
+    const fetcher = (count: number) => (async (input: RequestInfo | URL) => (urls.push(String(input instanceof Request ? input.url : input)), json(Array.from({ length: count }, (_, i) => pr(i + 1))))) as typeof fetch;
+
+    const first = await client(fetcher(2)).listPullRequests({ limit: 2 });
+    expect(first).toMatchObject({ page: 1, nextPage: 2 });
+    expect(first.pullRequests.map((p) => p.number)).toEqual([1, 2]);
+    expect(new URL(urls[0]!).searchParams.get("page")).toBe("1");
+    expect(new URL(urls[0]!).searchParams.get("per_page")).toBe("2");
+
+    const last = await client(fetcher(1)).listPullRequests({ limit: 2, page: 3 });
+    expect(last).toMatchObject({ page: 3, nextPage: null });
+    expect(new URL(urls[1]!).searchParams.get("page")).toBe("3");
+  });
+
+  it("rejects an invalid page before calling GitHub", async () => {
+    let calls = 0;
+    const c = client((async () => (calls++, json([]))) as typeof fetch);
+    for (const page of [0, -1, 1.5]) await expect(c.listPullRequests({ page })).rejects.toThrow(/page/);
+    expect(calls).toBe(0);
+  });
+});
+
 describe("GitHubClient default fetcher", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
