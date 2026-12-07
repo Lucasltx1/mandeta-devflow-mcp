@@ -242,6 +242,12 @@ describe("command interpreter", () => {
     ["reindex everything from zero", { action: "reindex", mode: "full" }],
     ["quais ADRs sobre autenticação?", { action: "query_memory", query: "autenticação?", category: "adr" }],
     ["contexto para claude tarefa 3", { action: "context_pack", agent: "claude", task: 3 }],
+    // An explicit search verb wins over the reindex and agent rules; memory searches stay memory.
+    ["busque por reindex", { action: "semantic_search", query: "reindex" }],
+    ["search for reindex full", { action: "semantic_search", query: "reindex full" }],
+    ["procure onde o codex passa para o claude", { action: "semantic_search", query: "onde o codex passa para o claude" }],
+    ["busca memórias sobre reindex", { action: "query_memory", query: "reindex", category: null }],
+    ["busque ADRs sobre reindexar", { action: "query_memory", query: "reindexar", category: "adr" }],
   ])("deterministic rules: %j", (text, intent) => {
     expect(interpretByRules(text)).toEqual(intent);
   });

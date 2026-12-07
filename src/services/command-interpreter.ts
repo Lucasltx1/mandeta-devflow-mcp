@@ -96,6 +96,15 @@ function matchAgents(n: string): CommandIntent | null {
   return null;
 }
 
+const SEARCH_RE = /^(?:busca|buscar|busque|procura|procurar|procure|encontra|encontrar|acha|ache|search|find|look for)\s+(?:por\s+|for\s+)?(.+)$/i;
+const MEMORY_RE = /\b(memorias?|memories|memory|adrs?|decisoes|decisions|pitfalls?|armadilhas|convencoes|conventions)\b/;
+
+function memoryIntent(text: string, n: string): CommandIntent {
+  const category = /\badrs?\b|decis/.test(n) ? "adr" : /pitfall|armadilha/.test(n) ? "pitfall" : /convenc|convention/.test(n) ? "convention" : null;
+  const about = /\b(?:sobre|about|de|on)\s+(.+)$/.exec(text.trim())?.[1] ?? text.trim();
+  return { action: "query_memory", query: about.slice(0, 500), category };
+}
+
 /** Rule-based interpretation. Returns null when no rule applies (→ AI fallback). */
 export function interpretByRules(text: string): CommandIntent | null {
   const n = normalize(text);
@@ -104,6 +113,12 @@ export function interpretByRules(text: string): CommandIntent | null {
 
   const save = matchSave(text);
   if (save !== null) return save;
+
+  // An explicit search verb names what to look for: "busque por reindex" is a search, not a reindex.
+  const search = SEARCH_RE.exec(text.trim());
+  if (search !== null) {
+    return MEMORY_RE.test(n) ? memoryIntent(text, n) : { action: "semantic_search", query: (search[1] ?? "").slice(0, 500) };
+  }
 
   if (/\b(re-?index|reindexa|reindexar|reindexe|reindexing)\b/.test(n)) {
     return { action: "reindex", mode: /\b(completo|completa|full|tudo|inteiro|all|zero)\b/.test(n) ? "full" : "incremental" };
@@ -118,16 +133,8 @@ export function interpretByRules(text: string): CommandIntent | null {
     if (agent !== undefined) return { action: "context_pack", agent, task: task === undefined ? null : Number(task) };
   }
 
-  if (/\b(memorias?|memories|memory|adrs?|decisoes|decisions|pitfalls?|armadilhas|convencoes|conventions)\b/.test(n)) {
-    const category = /\badrs?\b|decis/.test(n) ? "adr" : /pitfall|armadilha/.test(n) ? "pitfall" : /convenc|convention/.test(n) ? "convention" : null;
-    const about = /\b(?:sobre|about|de|on)\s+(.+)$/.exec(text.trim())?.[1] ?? text.trim();
-    return { action: "query_memory", query: about.slice(0, 500), category };
-  }
+  if (MEMORY_RE.test(n)) return memoryIntent(text, n);
 
-  const search = /^(?:busca|buscar|busque|procura|procurar|procure|encontra|encontrar|acha|ache|search|find|look for)\s+(?:por\s+|for\s+)?(.+)$/i.exec(
-    text.trim(),
-  );
-  if (search !== null) return { action: "semantic_search", query: (search[1] ?? "").slice(0, 500) };
   if (/^(onde|where)\b/.test(n)) return { action: "semantic_search", query: text.trim().slice(0, 500) };
 
   if (/(o que falta|que falta|status|progresso|andamento|pendencias|resumo|what'?s left|what is left|remaining|summary|progress)/.test(n)) {
