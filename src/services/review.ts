@@ -24,7 +24,7 @@ const MAX_FEEDBACK = 20_000;
 
 /** The GitHub operations review_task needs (GitHubClient in production, fakes in tests). */
 export interface PullRequestPort {
-  getPullRequestHead(number: number): Promise<{ headSha: string; state: string }>;
+  getPullRequestHead(number: number): Promise<{ headSha: string; state: string; merged?: boolean }>;
   commentPr(number: number, body: string): Promise<{ url: string }>;
 }
 
@@ -112,8 +112,10 @@ export async function reviewTask(
     throw new ServiceError("conflict", `task ${task.seq} PR is not in ${env.GITHUB_REPO_OWNER}/${env.GITHUB_REPO_NAME}; review it there`, { prUrl: task.prUrl });
   }
   const head = prNumber === null ? null : await pulls.getPullRequestHead(prNumber);
-  if (head !== null && head.state !== "open") {
-    throw new ServiceError("conflict", `task ${task.seq} PR #${prNumber} is ${head.state}; review only open pull requests`);
+  // A merged PR can still be reviewed after the fact (its head SHA is fixed and the verdict is posted
+  // there); a PR closed without merge never shipped anything, so there is nothing to review.
+  if (head !== null && head.state !== "open" && head.merged !== true) {
+    throw new ServiceError("conflict", `task ${task.seq} PR #${prNumber} was closed without merge; review open or merged pull requests`);
   }
   const headSha = head === null ? null : head.headSha;
 
