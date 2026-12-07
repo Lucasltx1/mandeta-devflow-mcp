@@ -116,6 +116,7 @@ Decisões do operador em 2026-12-03 (ver `docs/DECISIONS.md`). Tarefas 16 a 21.
 - `agent_profiles` ganha `tier` (`heavy|light|probation`). Padrões: `claude` e `codex` = `heavy`; `antigravity` = `light`; agentes novos (ex.: `deepseek`, `grok`) entram como `probation`. A família do agente é o prefixo antes de `:` ou `.` (regra já usada por `review_task`).
 - `tasks` ganha `weight` (`heavy|light`, padrão `heavy`) e `parent_task_id`. `claim_task`, `rebalance_tasks` e o handoff automático só entregam tarefa `heavy` a agente `heavy`; `light` e `probation` recebem só tarefas `light`.
 - Revisão (`review_task`) só por agente `heavy` de família diferente da do implementador. Tarefa concluída por agente `probation` sempre vai para `REVIEW`, com ou sem PR.
+- O PR da tarefa precisa estar aberto ou mergeado (revisão pós-merge, com o veredito preso ao head SHA do PR); PR fechado sem merge é recusado com `conflict` e a tarefa fica em `REVIEW`.
 - Profundidade máxima 2: um agente `heavy` pode dividir uma tarefa com `split_task(project_slug, task, agent, subtasks[])` em subtarefas (`parent_task_id` preenchido, sem netas). A tarefa-mãe fica `BLOCKED` até todas as filhas estarem `COMPLETE`, e então volta a `PENDING` para o agente que a dividiu consolidar. Limite de 8 subtarefas por divisão. Subagentes internos de um cliente (ex.: agents do Claude Code) não são camada do servidor: aparecem só como `familia:nome`.
 
 ### Checkpoint e handoff reativo

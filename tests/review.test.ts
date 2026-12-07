@@ -18,7 +18,7 @@ interface FakePulls extends PullRequestPort {
   readonly heads: number[];
 }
 
-function fakePulls(opts: { headFails?: boolean; commentFails?: boolean; state?: string } = {}): FakePulls {
+function fakePulls(opts: { headFails?: boolean; commentFails?: boolean; state?: string; merged?: boolean } = {}): FakePulls {
   const comments: { number: number; body: string }[] = [];
   const heads: number[] = [];
   return {
@@ -27,7 +27,7 @@ function fakePulls(opts: { headFails?: boolean; commentFails?: boolean; state?: 
     getPullRequestHead: async (number) => {
       heads.push(number);
       if (opts.headFails === true) throw new Error("GitHub down");
-      return { headSha: HEAD, state: opts.state ?? "open" };
+      return { headSha: HEAD, state: opts.state ?? "open", merged: opts.merged ?? false };
     },
     commentPr: async (number, body) => {
       if (opts.commentFails === true) throw new Error("comment refused");
@@ -280,6 +280,24 @@ describe("review hardening (independent review of task 14)", () => {
     await expect(reviewTask(h.env, pulls, { project_slug: slug, task: 1, agent: "codex", verdict: "APPROVED" })).rejects.toEqual(withCode("conflict"));
     expect(pulls.comments).toEqual([]);
     expect((await wf.getTask(h.env, (await wf.getProject(h.env, slug)).id, 1)).status).toBe("REVIEW");
+  });
+
+  it("reviews a merged PR after the fact: the verdict is recorded and posted on its head", async () => {
+    const h = harness();
+    const slug = await taskInReview(h);
+    const pulls = fakePulls({ state: "closed", merged: true });
+    const result = await reviewTask(h.env, pulls, { project_slug: slug, task: 1, agent: "codex", verdict: "APPROVED", feedback: "post-merge" });
+    expect(result.task.status).toBe("COMPLETE");
+    expect(pulls.comments).toHaveLength(1);
+    expect(pulls.comments[0]?.body).toMatch(new RegExp(`^devflow-review: APPROVED ${HEAD}`));
+  });
+
+  it("CHANGES_REQUESTED on a merged PR sends the task back to the implementer", async () => {
+    const h = harness();
+    const slug = await taskInReview(h);
+    const pulls = fakePulls({ state: "closed", merged: true });
+    const result = await reviewTask(h.env, pulls, { project_slug: slug, task: 1, agent: "codex", verdict: "CHANGES_REQUESTED", feedback: "fix in a follow-up" });
+    expect(result.task).toMatchObject({ status: "PENDING", assignee: "claude", reviewFeedback: "fix in a follow-up" });
   });
 
   it("refuses a REVIEW task whose implementer is unknown (legacy row)", async () => {

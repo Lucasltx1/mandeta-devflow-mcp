@@ -297,7 +297,7 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
     "review_task",
     {
       description:
-        "Revisa uma tarefa em REVIEW (agente diferente do implementador). APPROVED → COMPLETE; CHANGES_REQUESTED (feedback obrigatório) → volta PENDING ao implementador. Com PR no repositório, publica o veredito no PR (devflow-review: <VEREDITO> <head-sha> by <agent>).",
+        "Revisa uma tarefa em REVIEW (agente diferente do implementador). APPROVED → COMPLETE; CHANGES_REQUESTED (feedback obrigatório) → volta PENDING ao implementador. Com PR no repositório (aberto ou já mergeado; fechado sem merge é recusado), publica o veredito no PR (devflow-review: <VEREDITO> <head-sha> by <agent>).",
       inputSchema: {
         project_slug: project,
         task,
