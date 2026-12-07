@@ -52,6 +52,33 @@ describe("automatic deploy without mandatory approval", () => {
   });
 });
 
+describe("verdicts published after the merge (review racing the merge)", () => {
+  const AFTER = "2026-12-03T11:00:01Z";
+
+  it("an approval posted after the merge does not clear the PR", () => {
+    expect(evaluatePull(pull({ comments: [comment(`devflow-review: APPROVED ${HEAD}`, AFTER)] }), BRANCH))
+      .toMatchObject({ ok: false, reason: expect.stringContaining("no AI review verdict") });
+  });
+
+  it("changes requested after the merge neither block a deploy nor override an earlier approval", () => {
+    const lateVeto = comment(`devflow-review: CHANGES_REQUESTED ${HEAD}`, AFTER);
+    expect(evaluatePull(pull({ comments: [comment(`devflow-review: APPROVED ${HEAD}`), lateVeto] }), BRANCH)).toEqual({ ok: true });
+    expect(evaluatePull(pull({ comments: [lateVeto] }), BRANCH, false)).toEqual({ ok: true });
+  });
+
+  it("an approval edited after the merge counts as of its edit, so it no longer counts", () => {
+    expect(evaluatePull(pull({ comments: [comment(`devflow-review: APPROVED ${HEAD}`, AFTER)] }), BRANCH).ok).toBe(false);
+  });
+
+  it("a verdict at the exact merge instant still counts", () => {
+    expect(evaluatePull(pull({ comments: [comment(`devflow-review: APPROVED ${HEAD}`, "2026-12-03T11:00:00Z")] }), BRANCH)).toEqual({ ok: true });
+  });
+
+  it("fails closed on an invalid merge date", () => {
+    expect(evaluatePull(pull({ mergedAt: "not a date" }), BRANCH)).toMatchObject({ ok: false, reason: expect.stringContaining("merge date") });
+  });
+});
+
 describe("evaluatePull", () => {
   it("passes when the latest trusted verdict approves the exact head sha", () => {
     expect(evaluatePull(pull(), BRANCH)).toEqual({ ok: true });

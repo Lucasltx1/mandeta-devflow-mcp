@@ -81,6 +81,7 @@ Estado transacional no **Durable Object (`AgentCoordinatorDO`)**:
 
 - **Camada 1 — CI** (`.github/workflows/ci.yml`): `npm run typecheck` e `npm test` em todo PR.
 - **Revisão por IA**: `review_task` e `review_skill` registram os vereditos e preservam as regras do workflow de tarefas e skills. O deploy automático dispensa aprovação, mas um veredito confiável e vigente de CHANGES_REQUESTED ainda bloqueia.
+- **Só conta o que veio antes do merge**: o release gate (inclusive a checagem do head no recovery) ignora vereditos `devflow-review:` publicados ou editados depois do `merged_at` do PR. Um veredito que corre com o merge, ou chega depois, não libera nem bloqueia; vale como registro pós-merge.
 - **Limites da revisão**: o identificador `agent` é autodeclarado por clientes com acesso administrativo. O Worker continua bloqueando marcadores de revisão em `comment_pr` e alterações em `.github/` via `commit_files`.
 - **Merge**: o operador ou agente autorizado pode fazer merge após CI verde.
 - **Deploy** (`.github/workflows/deploy.yml`): ao atualizar `main`, executa CI no SHA publicado e verifica que todos os commits desde `deployed/production` vieram de PRs incorporados em `main`. As verificações não exigem comentário de aprovação. Com ambas verdes, aplica as migrações D1, publica o Worker e atualiza a tag.

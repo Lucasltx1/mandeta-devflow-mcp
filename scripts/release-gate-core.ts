@@ -6,7 +6,8 @@
  * exact head commit. Reviewers post the verdict as a PR comment whose first line is
  * `devflow-review: APPROVED <head-sha>` or `devflow-review: CHANGES_REQUESTED [<head-sha>]`.
  * Binding the approval to the head SHA (not to timestamps) means new commits always need a new
- * review, whatever their committer date.
+ * review, whatever their committer date. Verdicts posted or edited after the PR's merge are
+ * ignored: what ships is judged only by what was decided before it shipped.
  *
  * Pure logic only (no I/O), so it runs in tests and in scripts/release-gate.mjs under Node.
  */
@@ -79,6 +80,8 @@ export function evaluatePull(pull: GatePull, branch: string, requireReview = tru
     return { ok: false, reason: `PR #${pull.number} is not merged into ${branch}` };
   }
   const head = pull.headSha.toLowerCase();
+  const mergedAt = Date.parse(pull.mergedAt);
+  if (Number.isNaN(mergedAt)) return { ok: false, reason: `PR #${pull.number}: invalid merge date` };
   const verdicts: { parsed: ParsedVerdict; at: number }[] = [];
   for (const c of pull.comments) {
     if (!TRUSTED_ASSOCIATIONS.has(c.authorAssociation)) continue;
@@ -86,6 +89,9 @@ export function evaluatePull(pull: GatePull, branch: string, requireReview = tru
     if (parsed === null || (parsed.sha !== null && parsed.sha !== head)) continue;
     const at = Date.parse(c.updatedAt);
     if (Number.isNaN(at)) return { ok: false, reason: `PR #${pull.number}: invalid comment date` };
+    // Only what was decided before the PR shipped counts: a verdict posted (or edited) after the
+    // merge can neither clear an unreviewed PR nor veto one already approved (post-merge review).
+    if (at > mergedAt) continue;
     verdicts.push({ parsed, at });
   }
   verdicts.sort((a, b) => a.at - b.at);
