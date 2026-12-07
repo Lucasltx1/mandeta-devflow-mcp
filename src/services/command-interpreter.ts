@@ -24,7 +24,7 @@ const MAX_COMMAND_CHARS = 2_000;
 const KNOWN_AGENTS = ["claude", "codex", "antigravity"] as const;
 
 export type CommandIntent =
-  | { action: "project_status" }
+  | { action: "project_status"; detail?: true }
   | { action: "set_quota"; agent: string; quota: QuotaStatus }
   | { action: "reassign_agent"; from: string; to: string | null; quota: QuotaStatus | null }
   | { action: "rebalance" }
@@ -96,6 +96,15 @@ function matchAgents(n: string): CommandIntent | null {
   return null;
 }
 
+const SEARCH_RE = /^(?:busca|buscar|busque|procura|procurar|procure|encontra|encontrar|acha|ache|search|find|look for)\s+(?:por\s+|for\s+)?(.+)$/i;
+const MEMORY_RE = /\b(memorias?|memories|memory|adrs?|decisoes|decisions|pitfalls?|armadilhas|convencoes|conventions)\b/;
+
+function memoryIntent(text: string, n: string): CommandIntent {
+  const category = /\badrs?\b|decis/.test(n) ? "adr" : /pitfall|armadilha/.test(n) ? "pitfall" : /convenc|convention/.test(n) ? "convention" : null;
+  const about = /\b(?:sobre|about|de|on)\s+(.+)$/.exec(text.trim())?.[1] ?? text.trim();
+  return { action: "query_memory", query: about.slice(0, 500), category };
+}
+
 /** Rule-based interpretation. Returns null when no rule applies (→ AI fallback). */
 export function interpretByRules(text: string): CommandIntent | null {
   const n = normalize(text);
@@ -104,6 +113,12 @@ export function interpretByRules(text: string): CommandIntent | null {
 
   const save = matchSave(text);
   if (save !== null) return save;
+
+  // An explicit search verb names what to look for: "busque por reindex" is a search, not a reindex.
+  const search = SEARCH_RE.exec(text.trim());
+  if (search !== null) {
+    return MEMORY_RE.test(n) ? memoryIntent(text, n) : { action: "semantic_search", query: (search[1] ?? "").slice(0, 500) };
+  }
 
   if (/\b(re-?index|reindexa|reindexar|reindexe|reindexing)\b/.test(n)) {
     return { action: "reindex", mode: /\b(completo|completa|full|tudo|inteiro|all|zero)\b/.test(n) ? "full" : "incremental" };
@@ -118,20 +133,12 @@ export function interpretByRules(text: string): CommandIntent | null {
     if (agent !== undefined) return { action: "context_pack", agent, task: task === undefined ? null : Number(task) };
   }
 
-  if (/\b(memorias?|memories|memory|adrs?|decisoes|decisions|pitfalls?|armadilhas|convencoes|conventions)\b/.test(n)) {
-    const category = /\badrs?\b|decis/.test(n) ? "adr" : /pitfall|armadilha/.test(n) ? "pitfall" : /convenc|convention/.test(n) ? "convention" : null;
-    const about = /\b(?:sobre|about|de|on)\s+(.+)$/.exec(text.trim())?.[1] ?? text.trim();
-    return { action: "query_memory", query: about.slice(0, 500), category };
-  }
+  if (MEMORY_RE.test(n)) return memoryIntent(text, n);
 
-  const search = /^(?:busca|buscar|busque|procura|procurar|procure|encontra|encontrar|acha|ache|search|find|look for)\s+(?:por\s+|for\s+)?(.+)$/i.exec(
-    text.trim(),
-  );
-  if (search !== null) return { action: "semantic_search", query: (search[1] ?? "").slice(0, 500) };
   if (/^(onde|where)\b/.test(n)) return { action: "semantic_search", query: text.trim().slice(0, 500) };
 
   if (/(o que falta|que falta|status|progresso|andamento|pendencias|resumo|what'?s left|what is left|remaining|summary|progress)/.test(n)) {
-    return { action: "project_status" };
+    return /\b(detalhad[oa]s?|detalhes|details?|detailed|completo|full)\b/.test(n) ? { action: "project_status", detail: true } : { action: "project_status" };
   }
   return null;
 }
@@ -142,7 +149,7 @@ export function interpretByRules(text: string): CommandIntent | null {
 
 const AI_SYSTEM_PROMPT = `You convert a user's command (Portuguese or English) for a multi-agent dev workflow into ONE JSON object.
 Reply with JSON only. Allowed shapes:
-{"action":"project_status"}
+{"action":"project_status","detail":false}
 {"action":"set_quota","agent":"claude|codex|antigravity","quota":"available|throttled|exhausted"}
 {"action":"reassign_agent","from":"claude|codex|antigravity","to":"claude|codex|antigravity|null","quota":"exhausted|throttled|null"}
 {"action":"rebalance"}
@@ -167,6 +174,7 @@ export function validateIntent(raw: unknown): CommandIntent {
   const unknownIntent: CommandIntent = { action: "unknown" };
   switch (o.action) {
     case "project_status":
+      return o.detail === true ? { action: "project_status", detail: true } : { action: "project_status" };
     case "rebalance":
     case "help":
       return { action: o.action };
@@ -280,7 +288,7 @@ function describe(intent: CommandIntent): string {
 async function runIntent(env: CommandEnv, coord: CoordinatorApi, intent: CommandIntent, slug: string | null, agent: string): Promise<unknown> {
   switch (intent.action) {
     case "project_status":
-      return projectStatus(env, slug);
+      return projectStatus(env, slug, { detail: intent.detail === true });
     case "set_quota":
       return setAgentQuota(env, { agent_id: intent.agent, quota_status: intent.quota });
     case "reassign_agent": {

@@ -186,6 +186,24 @@ describe("memory", () => {
     expect(await queryMemory(h.env, { project_slug: slug, tags: ["security"] })).toHaveLength(2);
     expect((await queryMemory(h.env, { project_slug: slug, limit: 1 }))[0]?.title).toBe("Auth por access");
   });
+
+  it("filters tags in SQL, so an old tagged memory is found behind any number of newer ones", async () => {
+    const h = harness();
+    const { slug } = await seed(h.env);
+    const project = await env.DB.prepare("SELECT id FROM projects WHERE slug = ?1").bind(slug).first<{ id: number }>();
+    const row = (title: string, tags: string[], createdAt: number) =>
+      env.DB.prepare("INSERT INTO memories (project_id, category, title, content, tags_json, author_agent, created_at) VALUES (?1, 'adr', ?2, 'c', ?3, 'claude', ?4)")
+        .bind(project!.id, title, JSON.stringify(tags), createdAt);
+    await env.DB.batch([
+      row("old both", ["security", "d1"], 1),
+      row("old one tag", ["security"], 2),
+      ...Array.from({ length: 250 }, (_, i) => row(`newer ${i}`, ["noise"], 1000 + i)),
+    ]);
+
+    expect((await queryMemory(h.env, { project_slug: slug, tags: ["security"] })).map((m) => m.title)).toEqual(["old one tag", "old both"]);
+    expect((await queryMemory(h.env, { project_slug: slug, tags: ["D1", "security"] })).map((m) => m.title)).toEqual(["old both"]);
+    expect(await queryMemory(h.env, { project_slug: slug, tags: ["security", "missing"] })).toEqual([]);
+  });
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -232,6 +250,8 @@ describe("command interpreter", () => {
   it.each<[string, unknown]>([
     ["o que falta fazer?", { action: "project_status" }],
     ["What's left?", { action: "project_status" }],
+    ["status detalhado", { action: "project_status", detail: true }],
+    ["project status with details", { action: "project_status", detail: true }],
     ["codex sem token, passa tudo para o claude", { action: "reassign_agent", from: "codex", to: "claude", quota: "exhausted" }],
     ["move codex tasks to antigravity", { action: "reassign_agent", from: "codex", to: "antigravity", quota: null }],
     ["codex está sem cota", { action: "set_quota", agent: "codex", quota: "exhausted" }],
@@ -242,6 +262,12 @@ describe("command interpreter", () => {
     ["reindex everything from zero", { action: "reindex", mode: "full" }],
     ["quais ADRs sobre autenticação?", { action: "query_memory", query: "autenticação?", category: "adr" }],
     ["contexto para claude tarefa 3", { action: "context_pack", agent: "claude", task: 3 }],
+    // An explicit search verb wins over the reindex and agent rules; memory searches stay memory.
+    ["busque por reindex", { action: "semantic_search", query: "reindex" }],
+    ["search for reindex full", { action: "semantic_search", query: "reindex full" }],
+    ["procure onde o codex passa para o claude", { action: "semantic_search", query: "onde o codex passa para o claude" }],
+    ["busca memórias sobre reindex", { action: "query_memory", query: "reindex", category: null }],
+    ["busque ADRs sobre reindexar", { action: "query_memory", query: "reindexar", category: "adr" }],
   ])("deterministic rules: %j", (text, intent) => {
     expect(interpretByRules(text)).toEqual(intent);
   });

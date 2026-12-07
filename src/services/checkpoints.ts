@@ -124,6 +124,18 @@ export async function latestCheckpoint(env: { readonly DB: D1Database }, taskId:
   return row === null ? null : toStored(row);
 }
 
+/** Latest checkpoint of each task, in one query (lease sweeps load a whole batch at once). */
+export async function latestCheckpoints(env: { readonly DB: D1Database }, taskIds: readonly number[]): Promise<Map<number, StoredCheckpoint>> {
+  if (taskIds.length === 0) return new Map();
+  const { results } = await env.DB.prepare(
+    `SELECT * FROM task_checkpoints WHERE id IN (
+       SELECT MAX(id) FROM task_checkpoints WHERE task_id IN (SELECT value FROM json_each(?1)) GROUP BY task_id)`,
+  )
+    .bind(JSON.stringify(taskIds))
+    .all<CheckpointRow>();
+  return new Map(results.map((row) => [row.task_id, toStored(row)]));
+}
+
 export async function countCheckpoints(env: { readonly DB: D1Database }, taskId: number): Promise<number> {
   const row = await env.DB.prepare("SELECT count(*) AS n FROM task_checkpoints WHERE task_id = ?1").bind(taskId).first<{ n: number }>();
   return row?.n ?? 0;

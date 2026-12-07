@@ -137,8 +137,12 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
   });
   server.registerTool(
     "project_status",
-    { description: "Contagem por status, tarefas e próximas tarefas prontas.", inputSchema: { project_slug: project }, annotations: READ },
-    (a) => run(() => workflow.projectStatus(env, a.project_slug)),
+    {
+      description: "Contagem por status, resumo de cada tarefa e próximas tarefas prontas. detail=true inclui descrição, critérios, relatório e demais campos.",
+      inputSchema: { project_slug: project, detail: z.boolean().optional() },
+      annotations: READ,
+    },
+    (a) => run(() => workflow.projectStatus(env, a.project_slug, { detail: a.detail === true })),
   );
   server.registerTool(
     "index_status",
@@ -539,8 +543,19 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
   );
   tools.registerTool(
     "list_pull_requests",
-    { description: "Lista PRs.", inputSchema: { state: z.enum(["open", "closed", "all"]).optional(), limit: z.number().int().min(1).max(100).optional() }, annotations: READ },
-    (a) => run(() => github().listPullRequests({ ...(a.state === undefined ? {} : { state: a.state }), ...(a.limit === undefined ? {} : { limit: a.limit }) })),
+    {
+      description: "Lista PRs, mais recentes primeiro. Pagina com page; nextPage nulo encerra a lista.",
+      inputSchema: { state: z.enum(["open", "closed", "all"]).optional(), limit: z.number().int().min(1).max(100).optional(), page: z.number().int().min(1).max(1000).optional() },
+      annotations: READ,
+    },
+    (a) =>
+      run(() =>
+        github().listPullRequests({
+          ...(a.state === undefined ? {} : { state: a.state }),
+          ...(a.limit === undefined ? {} : { limit: a.limit }),
+          ...(a.page === undefined ? {} : { page: a.page }),
+        }),
+      ),
   );
   tools.registerTool(
     "get_pr_diff",

@@ -457,10 +457,12 @@ export class GitHubClient {
   }
 
   async listPullRequests(
-    options: { state?: "open" | "closed" | "all"; limit?: number } = {},
-  ): Promise<PullRequestSummary[]> {
+    options: { state?: "open" | "closed" | "all"; limit?: number; page?: number } = {},
+  ): Promise<{ pullRequests: PullRequestSummary[]; page: number; nextPage: number | null }> {
     const state = options.state ?? "open";
     if (!["open", "closed", "all"].includes(state)) throw new GitHubInputError("state must be open, closed or all");
+    const perPage = clampLimit(options.limit, 20, 100);
+    const page = options.page === undefined ? 1 : validatePositiveInt(options.page, "page");
     const prs = await this.request<
       {
         number: number;
@@ -474,9 +476,9 @@ export class GitHubClient {
         base: { ref: string };
       }[]
     >("GET", this.repoPath("/pulls"), {
-      query: { state, sort: "updated", direction: "desc", per_page: clampLimit(options.limit, 20, 100) },
+      query: { state, sort: "updated", direction: "desc", per_page: perPage, page },
     });
-    return prs.map((pr) => ({
+    const pullRequests = prs.map((pr) => ({
       number: pr.number,
       title: pr.title,
       state: pr.state,
@@ -487,6 +489,8 @@ export class GitHubClient {
       url: pr.html_url,
       updatedAt: pr.updated_at,
     }));
+    // GitHub gives no total here: a full page means there may be more.
+    return { pullRequests, page, nextPage: prs.length === perPage ? page + 1 : null };
   }
 
   /** Head commit and state of one PR (review_task binds its verdict to the head SHA). */

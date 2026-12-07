@@ -187,7 +187,10 @@ async function activateSkills(env: WebhookEnv, files: SkillFileReader | undefine
   }
 }
 
-async function handlePush(env: WebhookEnv, payload: PushPayload, skillFiles?: SkillFileReader): Promise<Response> {
+/** Keeps work running after the response (ctx.waitUntil in the Worker). */
+export type Defer = (work: Promise<unknown>) => void;
+
+async function handlePush(env: WebhookEnv, payload: PushPayload, skillFiles?: SkillFileReader, defer?: Defer): Promise<Response> {
   const owner = requireVar(env, "GITHUB_REPO_OWNER");
   const repo = requireVar(env, "GITHUB_REPO_NAME");
   const defaultBranch = requireVar(env, "GITHUB_DEFAULT_BRANCH");
@@ -208,12 +211,18 @@ async function handlePush(env: WebhookEnv, payload: PushPayload, skillFiles?: Sk
   if (changes.upserts.length === 0 && changes.deletes.length === 0) return json(202, { ignored: "no_file_changes" });
   // Indexing is enqueued first, so slow or failing skill checks can never lose it.
   const response = await enqueuePush(env, payload.after.toLowerCase(), changes);
-  await activateSkills(env, skillFiles, payload.after.toLowerCase(), changes);
+  // GitHub expects a quick answer; activation never fails the delivery (activateSkills logs its errors).
+  const activation = activateSkills(env, skillFiles, payload.after.toLowerCase(), changes);
+  if (defer === undefined) await activation;
+  else defer(activation);
   return response;
 }
 
-/** `skillFiles` reads main to activate merged skills; without it skills are not activated. */
-export async function handleGithubWebhook(request: Request, env: WebhookEnv, skillFiles?: SkillFileReader): Promise<Response> {
+/**
+ * `skillFiles` reads main to activate merged skills; without it skills are not activated.
+ * With `defer`, activation runs after the response instead of delaying it.
+ */
+export async function handleGithubWebhook(request: Request, env: WebhookEnv, skillFiles?: SkillFileReader, defer?: Defer): Promise<Response> {
   if (request.method !== "POST") return json(405, null, "method_not_allowed");
   try {
     const secret = requireSecret(env, "GITHUB_WEBHOOK_SECRET");
@@ -236,7 +245,7 @@ export async function handleGithubWebhook(request: Request, env: WebhookEnv, ski
       return json(400, null, "invalid_json");
     }
     if (typeof payload !== "object" || payload === null) return json(400, null, "invalid_payload");
-    return await handlePush(env, payload, skillFiles);
+    return await handlePush(env, payload, skillFiles, defer);
   } catch (error) {
     if (error instanceof ConfigError) {
       log.error("webhook.misconfigured", { error });

@@ -167,13 +167,15 @@ export async function queryMemory(env: MemoryEnv, input: QueryMemoryInput = {}):
 
   const query = typeof input.query === "string" ? input.query.trim() : "";
   if (query === "") {
+    // The tag filter runs in SQL before the LIMIT: every requested tag must be in tags_json.
     const { results } = await env.DB.prepare(
       `SELECT * FROM memories WHERE (?1 IS NULL OR project_id = ?1) AND (?2 IS NULL OR category = ?2)
+          AND (SELECT COUNT(DISTINCT t.value) FROM json_each(memories.tags_json) t WHERE t.value IN (SELECT value FROM json_each(?4))) = ?5
         ORDER BY created_at DESC, id DESC LIMIT ?3`,
     )
-      .bind(projectId, category, tags.length > 0 ? 200 : limit)
+      .bind(projectId, category, limit, JSON.stringify(tags), tags.length)
       .all<MemoryRow>();
-    return results.map(toMemory).filter(hasTags).slice(0, limit);
+    return results.map(toMemory);
   }
 
   const hits = (await semanticSearch(env, {

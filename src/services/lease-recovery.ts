@@ -8,14 +8,15 @@
  * Called from AgentCoordinatorDO (alarm and the sweep that runs before each claim).
  */
 import { logger } from "../logger";
-import { describeCheckpoint, latestCheckpoint } from "./checkpoints";
-import { agentLoad, ensureAgentProfiles, listAgentProfiles, pickTarget, type AgentProfile } from "./rebalancer";
+import { describeCheckpoint, latestCheckpoints, type StoredCheckpoint } from "./checkpoints";
+import { ServiceError } from "./errors";
+import { agentLoad, listAgentProfiles, pickTarget, type AgentProfile } from "./rebalancer";
 import { agentFamily } from "./tiers";
-import { getTaskById, listTasks, type WorkflowEnv } from "./workflow";
+import { toTask, type Task, type TaskRow, type WorkflowEnv } from "./workflow";
 
 const log = logger.child({ component: "lease-recovery" });
 
-const MAX_PER_SWEEP = 100;
+export const MAX_PER_SWEEP = 100;
 export const UNASSIGNED = "unassigned";
 
 export interface ExpiredLease {
@@ -33,13 +34,14 @@ export interface LeaseRecovery {
   readonly checkpointId: number | null;
 }
 
-export async function findExpiredLeases(env: Pick<WorkflowEnv, "DB">, now: number): Promise<ExpiredLease[]> {
+export async function findExpiredLeases(env: Pick<WorkflowEnv, "DB">, now: number, limit: number = MAX_PER_SWEEP): Promise<ExpiredLease[]> {
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_PER_SWEEP) throw new RangeError(`limit must be 1..${MAX_PER_SWEEP}`);
   const { results } = await env.DB.prepare(
     `SELECT id, claimed_by, lease_expires_at FROM tasks
       WHERE status = 'IN_PROGRESS' AND claimed_by IS NOT NULL AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?1
       ORDER BY lease_expires_at LIMIT ?2`,
   )
-    .bind(now, MAX_PER_SWEEP)
+    .bind(now, limit)
     .all<{ id: number; claimed_by: string; lease_expires_at: number }>();
   return results.map((r) => ({ taskId: r.id, holder: r.claimed_by, leaseExpiresAt: r.lease_expires_at }));
 }
@@ -50,17 +52,62 @@ function withHolderThrottled(profiles: readonly AgentProfile[], family: string):
 }
 
 /**
+ * What routing needs for a batch of expired leases, read once: profiles, the expired tasks, the
+ * open tasks of their projects (for load) and their last checkpoints. A fixed number of queries
+ * however many leases the batch has; each recovery then updates it in memory for the next one.
+ */
+export interface RecoveryContext {
+  readonly profiles: AgentProfile[];
+  readonly tasks: Map<number, Task>;
+  readonly openByProject: Map<number, Task[]>;
+  readonly checkpoints: Map<number, StoredCheckpoint>;
+}
+
+export async function loadRecoveryContext(env: WorkflowEnv, leases: readonly ExpiredLease[]): Promise<RecoveryContext> {
+  const ids = JSON.stringify(leases.map((l) => l.taskId));
+  const [profiles, open, checkpoints] = await Promise.all([
+    listAgentProfiles(env),
+    env.DB.prepare(
+      `SELECT * FROM tasks WHERE status <> 'COMPLETE'
+          AND project_id IN (SELECT project_id FROM tasks WHERE id IN (SELECT value FROM json_each(?1)))
+        ORDER BY project_id, seq_num`,
+    )
+      .bind(ids)
+      .all<TaskRow>(),
+    latestCheckpoints(env, leases.map((l) => l.taskId)),
+  ]);
+  const openByProject = new Map<number, Task[]>();
+  for (const task of open.results.map(toTask)) openByProject.set(task.projectId, [...(openByProject.get(task.projectId) ?? []), task]);
+  const tasks = new Map([...openByProject.values()].flat().map((t) => [t.id, t]));
+  return { profiles, tasks, openByProject, checkpoints };
+}
+
+/** The recovery as the next routing decision in the same batch must see it. */
+function applyRecovery(ctx: RecoveryContext, task: Task, family: string, to: string | null): void {
+  const moved: Task = { ...task, status: "PENDING", claimedBy: null, leaseExpiresAt: null, assignee: to };
+  ctx.tasks.set(task.id, moved);
+  ctx.openByProject.set(task.projectId, (ctx.openByProject.get(task.projectId) ?? []).map((t) => (t.id === task.id ? moved : t)));
+  ctx.profiles.splice(0, ctx.profiles.length, ...withHolderThrottled(ctx.profiles, family));
+}
+
+/**
  * Recovers one expired lease. Returns null when the lease was no longer the expired one (renewed,
  * completed or already recovered by a concurrent sweep): the conditional UPDATE decides the winner
  * and the unique (task_id, expired_lease_at) index keeps the handoff to exactly one.
  */
-export async function recoverExpiredLease(env: WorkflowEnv, lease: ExpiredLease, now: number): Promise<LeaseRecovery | null> {
-  await ensureAgentProfiles(env);
-  const task = await getTaskById(env, lease.taskId);
+export async function recoverExpiredLease(
+  env: WorkflowEnv,
+  lease: ExpiredLease,
+  now: number,
+  context?: RecoveryContext,
+): Promise<LeaseRecovery | null> {
+  const ctx = context ?? (await loadRecoveryContext(env, [lease]));
+  const task = ctx.tasks.get(lease.taskId);
+  if (task === undefined) throw new ServiceError("not_found", `task id ${lease.taskId} not found`);
   const family = agentFamily(lease.holder);
-  const checkpoint = await latestCheckpoint(env, task.id);
-  const profiles = withHolderThrottled(await listAgentProfiles(env), family);
-  const open = (await listTasks(env, task.projectId)).filter((t) => t.status !== "COMPLETE");
+  const checkpoint = ctx.checkpoints.get(task.id) ?? null;
+  const profiles = withHolderThrottled(ctx.profiles, family);
+  const open = ctx.openByProject.get(task.projectId) ?? [];
   const target = pickTarget({ ...task, assignee: family }, profiles, agentLoad(open, profiles));
   const to = target?.agentId ?? null;
 
@@ -93,7 +140,41 @@ export async function recoverExpiredLease(env: WorkflowEnv, lease: ExpiredLease,
     ).bind(task.id, now, family),
   ]);
   if ((released?.results.length ?? 0) === 0) return null;
+  applyRecovery(ctx, task, family, to);
   const handoffId = (handoff?.results[0] as { id?: number } | undefined)?.id ?? 0;
   log.info("lease.recovered", { taskId: task.id, holder: lease.holder, to, handoffId, checkpoint: checkpoint?.id ?? null });
   return { taskId: task.id, holder: lease.holder, to, handoffId, checkpointId: checkpoint?.id ?? null };
+}
+
+export interface LeaseBatch {
+  /** Expired leases found (at most the limit). */
+  readonly found: number;
+  readonly recoveries: LeaseRecovery[];
+  readonly failures: { readonly lease: ExpiredLease; readonly error: unknown }[];
+}
+
+/**
+ * Recovers up to `limit` expired leases, oldest first, with one context load for the whole batch.
+ * One failing lease does not stop the others; the caller decides what a failure means.
+ */
+export async function recoverExpiredLeases(env: WorkflowEnv, now: number, limit: number = MAX_PER_SWEEP): Promise<LeaseBatch> {
+  const leases = await findExpiredLeases(env, now, limit);
+  if (leases.length === 0) return { found: 0, recoveries: [], failures: [] };
+  let ctx: RecoveryContext;
+  try {
+    ctx = await loadRecoveryContext(env, leases);
+  } catch (error) {
+    return { found: leases.length, recoveries: [], failures: leases.map((lease) => ({ lease, error })) };
+  }
+  const recoveries: LeaseRecovery[] = [];
+  const failures: { lease: ExpiredLease; error: unknown }[] = [];
+  for (const lease of leases) {
+    try {
+      const recovery = await recoverExpiredLease(env, lease, now, ctx);
+      if (recovery !== null) recoveries.push(recovery);
+    } catch (error) {
+      failures.push({ lease, error });
+    }
+  }
+  return { found: leases.length, recoveries, failures };
 }

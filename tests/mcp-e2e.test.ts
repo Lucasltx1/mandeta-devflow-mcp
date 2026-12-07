@@ -2,6 +2,7 @@
  * End-to-end through the Worker's real fetch handler (router → auth → MCP SDK transport → tools →
  * services → D1 / Durable Object). Only Workers AI, Vectorize and the GitHub API are faked.
  */
+import { createExecutionContext, waitOnExecutionContext } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import worker from "../src/index";
@@ -27,7 +28,10 @@ afterEach(async () => {
 
 async function send(request: Request, workerEnv = h.env): Promise<Response> {
   // Test requests carry no edge `cf` metadata; the handler never reads it.
-  return worker.fetch(request as Parameters<typeof worker.fetch>[0], workerEnv);
+  const ctx = createExecutionContext();
+  const response = await worker.fetch(request as Parameters<typeof worker.fetch>[0], workerEnv, ctx);
+  await waitOnExecutionContext(ctx);
+  return response;
 }
 
 function mcpRequest(body: unknown, token: string | null = testSecrets.MCP_AUTH_TOKEN): Request {
@@ -533,6 +537,11 @@ describe("/mcp command tool (natural language)", () => {
     expect(await ok("command", { text, project_slug: slug, confirm: true })).toMatchObject({ status: "done" });
     const after = await ok<{ tasks: { assignee: string }[] }>("project_status", { project_slug: slug });
     expect(after.tasks.every((t) => t.assignee === "claude")).toBe(true);
+    expect(after.tasks[0]).not.toHaveProperty("description");
+    const detailed = await ok<{ tasks: Record<string, unknown>[] }>("project_status", { project_slug: slug, detail: true });
+    expect(detailed.tasks[0]).toHaveProperty("description");
+    const viaCommand = await ok<{ result: { tasks: Record<string, unknown>[] } }>("command", { text: "status detalhado", project_slug: slug });
+    expect(viaCommand.result.tasks[0]).toHaveProperty("acceptance");
   });
 
   it("saves memories from plain language and reports unknown commands", async () => {
