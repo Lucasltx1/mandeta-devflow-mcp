@@ -669,26 +669,32 @@ export async function updateTask(
     set("implemented_by", null);
     set("review_feedback", null);
     set("review_rounds", 0);
+    set("reviewed_at", null);
+    // Drop the evicted holder's locks before the write: done afterwards, it could delete locks of a
+    // new claim by the same agent. A lock taken in between expires on its own TTL.
+    if (task.claimedBy !== null) {
+      try {
+        await coord.releaseTaskFileLocks({ taskId: task.id, agent: task.claimedBy });
+      } catch (error) {
+        log.warn("task.reset_lock_cleanup_failed", { taskId: task.id, error });
+      }
+    }
   }
   if (sets.length === 0) throw invalid("nothing to update");
   set("updated_at", Date.now());
-  values.push(task.id, task.updatedAt);
-  // Optimistic guard: a concurrent claim, completion or edit since the read makes this a conflict.
+  // Optimistic guard on the fields this decision read, not only updated_at: a claim in the same
+  // millisecond keeps updated_at equal but changes status and claimed_by.
+  const base = values.length;
+  values.push(task.id, task.updatedAt, task.status, task.claimedBy, task.assignee);
   const result = await env.DB.prepare(
-    `UPDATE tasks SET ${sets.join(", ")} WHERE id = ?${values.length - 1} AND updated_at = ?${values.length} AND status <> 'COMPLETE'`,
+    `UPDATE tasks SET ${sets.join(", ")}
+      WHERE id = ?${base + 1} AND updated_at = ?${base + 2} AND status = ?${base + 3} AND claimed_by IS ?${base + 4} AND assignee IS ?${base + 5}
+        AND status <> 'COMPLETE'`,
   )
     .bind(...values)
     .run();
   if ((result.meta.changes ?? 0) === 0) {
     throw new ServiceError("conflict", `task ${task.seq} changed while it was being updated; read it again and retry`);
-  }
-  if (reset && task.claimedBy !== null) {
-    try {
-      await coord.releaseTaskFileLocks({ taskId: task.id, agent: task.claimedBy });
-    } catch (error) {
-      // The reset is already stored; remaining locks expire on their existing TTL.
-      log.warn("task.reset_lock_cleanup_failed", { taskId: task.id, error });
-    }
   }
   log.info("task.updated", { taskId: task.id, fields: sets.length - 1, reset });
   return getTaskById(env, task.id);
