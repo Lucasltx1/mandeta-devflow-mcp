@@ -154,9 +154,11 @@ function harness(files: Record<string, string>, opts: HarnessOpts = {}) {
   const vectors = new Map<string, StoredVector>();
   const nextVectors = new Map<string, StoredVector>();
   const sent: IndexJobMessage[] = [];
+  const requests: string[] = [];
   const json = (body: unknown, status = 200): Response => new Response(JSON.stringify(body), { status });
   const fetcher = (async (input: RequestInfo | URL) => {
     const url = new URL(input instanceof Request ? input.url : String(input));
+    requests.push(url.pathname);
     if (url.pathname === "/repos/acme/app") return json({ default_branch: "main" });
     if (url.pathname === "/repos/acme/app/commits") return json([{ sha: COMMIT, html_url: "", commit: { message: "m", author: null } }]);
     if (url.pathname.startsWith("/repos/acme/app/git/trees/")) {
@@ -225,7 +227,7 @@ function harness(files: Record<string, string>, opts: HarnessOpts = {}) {
     },
   } as unknown as IndexingEnv;
 
-  return { env: testEnv, vectors, nextVectors, sent, fetcher, github: new GitHubClient(testEnv, { fetcher }) };
+  return { env: testEnv, vectors, nextVectors, sent, requests, fetcher, github: new GitHubClient(testEnv, { fetcher }) };
 }
 
 async function indexedRows(): Promise<{ path: string; chunk_count: number }[]> {
@@ -379,9 +381,20 @@ describe("indexing pipeline", () => {
     const before = [...h.vectors.keys()].sort();
     files["src/a.ts"] = "export const a = 2;\n"; // new blob, so the consumer must download it
     missingBlobs.push("src/a.ts");
-    await expect(processIndexJob(h.env, h.github, job)).rejects.toThrow();
+    h.requests.length = 0;
+    await expect(processIndexJob(h.env, h.github, job)).rejects.toMatchObject({ status: 404 });
+    expect(h.requests).toContain(`/repos/acme/app/git/blobs/${blobSha(files["src/a.ts"])}`);
     expect([...h.vectors.keys()].sort()).toEqual(before);
     expect((await indexedRows()).map((r) => r.path)).toEqual(["src/a.ts"]);
+  });
+
+  it("finds a file whose name repeats a directory on its path", async () => {
+    // The first 'config.ts' is a directory: only the last segment of the path may match a file.
+    const files: Record<string, string> = { "src/config.ts/config.ts": "export const c = 1;\n" };
+    const h = harness(files);
+    const counts = await processIndexJob(h.env, h.github, { type: "index_files", syncRunId: 0, commitSha: COMMIT, upserts: ["src/config.ts/config.ts"], deletes: [] });
+    expect(counts).toMatchObject({ indexed: 1, skipped: 0 });
+    expect((await indexedRows()).map((r) => r.path)).toEqual(["src/config.ts/config.ts"]);
   });
 
   it("deletes only when a readable tree proves the path is gone", async () => {
