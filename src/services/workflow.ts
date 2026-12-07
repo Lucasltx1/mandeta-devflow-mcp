@@ -487,7 +487,8 @@ export async function acquireTaskFileLock(
       claimedBy: task.claimedBy,
     });
   }
-  return coord.acquireFileLock({ path: input.path as string, agent, taskId: task.id, ...(ttlSec === undefined ? {} : { ttlSec }) });
+  // The coordinator checks the lease again, atomically with the insert (the read above may be stale).
+  return coord.acquireFileLock({ path: input.path as string, agent, taskId: task.id, requireHolder: true, ...(ttlSec === undefined ? {} : { ttlSec }) });
 }
 
 /** The agent must hold the lease (IN_PROGRESS) or be the assignee of an unclaimed task. */

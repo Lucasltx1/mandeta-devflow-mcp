@@ -1,4 +1,5 @@
 /** v3 task 5: quota recovery, lease TTL on heartbeat, lock ownership and renewal. */
+import { runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, describe, expect, it } from "vitest";
 import { ServiceError } from "../src/services/errors";
@@ -105,5 +106,45 @@ describe("file locks through the agent boundary", () => {
     const beat = await wf.heartbeatTask(h.env, h.coord, { project_slug: slug, task: 1, agent: "claude" });
     const [lock] = await h.coord.listFileLocks({ agent: "claude" });
     expect(lock?.expiresAt).toBe(beat.leaseExpiresAt);
+  });
+
+  it("are refused for an expired lease even while the task still shows IN_PROGRESS", async () => {
+    const h = harness();
+    const { slug, projectId } = await project(h, [{ title: "A", assignee: "claude" }]);
+    await wf.claimTask(h.env, h.coord, { project_slug: slug, task: 1, agent: "claude" });
+    await env.DB.prepare("UPDATE tasks SET lease_expires_at = ?1 WHERE project_id = ?2").bind(Date.now() - 1, projectId).run();
+    const result = await wf.acquireTaskFileLock(h.env, h.coord, { project_slug: slug, task: 1, agent: "claude", path: "a.ts" });
+    expect(result).toEqual({ ok: false, reason: "not_holder" });
+    expect(await h.coord.listFileLocks()).toEqual([]);
+  });
+
+  it("are refused when a handoff lands between the ownership read and the lock write", async () => {
+    const h = harness();
+    const { slug } = await project(h, [{ title: "A", assignee: "claude" }]);
+    await wf.claimTask(h.env, h.coord, { project_slug: slug, task: 1, agent: "claude" });
+    const coord: wf.CoordinatorApi = {
+      ...h.coord,
+      acquireFileLock: async (input) => {
+        await wf.handoffTask(h.env, h.coord, { project_slug: slug, task: 1, from_agent: "claude", to_agent: "codex", summary: "x" });
+        return h.coord.acquireFileLock(input);
+      },
+    };
+    const result = await wf.acquireTaskFileLock(h.env, coord, { project_slug: slug, task: 1, agent: "claude", path: "a.ts" });
+    expect(result).toEqual({ ok: false, reason: "not_holder" });
+    expect(await h.coord.listFileLocks()).toEqual([]);
+  });
+
+  it("a heartbeat never revives a lock that already expired", async () => {
+    const h = harness();
+    const { slug } = await project(h, [{ title: "A", assignee: "claude" }]);
+    await wf.claimTask(h.env, h.coord, { project_slug: slug, task: 1, agent: "claude", lease_ttl_sec: 3600 });
+    await wf.acquireTaskFileLock(h.env, h.coord, { project_slug: slug, task: 1, agent: "claude", path: "a.ts", ttl_sec: 60 });
+    const stub = env.COORDINATOR_DO.get(env.COORDINATOR_DO.idFromName(h.coordinatorInstance));
+    await runInDurableObject(stub, (_instance, state) => {
+      state.storage.sql.exec("UPDATE file_locks SET expires_at = ?", Date.now() - 1);
+    });
+    await wf.heartbeatTask(h.env, h.coord, { project_slug: slug, task: 1, agent: "claude" });
+    expect(await h.coord.listFileLocks()).toEqual([]);
+    expect(await h.coord.acquireFileLock({ path: "a.ts", agent: "codex" })).toMatchObject({ ok: true });
   });
 });

@@ -79,6 +79,8 @@ export interface AcquireFileLockInput {
   readonly agent: string;
   readonly taskId?: number | null;
   readonly ttlSec?: number;
+  /** Agent-facing calls: only lock if `agent` holds a live lease on `taskId` (checked atomically). */
+  readonly requireHolder?: boolean;
 }
 
 export interface FileLock {
@@ -90,7 +92,8 @@ export interface FileLock {
 
 export type AcquireFileLockResult =
   | { readonly ok: true; readonly lock: FileLock; readonly renewed: boolean }
-  | { readonly ok: false; readonly reason: "conflict"; readonly conflict: FileLock };
+  | { readonly ok: false; readonly reason: "conflict"; readonly conflict: FileLock }
+  | { readonly ok: false; readonly reason: "not_holder" };
 
 export type ReleaseFileLockResult =
   | { readonly ok: true; readonly released: boolean }
@@ -278,10 +281,11 @@ export class AgentCoordinatorDO extends DurableObject<AppEnv> {
       this.rememberLeaseTtl(taskId, ttlSec);
       // The holder's locks on this task live as long as its lease.
       this.ctx.storage.sql.exec(
-        "UPDATE file_locks SET expires_at = MAX(expires_at, ?) WHERE holder_agent = ? AND task_id = ?",
+        "UPDATE file_locks SET expires_at = MAX(expires_at, ?) WHERE holder_agent = ? AND task_id = ? AND expires_at > ?",
         expiresAt,
         agent,
         taskId,
+        now,
       );
       await this.scheduleAlarm(expiresAt);
       return {
@@ -387,6 +391,22 @@ export class AgentCoordinatorDO extends DurableObject<AppEnv> {
     const agent = validateAgentId(input.agent);
     const taskId = input.taskId === undefined || input.taskId === null ? null : validateTaskId(input.taskId);
     const ttlSec = validateTtlSec(input.ttlSec, DEFAULT_LOCK_TTL_SEC, MIN_LOCK_TTL_SEC, MAX_LOCK_TTL_SEC);
+    if (input.requireHolder !== true) return this.lockPath(path, agent, taskId, ttlSec);
+    if (taskId === null) throw new CoordinatorInputError("taskId is required to lock files for a task");
+    // No other call into this DO (claims, lock cleanups) runs between the lease check and the insert,
+    // so a lock is never created for a lease that just ended.
+    return this.ctx.blockConcurrencyWhile(async () => {
+      const held = await this.env.DB.prepare(
+        "SELECT 1 AS held FROM tasks WHERE id = ?1 AND status = 'IN_PROGRESS' AND claimed_by = ?2 AND lease_expires_at > ?3",
+      )
+        .bind(taskId, agent, Date.now())
+        .first<{ held: number }>();
+      if (held === null) return { ok: false, reason: "not_holder" } as const;
+      return this.lockPath(path, agent, taskId, ttlSec);
+    });
+  }
+
+  private async lockPath(path: string, agent: string, taskId: number | null, ttlSec: number): Promise<AcquireFileLockResult> {
     const now = Date.now();
     const expiresAt = now + ttlSec * 1000;
 
