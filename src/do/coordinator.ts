@@ -279,13 +279,14 @@ export class AgentCoordinatorDO extends DurableObject<AppEnv> {
 
     if (renewed !== null) {
       this.rememberLeaseTtl(taskId, ttlSec);
-      // The holder's locks on this task live as long as its lease.
+      // The holder's locks on this task live as long as its lease. Expiry is judged now, after the
+      // D1 round trip: a lock that expired meanwhile may already belong to someone else's plans.
       this.ctx.storage.sql.exec(
         "UPDATE file_locks SET expires_at = MAX(expires_at, ?) WHERE holder_agent = ? AND task_id = ? AND expires_at > ?",
         expiresAt,
         agent,
         taskId,
-        now,
+        Date.now(),
       );
       await this.scheduleAlarm(expiresAt);
       return {
@@ -332,11 +333,14 @@ export class AgentCoordinatorDO extends DurableObject<AppEnv> {
   async releaseTaskFileLocks(input: { readonly taskId: number; readonly agent: string }): Promise<void> {
     const taskId = validateTaskId(input.taskId);
     const agent = validateAgentId(input.agent);
-    const held = await this.env.DB.prepare("SELECT 1 AS held FROM tasks WHERE id = ?1 AND status = 'IN_PROGRESS' AND claimed_by = ?2")
-      .bind(taskId, agent)
-      .first<{ held: number }>();
-    if (held !== null) return;
-    this.ctx.storage.sql.exec("DELETE FROM file_locks WHERE holder_agent = ? AND task_id = ?", agent, taskId);
+    // Blocked so no other coordinator call (a new claim's lock) lands between the check and the delete.
+    await this.ctx.blockConcurrencyWhile(async () => {
+      const held = await this.env.DB.prepare("SELECT 1 AS held FROM tasks WHERE id = ?1 AND status = 'IN_PROGRESS' AND claimed_by = ?2")
+        .bind(taskId, agent)
+        .first<{ held: number }>();
+      if (held !== null) return;
+      this.ctx.storage.sql.exec("DELETE FROM file_locks WHERE holder_agent = ? AND task_id = ?", agent, taskId);
+    });
   }
 
   /**

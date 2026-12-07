@@ -148,3 +148,81 @@ describe("file locks through the agent boundary", () => {
     expect(await h.coord.acquireFileLock({ path: "a.ts", agent: "codex" })).toMatchObject({ ok: true });
   });
 });
+
+/**
+ * Holds one D1 statement of the coordinator open: the statement runs, then its result waits for
+ * `open()`, so another call to the coordinator can land in that window.
+ */
+async function gateStatement(h: Harness, sqlPrefix: string, onHold: () => void = () => {}): Promise<{ open: () => void }> {
+  let open: () => void = () => {};
+  const gate = new Promise<void>((resolve) => (open = resolve));
+  const stub = env.COORDINATOR_DO.get(env.COORDINATOR_DO.idFromName(h.coordinatorInstance));
+  await runInDurableObject(stub, (instance) => {
+    const real = (instance as unknown as { env: { DB: D1Database } }).env;
+    const db = real.DB;
+    const wrapped = {
+      prepare: (sql: string) => {
+        const stmt = db.prepare(sql);
+        if (!sql.trimStart().startsWith(sqlPrefix)) return stmt;
+        return {
+          bind: (...args: unknown[]) => ({
+            first: async <T>() => {
+              const row = await stmt.bind(...args).first<T>();
+              onHold();
+              await gate;
+              return row;
+            },
+          }),
+        };
+      },
+      batch: (s: D1PreparedStatement[]) => db.batch(s),
+    } as unknown as D1Database;
+    (instance as unknown as { env: object }).env = { ...real, DB: wrapped };
+  });
+  return { open };
+}
+
+const tick = (ms = 20): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+describe("lock cleanup races (follow-up of #49 and #51)", () => {
+  it("a late lock cleanup never deletes the locks of a claim taken while it was checking", async () => {
+    const h = harness();
+    const { slug, projectId } = await project(h, [{ title: "A", assignee: "claude" }]);
+    const { lease } = await wf.claimTask(h.env, h.coord, { project_slug: slug, task: 1, agent: "claude" });
+    await env.DB.prepare("UPDATE tasks SET status = 'PENDING', claimed_by = NULL, lease_expires_at = NULL WHERE id = ?1").bind(lease.taskId).run();
+
+    const { open } = await gateStatement(h, "SELECT 1 AS held");
+    const cleanup = h.coord.releaseTaskFileLocks({ taskId: lease.taskId, agent: "claude" }); // sees "not held", then waits
+    await tick();
+    // Meanwhile the same agent claims the task again and takes a lock for it.
+    await env.DB.prepare("UPDATE tasks SET status = 'IN_PROGRESS', claimed_by = 'claude', lease_expires_at = ?1 WHERE id = ?2")
+      .bind(Date.now() + 600_000, lease.taskId)
+      .run();
+    const acquire = h.coord.acquireFileLock({ path: "a.ts", agent: "claude", taskId: lease.taskId, requireHolder: true });
+    await tick();
+    open();
+    await cleanup;
+    expect(await acquire).toMatchObject({ ok: true });
+    expect((await h.coord.listFileLocks()).map((l) => l.path)).toEqual(["a.ts"]);
+    expect(projectId).toBeGreaterThan(0);
+  });
+
+  it("a heartbeat judges lock expiry at write time, not before its D1 round trip", async () => {
+    const h = harness();
+    const { slug } = await project(h, [{ title: "A", assignee: "claude" }]);
+    await wf.claimTask(h.env, h.coord, { project_slug: slug, task: 1, agent: "claude", lease_ttl_sec: 3600 });
+    await wf.acquireTaskFileLock(h.env, h.coord, { project_slug: slug, task: 1, agent: "claude", path: "a.ts", ttl_sec: 60 });
+    const stub = env.COORDINATOR_DO.get(env.COORDINATOR_DO.idFromName(h.coordinatorInstance));
+    // The lock expires while the heartbeat waits for D1.
+    const { open } = await gateStatement(h, "UPDATE tasks SET lease_expires_at");
+    const beat = wf.heartbeatTask(h.env, h.coord, { project_slug: slug, task: 1, agent: "claude" });
+    await tick();
+    await runInDurableObject(stub, (_instance, state) => {
+      state.storage.sql.exec("UPDATE file_locks SET expires_at = ?", Date.now());
+    });
+    await tick();
+    open();
+    await beat;
+    expect(await h.coord.listFileLocks()).toEqual([]);
+  });
+});
