@@ -81,11 +81,12 @@ async function recordVerdict(env: WorkflowEnv, task: Task, agent: string, verdic
         );
   // Pin the reviewer's family (codex, not codex:a) so another subagent of it can review later rounds.
   // An approved last child resumes its split parent in the same transaction.
-  const [updated] = await env.DB.batch<{ id: number }>([
+  const [updated, resumed] = await env.DB.batch<{ id: number }>([
     stmt.bind(rootAgent(agent), feedback, now, task.id),
     ...(verdict === "APPROVED" && task.parentTaskId !== null ? [resumeParentStatement(env, task.parentTaskId, now)] : []),
   ]);
   if ((updated?.results.length ?? 0) === 0) throw new ServiceError("conflict", `task ${task.seq} left REVIEW while it was being reviewed`);
+  if ((resumed?.results.length ?? 0) > 0) log.info("task.parent_resumed", { parentId: task.parentTaskId });
 }
 
 export async function reviewTask(
