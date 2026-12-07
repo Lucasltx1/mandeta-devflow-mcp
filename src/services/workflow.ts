@@ -471,6 +471,9 @@ export function assertActsOn(task: Task, agent: string): void {
   }
 }
 
+/** REVIEW must go through review_task and BLOCKED split parents wait for their children. */
+const HANDOFF_STATUSES: ReadonlySet<string> = new Set(["PENDING", "IN_PROGRESS"]);
+
 /** Structured transfer: records task_handoffs, reassigns to `to_agent`, returns the task to PENDING. */
 export async function handoffTask(
   env: WorkflowEnv,
@@ -485,7 +488,9 @@ export async function handoffTask(
   const nextSteps = optString(input.next_steps, "next_steps", MAX_TEXT);
   const project = await getProject(env, input.project_slug);
   const task = await getTask(env, project.id, input.task);
-  if (task.status === "COMPLETE") throw new ServiceError("conflict", `task ${task.seq} is already COMPLETE`);
+  if (!HANDOFF_STATUSES.has(task.status)) {
+    throw new ServiceError("conflict", `task ${task.seq} is ${task.status}; only PENDING or IN_PROGRESS tasks can be handed off`);
+  }
   assertActsOn(task, from);
   await assertCanTake(env, to, task.weight, `task ${task.seq}`);
 
@@ -614,11 +619,19 @@ export async function updateTask(
   if (input.description !== undefined) set("description", optString(input.description, "description", MAX_TEXT));
   if (input.kind !== undefined) set("kind", oneOf(input.kind, "kind", TASK_KINDS));
   if (input.weight !== undefined) set("weight", oneOf(input.weight, "weight", TASK_WEIGHTS));
-  if (input.assignee !== undefined) set("assignee", input.assignee === null ? null : agentId(input.assignee, "assignee"));
+  const reset = input.reset === true;
+  if (input.assignee !== undefined) {
+    const assignee = input.assignee === null ? null : agentId(input.assignee, "assignee");
+    // Moving a claimed task would leave assignee != claimed_by; reset (or handoff) drops the claim first.
+    if (!reset && task.claimedBy !== null && assignee !== task.assignee) {
+      throw new ServiceError("conflict", `task ${task.seq} is claimed by ${task.claimedBy}; use handoff_task or reset to reassign it`);
+    }
+    set("assignee", assignee);
+  }
   if (input.reviewer !== undefined) {
     const reviewer = input.reviewer === null ? null : agentId(input.reviewer, "reviewer");
     const assignee = input.assignee === undefined ? task.assignee : input.assignee === null ? null : agentId(input.assignee, "assignee");
-    const implementer = task.implementedBy ?? assignee;
+    const implementer = (reset ? null : task.implementedBy) ?? assignee;
     if (reviewer !== null && implementer !== null && rootAgent(reviewer) === rootAgent(implementer)) {
       throw invalid(`reviewer '${reviewer}' is in the same agent family as the implementer '${implementer}'`);
     }
@@ -634,7 +647,6 @@ export async function updateTask(
     assertAcyclic(new Map(all.map((t) => [t.seq, t.seq === task.seq ? deps : t.dependsOn])));
     set("depends_on_json", JSON.stringify(deps));
   }
-  const reset = input.reset === true;
   if (reset) {
     // A split parent must wait for its children; resetting it would let it close before them.
     const openChild = await env.DB.prepare("SELECT seq_num FROM tasks WHERE parent_task_id = ?1 AND status <> 'COMPLETE' LIMIT 1")
@@ -643,18 +655,35 @@ export async function updateTask(
     if (openChild !== null) {
       throw new ServiceError("conflict", `task ${task.seq} has open subtasks (e.g. ${openChild.seq_num}); finish or reset them first`);
     }
-    if (task.claimedBy !== null) await coord.releaseTaskLease({ taskId: task.id, agent: task.claimedBy });
     set("status", "PENDING");
     set("claimed_by", null);
     set("lease_expires_at", null);
     set("report", null);
+    // A reset starts the task over: the previous implementer and review round no longer apply.
+    set("implemented_by", null);
+    set("review_feedback", null);
+    set("review_rounds", 0);
   }
   if (sets.length === 0) throw invalid("nothing to update");
   set("updated_at", Date.now());
-  values.push(task.id);
-  await env.DB.prepare(`UPDATE tasks SET ${sets.join(", ")} WHERE id = ?${values.length} AND status <> 'COMPLETE'`)
+  values.push(task.id, task.updatedAt);
+  // Optimistic guard: a concurrent claim, completion or edit since the read makes this a conflict.
+  const result = await env.DB.prepare(
+    `UPDATE tasks SET ${sets.join(", ")} WHERE id = ?${values.length - 1} AND updated_at = ?${values.length} AND status <> 'COMPLETE'`,
+  )
     .bind(...values)
     .run();
+  if ((result.meta.changes ?? 0) === 0) {
+    throw new ServiceError("conflict", `task ${task.seq} changed while it was being updated; read it again and retry`);
+  }
+  if (reset && task.claimedBy !== null) {
+    try {
+      await coord.releaseTaskFileLocks({ taskId: task.id, agent: task.claimedBy });
+    } catch (error) {
+      // The reset is already stored; remaining locks expire on their existing TTL.
+      log.warn("task.reset_lock_cleanup_failed", { taskId: task.id, error });
+    }
+  }
   log.info("task.updated", { taskId: task.id, fields: sets.length - 1, reset });
   return getTaskById(env, task.id);
 }
