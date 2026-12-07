@@ -285,6 +285,8 @@ describe("command interpreter", () => {
     ["busque ADRs sobre reindexar", { action: "query_memory", query: "reindexar", category: "adr" }],
     ["Onde fica o código de reindex?", { action: "semantic_search", query: "Onde fica o código de reindex?" }],
     ["where is the reindex full handler", { action: "semantic_search", query: "where is the reindex full handler" }],
+    ["Onde estão os ADRs sobre reindex?", { action: "query_memory", query: "reindex?", category: "adr" }],
+    ["where are the pitfalls about reindex full", { action: "query_memory", query: "reindex full", category: "pitfall" }],
   ])("deterministic rules: %j", (text, intent) => {
     expect(interpretByRules(text)).toEqual(intent);
   });

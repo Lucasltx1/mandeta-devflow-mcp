@@ -120,8 +120,9 @@ export function interpretByRules(text: string): CommandIntent | null {
   if (search !== null) {
     return MEMORY_RE.test(n) ? memoryIntent(text, n) : { action: "semantic_search", query: (search[1] ?? "").slice(0, 500) };
   }
-  // So is a "where" question: "onde fica o código de reindex?" must never queue a reindex.
-  if (WHERE_RE.test(n) && !MEMORY_RE.test(n)) return { action: "semantic_search", query: text.trim().slice(0, 500) };
+  // So is a "where" question: "onde fica o código de reindex?" (or "onde estão os ADRs sobre
+  // reindex?") is answered by a read and must never reach the reindex or agent rules.
+  if (WHERE_RE.test(n)) return MEMORY_RE.test(n) ? memoryIntent(text, n) : { action: "semantic_search", query: text.trim().slice(0, 500) };
 
   if (/\b(re-?index|reindexa|reindexar|reindexe|reindexing)\b/.test(n)) {
     return { action: "reindex", mode: /\b(completo|completa|full|tudo|inteiro|all|zero)\b/.test(n) ? "full" : "incremental" };
