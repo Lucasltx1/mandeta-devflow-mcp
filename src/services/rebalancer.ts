@@ -150,9 +150,12 @@ export function planRebalance(
 ): RebalancePlan {
   const byId = new Map(profiles.map((p) => [p.agentId, p]));
   const load = agentLoad(tasks, profiles);
+  // A split parent stays with whoever split it until its children close.
+  const parentsWithOpenChildren = new Set(tasks.filter((t) => t.status !== "COMPLETE" && t.parentTaskId !== null).map((t) => t.parentTaskId));
 
   const needsMove = (t: Task): boolean => {
     if ((t.status !== "PENDING" && t.status !== "BLOCKED") || t.claimedBy !== null) return false;
+    if (parentsWithOpenChildren.has(t.id)) return false;
     if (t.assignee === null) return options.fromAgent === undefined;
     const owner = rootAgent(t.assignee);
     if (options.fromAgent !== undefined) return owner === options.fromAgent;
@@ -198,7 +201,8 @@ async function applyMoves(env: WorkflowEnv, moves: readonly TaskMove[], reason: 
   for (const move of moves) {
     const updated = await env.DB.prepare(
       `UPDATE tasks SET assignee = ?1, updated_at = ?2
-        WHERE id = ?3 AND claimed_by IS NULL AND status IN ('PENDING', 'BLOCKED') AND assignee IS ?4 RETURNING id`,
+        WHERE id = ?3 AND claimed_by IS NULL AND status IN ('PENDING', 'BLOCKED') AND assignee IS ?4
+          AND NOT EXISTS (SELECT 1 FROM tasks c WHERE c.parent_task_id = ?3 AND c.status <> 'COMPLETE') RETURNING id`,
     )
       .bind(move.to, Date.now(), move.taskId, move.from)
       .first<{ id: number }>();
