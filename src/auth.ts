@@ -263,6 +263,28 @@ async function authenticateAccess(env: AuthEnv, token: string, options: AuthOpti
 }
 
 /**
+ * Decoded object keys of a JSON text, in order and with repeats. JSON.parse keeps only the last
+ * duplicate, which would hide an earlier value from validation. Assumes `raw` already parsed.
+ */
+function jsonObjectKeys(raw: string): string[] {
+  const keys: string[] = [];
+  let i = 0;
+  while (i < raw.length) {
+    if (raw[i] !== '"') {
+      i += 1;
+      continue;
+    }
+    let end = i + 1;
+    while (end < raw.length && raw[end] !== '"') end += raw[end] === "\\" ? 2 : 1;
+    const literal = raw.slice(i, end + 1);
+    i = end + 1;
+    while (i < raw.length && /\s/.test(raw[i] ?? "")) i += 1;
+    if (raw[i] === ":") keys.push(JSON.parse(literal) as string);
+  }
+  return keys;
+}
+
+/**
  * Parses MCP_AGENT_TOKENS (`{"claude": "<token>", "codex": "<token>"}`). Any malformed entry is a
  * ConfigError: a typo must not silently turn an agent token into "unknown token" or worse.
  */
@@ -276,6 +298,8 @@ export function parseAgentTokens(raw: string): ReadonlyMap<string, string> {
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
     throw new ConfigError("MCP_AGENT_TOKENS must be a JSON object of family -> token");
   }
+  const keys = jsonObjectKeys(raw);
+  if (new Set(keys).size !== keys.length) throw new ConfigError("MCP_AGENT_TOKENS has a duplicated family key");
   const tokens = new Map<string, string>();
   for (const [family, token] of Object.entries(parsed)) {
     if (!AGENT_FAMILY_RE.test(family)) throw new ConfigError("MCP_AGENT_TOKENS has an invalid family key");
