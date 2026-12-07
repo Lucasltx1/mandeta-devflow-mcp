@@ -181,8 +181,11 @@ export async function getProject(env: WorkflowEnv, slug: unknown): Promise<Proje
   return row;
 }
 
+/** Most recent projects only: the list feeds error details and project resolution, never a full export. */
+export const MAX_LISTED_PROJECTS = 50;
+
 export async function listProjects(env: WorkflowEnv): Promise<ProjectRow[]> {
-  return (await env.DB.prepare("SELECT * FROM projects ORDER BY created_at DESC").all<ProjectRow>()).results;
+  return (await env.DB.prepare("SELECT * FROM projects ORDER BY created_at DESC, id DESC LIMIT ?1").bind(MAX_LISTED_PROJECTS).all<ProjectRow>()).results;
 }
 
 export async function listTasks(env: WorkflowEnv, projectId: number): Promise<Task[]> {
@@ -325,17 +328,32 @@ export async function createProject(
   return { project, tasks: await listTasks(env, project.id) };
 }
 
+/** What project_status shows per task by default; the long text fields come with detail=true. */
+export type TaskSummary = Pick<
+  Task,
+  "seq" | "title" | "kind" | "weight" | "status" | "assignee" | "claimedBy" | "leaseExpiresAt" | "dependsOn" | "parentTaskId" | "prUrl" | "implementedBy" | "reviewer" | "reviewRounds" | "updatedAt"
+>;
+
+function summarizeTask(t: Task): TaskSummary {
+  return {
+    seq: t.seq, title: t.title, kind: t.kind, weight: t.weight, status: t.status, assignee: t.assignee, claimedBy: t.claimedBy,
+    leaseExpiresAt: t.leaseExpiresAt, dependsOn: t.dependsOn, parentTaskId: t.parentTaskId, prUrl: t.prUrl,
+    implementedBy: t.implementedBy, reviewer: t.reviewer, reviewRounds: t.reviewRounds, updatedAt: t.updatedAt,
+  };
+}
+
 export interface ProjectStatus {
   readonly project: Pick<ProjectRow, "id" | "slug" | "name" | "summary">;
   readonly counts: Record<TaskStatus, number>;
-  readonly tasks: Task[];
+  readonly tasks: readonly (Task | TaskSummary)[];
   /** Ready-to-claim tasks (PENDING with all dependencies COMPLETE), grouped by assignee. */
   readonly next: { assignee: string | null; seq: number; title: string }[];
   /** Tasks waiting for review_task, with who implemented them and who should review. */
   readonly reviews: { seq: number; title: string; implementedBy: string | null; reviewer: string | null; prUrl: string | null }[];
 }
 
-export async function projectStatus(env: WorkflowEnv, slug: unknown): Promise<ProjectStatus> {
+export async function projectStatus(env: WorkflowEnv, slug: unknown, options: { detail?: unknown } = {}): Promise<ProjectStatus> {
+  if (options.detail !== undefined && typeof options.detail !== "boolean") throw invalid("detail must be a boolean");
   const project = await getProject(env, slug);
   const tasks = await listTasks(env, project.id);
   const counts = Object.fromEntries(TASK_STATUSES.map((s) => [s, 0])) as Record<TaskStatus, number>;
@@ -346,7 +364,13 @@ export async function projectStatus(env: WorkflowEnv, slug: unknown): Promise<Pr
   const reviews = tasks
     .filter((t) => t.status === "REVIEW")
     .map((t) => ({ seq: t.seq, title: t.title, implementedBy: t.implementedBy, reviewer: t.reviewer, prUrl: t.prUrl }));
-  return { project: { id: project.id, slug: project.slug, name: project.name, summary: project.summary }, counts, tasks, next, reviews };
+  return {
+    project: { id: project.id, slug: project.slug, name: project.name, summary: project.summary },
+    counts,
+    tasks: options.detail === true ? tasks : tasks.map(summarizeTask),
+    next,
+    reviews,
+  };
 }
 
 // ---------------------------------------------------------------------------------------------

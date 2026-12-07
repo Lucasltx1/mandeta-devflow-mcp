@@ -232,6 +232,8 @@ describe("command interpreter", () => {
   it.each<[string, unknown]>([
     ["o que falta fazer?", { action: "project_status" }],
     ["What's left?", { action: "project_status" }],
+    ["status detalhado", { action: "project_status", detail: true }],
+    ["project status with details", { action: "project_status", detail: true }],
     ["codex sem token, passa tudo para o claude", { action: "reassign_agent", from: "codex", to: "claude", quota: "exhausted" }],
     ["move codex tasks to antigravity", { action: "reassign_agent", from: "codex", to: "antigravity", quota: null }],
     ["codex está sem cota", { action: "set_quota", agent: "codex", quota: "exhausted" }],

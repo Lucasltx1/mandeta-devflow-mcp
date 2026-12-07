@@ -245,6 +245,31 @@ describe("review_task", () => {
     expect(status.reviews).toEqual([{ seq: 1, title: "Feature", implementedBy: "claude", reviewer: null, prUrl: PR }]);
     expect(status.counts.REVIEW).toBe(1);
   });
+
+  it("project_status summarizes each task; detail=true returns every field", async () => {
+    const h = harness();
+    const slug = await taskInReview(h);
+    const heavy = ["description", "report", "acceptance", "files", "specSections", "verify", "reviewFeedback", "branchName"];
+
+    const brief = await wf.projectStatus(h.env, slug);
+    expect(brief.tasks[0]).toMatchObject({ seq: 1, title: "Feature", status: "REVIEW", assignee: "claude", prUrl: PR, dependsOn: [] });
+    expect(brief.tasks[1]).toMatchObject({ seq: 2, dependsOn: [1] });
+    for (const key of heavy) expect(brief.tasks[0]).not.toHaveProperty(key);
+
+    const full = await wf.projectStatus(h.env, slug, { detail: true });
+    expect(full.tasks[0]).toMatchObject({ report: "pronto", branchName: "feat/x", acceptance: [] });
+    for (const key of heavy) expect(full.tasks[0]).toHaveProperty(key);
+    expect({ ...full, tasks: [] }).toEqual({ ...brief, tasks: [] });
+  });
+
+  it("listProjects is bounded", async () => {
+    const h = harness();
+    const extra = wf.MAX_LISTED_PROJECTS + 3;
+    await h.env.DB.batch(
+      Array.from({ length: extra }, (_, i) => h.env.DB.prepare("INSERT INTO projects (slug, name) VALUES (?1, 'x')").bind(uniqueSlug(`many${i}`))),
+    );
+    expect(await wf.listProjects(h.env)).toHaveLength(wf.MAX_LISTED_PROJECTS);
+  });
 });
 
 describe("review hardening (independent review of task 14)", () => {

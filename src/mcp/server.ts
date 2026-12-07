@@ -137,8 +137,12 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
   });
   server.registerTool(
     "project_status",
-    { description: "Contagem por status, tarefas e próximas tarefas prontas.", inputSchema: { project_slug: project }, annotations: READ },
-    (a) => run(() => workflow.projectStatus(env, a.project_slug)),
+    {
+      description: "Contagem por status, resumo de cada tarefa e próximas tarefas prontas. detail=true inclui descrição, critérios, relatório e demais campos.",
+      inputSchema: { project_slug: project, detail: z.boolean().optional() },
+      annotations: READ,
+    },
+    (a) => run(() => workflow.projectStatus(env, a.project_slug, { detail: a.detail === true })),
   );
   server.registerTool(
     "index_status",

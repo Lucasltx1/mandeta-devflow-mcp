@@ -24,7 +24,7 @@ const MAX_COMMAND_CHARS = 2_000;
 const KNOWN_AGENTS = ["claude", "codex", "antigravity"] as const;
 
 export type CommandIntent =
-  | { action: "project_status" }
+  | { action: "project_status"; detail?: true }
   | { action: "set_quota"; agent: string; quota: QuotaStatus }
   | { action: "reassign_agent"; from: string; to: string | null; quota: QuotaStatus | null }
   | { action: "rebalance" }
@@ -138,7 +138,7 @@ export function interpretByRules(text: string): CommandIntent | null {
   if (/^(onde|where)\b/.test(n)) return { action: "semantic_search", query: text.trim().slice(0, 500) };
 
   if (/(o que falta|que falta|status|progresso|andamento|pendencias|resumo|what'?s left|what is left|remaining|summary|progress)/.test(n)) {
-    return { action: "project_status" };
+    return /\b(detalhad[oa]s?|detalhes|details?|detailed|completo|full)\b/.test(n) ? { action: "project_status", detail: true } : { action: "project_status" };
   }
   return null;
 }
@@ -149,7 +149,7 @@ export function interpretByRules(text: string): CommandIntent | null {
 
 const AI_SYSTEM_PROMPT = `You convert a user's command (Portuguese or English) for a multi-agent dev workflow into ONE JSON object.
 Reply with JSON only. Allowed shapes:
-{"action":"project_status"}
+{"action":"project_status","detail":false}
 {"action":"set_quota","agent":"claude|codex|antigravity","quota":"available|throttled|exhausted"}
 {"action":"reassign_agent","from":"claude|codex|antigravity","to":"claude|codex|antigravity|null","quota":"exhausted|throttled|null"}
 {"action":"rebalance"}
@@ -174,6 +174,7 @@ export function validateIntent(raw: unknown): CommandIntent {
   const unknownIntent: CommandIntent = { action: "unknown" };
   switch (o.action) {
     case "project_status":
+      return o.detail === true ? { action: "project_status", detail: true } : { action: "project_status" };
     case "rebalance":
     case "help":
       return { action: o.action };
@@ -287,7 +288,7 @@ function describe(intent: CommandIntent): string {
 async function runIntent(env: CommandEnv, coord: CoordinatorApi, intent: CommandIntent, slug: string | null, agent: string): Promise<unknown> {
   switch (intent.action) {
     case "project_status":
-      return projectStatus(env, slug);
+      return projectStatus(env, slug, { detail: intent.detail === true });
     case "set_quota":
       return setAgentQuota(env, { agent_id: intent.agent, quota_status: intent.quota });
     case "reassign_agent": {
