@@ -282,22 +282,34 @@ describe("review hardening (independent review of task 14)", () => {
     expect((await wf.getTask(h.env, (await wf.getProject(h.env, slug)).id, 1)).status).toBe("REVIEW");
   });
 
-  it("reviews a merged PR after the fact: the verdict is recorded and posted on its head", async () => {
+  it("reviews a merged PR after the fact: the verdict is a record on its head that the release gate ignores", async () => {
     const h = harness();
     const slug = await taskInReview(h);
     const pulls = fakePulls({ state: "closed", merged: true });
     const result = await reviewTask(h.env, pulls, { project_slug: slug, task: 1, agent: "codex", verdict: "APPROVED", feedback: "post-merge" });
     expect(result.task.status).toBe("COMPLETE");
     expect(pulls.comments).toHaveLength(1);
-    expect(pulls.comments[0]?.body).toMatch(new RegExp(`^devflow-review: APPROVED ${HEAD}`));
+    const body = pulls.comments[0]?.body ?? "";
+    expect(body).toMatch(new RegExp(`^devflow-postmerge-review: APPROVED ${HEAD} by codex`));
+    // A post-merge approval must never satisfy the gate for a PR nobody reviewed before shipping.
+    expect(parseVerdict(body)).toBeNull();
   });
 
-  it("CHANGES_REQUESTED on a merged PR sends the task back to the implementer", async () => {
+  it("CHANGES_REQUESTED on a merged PR sends the task back without vetoing deploys that include the PR", async () => {
     const h = harness();
     const slug = await taskInReview(h);
     const pulls = fakePulls({ state: "closed", merged: true });
     const result = await reviewTask(h.env, pulls, { project_slug: slug, task: 1, agent: "codex", verdict: "CHANGES_REQUESTED", feedback: "fix in a follow-up" });
     expect(result.task).toMatchObject({ status: "PENDING", assignee: "claude", reviewFeedback: "fix in a follow-up" });
+    expect(parseVerdict(pulls.comments[0]?.body ?? "")).toBeNull();
+  });
+
+  it("an open PR still gets the verdict the release gate reads", async () => {
+    const h = harness();
+    const slug = await taskInReview(h);
+    const pulls = fakePulls();
+    await reviewTask(h.env, pulls, { project_slug: slug, task: 1, agent: "codex", verdict: "APPROVED" });
+    expect(parseVerdict(pulls.comments[0]?.body ?? "")).toEqual({ verdict: "APPROVED", sha: HEAD });
   });
 
   it("refuses a REVIEW task whose implementer is unknown (legacy row)", async () => {

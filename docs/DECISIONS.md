@@ -3,7 +3,7 @@
 ## 2026-12-07 — review_task aceita PR mergeado (revisão pós-merge)
 - **Decisão (do operador, opção 1):** `review_task` aceita PR aberto ou mergeado; continua recusando PR fechado sem merge.
 - **Motivo:** o operador mergeia antes do veredito (com `GATE_REQUIRE_REVIEW=false`), e as tarefas 3, 4, 5, 6 e 8 da v3 ficaram presas em `REVIEW`: o codex não conseguia gravar o veredito. Fechar por `update_task` deixaria o registro sem revisão cruzada.
-- **Consequência:** o veredito pós-merge fica preso ao head SHA do PR e é publicado nele; não muda deploy já feito. `CHANGES_REQUESTED` devolve a tarefa ao implementador, e a correção vai em PR novo. O revisor deve considerar os follow-ups já mergeados ao julgar a tarefa.
+- **Consequência:** o veredito pós-merge fica preso ao head SHA do PR e é publicado nele como registro (`devflow-postmerge-review:`), que o release gate ignora (revisão do codex no #57): uma aprovação pós-merge não pode liberar no gate um PR que ninguém revisou antes do deploy, e um veto pós-merge não bloqueia publicações que incluam o PR. `CHANGES_REQUESTED` devolve a tarefa ao implementador, e a correção vai em PR novo, revisado aberto. O revisor deve considerar os follow-ups já mergeados ao julgar a tarefa.
 
 ## 2026-12-07 — query_memory com texto e tags ranqueia só as 49 mais recentes com as tags (v3, tarefa 8)
 - **Decisão (do operador):** aceitar o limite. Com `query` e `tags`, o servidor filtra no D1 as memórias que têm todas as tags, pega as 49 mais recentes e as ordena por similaridade com a query (uma chamada de embedding: a query mais as 49).
