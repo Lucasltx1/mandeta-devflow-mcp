@@ -73,31 +73,37 @@ export async function splitTask(
     throw invalid(`project would exceed ${MAX_TASKS_PER_PROJECT} tasks`);
   }
 
-  if (parent.claimedBy !== null) {
-    const released = await coord.releaseTaskLease({ taskId: parent.id, agent: parent.claimedBy });
-    if (!released.ok) throw new ServiceError("conflict", `could not release lease: ${released.reason}`);
-  }
-  // One transaction. The parent update stamps updated_at with `now`; each insert only happens if
-  // the parent carries that stamp, so a concurrent change to the parent creates no orphan children.
+  // One transaction, and the lease ends inside it. The parent update only matches the state read
+  // above and stamps updated_at with `now`; each insert only happens if the parent carries that
+  // stamp, so a concurrent change creates no orphan children and keeps the holder's lease.
+  // Children are numbered inside the transaction, so a concurrent split cannot take the same seq.
   const now = Date.now();
   const results = await env.DB.batch([
     env.DB.prepare(
       `UPDATE tasks SET status = 'BLOCKED', assignee = ?1, claimed_by = NULL, lease_expires_at = NULL, updated_at = ?2
-        WHERE id = ?3 AND status IN ('PENDING', 'IN_PROGRESS') AND claimed_by IS NULL RETURNING id`,
-    ).bind(agent, now, parent.id),
+        WHERE id = ?3 AND status = ?4 AND claimed_by IS ?5 AND updated_at = ?6 RETURNING id`,
+    ).bind(agent, now, parent.id, parent.status, parent.claimedBy, parent.updatedAt),
     ...subtasks.map((s) =>
       env.DB.prepare(
         `INSERT INTO tasks (project_id, seq_num, title, description, kind, weight, assignee, files_json, acceptance_json,
                             spec_sections_json, verify_cmd, depends_on_json, parent_task_id, website_security)
-         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, '[]', ?12, ?14
-          WHERE EXISTS (SELECT 1 FROM tasks WHERE id = ?12 AND status = 'BLOCKED' AND updated_at = ?13)`,
+         SELECT ?1, (SELECT COALESCE(MAX(seq_num), 0) + 1 FROM tasks WHERE project_id = ?1), ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, '[]', ?11, ?13
+          WHERE EXISTS (SELECT 1 FROM tasks WHERE id = ?11 AND status = 'BLOCKED' AND updated_at = ?12)`,
       ).bind(
-        project.id, s.seq, s.title, s.description, s.kind, s.weight, s.assignee, JSON.stringify(s.files),
+        project.id, s.title, s.description, s.kind, s.weight, s.assignee, JSON.stringify(s.files),
         JSON.stringify(s.acceptance), JSON.stringify(s.specSections), s.verify, parent.id, now, Number(parent.websiteSecurity || s.websiteSecurity || false),
       ),
     ),
   ]);
   if ((results[0]?.results.length ?? 0) === 0) throw new ServiceError("conflict", `task ${parent.seq} changed while being split; retry`);
+  if (parent.claimedBy !== null) {
+    try {
+      await coord.releaseTaskFileLocks({ taskId: parent.id, agent: parent.claimedBy });
+    } catch (error) {
+      // The split is stored; leftover locks expire on their existing TTL.
+      log.warn("task.split_lock_cleanup_failed", { taskId: parent.id, error });
+    }
+  }
 
   log.info("task.split", { taskId: parent.id, agent, children: subtasks.length });
   const after = await listTasks(env, project.id);

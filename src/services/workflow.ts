@@ -567,9 +567,11 @@ export async function completeTask(
     throw new ServiceError("conflict", `task ${task.seq} has a pull request: complete it with status REVIEW and let another agent run review_task`);
   }
 
+  // The lease ends in the same write as the status change, so a failing coordinator cannot leave a
+  // finished task with a holder.
   const updated = await env.DB.prepare(
     `UPDATE tasks SET status = ?1, report = ?2, pr_url = COALESCE(?3, pr_url), branch_name = COALESCE(?4, branch_name),
-                      updated_at = ?5, implemented_by = ?7
+                      updated_at = ?5, implemented_by = ?7, claimed_by = NULL, lease_expires_at = NULL
       WHERE id = ?6 AND status = 'IN_PROGRESS' AND claimed_by = ?7 RETURNING id`,
   )
     .bind(status, report, prUrl, branch, Date.now(), task.id, agent)
@@ -577,8 +579,12 @@ export async function completeTask(
   if (updated === null) {
     throw new ServiceError("conflict", `task ${task.seq} is not IN_PROGRESS under '${agent}' (status ${task.status}, claimed_by ${task.claimedBy ?? "none"})`);
   }
-  const released = await coord.releaseTaskLease({ taskId: task.id, agent });
-  if (!released.ok) log.warn("task.release_after_complete_failed", { taskId: task.id, reason: released.reason });
+  try {
+    await coord.releaseTaskFileLocks({ taskId: task.id, agent });
+  } catch (error) {
+    // The task is already finished; leftover locks expire on their existing TTL.
+    log.warn("task.release_after_complete_failed", { taskId: task.id, error });
+  }
   log.info("task.completed", { taskId: task.id, agent, status, ...(status === requested ? {} : { requested }) });
   if (status === "COMPLETE") await resumeParentIfDone(env, task);
   return getTaskById(env, task.id);
