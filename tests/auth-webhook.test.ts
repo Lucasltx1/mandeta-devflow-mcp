@@ -7,7 +7,7 @@ import {
   resetJwksCache,
   timingSafeEqualString,
 } from "../src/auth";
-import { GitHubClient } from "../src/github/client";
+import { GitHubClient, MAX_PR_PAGE } from "../src/github/client";
 import { ProtectedBranchError, type IndexJobMessage } from "../src/github/types";
 import { skillContentSha } from "../src/services/skill-format";
 import type { SkillFileReader } from "../src/services/skills";
@@ -634,6 +634,12 @@ describe("GitHubClient.listPullRequests", () => {
     const last = await client(fetcher(1)).listPullRequests({ limit: 2, page: 3 });
     expect(last).toMatchObject({ page: 3, nextPage: null });
     expect(new URL(urls[1]!).searchParams.get("page")).toBe("3");
+  });
+
+  it("never points past the last page the tool accepts", async () => {
+    const full = (async () => json(Array.from({ length: 2 }, (_, i) => pr(i + 1)))) as typeof fetch;
+    expect(await client(full).listPullRequests({ limit: 2, page: MAX_PR_PAGE })).toMatchObject({ page: MAX_PR_PAGE, nextPage: null });
+    await expect(client(full).listPullRequests({ page: MAX_PR_PAGE + 1 })).rejects.toThrow(/page/);
   });
 
   it("rejects an invalid page before calling GitHub", async () => {

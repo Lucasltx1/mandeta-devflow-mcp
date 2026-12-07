@@ -163,25 +163,37 @@ export async function queryMemory(env: MemoryEnv, input: QueryMemoryInput = {}):
   const category = input.category === undefined || input.category === null ? null : oneOf(input.category, "category", MEMORY_CATEGORIES);
   const tags = normalizeTags(stringArray(input.tags, "tags", 20, 50));
   const limit = input.limit === undefined ? 10 : reqInt(input.limit, "limit", 1, 50);
-  const hasTags = (m: Memory): boolean => tags.every((t) => m.tags.includes(t));
+  // The tag filter runs in SQL before the LIMIT: every requested tag must be in tags_json.
+  const tagged = async (max: number): Promise<MemoryRow[]> =>
+    (
+      await env.DB.prepare(
+        `SELECT * FROM memories WHERE (?1 IS NULL OR project_id = ?1) AND (?2 IS NULL OR category = ?2)
+            AND (SELECT COUNT(DISTINCT t.value) FROM json_each(memories.tags_json) t WHERE t.value IN (SELECT value FROM json_each(?4))) = ?5
+          ORDER BY created_at DESC, id DESC LIMIT ?3`,
+      )
+        .bind(projectId, category, max, JSON.stringify(tags), tags.length)
+        .all<MemoryRow>()
+    ).results;
 
   const query = typeof input.query === "string" ? input.query.trim() : "";
-  if (query === "") {
-    // The tag filter runs in SQL before the LIMIT: every requested tag must be in tags_json.
-    const { results } = await env.DB.prepare(
-      `SELECT * FROM memories WHERE (?1 IS NULL OR project_id = ?1) AND (?2 IS NULL OR category = ?2)
-          AND (SELECT COUNT(DISTINCT t.value) FROM json_each(memories.tags_json) t WHERE t.value IN (SELECT value FROM json_each(?4))) = ?5
-        ORDER BY created_at DESC, id DESC LIMIT ?3`,
-    )
-      .bind(projectId, category, limit, JSON.stringify(tags), tags.length)
-      .all<MemoryRow>();
-    return results.map(toMemory);
+  if (query === "") return (await tagged(limit)).map(toMemory);
+
+  if (tags.length > 0) {
+    // Vectorize cannot filter by tag, and a top-K cut before the tag filter loses tagged memories.
+    // Rank the tagged ones directly: embed the query with them, with the active index's model.
+    const rows = await tagged(TAGGED_RANK_CANDIDATES);
+    if (rows.length === 0) return [];
+    const [q = [], ...vectors] = await embedTexts(env, [query, ...rows.map(memoryEmbeddingText)], activeTarget(env));
+    return rows
+      .map((row, i) => ({ ...toMemory(row), score: cosine(q, vectors[i] ?? []) }))
+      .sort((a, b) => b.score - a.score)
+      .slice(0, limit);
   }
 
   const hits = (await semanticSearch(env, {
     query,
     scope: "agent-memory",
-    topK: Math.min(tags.length > 0 ? limit * 2 : limit, 20),
+    topK: Math.min(limit, 20),
     filter: { ...(projectId === null ? {} : { project_id: projectId }), ...(category === null ? {} : { category }) },
   })) as MemoryHit[];
   const ids = hits.map((h) => h.memoryId).filter((id) => id > 0);
@@ -199,6 +211,23 @@ export async function queryMemory(env: MemoryEnv, input: QueryMemoryInput = {}):
       return row === undefined ? [] : [{ ...toMemory(row), score: h.score }];
     })
     .sort((a, b) => (b.score ?? 0) - (a.score ?? 0))
-    .filter(hasTags)
     .slice(0, limit);
+}
+
+/**
+ * Most recent tagged memories ranked per query (one embedding call: the query plus these). Older
+ * tagged memories are not considered: accepted limit, see docs/DECISIONS.md (2026-12-07).
+ */
+const TAGGED_RANK_CANDIDATES = 49;
+
+function cosine(a: readonly number[], b: readonly number[]): number {
+  let dot = 0;
+  let na = 0;
+  let nb = 0;
+  for (let i = 0; i < Math.min(a.length, b.length); i++) {
+    dot += (a[i] ?? 0) * (b[i] ?? 0);
+    na += (a[i] ?? 0) ** 2;
+    nb += (b[i] ?? 0) ** 2;
+  }
+  return na === 0 || nb === 0 ? 0 : dot / Math.sqrt(na * nb);
 }

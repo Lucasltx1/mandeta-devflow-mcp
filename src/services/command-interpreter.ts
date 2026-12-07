@@ -97,6 +97,7 @@ function matchAgents(n: string): CommandIntent | null {
 }
 
 const SEARCH_RE = /^(?:busca|buscar|busque|procura|procurar|procure|encontra|encontrar|acha|ache|search|find|look for)\s+(?:por\s+|for\s+)?(.+)$/i;
+const WHERE_RE = /^(onde|where)\b/;
 const MEMORY_RE = /\b(memorias?|memories|memory|adrs?|decisoes|decisions|pitfalls?|armadilhas|convencoes|conventions)\b/;
 
 function memoryIntent(text: string, n: string): CommandIntent {
@@ -119,6 +120,9 @@ export function interpretByRules(text: string): CommandIntent | null {
   if (search !== null) {
     return MEMORY_RE.test(n) ? memoryIntent(text, n) : { action: "semantic_search", query: (search[1] ?? "").slice(0, 500) };
   }
+  // So is a "where" question: "onde fica o código de reindex?" (or "onde estão os ADRs sobre
+  // reindex?") is answered by a read and must never reach the reindex or agent rules.
+  if (WHERE_RE.test(n)) return MEMORY_RE.test(n) ? memoryIntent(text, n) : { action: "semantic_search", query: text.trim().slice(0, 500) };
 
   if (/\b(re-?index|reindexa|reindexar|reindexe|reindexing)\b/.test(n)) {
     return { action: "reindex", mode: /\b(completo|completa|full|tudo|inteiro|all|zero)\b/.test(n) ? "full" : "incremental" };
@@ -135,7 +139,6 @@ export function interpretByRules(text: string): CommandIntent | null {
 
   if (MEMORY_RE.test(n)) return memoryIntent(text, n);
 
-  if (/^(onde|where)\b/.test(n)) return { action: "semantic_search", query: text.trim().slice(0, 500) };
 
   if (/(o que falta|que falta|status|progresso|andamento|pendencias|resumo|what'?s left|what is left|remaining|summary|progress)/.test(n)) {
     return /\b(detalhad[oa]s?|detalhes|details?|detailed|completo|full)\b/.test(n) ? { action: "project_status", detail: true } : { action: "project_status" };

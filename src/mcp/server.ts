@@ -10,7 +10,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { z } from "zod";
 import { ConfigError, type AppEnv } from "../env";
-import { GitHubClient, assertNoReviewVerdict } from "../github/client";
+import { GitHubClient, MAX_PR_PAGE, assertNoReviewVerdict } from "../github/client";
 import { GitHubApiError, GitHubInputError, GitHubRateLimitError, ProtectedBranchError, type FileChange } from "../github/types";
 import { enqueueReindex } from "../indexing/queue-consumer";
 import { GOLDEN_QUERIES_PATH, vectorEval } from "../indexing/eval";
@@ -472,7 +472,8 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
   tools.registerTool(
     "query_memory",
     {
-      description: "Busca semântica em memórias/ADRs (sem query: mais recentes), com filtros.",
+      description:
+        "Busca semântica em memórias/ADRs (sem query: mais recentes), com filtros. Com query e tags, ranqueia só as 49 memórias mais recentes que têm todas as tags.",
       inputSchema: { query: z.string().optional(), project_slug: project.optional(), category: category.optional(), tags: z.array(z.string()).optional(), limit: z.number().int().min(1).max(50).optional() },
       annotations: READ,
     },
@@ -545,7 +546,7 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
     "list_pull_requests",
     {
       description: "Lista PRs, mais recentes primeiro. Pagina com page; nextPage nulo encerra a lista.",
-      inputSchema: { state: z.enum(["open", "closed", "all"]).optional(), limit: z.number().int().min(1).max(100).optional(), page: z.number().int().min(1).max(1000).optional() },
+      inputSchema: { state: z.enum(["open", "closed", "all"]).optional(), limit: z.number().int().min(1).max(100).optional(), page: z.number().int().min(1).max(MAX_PR_PAGE).optional() },
       annotations: READ,
     },
     (a) =>
