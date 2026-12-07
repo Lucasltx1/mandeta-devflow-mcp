@@ -185,6 +185,13 @@ describe("authenticate(/mcp) with agent-bound tokens (MCP_AGENT_TOKENS)", () => 
     });
   });
 
+  it("accepts token values that contain escaped quotes and colons", async () => {
+    const tricky = 'a\\"b": "c' + "z".repeat(40);
+    const raw = JSON.stringify({ claude: tricky, codex: CODEX_TOKEN });
+    const result = await authenticate(req({ Authorization: `Bearer ${CODEX_TOKEN}` }), { ...authEnv, MCP_AGENT_TOKENS: raw }, { now: NOW });
+    expect(result).toEqual({ ok: true, principal: { kind: "agent_bearer", agent: "codex" } });
+  });
+
   it("keeps the operator token as the operator principal", async () => {
     const result = await authenticate(req({ Authorization: `Bearer ${MCP_TOKEN}` }), agentEnv, { now: NOW });
     expect(result).toEqual({ ok: true, principal: { kind: "bearer" } });
@@ -205,6 +212,10 @@ describe("authenticate(/mcp) with agent-bound tokens (MCP_AGENT_TOKENS)", () => 
     ["a non-string token", JSON.stringify({ claude: 42 })],
     ["duplicated tokens", JSON.stringify({ claude: CLAUDE_TOKEN, codex: CLAUDE_TOKEN })],
     ["the operator token", JSON.stringify({ claude: MCP_TOKEN })],
+    // JSON.parse keeps only the last duplicate: the first value would escape the distinctness check.
+    ["a duplicated family key hiding the operator token", `{"claude": "${MCP_TOKEN}", "claude": "${CLAUDE_TOKEN}"}`],
+    ["a duplicated family key", `{"claude": "${CLAUDE_TOKEN}", "codex": "${CODEX_TOKEN}", "claude": "${"y".repeat(40)}"}`],
+    ["a duplicated escaped family key", `{"claude": "${CLAUDE_TOKEN}", "\u0063laude": "${CODEX_TOKEN}"}`],
   ])("fails closed (500) when MCP_AGENT_TOKENS is %s", async (_name, raw) => {
     const result = await authenticate(req({ Authorization: `Bearer ${CLAUDE_TOKEN}` }), { ...authEnv, MCP_AGENT_TOKENS: raw }, { now: NOW });
     expect(result).toMatchObject({ ok: false, status: 500, error: "auth_not_configured" });

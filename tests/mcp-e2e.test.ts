@@ -571,10 +571,24 @@ describe("/mcp agent-bound credentials (MCP_AGENT_TOKENS)", () => {
   });
 
   it("an agent credential cannot promote itself: the tier stays as it was", async () => {
-    await ok("set_agent_tier", { agent_id: "antigravity", tier: "light" });
-    expect((await as(CLAUDE_TOKEN, "set_agent_tier", { agent_id: "antigravity", tier: "heavy" })).isError).toBe(true);
-    const profiles = await ok<{ agentId: string; tier: string }[]>("list_agent_profiles");
-    expect(profiles.find((p) => p.agentId === "antigravity")?.tier).toBe("light");
+    await ok("set_agent_tier", { agent_id: "codex", tier: "light" });
+    try {
+      const out = await as(CODEX_TOKEN, "set_agent_tier", { agent_id: "codex", tier: "heavy" });
+      expect(out.isError).toBe(true);
+      expect(out.text).toMatch(/^forbidden: /);
+      const profiles = await ok<{ agentId: string; tier: string }[]>("list_agent_profiles");
+      expect(profiles.find((p) => p.agentId === "codex")?.tier).toBe("light");
+    } finally {
+      await ok("set_agent_tier", { agent_id: "codex", tier: "heavy" });
+    }
+  });
+
+  it("with agent tokens configured, the read-only token still only reads", async () => {
+    const reader = "reader-token-distinct-0123456789abcdefgh";
+    const env = { ...agentEnv(), MCP_READ_ONLY_TOKEN: reader };
+    const listed = await send(mcpRequest({ jsonrpc: "2.0", id: 1, method: "tools/list" }, reader), env);
+    const list = await listed.json<{ result: { tools: { name: string }[] } }>();
+    expect(list.result.tools.map((t) => t.name).sort()).toEqual(["index_status", "project_status", "route_specialist"]);
   });
 
   it("an agent credential acts only as its own family (subagents included)", async () => {
