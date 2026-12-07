@@ -1,5 +1,10 @@
 # DECISIONS
 
+## 2026-12-07 — Throttle com validade e lock vinculado à tarefa (v3, tarefa 5)
+- **Decisão:** `throttled` expira após 30 min ou no próximo claim/heartbeat da família; o TTL do lease fica guardado no DO e o heartbeat sem TTL o reaproveita; `acquire_file_lock` exige a tarefa e que o agente a detenha, e o heartbeat renova esses locks.
+- **Motivo:** a recuperação de lease marcava a família como `throttled` sem caminho de volta, o heartbeat sem TTL encurtava leases longos para 900 s, e locks sem tarefa nunca eram liberados com ela.
+- **Consequência:** a posse é verificada na borda (tool/serviço), não no DO: chamadas internas ao coordenador ainda aceitam `taskId` nulo. Um `throttled` definido pelo operador também expira em 30 min; para bloquear de vez, use `exhausted`.
+
 ## 2026-12-07 — Identidade do agente vinculada à credencial (v3, tarefa 1)
 - **Decisão (do operador, aprovada na auditoria cruzada):** cada família de agente recebe um bearer próprio em `MCP_AGENT_TOKENS`. Com ele, o argumento `agent` deixa de ser autodeclarado: só vale a família do token (e seus subagentes), e as tools de operador ficam vedadas.
 - **Motivo:** com um bearer único, qualquer agente podia aprovar a própria tarefa (`review_task(agent="codex")`), registrar duas aprovações de skill e se promover com `set_agent_tier`.

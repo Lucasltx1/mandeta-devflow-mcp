@@ -278,9 +278,10 @@ describe("/mcp full workflow", () => {
       tasks: [
         { title: "API", assignee: "claude", files: ["src/api.ts"], spec_sections: ["API"] },
         { title: "Tests", kind: "test", assignee: "claude", depends_on: [1] },
+        { title: "Docs", assignee: "codex" },
       ],
     });
-    expect(created.tasks.map((t) => t.seq)).toEqual([1, 2]);
+    expect(created.tasks.map((t) => t.seq)).toEqual([1, 2, 3]);
 
     const blocked = await tool("claim_task", { project_slug: slug, task: 2, agent: "claude" });
     expect(blocked.isError).toBe(true);
@@ -290,7 +291,17 @@ describe("/mcp full workflow", () => {
     expect(claim.task).toMatchObject({ status: "IN_PROGRESS", claimedBy: "claude" });
 
     expect(await ok("acquire_file_lock", { path: "src/api.ts", agent: "claude", project_slug: slug, task: 1 })).toMatchObject({ ok: true });
-    expect(await ok("acquire_file_lock", { path: "src", agent: "codex" })).toMatchObject({ ok: false, reason: "conflict" });
+    // Locks need a held task; a conflict is a tool error the agent can act on.
+    const unheld = await tool("acquire_file_lock", { path: "docs", agent: "codex", project_slug: slug, task: 3 });
+    expect(unheld.isError).toBe(true);
+    expect(unheld.text).toMatch(/^forbidden:/);
+    await ok("claim_task", { project_slug: slug, task: 3, agent: "codex" });
+    const conflict = await tool("acquire_file_lock", { path: "src", agent: "codex", project_slug: slug, task: 3 });
+    expect(conflict.isError).toBe(true);
+    expect(JSON.parse(conflict.text)).toMatchObject({ ok: false, reason: "conflict" });
+    const badPath = await tool("acquire_file_lock", { path: "../etc/passwd", agent: "codex", project_slug: slug, task: 3 });
+    expect(badPath.isError).toBe(true);
+    expect(badPath.text).toMatch(/^invalid_input: .*../);
 
     const pack = await ok<{ markdown: string; tokensUsed: number }>("get_context_pack", { project_slug: slug, agent: "claude", task: 1, max_tokens: 1000 });
     const compact = await ok("get_context_pack", { project_slug: slug, agent: "claude", task: 1, format: "markdown", include_retrieval: false });
@@ -311,7 +322,7 @@ describe("/mcp full workflow", () => {
     });
     expect(handoff.task).toMatchObject({ status: "PENDING", assignee: "codex" });
     // The handoff released claude's locks, so codex can now lock the directory.
-    expect(await ok("acquire_file_lock", { path: "src", agent: "codex" })).toMatchObject({ ok: true });
+    expect(await ok("acquire_file_lock", { path: "src", agent: "codex", project_slug: slug, task: 3 })).toMatchObject({ ok: true });
 
     await ok("claim_task", { project_slug: slug, task: 1, agent: "codex" });
     const done = await ok<{ status: string; report: string }>("complete_task", {
@@ -598,7 +609,8 @@ describe("/mcp agent-bound credentials (MCP_AGENT_TOKENS)", () => {
     expect(spoofed.isError).toBe(true);
     expect(spoofed.text).toMatch(/^forbidden: .*'codex'.*claude/);
     expect((await as(CLAUDE_TOKEN, "claim_task", { project_slug: slug, task: 1, agent: "claude:tests" })).isError).toBe(false);
-    expect((await as(CLAUDE_TOKEN, "acquire_file_lock", { path: "src/a.ts", agent: "codex" })).isError).toBe(true);
+    const spoofedLock = await as(CLAUDE_TOKEN, "acquire_file_lock", { path: "src/a.ts", agent: "codex", project_slug: slug, task: 1 });
+    expect(spoofedLock.text).toMatch(/^forbidden: .*'codex'/);
     expect((await as(CLAUDE_TOKEN, "save_memory", { project_slug: slug, category: "adr", title: "t", content: "c", author_agent: "codex" })).isError).toBe(true);
     expect((await as(CLAUDE_TOKEN, "handoff_task", { project_slug: slug, task: 1, from_agent: "codex", to_agent: "claude", summary: "s" })).isError).toBe(true);
   });

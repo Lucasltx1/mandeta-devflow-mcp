@@ -121,6 +121,9 @@ Decisões do operador em 2026-12-03 (ver `docs/DECISIONS.md`). Tarefas 16 a 21.
 ### Checkpoint e handoff reativo
 - `heartbeat_task` aceita `checkpoint` opcional `{ step, files_touched[], decisions[], next_steps, branch?, head_sha? }` (texto total ≤ 8 KB). Gravado em `task_checkpoints` (`id`, `task_id`, `agent`, `checkpoint_json`, `created_at`), mantendo as 20 últimas por tarefa.
 - Gatilho reativo: lease expirado de tarefa `IN_PROGRESS` sem `complete_task`. O servidor (alarme do DO e a varredura que roda antes de todo `claim_task`) devolve a tarefa, grava `task_handoffs` a partir do último checkpoint (ou marca `sem checkpoint`), põe o agente em `throttled` e escolhe o próximo agente compatível pelo roteamento acima. Se não houver nenhum, a tarefa fica `PENDING` sem dono e aparece em `project_status`.
+- `throttled` não é permanente: volta a `available` sozinho após 30 min (`THROTTLE_TTL_MS`) ou quando a família faz `claim_task` ou `heartbeat_task`. `exhausted` só muda pelo operador.
+- `heartbeat_task` sem `lease_ttl_sec` mantém o TTL do claim (ou o último informado) e renova os locks do titular naquela tarefa até o novo vencimento do lease.
+- `acquire_file_lock` exige `project_slug` e `task`, e o agente precisa deter a tarefa (`IN_PROGRESS`, `claimed_by` = agente). Recusas do coordenador (`ok: false`) e entradas inválidas (`invalid_input`) voltam como erro de tool.
 - `get_context_pack` e `claim_task` de tarefa com handoff devolvem o último checkpoint e o handoff ao novo agente.
 - Agentes devem mandar checkpoint a cada passo relevante; sem isso, o handoff reativo só carrega o que já estava em `task_handoffs`.
 

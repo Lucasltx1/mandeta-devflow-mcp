@@ -176,6 +176,10 @@ export class AgentCoordinatorDO extends DurableObject<AppEnv> {
         );
         CREATE INDEX IF NOT EXISTS idx_file_locks_expires ON file_locks (expires_at);
         CREATE INDEX IF NOT EXISTS idx_file_locks_holder ON file_locks (holder_agent);
+        CREATE TABLE IF NOT EXISTS lease_ttl (
+          task_id INTEGER PRIMARY KEY,
+          ttl_sec INTEGER NOT NULL
+        );
       `);
     });
   }
@@ -210,6 +214,7 @@ export class AgentCoordinatorDO extends DurableObject<AppEnv> {
       .first<{ id: number; claimed_by: string; lease_expires_at: number; status: string }>();
 
     if (claimed !== null) {
+      this.rememberLeaseTtl(taskId, ttlSec);
       await this.scheduleAlarm(expiresAt);
       log.info("task.claimed", { taskId, agent, leaseExpiresAt: expiresAt });
       return {
@@ -240,11 +245,24 @@ export class AgentCoordinatorDO extends DurableObject<AppEnv> {
     return { ok: false, reason: "not_claimable", status: current.status };
   }
 
+  private rememberLeaseTtl(taskId: number, ttlSec: number): void {
+    this.ctx.storage.sql.exec(
+      "INSERT INTO lease_ttl (task_id, ttl_sec) VALUES (?, ?) ON CONFLICT(task_id) DO UPDATE SET ttl_sec = excluded.ttl_sec",
+      taskId,
+      ttlSec,
+    );
+  }
+
+  private leaseTtl(taskId: number): number | undefined {
+    return this.ctx.storage.sql.exec<{ ttl_sec: number }>("SELECT ttl_sec FROM lease_ttl WHERE task_id = ?", taskId).toArray()[0]?.ttl_sec;
+  }
+
   /** Renews the lease of a task still held (and not expired) by `agent`. */
   async heartbeatTask(input: ClaimTaskInput): Promise<HeartbeatResult> {
     const taskId = validateTaskId(input.taskId);
     const agent = validateAgentId(input.agent);
-    const ttlSec = validateTtlSec(input.leaseTtlSec, DEFAULT_LEASE_TTL_SEC, MIN_LEASE_TTL_SEC, MAX_LEASE_TTL_SEC);
+    // Without an explicit TTL the lease keeps the duration chosen at claim time (or the last one given).
+    const ttlSec = validateTtlSec(input.leaseTtlSec ?? this.leaseTtl(taskId), DEFAULT_LEASE_TTL_SEC, MIN_LEASE_TTL_SEC, MAX_LEASE_TTL_SEC);
     const now = Date.now();
     const expiresAt = now + ttlSec * 1000;
 
@@ -257,6 +275,14 @@ export class AgentCoordinatorDO extends DurableObject<AppEnv> {
       .first<{ id: number; claimed_by: string; lease_expires_at: number; status: string }>();
 
     if (renewed !== null) {
+      this.rememberLeaseTtl(taskId, ttlSec);
+      // The holder's locks on this task live as long as its lease.
+      this.ctx.storage.sql.exec(
+        "UPDATE file_locks SET expires_at = MAX(expires_at, ?) WHERE holder_agent = ? AND task_id = ?",
+        expiresAt,
+        agent,
+        taskId,
+      );
       await this.scheduleAlarm(expiresAt);
       return {
         ok: true,

@@ -54,6 +54,8 @@ export function toolError(error: unknown): ToolResult {
   if (error instanceof GitHubInputError || error instanceof SearchInputError) return message(`invalid_input: ${error.message}`);
   if (error instanceof GitHubApiError) return message(`github_error: ${error.message}`);
   if (error instanceof ConfigError) return message("not_configured: a required secret or variable is missing on the server");
+  // Thrown inside the Durable Object; across RPC only the name and message survive, not the class.
+  if (error instanceof Error && error.name === "CoordinatorInputError") return message(`invalid_input: ${error.message}`);
   log.error("mcp.tool_failed", { error });
   return message("internal_error: unexpected failure (see server logs)");
 }
@@ -83,7 +85,9 @@ function agentRegistrar(server: McpServer, family: string): Pick<McpServer, "reg
 async function run(fn: () => Promise<unknown>): Promise<ToolResult> {
   try {
     const result = await fn();
-    return { content: [{ type: "text", text: JSON.stringify(result ?? null, null, 2) }] };
+    // Coordinator results report refusals as { ok: false, reason }: surface them as tool errors.
+    const refused = typeof result === "object" && result !== null && (result as { ok?: unknown }).ok === false;
+    return { content: [{ type: "text", text: JSON.stringify(result ?? null, null, 2) }], ...(refused ? { isError: true } : {}) };
   } catch (error) {
     return toolError(error);
   }
@@ -355,18 +359,12 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
   tools.registerTool(
     "acquire_file_lock",
     {
-      description: "Trava um caminho (arquivo ou diretório) para o agente; conflita com locks de outros agentes no mesmo path, ancestral ou descendente.",
-      inputSchema: { path: z.string(), agent, project_slug: project.optional(), task: task.optional(), ttl_sec: z.number().int().min(30).max(86_400).optional() },
+      description:
+        "Trava um caminho (arquivo ou diretório) para a tarefa que o agente detém (claim_task antes); conflita com locks de outros agentes no mesmo path, ancestral ou descendente. O heartbeat da tarefa renova o lock.",
+      inputSchema: { path: z.string(), agent, project_slug: project, task, ttl_sec: z.number().int().min(30).max(86_400).optional() },
       annotations: WRITE,
     },
-    (a) =>
-      run(async () => {
-        const taskId =
-          a.project_slug !== undefined && a.task !== undefined
-            ? (await workflow.getTask(env, (await workflow.getProject(env, a.project_slug)).id, a.task)).id
-            : null;
-        return coord.acquireFileLock({ path: a.path, agent: a.agent, taskId, ...(a.ttl_sec === undefined ? {} : { ttlSec: a.ttl_sec }) });
-      }),
+    (a) => run(() => workflow.acquireTaskFileLock(env, coord, a)),
   );
   tools.registerTool(
     "release_file_lock",
