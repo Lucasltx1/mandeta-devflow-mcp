@@ -207,6 +207,32 @@ describe("lock cleanup races (follow-up of #49 and #51)", () => {
     expect(projectId).toBeGreaterThan(0);
   });
 
+  it.each(["handoff", "reset"] as const)(
+    "a %s that revokes the lease while a lock is being granted leaves no lock to the old holder",
+    async (revoke) => {
+      const h = harness();
+      const { slug } = await project(h, [{ title: "A", assignee: "claude" }]);
+      const { lease } = await wf.claimTask(h.env, h.coord, { project_slug: slug, task: 1, agent: "claude" });
+      let reads = 0;
+      // The grant read "claude holds the lease"; its answer waits while the revocation runs.
+      const { open } = await gateStatement(h, "SELECT 1 AS held", () => void reads++);
+      const acquire = h.coord.acquireFileLock({ path: "a.ts", agent: "claude", taskId: lease.taskId, requireHolder: true });
+      // Resolving a test promise from the DO would move this test into the DO's I/O context: poll.
+      while (reads === 0) await tick(5);
+      const revocation =
+        revoke === "handoff"
+          ? wf.handoffTask(h.env, h.coord, { project_slug: slug, task: 1, from_agent: "claude", to_agent: "codex", summary: "x" })
+          : wf.updateTask(h.env, h.coord, { project_slug: slug, task: 1, reset: true });
+      await tick(); // the revocation's D1 write lands; its lock cleanup now waits for the grant
+      open();
+      // Linearizable: the grant happened before the revocation, whose cleanup then removes it.
+      expect(await acquire).toMatchObject({ ok: true });
+      await revocation;
+      expect(await h.coord.listFileLocks()).toEqual([]);
+      expect(await h.coord.acquireFileLock({ path: "a.ts", agent: "codex" })).toMatchObject({ ok: true });
+    },
+  );
+
   it("a heartbeat judges lock expiry at write time, not before its D1 round trip", async () => {
     const h = harness();
     const { slug } = await project(h, [{ title: "A", assignee: "claude" }]);
