@@ -555,23 +555,20 @@ export async function handoffTask(
 
 export const COMPLETION_STATUSES = ["COMPLETE", "REVIEW", "BLOCKED"] as const;
 
-/** Finishes a claimed task: sets status/report (+ PR/branch), then drops the lease and file locks. */
 /**
  * When the last child of a split task is COMPLETE, the parent goes from BLOCKED back to PENDING for
- * the agent that split it (its assignee). No-op for tasks without a parent.
+ * the agent that split it (its assignee). Run it in the same batch as the write that completes the
+ * child: if that write matched nothing, the child is still open and this statement is a no-op.
  */
-export async function resumeParentIfDone(env: WorkflowEnv, task: Pick<Task, "parentTaskId">): Promise<boolean> {
-  if (task.parentTaskId === null) return false;
-  const resumed = await env.DB.prepare(
+export function resumeParentStatement(env: WorkflowEnv, parentTaskId: number, now: number): D1PreparedStatement {
+  return env.DB.prepare(
     `UPDATE tasks SET status = 'PENDING', updated_at = ?1
       WHERE id = ?2 AND status = 'BLOCKED'
         AND NOT EXISTS (SELECT 1 FROM tasks WHERE parent_task_id = ?2 AND status <> 'COMPLETE') RETURNING id`,
-  )
-    .bind(Date.now(), task.parentTaskId)
-    .first<{ id: number }>();
-  if (resumed !== null) log.info("task.parent_resumed", { parentId: task.parentTaskId });
-  return resumed !== null;
+  ).bind(now, parentTaskId);
 }
+
+/** Finishes a claimed task: sets status/report (+ PR/branch) and drops the lease, then the file locks. */
 
 export async function completeTask(
   env: WorkflowEnv,
@@ -598,20 +595,28 @@ export async function completeTask(
     throw new ServiceError("conflict", `task ${task.seq} has a pull request: complete it with status REVIEW and let another agent run review_task`);
   }
 
-  const updated = await env.DB.prepare(
-    `UPDATE tasks SET status = ?1, report = ?2, pr_url = COALESCE(?3, pr_url), branch_name = COALESCE(?4, branch_name),
-                      updated_at = ?5, implemented_by = ?7
-      WHERE id = ?6 AND status = 'IN_PROGRESS' AND claimed_by = ?7 RETURNING id`,
-  )
-    .bind(status, report, prUrl, branch, Date.now(), task.id, agent)
-    .first<{ id: number }>();
-  if (updated === null) {
+  // The lease ends in the same write as the status change, so a failing coordinator cannot leave a
+  // finished task with a holder; the parent of a last child resumes in the same transaction.
+  const now = Date.now();
+  const [updated, resumed] = await env.DB.batch<{ id: number }>([
+    env.DB.prepare(
+      `UPDATE tasks SET status = ?1, report = ?2, pr_url = COALESCE(?3, pr_url), branch_name = COALESCE(?4, branch_name),
+                        updated_at = ?5, implemented_by = ?7, claimed_by = NULL, lease_expires_at = NULL
+        WHERE id = ?6 AND status = 'IN_PROGRESS' AND claimed_by = ?7 RETURNING id`,
+    ).bind(status, report, prUrl, branch, now, task.id, agent),
+    ...(status === "COMPLETE" && task.parentTaskId !== null ? [resumeParentStatement(env, task.parentTaskId, now)] : []),
+  ]);
+  if ((updated?.results.length ?? 0) === 0) {
     throw new ServiceError("conflict", `task ${task.seq} is not IN_PROGRESS under '${agent}' (status ${task.status}, claimed_by ${task.claimedBy ?? "none"})`);
   }
-  const released = await coord.releaseTaskLease({ taskId: task.id, agent });
-  if (!released.ok) log.warn("task.release_after_complete_failed", { taskId: task.id, reason: released.reason });
+  try {
+    await coord.releaseTaskFileLocks({ taskId: task.id, agent });
+  } catch (error) {
+    // The task is already finished; leftover locks expire on their existing TTL.
+    log.warn("task.release_after_complete_failed", { taskId: task.id, error });
+  }
   log.info("task.completed", { taskId: task.id, agent, status, ...(status === requested ? {} : { requested }) });
-  if (status === "COMPLETE") await resumeParentIfDone(env, task);
+  if ((resumed?.results.length ?? 0) > 0) log.info("task.parent_resumed", { parentId: task.parentTaskId });
   return getTaskById(env, task.id);
 }
 
@@ -695,15 +700,6 @@ export async function updateTask(
     set("review_feedback", null);
     set("review_rounds", 0);
     set("reviewed_at", null);
-    // Drop the evicted holder's locks before the write: done afterwards, it could delete locks of a
-    // new claim by the same agent. A lock taken in between expires on its own TTL.
-    if (task.claimedBy !== null) {
-      try {
-        await coord.releaseTaskFileLocks({ taskId: task.id, agent: task.claimedBy });
-      } catch (error) {
-        log.warn("task.reset_lock_cleanup_failed", { taskId: task.id, error });
-      }
-    }
   }
   if (sets.length === 0) throw invalid("nothing to update");
   set("updated_at", Date.now());
@@ -720,6 +716,15 @@ export async function updateTask(
     .run();
   if ((result.meta.changes ?? 0) === 0) {
     throw new ServiceError("conflict", `task ${task.seq} changed while it was being updated; read it again and retry`);
+  }
+  // Only after the write succeeded: a rejected reset keeps the holder's locks. The coordinator skips
+  // the cleanup if the same agent has claimed the task again in the meantime.
+  if (reset && task.claimedBy !== null) {
+    try {
+      await coord.releaseTaskFileLocks({ taskId: task.id, agent: task.claimedBy });
+    } catch (error) {
+      log.warn("task.reset_lock_cleanup_failed", { taskId: task.id, error });
+    }
   }
   log.info("task.updated", { taskId: task.id, fields: sets.length - 1, reset });
   return getTaskById(env, task.id);

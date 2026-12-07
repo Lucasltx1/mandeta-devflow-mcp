@@ -320,9 +320,18 @@ export class AgentCoordinatorDO extends DurableObject<AppEnv> {
     return { ok: true };
   }
 
+  /**
+   * Drops `agent`'s locks on a task it no longer holds. Callers run it after the write that ended
+   * the claim; if the same agent has claimed the task again since then, its locks belong to the new
+   * claim and are kept.
+   */
   async releaseTaskFileLocks(input: { readonly taskId: number; readonly agent: string }): Promise<void> {
     const taskId = validateTaskId(input.taskId);
     const agent = validateAgentId(input.agent);
+    const held = await this.env.DB.prepare("SELECT 1 AS held FROM tasks WHERE id = ?1 AND status = 'IN_PROGRESS' AND claimed_by = ?2")
+      .bind(taskId, agent)
+      .first<{ held: number }>();
+    if (held !== null) return;
     this.ctx.storage.sql.exec("DELETE FROM file_locks WHERE holder_agent = ? AND task_id = ?", agent, taskId);
   }
 

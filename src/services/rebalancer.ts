@@ -211,22 +211,23 @@ async function loadOpenTasks(env: WorkflowEnv, projectId: number | null): Promis
 async function applyMoves(env: WorkflowEnv, moves: readonly TaskMove[], reason: string): Promise<TaskMove[]> {
   const applied: TaskMove[] = [];
   for (const move of moves) {
-    const updated = await env.DB.prepare(
-      `UPDATE tasks SET assignee = ?1, updated_at = ?2
-        WHERE id = ?3 AND claimed_by IS NULL AND status IN ('PENDING', 'BLOCKED') AND assignee IS ?4
-          AND NOT EXISTS (SELECT 1 FROM tasks c WHERE c.parent_task_id = ?3 AND c.status <> 'COMPLETE') RETURNING id`,
-    )
-      .bind(move.to, Date.now(), move.taskId, move.from)
-      .first<{ id: number }>();
-    if (updated === null) {
+    // One transaction per move: the handoff row is written only if the reassignment happened.
+    const now = Date.now();
+    const [updated] = await env.DB.batch<{ id: number }>([
+      env.DB.prepare(
+        `UPDATE tasks SET assignee = ?1, updated_at = ?2
+          WHERE id = ?3 AND claimed_by IS NULL AND status IN ('PENDING', 'BLOCKED') AND assignee IS ?4
+            AND NOT EXISTS (SELECT 1 FROM tasks c WHERE c.parent_task_id = ?3 AND c.status <> 'COMPLETE') RETURNING id`,
+      ).bind(move.to, now, move.taskId, move.from),
+      env.DB.prepare(
+        `INSERT INTO task_handoffs (task_id, from_agent, to_agent, summary, files_touched_json, kind)
+         SELECT ?1, ?2, ?3, ?4, '[]', 'rebalance' WHERE changes() > 0`,
+      ).bind(move.taskId, move.from ?? "unassigned", move.to, reason),
+    ]);
+    if ((updated?.results.length ?? 0) === 0) {
       log.info("rebalance.move_skipped_concurrent_change", { taskId: move.taskId });
       continue;
     }
-    await env.DB.prepare(
-      `INSERT INTO task_handoffs (task_id, from_agent, to_agent, summary, files_touched_json, kind) VALUES (?1, ?2, ?3, ?4, '[]', 'rebalance')`,
-    )
-      .bind(move.taskId, move.from ?? "unassigned", move.to, reason)
-      .run();
     applied.push(move);
   }
   return applied;
