@@ -141,14 +141,19 @@ async function indexFile(env: IndexingEnv, github: GitHubClient, jt: JobTargets,
   const byPath = checkPath(path);
   if (!byPath.ok) return skipFile(env, jt, path, byPath.reason);
 
-  let file: Awaited<ReturnType<GitHubClient["getRawFile"]>>;
+  // Resolved from the commit's Git tree: symlinks and submodules are skipped (never followed), and
+  // an unconfirmed 404 throws so the message retries instead of deleting vectors.
+  let resolved: Awaited<ReturnType<GitHubClient["getIndexableFile"]>>;
   try {
-    file = await github.getRawFile(path, ref, MAX_INDEX_FILE_BYTES);
+    resolved = await github.getIndexableFile(path, ref, MAX_INDEX_FILE_BYTES);
   } catch (error) {
     if (error instanceof GitHubInputError) return skipFile(env, jt, path, "not_indexable");
     throw error;
   }
-  if (file === null) return removeFromIndex(env, jt, path); // gone at this ref
+  if (resolved.kind === "absent") return removeFromIndex(env, jt, path); // gone at this ref
+  if (resolved.kind === "not_regular") return skipFile(env, jt, path, `not_regular_file_${resolved.mode}`);
+  if (resolved.kind === "too_large") return skipFile(env, jt, path, "too_large");
+  const file = resolved;
 
   const bySize = checkSize(file.sizeBytes);
   if (!bySize.ok) return skipFile(env, jt, path, bySize.reason);

@@ -132,6 +132,24 @@ export function sanitizeSearchQuery(raw: unknown): string {
   return query;
 }
 
+/** Git modes of regular files; symlinks (120000) and submodules (160000) are never indexed. */
+const REGULAR_FILE_MODES: ReadonlySet<string> = new Set(["100644", "100755"]);
+
+interface GitTreeEntry {
+  readonly path: string;
+  readonly mode: string;
+  readonly type: string;
+  readonly sha: string;
+  readonly size?: number;
+}
+
+/** What the indexer may read at a path, resolved from the commit's Git tree (never the Contents API). */
+export type IndexableFile =
+  | { readonly kind: "file"; readonly path: string; readonly blobSha: string; readonly sizeBytes: number; readonly bytes: Uint8Array }
+  | { readonly kind: "absent" }
+  | { readonly kind: "not_regular"; readonly mode: string }
+  | { readonly kind: "too_large"; readonly sizeBytes: number };
+
 function encodePath(path: string): string {
   return path.split("/").map(encodeURIComponent).join("/");
 }
@@ -333,6 +351,64 @@ export class GitHubClient {
       base64 = blob.encoding === "base64" ? blob.content : "";
     }
     return { path, blobSha: meta.sha, sizeBytes: meta.size, bytes: decodeBase64(base64) };
+  }
+
+  /**
+   * File for indexing at `ref`. Unlike getRawFile (Contents API, which follows symlinks and serves
+   * the target), it resolves the entry in the Git tree and only downloads regular files, by blob SHA.
+   * `absent` is returned only when a readable tree proves it; a 404 that could mean lost access
+   * throws, so the caller retries instead of deleting vectors.
+   */
+  async getIndexableFile(rawPath: string, ref: string, maxBytes: number = MAX_FILE_BYTES): Promise<IndexableFile> {
+    const path = validateRepoPath(rawPath);
+    const segments = path.split("/");
+    const name = segments.pop() ?? path;
+    const entry = await this.findTreeEntry(ref, segments, name, path);
+    if (entry === null) return { kind: "absent" };
+    if (entry.type !== "blob" || !REGULAR_FILE_MODES.has(entry.mode)) return { kind: "not_regular", mode: entry.mode };
+    const sizeBytes = entry.size ?? 0;
+    if (sizeBytes > maxBytes) return { kind: "too_large", sizeBytes };
+    const blob = await this.request<{ content: string; encoding: string }>("GET", this.repoPath(`/git/blobs/${entry.sha}`));
+    return { kind: "file", path, blobSha: entry.sha, sizeBytes, bytes: decodeBase64(blob.encoding === "base64" ? blob.content : "") };
+  }
+
+  /** Non-recursive listing of `dir` ("" = root) at `ref`; null when GitHub answers 404. */
+  private async listTreeAt(ref: string, dir: string): Promise<{ truncated: boolean; tree: GitTreeEntry[] } | null> {
+    try {
+      return await this.request<{ truncated: boolean; tree: GitTreeEntry[] }>(
+        "GET",
+        this.repoPath(`/git/trees/${encodeURIComponent(dir === "" ? ref : `${ref}:${dir}`)}`),
+      );
+    } catch (error) {
+      if (error instanceof GitHubApiError && error.status === 404) return null;
+      throw error;
+    }
+  }
+
+  /**
+   * Entry `name` in directory `segments`, or null when provably absent. If the directory itself
+   * 404s, walks up to the nearest readable ancestor: absence is proven only if that ancestor lacks
+   * the next segment (or has it as a non-directory).
+   */
+  private async findTreeEntry(ref: string, segments: readonly string[], name: string, path: string): Promise<GitTreeEntry | null> {
+    const unconfirmed = (): GitHubApiError =>
+      new GitHubApiError(404, `cannot confirm whether '${path}' exists at ${ref} (missing access or truncated tree)`, "git/trees");
+    const listing = await this.listTreeAt(ref, segments.join("/"));
+    if (listing !== null) {
+      const entry = listing.tree.find((e) => e.path === name);
+      if (entry !== undefined) return entry;
+      if (listing.truncated) throw unconfirmed();
+      return null;
+    }
+    for (let depth = segments.length - 1; depth >= 0; depth--) {
+      const ancestor = await this.listTreeAt(ref, segments.slice(0, depth).join("/"));
+      if (ancestor === null) continue;
+      const child = ancestor.tree.find((e) => e.path === segments[depth]);
+      if (child !== undefined && child.type !== "tree") return null;
+      if (child === undefined && !ancestor.truncated) return null;
+      break; // the directory is listed but could not be read: do not guess
+    }
+    throw unconfirmed();
   }
 
   async getFile(rawPath: string, options: { ref?: string; startLine?: number; endLine?: number } = {}): Promise<FileSlice> {
