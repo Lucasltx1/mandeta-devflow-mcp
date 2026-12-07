@@ -146,6 +146,8 @@ interface HarnessOpts {
   links?: Record<string, string>;
   /** Directories ("" = root) whose tree listing answers 404, as with lost access. */
   deniedTrees?: string[];
+  /** Paths whose blob download answers 404 although the tree lists them. */
+  missingBlobs?: string[];
 }
 
 function harness(files: Record<string, string>, opts: HarnessOpts = {}) {
@@ -166,23 +168,24 @@ function harness(files: Record<string, string>, opts: HarnessOpts = {}) {
       if (url.searchParams.has("recursive")) {
         return json({ sha: "t", truncated: false, tree: blobs.map((b) => ({ path: b.path, mode: b.mode, type: "blob", sha: blobSha(b.c), size: b.c.length })) });
       }
-      // Non-recursive listing of "<ref>" (root) or "<ref>:<dir>".
-      const treeish = decodeURIComponent(url.pathname.slice("/repos/acme/app/git/trees/".length));
-      const dir = treeish.includes(":") ? treeish.slice(treeish.indexOf(":") + 1) : "";
+      // Non-recursive listing: the root by ref, subtrees by the SHA from their parent ("tree-<dir>").
+      const treeSha = decodeURIComponent(url.pathname.slice("/repos/acme/app/git/trees/".length));
+      const dir = treeSha.startsWith("tree-") ? treeSha.slice("tree-".length) : "";
       if ((opts.deniedTrees ?? []).includes(dir)) return json({ message: "Not Found" }, 404);
       const prefix = dir === "" ? "" : `${dir}/`;
       const children = new Map<string, { path: string; mode: string; type: string; sha: string; size?: number }>();
       for (const b of blobs.filter((x) => x.path.startsWith(prefix))) {
         const [head, ...rest] = b.path.slice(prefix.length).split("/");
         if (head === undefined) continue;
-        children.set(head, rest.length > 0 ? { path: head, mode: "040000", type: "tree", sha: `tree-${head}` } : { path: head, mode: b.mode, type: "blob", sha: blobSha(b.c), size: b.c.length });
+        children.set(head, rest.length > 0 ? { path: head, mode: "040000", type: "tree", sha: `tree-${prefix}${head}` } : { path: head, mode: b.mode, type: "blob", sha: blobSha(b.c), size: b.c.length });
       }
       if (dir !== "" && children.size === 0) return json({ message: "Not Found" }, 404);
       return json({ sha: "t", truncated: false, tree: [...children.values()] });
     }
     const blob = url.pathname.startsWith("/repos/acme/app/git/blobs/") ? [url.pathname, url.pathname.slice("/repos/acme/app/git/blobs/".length)] : null;
     if (blob !== null) {
-      const content = [...Object.values(files), ...Object.values(opts.links ?? {})].find((c) => blobSha(c) === blob[1]);
+      const missing = new Set((opts.missingBlobs ?? []).map((path) => blobSha(files[path] ?? "")));
+      const content = missing.has(blob[1] ?? "") ? undefined : [...Object.values(files), ...Object.values(opts.links ?? {})].find((c) => blobSha(c) === blob[1]);
       if (content === undefined) return json({ message: "Not Found" }, 404);
       return json({ encoding: "base64", content: b64(content) });
     }
@@ -339,25 +342,45 @@ describe("indexing pipeline", () => {
     // Seed old vectors for the link path, as an earlier (vulnerable) run would have left them.
     await processIndexJob(h.env, h.github, { type: "index_files", syncRunId: 0, commitSha: COMMIT, upserts: ["src/ok.ts"], deletes: [] });
     await env.DB.prepare("INSERT INTO indexed_files (path, blob_sha, chunk_count) VALUES ('src/config.ts', 'old', 1)").run();
+    const [oldId] = await codeVectorIds("src/config.ts", 1);
+    h.vectors.set(oldId!, { id: oldId!, values: [], metadata: { scope: "repo-code", path: "src/config.ts" } });
 
     const counts = await processIndexJob(h.env, h.github, { type: "index_files", syncRunId: 0, commitSha: COMMIT, upserts: ["src/config.ts"], deletes: [] });
     expect(counts).toMatchObject({ skipped: 1, indexed: 0 });
     expect((await indexedRows()).map((r) => r.path)).toEqual(["src/ok.ts"]);
+    expect(h.vectors.has(oldId!)).toBe(false);
     for (const v of h.vectors.values()) expect(String(v.metadata.path)).not.toBe("src/config.ts");
     expect([...h.vectors.values()].some((v) => JSON.stringify(v.metadata).includes("top secret"))).toBe(false);
   });
 
   it("a 404 that the tree cannot confirm (lost access) throws and keeps the vectors", async () => {
     const files: Record<string, string> = { "src/a.ts": "export const a = 1;\n" };
-    const h = harness(files);
-    await processIndexJob(h.env, h.github, { type: "index_files", syncRunId: 0, commitSha: COMMIT, upserts: ["src/a.ts"], deletes: [] });
-    const before = h.vectors.size;
-    expect(before).toBeGreaterThan(0);
+    const deniedTrees: string[] = [];
+    const h = harness(files, { deniedTrees });
+    const job = { type: "index_files" as const, syncRunId: 0, commitSha: COMMIT, upserts: ["src/a.ts"], deletes: [] };
+    await processIndexJob(h.env, h.github, job);
+    const before = [...h.vectors.keys()].sort();
+    expect(before.length).toBeGreaterThan(0);
 
-    const denied = harness(files, { deniedTrees: ["src", ""] });
-    await expect(
-      processIndexJob(denied.env, denied.github, { type: "index_files", syncRunId: 0, commitSha: COMMIT, upserts: ["src/a.ts"], deletes: [] }),
-    ).rejects.toThrow(/cannot confirm/);
+    for (const denied of [[""], ["src"]]) {
+      deniedTrees.splice(0, deniedTrees.length, ...denied); // the root, then a subtree, answers 404
+      await expect(processIndexJob(h.env, h.github, job)).rejects.toThrow(/cannot confirm/);
+      expect([...h.vectors.keys()].sort()).toEqual(before);
+      expect((await indexedRows()).map((r) => r.path)).toEqual(["src/a.ts"]);
+    }
+  });
+
+  it("a blob that 404s after the tree confirmed the file throws and keeps the vectors", async () => {
+    const files: Record<string, string> = { "src/a.ts": "export const a = 1;\n" };
+    const missingBlobs: string[] = [];
+    const h = harness(files, { missingBlobs });
+    const job = { type: "index_files" as const, syncRunId: 0, commitSha: COMMIT, upserts: ["src/a.ts"], deletes: [] };
+    await processIndexJob(h.env, h.github, job);
+    const before = [...h.vectors.keys()].sort();
+    files["src/a.ts"] = "export const a = 2;\n"; // new blob, so the consumer must download it
+    missingBlobs.push("src/a.ts");
+    await expect(processIndexJob(h.env, h.github, job)).rejects.toThrow();
+    expect([...h.vectors.keys()].sort()).toEqual(before);
     expect((await indexedRows()).map((r) => r.path)).toEqual(["src/a.ts"]);
   });
 

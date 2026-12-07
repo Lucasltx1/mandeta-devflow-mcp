@@ -372,43 +372,34 @@ export class GitHubClient {
     return { kind: "file", path, blobSha: entry.sha, sizeBytes, bytes: decodeBase64(blob.encoding === "base64" ? blob.content : "") };
   }
 
-  /** Non-recursive listing of `dir` ("" = root) at `ref`; null when GitHub answers 404. */
-  private async listTreeAt(ref: string, dir: string): Promise<{ truncated: boolean; tree: GitTreeEntry[] } | null> {
-    try {
-      return await this.request<{ truncated: boolean; tree: GitTreeEntry[] }>(
-        "GET",
-        this.repoPath(`/git/trees/${encodeURIComponent(dir === "" ? ref : `${ref}:${dir}`)}`),
-      );
-    } catch (error) {
-      if (error instanceof GitHubApiError && error.status === 404) return null;
-      throw error;
-    }
-  }
-
   /**
-   * Entry `name` in directory `segments`, or null when provably absent. If the directory itself
-   * 404s, walks up to the nearest readable ancestor: absence is proven only if that ancestor lacks
-   * the next segment (or has it as a non-directory).
+   * Entry `name` under directory `segments`, or null when provably absent. Walks down from the
+   * commit's root tree by the SHAs of each subtree (documented Get-a-tree calls only). Absence is
+   * proven only by a complete (non-truncated) listing that lacks the next segment, or has it as a
+   * non-directory; any 404 on the way (lost access, missing commit) throws instead.
    */
   private async findTreeEntry(ref: string, segments: readonly string[], name: string, path: string): Promise<GitTreeEntry | null> {
-    const unconfirmed = (): GitHubApiError =>
-      new GitHubApiError(404, `cannot confirm whether '${path}' exists at ${ref} (missing access or truncated tree)`, "git/trees");
-    const listing = await this.listTreeAt(ref, segments.join("/"));
-    if (listing !== null) {
-      const entry = listing.tree.find((e) => e.path === name);
-      if (entry !== undefined) return entry;
-      if (listing.truncated) throw unconfirmed();
-      return null;
+    const unconfirmed = (why: string): GitHubApiError =>
+      new GitHubApiError(404, `cannot confirm whether '${path}' exists at ${ref} (${why})`, "git/trees");
+    let treeSha = ref;
+    for (const step of [...segments, name]) {
+      let listing: { truncated: boolean; tree: GitTreeEntry[] };
+      try {
+        listing = await this.request<{ truncated: boolean; tree: GitTreeEntry[] }>("GET", this.repoPath(`/git/trees/${encodeURIComponent(treeSha)}`));
+      } catch (error) {
+        if (error instanceof GitHubApiError && error.status === 404) throw unconfirmed("tree not readable");
+        throw error;
+      }
+      const entry = listing.tree.find((e) => e.path === step);
+      if (entry === undefined) {
+        if (listing.truncated) throw unconfirmed("truncated tree");
+        return null;
+      }
+      if (step === name) return entry;
+      if (entry.type !== "tree") return null; // a file where a directory was expected
+      treeSha = entry.sha;
     }
-    for (let depth = segments.length - 1; depth >= 0; depth--) {
-      const ancestor = await this.listTreeAt(ref, segments.slice(0, depth).join("/"));
-      if (ancestor === null) continue;
-      const child = ancestor.tree.find((e) => e.path === segments[depth]);
-      if (child !== undefined && child.type !== "tree") return null;
-      if (child === undefined && !ancestor.truncated) return null;
-      break; // the directory is listed but could not be read: do not guess
-    }
-    throw unconfirmed();
+    return null;
   }
 
   async getFile(rawPath: string, options: { ref?: string; startLine?: number; endLine?: number } = {}): Promise<FileSlice> {
