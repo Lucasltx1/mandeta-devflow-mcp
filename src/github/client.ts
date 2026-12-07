@@ -382,7 +382,8 @@ export class GitHubClient {
     const unconfirmed = (why: string): GitHubApiError =>
       new GitHubApiError(404, `cannot confirm whether '${path}' exists at ${ref} (${why})`, "git/trees");
     let treeSha = ref;
-    for (const step of [...segments, name]) {
+    const steps = [...segments, name];
+    for (const [depth, step] of steps.entries()) {
       let listing: { truncated: boolean; tree: GitTreeEntry[] };
       try {
         listing = await this.request<{ truncated: boolean; tree: GitTreeEntry[] }>("GET", this.repoPath(`/git/trees/${encodeURIComponent(treeSha)}`));
@@ -395,7 +396,7 @@ export class GitHubClient {
         if (listing.truncated) throw unconfirmed("truncated tree");
         return null;
       }
-      if (step === name) return entry;
+      if (depth === steps.length - 1) return entry; // by position: a directory may share the file's name
       if (entry.type !== "tree") return null; // a file where a directory was expected
       treeSha = entry.sha;
     }
