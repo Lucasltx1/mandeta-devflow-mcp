@@ -58,7 +58,7 @@ export interface CoordinatorApi {
   acquireFileLock(input: AcquireFileLockInput): Promise<AcquireFileLockResult>;
   releaseFileLock(input: { path: string; agent: string }): Promise<ReleaseFileLockResult>;
   listFileLocks(filter?: { agent?: string }): Promise<FileLock[]>;
-  releaseExpiredLeases(now?: number): Promise<ExpiredLeaseSweep>;
+  releaseExpiredLeases(now?: number, limit?: number): Promise<ExpiredLeaseSweep>;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -394,9 +394,12 @@ export interface ClaimResult {
  * Runs the reactive-handoff sweep (lease expiry) before reading tasks, so an expired lease is
  * recovered and routed instead of being taken over silently. A failing sweep never blocks a claim.
  */
+/** The claim path only clears a few: the DO alarm sweeps the rest, so a backlog never slows a claim. */
+export const INLINE_SWEEP_LIMIT = 5;
+
 async function sweepExpiredLeases(coord: CoordinatorApi): Promise<void> {
   try {
-    await coord.releaseExpiredLeases();
+    await coord.releaseExpiredLeases(undefined, INLINE_SWEEP_LIMIT);
   } catch (error) {
     log.warn("claim.expired_sweep_failed", { error });
   }

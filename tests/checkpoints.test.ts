@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { CHECKPOINTS_KEPT, MAX_CHECKPOINT_BYTES, countCheckpoints, latestCheckpoint, validateCheckpoint } from "../src/services/checkpoints";
 import { getContextPack } from "../src/services/context-pack";
 import { ServiceError } from "../src/services/errors";
-import { recoverExpiredLease } from "../src/services/lease-recovery";
+import { recoverExpiredLease, recoverExpiredLeases } from "../src/services/lease-recovery";
 import { getAgentProfile, setAgentQuota } from "../src/services/rebalancer";
 import * as wf from "../src/services/workflow";
 import { harness, type Harness } from "./fakes";
@@ -158,5 +158,59 @@ describe("reactive handoff on lease expiry", () => {
     const pack = await getContextPack(h.env, h.coord, { project_slug: slug, agent: "codex", task: 1, max_tokens: 4_000 });
     expect(pack.markdown).toContain("Último checkpoint (claude");
     expect(pack.markdown).toContain("Handoff [lease_expired] claude → codex");
+  });
+});
+
+describe("lease sweep cost", () => {
+  /** n light tasks claimed by `holder`, with leases expired at 1..n ms (older than anything else). */
+  async function expiredBatch(h: Harness, n: number, holder = "codex", extra: wf.NewTaskInput[] = []) {
+    const slug = uniqueSlug("sweep");
+    const tasks = Array.from({ length: n }, (_, i) => ({ title: `T${i}`, assignee: holder, weight: "light" as const }));
+    const { project } = await wf.createProject(h.env, { slug, name: "Sweep", tasks: [...tasks, ...extra] });
+    const ids: number[] = [];
+    for (let seq = 1; seq <= n; seq++) ids.push((await wf.claimTask(h.env, h.coord, { project_slug: slug, task: seq, agent: holder })).lease.taskId);
+    await env.DB.batch(ids.map((id, i) => env.DB.prepare("UPDATE tasks SET lease_expires_at = ?1 WHERE id = ?2").bind(i + 1, id)));
+    return { slug, projectId: project.id, ids };
+  }
+
+  /** The harness env with D1 statements counted. */
+  function counted(h: Harness) {
+    let prepared = 0;
+    const db = { prepare: (sql: string) => (prepared++, env.DB.prepare(sql)), batch: (s: D1PreparedStatement[]) => env.DB.batch(s) } as unknown as D1Database;
+    return { env: { ...h.env, DB: db }, prepared: () => prepared };
+  }
+
+  it("reads a batch with a fixed number of queries; only the per-lease writes grow", async () => {
+    const h = harness();
+    const perLease: number[] = [];
+    for (const n of [2, 6]) {
+      await expiredBatch(h, n);
+      const c = counted(h);
+      const batch = await recoverExpiredLeases(c.env, 1_000_000);
+      expect(batch.failures).toEqual([]);
+      expect(batch.recoveries.length).toBe(batch.found);
+      perLease.push(c.prepared() - 3 * batch.found); // 3 write statements per recovered lease
+    }
+    expect(perLease[0]).toBe(perLease[1]);
+  });
+
+  it("routes each lease in a batch with the load left by the previous ones", async () => {
+    const h = harness();
+    const { ids } = await expiredBatch(h, 2);
+    await recoverExpiredLeases(h.env, 1_000_000);
+    const owners = await Promise.all(ids.map(async (id) => (await wf.getTaskById(h.env, id)).assignee));
+    expect(new Set(owners).size).toBe(2); // claude and antigravity, one each, not both to the first
+    expect(owners).not.toContain("codex");
+  });
+
+  it("a claim clears at most INLINE_SWEEP_LIMIT expired leases; the alarm sweep takes the rest", async () => {
+    const h = harness();
+    const n = wf.INLINE_SWEEP_LIMIT + 3;
+    const { slug, ids } = await expiredBatch(h, n, "codex", [{ title: "Trigger", assignee: "claude" }]);
+    await wf.claimTask(h.env, h.coord, { project_slug: slug, task: n + 1, agent: "claude" });
+    const status = async () => Promise.all(ids.map(async (id) => (await wf.getTaskById(h.env, id)).status));
+    expect((await status()).filter((s) => s === "PENDING")).toHaveLength(wf.INLINE_SWEEP_LIMIT);
+    await h.coord.releaseExpiredLeases();
+    expect((await status()).every((s) => s === "PENDING")).toBe(true);
   });
 });

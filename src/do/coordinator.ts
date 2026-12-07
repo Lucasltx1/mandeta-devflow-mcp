@@ -13,7 +13,7 @@
 import { DurableObject } from "cloudflare:workers";
 import type { AppEnv } from "../env";
 import { logger } from "../logger";
-import { findExpiredLeases, recoverExpiredLease, type LeaseRecovery } from "../services/lease-recovery";
+import { MAX_PER_SWEEP, recoverExpiredLease, recoverExpiredLeases, type LeaseRecovery } from "../services/lease-recovery";
 
 export const COORDINATOR_INSTANCE_NAME = "global";
 
@@ -344,21 +344,12 @@ export class AgentCoordinatorDO extends DurableObject<AppEnv> {
    * the last checkpoint, holder throttled, reassigned) and purges expired file locks. One failing
    * task does not stop the others; the sweep throws at the end so the alarm is retried.
    */
-  async releaseExpiredLeases(now: number = Date.now()): Promise<ExpiredLeaseSweep> {
+  async releaseExpiredLeases(now: number = Date.now(), limit: number = MAX_PER_SWEEP): Promise<ExpiredLeaseSweep> {
     const purgedLocks = this.purgeExpiredLocks(now);
-    const recoveries: LeaseRecovery[] = [];
-    let failures = 0;
-    for (const lease of await findExpiredLeases(this.env, now)) {
-      try {
-        const recovery = await recoverExpiredLease(this.env, lease, now);
-        if (recovery === null) continue;
-        this.ctx.storage.sql.exec("DELETE FROM file_locks WHERE holder_agent = ? AND task_id = ?", lease.holder, lease.taskId);
-        recoveries.push(recovery);
-      } catch (error) {
-        failures += 1;
-        log.error("lease.recovery_failed", { taskId: lease.taskId, holder: lease.holder, error });
-      }
-    }
+    const { recoveries, failures: failed } = await recoverExpiredLeases(this.env, now, limit);
+    for (const r of recoveries) this.ctx.storage.sql.exec("DELETE FROM file_locks WHERE holder_agent = ? AND task_id = ?", r.holder, r.taskId);
+    for (const { lease, error } of failed) log.error("lease.recovery_failed", { taskId: lease.taskId, holder: lease.holder, error });
+    const failures = failed.length;
     const releasedTaskIds = recoveries.map((r) => r.taskId);
     if (releasedTaskIds.length > 0 || purgedLocks > 0) {
       log.info("leases.expired_released", { releasedTaskIds, purgedLocks });
