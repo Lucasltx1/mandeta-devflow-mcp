@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { CHECKPOINTS_KEPT, MAX_CHECKPOINT_BYTES, countCheckpoints, latestCheckpoint, validateCheckpoint } from "../src/services/checkpoints";
 import { getContextPack } from "../src/services/context-pack";
 import { ServiceError } from "../src/services/errors";
-import { recoverExpiredLease, recoverExpiredLeases } from "../src/services/lease-recovery";
+import { loadRecoveryContext, recoverExpiredLease, recoverExpiredLeases } from "../src/services/lease-recovery";
 import { getAgentProfile, setAgentQuota } from "../src/services/rebalancer";
 import * as wf from "../src/services/workflow";
 import { harness, type Harness } from "./fakes";
@@ -192,6 +192,14 @@ describe("lease sweep cost", () => {
       perLease.push(c.prepared() - 3 * batch.found); // 3 write statements per recovered lease
     }
     expect(perLease[0]).toBe(perLease[1]);
+  });
+
+  it("a task completed between the lease scan and the context load is skipped, not a failure", async () => {
+    const h = harness();
+    const { ids } = await expiredBatch(h, 1);
+    const lease = { taskId: ids[0]!, holder: "codex", leaseExpiresAt: 1 };
+    const ctx = await loadRecoveryContext(h.env, []); // loaded without the task, as after a concurrent complete
+    expect(await recoverExpiredLease(h.env, lease, 1_000_000, ctx)).toBeNull();
   });
 
   it("routes each lease in a batch with the load left by the previous ones", async () => {

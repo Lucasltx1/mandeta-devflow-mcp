@@ -9,7 +9,6 @@
  */
 import { logger } from "../logger";
 import { describeCheckpoint, latestCheckpoints, type StoredCheckpoint } from "./checkpoints";
-import { ServiceError } from "./errors";
 import { agentLoad, listAgentProfiles, pickTarget, type AgentProfile } from "./rebalancer";
 import { agentFamily } from "./tiers";
 import { toTask, type Task, type TaskRow, type WorkflowEnv } from "./workflow";
@@ -103,7 +102,8 @@ export async function recoverExpiredLease(
 ): Promise<LeaseRecovery | null> {
   const ctx = context ?? (await loadRecoveryContext(env, [lease]));
   const task = ctx.tasks.get(lease.taskId);
-  if (task === undefined) throw new ServiceError("not_found", `task id ${lease.taskId} not found`);
+  // Not among the open tasks loaded for the batch: it was completed (or removed) since the scan.
+  if (task === undefined) return null;
   const family = agentFamily(lease.holder);
   const checkpoint = ctx.checkpoints.get(task.id) ?? null;
   const profiles = withHolderThrottled(ctx.profiles, family);

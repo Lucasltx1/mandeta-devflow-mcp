@@ -106,6 +106,9 @@ export function validateBranchName(raw: unknown): string {
   return name;
 }
 
+/** Highest page list_pull_requests accepts (and therefore ever points to). */
+export const MAX_PR_PAGE = 1000;
+
 function validatePositiveInt(value: unknown, field: string): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
     throw new GitHubInputError(`${field} must be a positive integer`);
@@ -463,6 +466,7 @@ export class GitHubClient {
     if (!["open", "closed", "all"].includes(state)) throw new GitHubInputError("state must be open, closed or all");
     const perPage = clampLimit(options.limit, 20, 100);
     const page = options.page === undefined ? 1 : validatePositiveInt(options.page, "page");
+    if (page > MAX_PR_PAGE) throw new GitHubInputError(`page must be at most ${MAX_PR_PAGE}`);
     const prs = await this.request<
       {
         number: number;
@@ -490,7 +494,7 @@ export class GitHubClient {
       updatedAt: pr.updated_at,
     }));
     // GitHub gives no total here: a full page means there may be more.
-    return { pullRequests, page, nextPage: prs.length === perPage ? page + 1 : null };
+    return { pullRequests, page, nextPage: prs.length === perPage && page < MAX_PR_PAGE ? page + 1 : null };
   }
 
   /** Head commit and state of one PR (review_task binds its verdict to the head SHA). */

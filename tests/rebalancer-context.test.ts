@@ -204,6 +204,21 @@ describe("memory", () => {
     expect((await queryMemory(h.env, { project_slug: slug, tags: ["D1", "security"] })).map((m) => m.title)).toEqual(["old both"]);
     expect(await queryMemory(h.env, { project_slug: slug, tags: ["security", "missing"] })).toEqual([]);
   });
+
+  it("with query and tags, ranks only memories that carry the tags (never loses them behind untagged hits)", async () => {
+    const h = harness();
+    const { slug } = await seed(h.env);
+    const save = (title: string, content: string, tags: string[] = []) =>
+      saveMemory(h.env, { project_slug: slug, category: "adr", title, content, tags, author_agent: "claude" });
+    for (let i = 0; i < 22; i++) await save(`fila ${i}`, "fila de indexacao em lotes via queues");
+    await save("tagged far", "cookie de sessao do access", ["auth"]);
+    await save("tagged near", "fila de login via access", ["auth"]);
+
+    const found = await queryMemory(h.env, { query: "fila de indexacao em lotes", project_slug: slug, tags: ["auth"] });
+    expect(found.map((m) => m.title)).toEqual(["tagged near", "tagged far"]);
+    expect(found[0]?.score).toBeGreaterThan(found[1]?.score ?? 0);
+    expect(await queryMemory(h.env, { query: "fila", project_slug: slug, tags: ["missing"] })).toEqual([]);
+  });
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -268,6 +283,8 @@ describe("command interpreter", () => {
     ["procure onde o codex passa para o claude", { action: "semantic_search", query: "onde o codex passa para o claude" }],
     ["busca memórias sobre reindex", { action: "query_memory", query: "reindex", category: null }],
     ["busque ADRs sobre reindexar", { action: "query_memory", query: "reindexar", category: "adr" }],
+    ["Onde fica o código de reindex?", { action: "semantic_search", query: "Onde fica o código de reindex?" }],
+    ["where is the reindex full handler", { action: "semantic_search", query: "where is the reindex full handler" }],
   ])("deterministic rules: %j", (text, intent) => {
     expect(interpretByRules(text)).toEqual(intent);
   });
