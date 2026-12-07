@@ -536,3 +536,100 @@ describe("/mcp command tool (natural language)", () => {
     expect(await ok("command", { text: "faça um bolo", project_slug: slug })).toMatchObject({ status: "unknown" });
   });
 });
+
+describe("/mcp agent-bound credentials (MCP_AGENT_TOKENS)", () => {
+  const CLAUDE_TOKEN = "claude-agent-token-0123456789abcdef-xyz";
+  const CODEX_TOKEN = "codex-agent-token-0123456789abcdef-xyzw";
+  const agentEnv = (): Harness["env"] => ({ ...h.env, MCP_AGENT_TOKENS: JSON.stringify({ claude: CLAUDE_TOKEN, codex: CODEX_TOKEN }) });
+
+  async function as(token: string, name: string, args: Record<string, unknown> = {}): Promise<ToolOutcome> {
+    rpcId += 1;
+    const res = await send(mcpRequest({ jsonrpc: "2.0", id: rpcId, method: "tools/call", params: { name, arguments: args } }, token), agentEnv());
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { result: { content: { text: string }[]; isError?: boolean } };
+    const text = body.result.content[0]?.text ?? "";
+    let data: unknown = null;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = null;
+    }
+    return { isError: body.result.isError === true, text, data };
+  }
+
+  it.each<[string, Record<string, unknown>]>([
+    ["set_agent_tier", { agent_id: "claude", tier: "heavy" }],
+    ["set_agent_quota", { agent_id: "codex", quota_status: "exhausted" }],
+    ["configure_agent_profile", { agent_id: "claude", display_name: "Claude", capabilities: ["build"] }],
+    ["rebalance_tasks", { dry_run: true }],
+    ["update_task", { project_slug: "any", task: 1, reset: true }],
+    ["trigger_reindex", { mode: "full" }],
+  ])("forbids the operator tool %s to an agent credential", async (name, args) => {
+    const out = await as(CLAUDE_TOKEN, name, args);
+    expect(out.isError).toBe(true);
+    expect(out.text).toMatch(/^forbidden: /);
+  });
+
+  it("an agent credential cannot promote itself: the tier stays as it was", async () => {
+    await ok("set_agent_tier", { agent_id: "antigravity", tier: "light" });
+    expect((await as(CLAUDE_TOKEN, "set_agent_tier", { agent_id: "antigravity", tier: "heavy" })).isError).toBe(true);
+    const profiles = await ok<{ agentId: string; tier: string }[]>("list_agent_profiles");
+    expect(profiles.find((p) => p.agentId === "antigravity")?.tier).toBe("light");
+  });
+
+  it("an agent credential acts only as its own family (subagents included)", async () => {
+    const slug = uniqueSlug("ident");
+    await ok("create_project", { slug, name: "Ident", tasks: [{ title: "A", assignee: "claude" }] });
+    const spoofed = await as(CLAUDE_TOKEN, "claim_task", { project_slug: slug, task: 1, agent: "codex" });
+    expect(spoofed.isError).toBe(true);
+    expect(spoofed.text).toMatch(/^forbidden: .*'codex'.*claude/);
+    expect((await as(CLAUDE_TOKEN, "claim_task", { project_slug: slug, task: 1, agent: "claude:tests" })).isError).toBe(false);
+    expect((await as(CLAUDE_TOKEN, "acquire_file_lock", { path: "src/a.ts", agent: "codex" })).isError).toBe(true);
+    expect((await as(CLAUDE_TOKEN, "save_memory", { project_slug: slug, category: "adr", title: "t", content: "c", author_agent: "codex" })).isError).toBe(true);
+    expect((await as(CLAUDE_TOKEN, "handoff_task", { project_slug: slug, task: 1, from_agent: "codex", to_agent: "claude", summary: "s" })).isError).toBe(true);
+  });
+
+  it("blocks self-approval: the implementer's credential cannot review as another family", async () => {
+    const slug = uniqueSlug("selfrev");
+    await ok("create_project", { slug, name: "Self review", tasks: [{ title: "Feature", assignee: "claude" }] });
+    await as(CLAUDE_TOKEN, "claim_task", { project_slug: slug, task: 1, agent: "claude" });
+    const done = await as(CLAUDE_TOKEN, "complete_task", {
+      project_slug: slug, task: 1, agent: "claude", status: "REVIEW", report: "pronto", pr_url: "https://github.com/acme/app/pull/9",
+    });
+    expect(done.isError).toBe(false);
+
+    const forged = await as(CLAUDE_TOKEN, "review_task", { project_slug: slug, task: 1, agent: "codex", verdict: "APPROVED" });
+    expect(forged.isError).toBe(true);
+    expect(forged.text).toMatch(/^forbidden: /);
+    expect(gh.prComments).toEqual([]);
+
+    const real = await as(CODEX_TOKEN, "review_task", { project_slug: slug, task: 1, agent: "codex", verdict: "APPROVED", feedback: "ok" });
+    expect(real.isError).toBe(false);
+    expect(real.data).toMatchObject({ task: { status: "COMPLETE", reviewer: "codex" } });
+  });
+
+  it("blocks forged skill approvals from another family", async () => {
+    const out = await as(CLAUDE_TOKEN, "review_skill", { name: "some-skill", agent: "codex", verdict: "APPROVED" });
+    expect(out.isError).toBe(true);
+    expect(out.text).toMatch(/^forbidden: /);
+  });
+
+  it("command: agent credentials cannot run operator actions nor speak for another agent", async () => {
+    const slug = uniqueSlug("cmdagent");
+    await ok("create_project", { slug, name: "Cmd", tasks: [{ title: "A", assignee: "codex" }] });
+    const transfer = await as(CLAUDE_TOKEN, "command", { text: "codex sem token, passa tudo para o claude", project_slug: slug, confirm: true });
+    expect(transfer.isError).toBe(true);
+    expect(transfer.text).toMatch(/^forbidden: /);
+    const reindex = await as(CLAUDE_TOKEN, "command", { text: "reindexar tudo", confirm: true });
+    expect(reindex.isError).toBe(true);
+    expect((await as(CLAUDE_TOKEN, "command", { text: "o que falta fazer?", project_slug: slug, agent: "codex" })).isError).toBe(true);
+    expect((await as(CLAUDE_TOKEN, "command", { text: "o que falta fazer?", project_slug: slug })).isError).toBe(false);
+    const status = await ok<{ tasks: { assignee: string }[] }>("project_status", { project_slug: slug });
+    expect(status.tasks[0]?.assignee).toBe("codex");
+  });
+
+  it("the operator token keeps operator tools", async () => {
+    const out = await tool("set_agent_tier", { agent_id: "antigravity", tier: "light" });
+    expect(out.isError).toBe(false);
+  });
+});

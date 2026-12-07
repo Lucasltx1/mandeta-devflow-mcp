@@ -6,14 +6,16 @@
  * There is deliberately no registration flow: the only identity that can ever authenticate is
  * ALLOWED_USER_EMAIL. Every misconfiguration fails closed.
  */
-import { ConfigError, requireSecret, requireVar, type AppEnv } from "./env";
+import { ConfigError, MIN_SECRET_LENGTH, requireSecret, requireVar, type AppEnv } from "./env";
 import { logger } from "./logger";
 
 export type Principal =
   | { readonly kind: "access_user"; readonly email: string }
   | { readonly kind: "access_service_token"; readonly clientId: string }
   | { readonly kind: "bearer" }
-  | { readonly kind: "read_only_bearer" };
+  | { readonly kind: "read_only_bearer" }
+  /** Agent-bound bearer (MCP_AGENT_TOKENS): may only act as `agent` or its subagents, never as operator. */
+  | { readonly kind: "agent_bearer"; readonly agent: string };
 
 export type AuthFailureStatus = 401 | 403 | 500;
 
@@ -28,7 +30,7 @@ export interface AuthOptions {
   readonly fetcher?: typeof fetch;
 }
 
-type AuthEnv = Pick<AppEnv, "ALLOWED_USER_EMAIL" | "CF_ACCESS_TEAM_DOMAIN" | "CF_ACCESS_AUD" | "MCP_AUTH_TOKEN" | "MCP_READ_ONLY_TOKEN">;
+type AuthEnv = Pick<AppEnv, "ALLOWED_USER_EMAIL" | "CF_ACCESS_TEAM_DOMAIN" | "CF_ACCESS_AUD" | "MCP_AUTH_TOKEN" | "MCP_READ_ONLY_TOKEN" | "MCP_AGENT_TOKENS">;
 
 export const ACCESS_JWT_HEADER = "Cf-Access-Jwt-Assertion";
 const CLOCK_SKEW_SEC = 60;
@@ -36,6 +38,8 @@ const JWKS_CACHE_TTL_MS = 10 * 60 * 1000;
 const JWKS_MIN_REFETCH_MS = 30 * 1000;
 const JWKS_FETCH_TIMEOUT_MS = 5_000;
 const MAX_JWT_LENGTH = 16_384;
+/** Agent family ids accepted as MCP_AGENT_TOKENS keys (no subagent suffix: a token covers its subagents). */
+const AGENT_FAMILY_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const HOSTNAME_RE = /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
 
 const encoder = new TextEncoder();
@@ -258,18 +262,63 @@ async function authenticateAccess(env: AuthEnv, token: string, options: AuthOpti
   return { ok: true, principal: { kind: "access_user", email: identity.email } };
 }
 
+/**
+ * Parses MCP_AGENT_TOKENS (`{"claude": "<token>", "codex": "<token>"}`). Any malformed entry is a
+ * ConfigError: a typo must not silently turn an agent token into "unknown token" or worse.
+ */
+export function parseAgentTokens(raw: string): ReadonlyMap<string, string> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new ConfigError("MCP_AGENT_TOKENS is not valid JSON");
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new ConfigError("MCP_AGENT_TOKENS must be a JSON object of family -> token");
+  }
+  const tokens = new Map<string, string>();
+  for (const [family, token] of Object.entries(parsed)) {
+    if (!AGENT_FAMILY_RE.test(family)) throw new ConfigError("MCP_AGENT_TOKENS has an invalid family key");
+    if (typeof token !== "string" || token.length < MIN_SECRET_LENGTH) {
+      throw new ConfigError(`MCP_AGENT_TOKENS tokens must be strings of at least ${MIN_SECRET_LENGTH} chars`);
+    }
+    tokens.set(family, token);
+  }
+  if (tokens.size === 0) throw new ConfigError("MCP_AGENT_TOKENS is empty");
+  return tokens;
+}
+
+interface BearerSecrets {
+  readonly operator: string;
+  readonly readOnly: string | null;
+  readonly agents: ReadonlyMap<string, string>;
+}
+
+/** Loads every bearer secret and fails closed unless all of them are distinct. */
+function loadBearerSecrets(env: AuthEnv): BearerSecrets {
+  const operator = requireSecret(env, "MCP_AUTH_TOKEN");
+  const readOnly = env.MCP_READ_ONLY_TOKEN === undefined ? null : requireSecret(env, "MCP_READ_ONLY_TOKEN");
+  const agents = env.MCP_AGENT_TOKENS === undefined ? new Map<string, string>() : parseAgentTokens(env.MCP_AGENT_TOKENS);
+  const all = [operator, ...(readOnly === null ? [] : [readOnly]), ...agents.values()];
+  if (new Set(all).size !== all.length) throw new ConfigError("MCP bearer tokens must be distinct");
+  return { operator, readOnly, agents };
+}
+
 async function authenticateBearer(env: AuthEnv, authorization: string): Promise<AuthResult> {
   const match = /^Bearer\s+(\S+)\s*$/i.exec(authorization);
   if (match === null) return { ok: false, status: 401, error: "unauthorized" };
-  const expected = requireSecret(env, "MCP_AUTH_TOKEN");
-  if (env.MCP_READ_ONLY_TOKEN !== undefined) {
-    const readOnly = requireSecret(env, "MCP_READ_ONLY_TOKEN");
-    if (await timingSafeEqualString(expected, readOnly)) throw new ConfigError("MCP bearer tokens must be distinct");
-    if (await timingSafeEqualString(match[1] ?? "", readOnly)) {
-      return { ok: true, principal: { kind: "read_only_bearer" } };
-    }
+  const presented = match[1] ?? "";
+  const secrets = loadBearerSecrets(env);
+  if (secrets.readOnly !== null && (await timingSafeEqualString(presented, secrets.readOnly))) {
+    return { ok: true, principal: { kind: "read_only_bearer" } };
   }
-  if (await timingSafeEqualString(match[1] ?? "", expected)) {
+  let agent: string | null = null;
+  // Compare against every agent token (no early exit), so timing does not reveal which family matched.
+  for (const [family, token] of secrets.agents) {
+    if (await timingSafeEqualString(presented, token)) agent = family;
+  }
+  if (agent !== null) return { ok: true, principal: { kind: "agent_bearer", agent } };
+  if (await timingSafeEqualString(presented, secrets.operator)) {
     return { ok: true, principal: { kind: "bearer" } };
   }
   logger.warn("auth.bearer_rejected");

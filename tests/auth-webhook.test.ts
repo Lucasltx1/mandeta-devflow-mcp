@@ -169,6 +169,57 @@ describe("authenticate(/mcp) with Bearer token", () => {
   });
 });
 
+describe("authenticate(/mcp) with agent-bound tokens (MCP_AGENT_TOKENS)", () => {
+  const CLAUDE_TOKEN = "c".repeat(40);
+  const CODEX_TOKEN = "x".repeat(40);
+  const agentEnv = { ...authEnv, MCP_AGENT_TOKENS: JSON.stringify({ claude: CLAUDE_TOKEN, codex: CODEX_TOKEN }) };
+
+  it("maps each agent token to its family", async () => {
+    expect(await authenticate(req({ Authorization: `Bearer ${CLAUDE_TOKEN}` }), agentEnv, { now: NOW })).toEqual({
+      ok: true,
+      principal: { kind: "agent_bearer", agent: "claude" },
+    });
+    expect(await authenticate(req({ Authorization: `Bearer ${CODEX_TOKEN}` }), agentEnv, { now: NOW })).toEqual({
+      ok: true,
+      principal: { kind: "agent_bearer", agent: "codex" },
+    });
+  });
+
+  it("keeps the operator token as the operator principal", async () => {
+    const result = await authenticate(req({ Authorization: `Bearer ${MCP_TOKEN}` }), agentEnv, { now: NOW });
+    expect(result).toEqual({ ok: true, principal: { kind: "bearer" } });
+  });
+
+  it("rejects an unknown token with 401", async () => {
+    const result = await authenticate(req({ Authorization: `Bearer ${"z".repeat(40)}` }), agentEnv, { now: NOW });
+    expect(result).toMatchObject({ ok: false, status: 401 });
+  });
+
+  it.each([
+    ["not JSON", "{claude:"],
+    ["an array", JSON.stringify([CLAUDE_TOKEN])],
+    ["an empty object", JSON.stringify({})],
+    ["a subagent key", JSON.stringify({ "claude:tests": CLAUDE_TOKEN })],
+    ["an invalid key", JSON.stringify({ "bad key": CLAUDE_TOKEN })],
+    ["a short token", JSON.stringify({ claude: "short" })],
+    ["a non-string token", JSON.stringify({ claude: 42 })],
+    ["duplicated tokens", JSON.stringify({ claude: CLAUDE_TOKEN, codex: CLAUDE_TOKEN })],
+    ["the operator token", JSON.stringify({ claude: MCP_TOKEN })],
+  ])("fails closed (500) when MCP_AGENT_TOKENS is %s", async (_name, raw) => {
+    const result = await authenticate(req({ Authorization: `Bearer ${CLAUDE_TOKEN}` }), { ...authEnv, MCP_AGENT_TOKENS: raw }, { now: NOW });
+    expect(result).toMatchObject({ ok: false, status: 500, error: "auth_not_configured" });
+  });
+
+  it("fails closed (500) when an agent token equals the read-only token", async () => {
+    const result = await authenticate(
+      req({ Authorization: `Bearer ${CLAUDE_TOKEN}` }),
+      { ...agentEnv, MCP_READ_ONLY_TOKEN: CLAUDE_TOKEN },
+      { now: NOW },
+    );
+    expect(result).toMatchObject({ ok: false, status: 500, error: "auth_not_configured" });
+  });
+});
+
 // ---------------------------------------------------------------------------------------------
 // Cloudflare Access JWT (Cf-Access-Jwt-Assertion) locked to ALLOWED_USER_EMAIL
 // ---------------------------------------------------------------------------------------------
