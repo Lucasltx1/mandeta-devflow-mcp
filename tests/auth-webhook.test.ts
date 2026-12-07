@@ -215,7 +215,7 @@ describe("authenticate(/mcp) with agent-bound tokens (MCP_AGENT_TOKENS)", () => 
     // JSON.parse keeps only the last duplicate: the first value would escape the distinctness check.
     ["a duplicated family key hiding the operator token", `{"claude": "${MCP_TOKEN}", "claude": "${CLAUDE_TOKEN}"}`],
     ["a duplicated family key", `{"claude": "${CLAUDE_TOKEN}", "codex": "${CODEX_TOKEN}", "claude": "${"y".repeat(40)}"}`],
-    ["a duplicated escaped family key", `{"claude": "${CLAUDE_TOKEN}", "\u0063laude": "${CODEX_TOKEN}"}`],
+    ["a duplicated escaped family key", `{"claude": "${CLAUDE_TOKEN}", "\\u0063laude": "${CODEX_TOKEN}"}`],
   ])("fails closed (500) when MCP_AGENT_TOKENS is %s", async (_name, raw) => {
     const result = await authenticate(req({ Authorization: `Bearer ${CLAUDE_TOKEN}` }), { ...authEnv, MCP_AGENT_TOKENS: raw }, { now: NOW });
     expect(result).toMatchObject({ ok: false, status: 500, error: "auth_not_configured" });
