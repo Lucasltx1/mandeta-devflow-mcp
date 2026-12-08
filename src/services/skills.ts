@@ -37,7 +37,9 @@ export interface SkillRepoPort {
   openPullRequest(input: { head: string; title: string; body?: string }): Promise<{ number: number; url: string }>;
   getPullRequestHead(number: number): Promise<{ headSha: string; state: string }>;
   listPullRequestFiles(number: number): Promise<{ files: { path: string; status: string; previousPath: string | null }[]; truncated: boolean }>;
-  commentPr(number: number, body: string): Promise<{ url: string }>;
+  commentPr(number: number, body: string): Promise<{ id: number; url: string }>;
+  /** Deletes an issue comment by id (only ever one this service just posted). */
+  deletePrComment(commentId: number): Promise<void>;
   listPrComments(number: number): Promise<readonly { body: string; url: string; authorAssociation: string; updatedAt: string }[]>;
   getRawFile(path: string, ref: string, maxBytes?: number): Promise<{ bytes: Uint8Array } | null>;
   /** Whether `path` exists at `ref`, proven by the Git tree; throws when it cannot be confirmed. */
@@ -311,14 +313,52 @@ async function resendApproval(env: WorkflowEnv, repo: SkillRepoPort, row: SkillR
     log.info("skills.review_comment_resent", { name: row.name, pr: number, agent, alreadyPosted: true });
     return { skill, comment: { url: latest.url }, commentError: null, activated: false };
   }
+  let posted: { id: number; url: string };
   try {
-    const comment = await repo.commentPr(number, verdictCommentBody(row, "APPROVED", head, reviews, reviews.at(-1)?.feedback ?? null));
-    log.info("skills.review_comment_resent", { name: row.name, pr: number, agent, alreadyPosted: false });
-    return { skill, comment, commentError: null, activated: false };
+    posted = await repo.commentPr(number, verdictCommentBody(row, "APPROVED", head, reviews, reviews.at(-1)?.feedback ?? null));
   } catch (error) {
     log.warn("skills.review_comment_failed", { name: row.name, pr: number, error });
     return { skill, comment: null, commentError: errorMessage(error), activated: false };
   }
+  await withdrawIfVetoedMeanwhile(repo, number, head, comments, posted);
+  log.info("skills.review_comment_resent", { name: row.name, pr: number, agent, alreadyPosted: false });
+  return { skill, comment: { url: posted.url }, commentError: null, activated: false };
+}
+
+/**
+ * A trusted veto posted after our listing but before our POST is older than the resent approval,
+ * so the gate would read the approval as the latest verdict. Re-reads the comments and, if such a
+ * veto appeared, deletes the approval and refuses (conflict). A veto posted after the re-read is
+ * newer than the approval and wins at the gate by itself. When the re-read fails the approval is
+ * deleted too (fail closed): the gate must never act on an unverified resend.
+ */
+async function withdrawIfVetoedMeanwhile(
+  repo: SkillRepoPort, number: number, head: string, before: readonly PrComment[], posted: { id: number; url: string },
+): Promise<void> {
+  const seen = new Set(before.map((c) => c.url));
+  let reason: string | null;
+  try {
+    const after = await repo.listPrComments(number);
+    const racing = after.some((c) => !seen.has(c.url) && c.url !== posted.url && isGateVeto(c, head));
+    reason = racing ? `PR #${number} received a CHANGES_REQUESTED verdict while the approval was being resent` : null;
+  } catch (error) {
+    reason = `could not confirm that PR #${number} has no new veto (${errorMessage(error)})`;
+  }
+  if (reason === null) return;
+  try {
+    await repo.deletePrComment(posted.id);
+  } catch (error) {
+    log.error("skills.resend_withdraw_failed", { pr: number, comment: posted.url, error });
+    throw new ServiceError("conflict", `${reason}; the resent approval ${posted.url} could not be removed: delete it by hand`);
+  }
+  log.warn("skills.resend_withdrawn", { pr: number, comment: posted.url, reason });
+  throw new ServiceError("conflict", `${reason}; the resent approval was removed`);
+}
+
+function isGateVeto(c: PrComment, head: string): boolean {
+  if (!TRUSTED_ASSOCIATIONS.has(c.authorAssociation)) return false;
+  const parsed = parseVerdict(c.body);
+  return parsed !== null && parsed.verdict === "CHANGES_REQUESTED" && (parsed.sha === null || parsed.sha === head);
 }
 
 export async function reviewSkill(

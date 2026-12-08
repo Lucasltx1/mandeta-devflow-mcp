@@ -692,4 +692,10 @@ export class GitHubClient {
     );
     return { id: comment.id, url: comment.html_url };
   }
+
+  async deletePrComment(rawCommentId: number): Promise<void> {
+    const id = validatePositiveInt(rawCommentId, "commentId");
+    await this.request<unknown>("DELETE", this.repoPath(`/issues/comments/${id}`));
+    log.info("github.comment_deleted", { commentId: id });
+  }
 }

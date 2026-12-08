@@ -24,16 +24,16 @@ const MAIN = "main";
 const skillMd = (name: string, author: string, opts: { version?: string; body?: string } = {}): string =>
   `---\nname: ${name}\ndescription: Checklist de testes antes do PR\nversion: ${opts.version ?? "1.0.0"}\nauthor_agent: ${author}\n---\n${opts.body ?? "Rode npm test e revise o diff."}\n`;
 
-type FailOn = "createBranch" | "commitFiles" | "openPullRequest" | "commentPr" | "listPrComments";
+type FailOn = "createBranch" | "commitFiles" | "openPullRequest" | "commentPr" | "listPrComments" | "deletePrComment";
 type CommitFile = { path: string; content?: string; delete?: true };
 
 /**
  * Fake repository: branches with files, PRs whose head changes on every commit, and a main branch
  * that the "operator" merges into. Refuses writes to main like GitHubClient; can fail on demand.
  */
-function fakeRepo(opts: { failOn?: FailOn | undefined } = {}) {
+function fakeRepo(opts: { failOn?: FailOn | undefined; beforeComment?: (() => void) | undefined } = {}) {
   const writes: { op: string; branch?: string; files?: unknown }[] = [];
-  const comments: { number: number; body: string; association?: string }[] = [];
+  const comments: { number: number; body: string; association?: string; deleted?: true }[] = [];
   const branches = new Map<string, Map<string, string>>();
   const heads = new Map<string, string>();
   const prs = new Map<number, { branch: string; state: string }>();
@@ -103,14 +103,21 @@ function fakeRepo(opts: { failOn?: FailOn | undefined } = {}) {
     },
     commentPr: async (number, body) => {
       fail("commentPr");
+      opts.beforeComment?.();
       comments.push({ number, body });
-      return { url: `https://github.com/acme/app/pull/${number}#c${comments.length}` };
+      return { id: comments.length, url: `https://github.com/acme/app/pull/${number}#c${comments.length}` };
+    },
+    deletePrComment: async (id) => {
+      fail("deletePrComment");
+      const c = comments[id - 1];
+      if (c === undefined || c.deleted === true) throw new Error(`no comment ${id}`);
+      c.deleted = true;
     },
     listPrComments: async (number) => {
       fail("listPrComments");
       return comments
         .map((c, i) => ({ ...c, url: `https://github.com/acme/app/pull/${c.number}#c${i + 1}`, i }))
-        .filter((c) => c.number === number)
+        .filter((c) => c.number === number && c.deleted !== true)
         .map((c) => ({
           body: c.body,
           url: c.url,
@@ -151,6 +158,10 @@ function fakeRepo(opts: { failOn?: FailOn | undefined } = {}) {
     /** GitHub recovers (or breaks) after the fake was built. */
     failOn: (op: FailOn | undefined): void => {
       opts.failOn = op;
+    },
+    /** Runs right before the next comment is stored (another actor racing our POST). */
+    beforeComment: (hook: (() => void) | undefined): void => {
+      opts.beforeComment = hook;
     },
   };
 }
@@ -374,6 +385,62 @@ describe("review_skill", () => {
     const res = reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
     await expect(res).rejects.toEqual(withCode("conflict"));
     expect(p.comments.filter((c) => c.association === undefined)).toHaveLength(0);
+  });
+
+  it("a veto posted while the resend was in flight wins: the resent approval is deleted", async () => {
+    const p = await proposed(freshAuthor(), fakeRepo({ failOn: "commentPr" }));
+    await reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
+    await reviewSkill(env, p.repo, { name: p.name, agent: "codex", verdict: "APPROVED" });
+    p.failOn(undefined);
+    // Lands after our listing but before our POST, so it is older than the resent approval.
+    p.beforeComment(() => {
+      p.beforeComment(undefined);
+      p.humanComment(p.pr, "devflow-review: CHANGES_REQUESTED\n\nachei um problema");
+    });
+    await expect(reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" })).rejects.toEqual(withCode("conflict"));
+    const live = await p.repo.listPrComments(p.pr);
+    expect(live.map((c) => c.body.split("\n")[0])).toEqual(["devflow-review: CHANGES_REQUESTED"]);
+  });
+
+  it("an older veto already superseded by a later approval does not withdraw the resend", async () => {
+    const p = await proposed(freshAuthor(), fakeRepo({ failOn: "commentPr" }));
+    await reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
+    await reviewSkill(env, p.repo, { name: p.name, agent: "codex", verdict: "APPROVED" });
+    p.failOn(undefined);
+    p.humanComment(p.pr, "devflow-review: CHANGES_REQUESTED");
+    p.humanComment(p.pr, "devflow-review: APPROVED"); // no SHA: the gate reads it, but it does not bind this head
+    const res = await reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
+    expect(res).toMatchObject({ commentError: null, comment: { url: `https://github.com/acme/app/pull/${p.pr}#c3` } });
+    expect(await p.repo.listPrComments(p.pr)).toHaveLength(3);
+  });
+
+  it("when the comments cannot be re-read after the resend, the approval is withdrawn (fail closed)", async () => {
+    const p = await proposed(freshAuthor(), fakeRepo({ failOn: "commentPr" }));
+    await reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
+    await reviewSkill(env, p.repo, { name: p.name, agent: "codex", verdict: "APPROVED" });
+    p.failOn(undefined);
+    p.beforeComment(() => {
+      p.beforeComment(undefined);
+      p.failOn("listPrComments");
+    });
+    const res = reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
+    await expect(res).rejects.toMatchObject({ code: "conflict", message: expect.stringContaining("could not confirm") });
+    p.failOn(undefined);
+    expect(await p.repo.listPrComments(p.pr)).toEqual([]);
+  });
+
+  it("when the resent approval cannot be deleted after a racing veto, the conflict says so", async () => {
+    const p = await proposed(freshAuthor(), fakeRepo({ failOn: "commentPr" }));
+    await reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
+    await reviewSkill(env, p.repo, { name: p.name, agent: "codex", verdict: "APPROVED" });
+    p.failOn(undefined);
+    p.beforeComment(() => {
+      p.beforeComment(undefined);
+      p.humanComment(p.pr, "devflow-review: CHANGES_REQUESTED");
+      p.failOn("deletePrComment");
+    });
+    const res = reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
+    await expect(res).rejects.toMatchObject({ code: "conflict", message: expect.stringContaining("delete it by hand") });
   });
 
   it("a resend is a no-op when the latest trusted verdict already approves the head, even after an older veto", async () => {

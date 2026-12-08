@@ -732,6 +732,18 @@ describe("GitHubClient.listPrComments", () => {
     await expect(client(byPage(11)).listPrComments(7)).rejects.toThrow(/more than 1000 comments/);
     await expect(client(async () => json([])).listPrComments(0)).rejects.toThrow();
   });
+
+  it("deletes one issue comment by id and validates the id", async () => {
+    const calls: string[] = [];
+    await client(async (input, init) => {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      calls.push(`${req.method} ${new URL(req.url).pathname}`);
+      return new Response(null, { status: 204 });
+    }).deletePrComment(42);
+    expect(calls).toEqual(["DELETE /repos/acme/app/issues/comments/42"]);
+    await expect(client(async () => new Response(null, { status: 204 })).deletePrComment(0)).rejects.toThrow();
+    await expect(client(async () => new Response("{}", { status: 404 })).deletePrComment(42)).rejects.toThrow();
+  });
 });
 
 describe("GitHubClient.listPullRequests", () => {
