@@ -37,6 +37,7 @@ export interface SkillRepoPort {
   getPullRequestHead(number: number): Promise<{ headSha: string; state: string }>;
   listPullRequestFiles(number: number): Promise<{ files: { path: string; status: string; previousPath: string | null }[]; truncated: boolean }>;
   commentPr(number: number, body: string): Promise<{ url: string }>;
+  listPrComments(number: number): Promise<readonly { body: string; url: string; authorAssociation: string }[]>;
   getRawFile(path: string, ref: string, maxBytes?: number): Promise<{ bytes: Uint8Array } | null>;
 }
 
@@ -254,6 +255,43 @@ async function verifiedHead(repo: SkillRepoPort, number: number, row: SkillRow):
   return head.headSha;
 }
 
+/** Same associations the release gate trusts (scripts/release-gate-core.ts TRUSTED_ASSOCIATIONS). */
+const GATE_TRUSTED_ASSOCIATIONS: ReadonlySet<string> = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
+
+function verdictCommentBody(row: SkillRow, status: "APPROVED" | "REJECTED", sha: string, reviews: readonly SkillReview[], feedback: string | null): string {
+  const firstLine = status === "APPROVED" ? `devflow-review: APPROVED ${sha}` : `devflow-review: CHANGES_REQUESTED ${sha}`;
+  return [`${firstLine} by ${reviews.map((r) => r.agent).join(", ")}`, "", `Skill ${row.name} v${row.version} (sha256 ${row.content_sha})`, ...(feedback === null ? [] : ["", feedback])].join("\n");
+}
+
+/**
+ * An approving family asks again for an APPROVED skill whose comment failed: posts the same
+ * comment, bound to the PR head verified again, unless a trusted one for that head is already
+ * there. Records no review. Fails closed when the comments cannot all be read.
+ */
+async function resendApproval(env: WorkflowEnv, repo: SkillRepoPort, row: SkillRow, agent: string): Promise<SkillReviewResult> {
+  const reviews = JSON.parse(row.reviews_json) as SkillReview[];
+  const number = prNumber(env, row.pr_url);
+  if (number === null) throw new ServiceError("conflict", `skill '${row.name}' has no PR in this repository`);
+  const head = await verifiedHead(repo, number, row);
+  const firstLine = `devflow-review: APPROVED ${head}`;
+  let comment: { url: string } | null = null;
+  let commentError: string | null = null;
+  try {
+    const existing = (await repo.listPrComments(number)).find((c) => {
+      const line = c.body.split("\n", 1)[0] ?? "";
+      return GATE_TRUSTED_ASSOCIATIONS.has(c.authorAssociation) && (line === firstLine || line.startsWith(`${firstLine} `));
+    });
+    comment = existing !== undefined
+      ? { url: existing.url }
+      : await repo.commentPr(number, verdictCommentBody(row, "APPROVED", head, reviews, reviews.at(-1)?.feedback ?? null));
+    log.info("skills.review_comment_resent", { name: row.name, pr: number, agent, alreadyPosted: existing !== undefined });
+  } catch (error) {
+    log.warn("skills.review_comment_failed", { name: row.name, pr: number, error });
+    commentError = errorMessage(error);
+  }
+  return { skill: toSkill(row), comment, commentError, activated: false };
+}
+
 export async function reviewSkill(
   env: WorkflowEnv,
   repo: SkillRepoPort,
@@ -264,6 +302,9 @@ export async function reviewSkill(
   const verdict = oneOf(input.verdict, "verdict", SKILL_VERDICTS);
   const feedback = verdict === "APPROVED" ? optString(input.feedback, "feedback", MAX_FEEDBACK) : reqString(input.feedback, "feedback", MAX_FEEDBACK);
   const row = await inFlight(env, name);
+  const approvedBy = (r: SkillRow): boolean =>
+    (JSON.parse(r.reviews_json) as SkillReview[]).some((v) => v.verdict === "APPROVED" && v.family === agentFamily(agent));
+  if (row !== null && row.status === "APPROVED" && verdict === "APPROVED" && approvedBy(row)) return resendApproval(env, repo, row, agent);
   if (row === null || row.status !== "PROPOSED") throw new ServiceError("not_found", `skill '${name}' has no proposal awaiting review`);
   const reviews = JSON.parse(row.reviews_json) as SkillReview[];
   assertReviewer(row, reviews, agent);
@@ -291,9 +332,7 @@ export async function reviewSkill(
   let commentError: string | null = null;
   try {
     const sha = approvedHead ?? (await repo.getPullRequestHead(number)).headSha;
-    const firstLine = status === "APPROVED" ? `devflow-review: APPROVED ${sha}` : `devflow-review: CHANGES_REQUESTED ${sha}`;
-    const body = [`${firstLine} by ${next.map((r) => r.agent).join(", ")}`, "", `Skill ${name} v${row.version} (sha256 ${row.content_sha})`, ...(feedback === null ? [] : ["", feedback])];
-    comment = await repo.commentPr(number, body.join("\n"));
+    comment = await repo.commentPr(number, verdictCommentBody(row, status, sha, next, feedback));
   } catch (error) {
     log.warn("skills.review_comment_failed", { name, pr: number, error });
     commentError = errorMessage(error);
@@ -431,9 +470,23 @@ export async function activateSkillsFromPush(
   changes: { readonly upserts: readonly string[]; readonly deletes: readonly string[] },
 ): Promise<SkillActivation> {
   const result = { activated: [] as string[], mismatched: [] as string[], failed: [] as string[], removed: [] as string[] };
+  // Pushes can be delivered late or out of order: reconcile against main's HEAD, never the push SHA.
+  const head = env.GITHUB_DEFAULT_BRANCH;
   for (const path of changes.deletes) {
     const name = skillNameFromPath(path);
     if (name === null) continue;
+    let present: boolean;
+    try {
+      present = (await files.getRawFile(skillPath(name), head, MAX_SKILL_FETCH_BYTES)) !== null;
+    } catch (error) {
+      log.warn("skills.removal_check_failed", { name, commitSha, error });
+      result.failed.push(name);
+      continue;
+    }
+    if (present) {
+      log.info("skills.removal_stale", { name, commitSha });
+      continue;
+    }
     const { results } = await env.DB.prepare(
       `UPDATE skills SET status = 'REVOKED', revoked_by = ?1, revoke_reason = 'removed from main', updated_at = ?2
         WHERE name = ?3 AND status = 'ACTIVE' RETURNING id`,
@@ -445,7 +498,7 @@ export async function activateSkillsFromPush(
   const { results: approved } = await env.DB.prepare(
     `SELECT ${COLUMNS} FROM skills WHERE status = 'APPROVED' ORDER BY updated_at DESC LIMIT ${MAX_APPROVED_CHECKED}`,
   ).all<SkillRow>();
-  const outcomes = await Promise.all(approved.map(async (row) => [row, await tryActivate(env, files, row, commitSha)] as const));
+  const outcomes = await Promise.all(approved.map(async (row) => [row, await tryActivate(env, files, row, head)] as const));
   for (const [row, outcome] of outcomes) {
     if (outcome === "activated") result.activated.push(row.name);
     if (outcome === "mismatch") result.mismatched.push(row.name);

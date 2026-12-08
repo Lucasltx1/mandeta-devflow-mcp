@@ -1,5 +1,10 @@
 # DECISIONS
 
+## 2026-12-08 — Consistência com eventos fora de ordem (v3, tarefa 7)
+- **Decisão:** webhook, fila e skills reconciliam pelo estado atual (HEAD de `main`), não pelo commit do evento. Falha no índice candidato volta à fila. A escrita de vetores é precedida por uma intenção no D1. Push truncado dispara reconciliação pela árvore. O rebaixamento automático é um UPDATE condicionado a `tier`/`tier_set_at`. O comentário de aprovação de skill tem reenvio idempotente.
+- **Motivo:** mensagens atrasadas sobrescreviam vetores novos e revogavam skills novas. Falhas no candidato e no D1 deixavam o índice desatualizado ou com vetores órfãos sem sinal. Um rebaixamento concorrente apagava uma promoção manual. Um comentário de aprovação perdido travava o gate sem caminho de volta.
+- **Consequência:** cada caminho custa uma leitura de árvore do HEAD. Duas mensagens do mesmo caminho processadas ao mesmo tempo ainda podem gravar fora de ordem (a primeira leu um HEAD anterior); o próximo push que tocar o caminho, ou uma reindexação incremental, corrige. Uma falha persistente no candidato atrasa o run em até `MAX_QUEUE_RETRIES` tentativas. O reenvio do comentário só cobre `APPROVED`: uma skill `REJECTED` nunca ativa, mesmo sem o comentário. Nenhuma mudança de chunker, embedding, metadados ou dimensões: o Vectorize não precisa de índice novo.
+
 ## 2026-12-07 — review_task aceita PR mergeado (revisão pós-merge)
 - **Decisão (do operador, opção 1):** `review_task` aceita PR aberto ou mergeado; continua recusando PR fechado sem merge.
 - **Motivo:** o operador mergeia antes do veredito (com `GATE_REQUIRE_REVIEW=false`), e as tarefas 3, 4, 5, 6 e 8 da v3 ficaram presas em `REVIEW`: o codex não conseguia gravar o veredito. Fechar por `update_task` deixaria o registro sem revisão cruzada.

@@ -4,7 +4,14 @@ import { GitHubClient } from "../src/github/client";
 import type { IndexJobMessage } from "../src/github/types";
 import { MAX_CHUNK_CHARS, MAX_CHUNK_LINES, chunkFile } from "../src/indexing/chunker";
 import { MAX_INDEX_FILE_BYTES, checkContent, checkPath, checkSize } from "../src/indexing/filter";
-import { enqueueReindex, handleIndexBatch, processIndexJob, type IndexingEnv } from "../src/indexing/queue-consumer";
+import {
+  CandidateWriteError,
+  MAX_QUEUE_RETRIES,
+  enqueueReindex,
+  handleIndexBatch,
+  processIndexJob,
+  type IndexingEnv,
+} from "../src/indexing/queue-consumer";
 import { ConfigError } from "../src/env";
 import { parseGoldenQueries, scoreHits, vectorEval } from "../src/indexing/eval";
 import { codeVectorIds, getIndexStatus, SearchInputError, semanticSearch } from "../src/indexing/search";
@@ -148,6 +155,8 @@ interface HarnessOpts {
   deniedTrees?: string[];
   /** Paths whose blob download answers 404 although the tree lists them. */
   missingBlobs?: string[];
+  /** Root-level files at other refs (an older commit); `files` is the default branch's HEAD. */
+  snapshots?: Record<string, Record<string, string>>;
 }
 
 function harness(files: Record<string, string>, opts: HarnessOpts = {}) {
@@ -174,9 +183,11 @@ function harness(files: Record<string, string>, opts: HarnessOpts = {}) {
       const treeSha = decodeURIComponent(url.pathname.slice("/repos/acme/app/git/trees/".length));
       const dir = treeSha.startsWith("tree-") ? treeSha.slice("tree-".length) : "";
       if ((opts.deniedTrees ?? []).includes(dir)) return json({ message: "Not Found" }, 404);
+      const snapshot = opts.snapshots?.[treeSha];
+      const listed = snapshot === undefined ? blobs : Object.entries(snapshot).map(([path, c]) => ({ path, mode: "100644", c }));
       const prefix = dir === "" ? "" : `${dir}/`;
       const children = new Map<string, { path: string; mode: string; type: string; sha: string; size?: number }>();
-      for (const b of blobs.filter((x) => x.path.startsWith(prefix))) {
+      for (const b of listed.filter((x) => x.path.startsWith(prefix))) {
         const [head, ...rest] = b.path.slice(prefix.length).split("/");
         if (head === undefined) continue;
         children.set(head, rest.length > 0 ? { path: head, mode: "040000", type: "tree", sha: `tree-${prefix}${head}` } : { path: head, mode: b.mode, type: "blob", sha: blobSha(b.c), size: b.c.length });
@@ -187,7 +198,8 @@ function harness(files: Record<string, string>, opts: HarnessOpts = {}) {
     const blob = url.pathname.startsWith("/repos/acme/app/git/blobs/") ? [url.pathname, url.pathname.slice("/repos/acme/app/git/blobs/".length)] : null;
     if (blob !== null) {
       const missing = new Set((opts.missingBlobs ?? []).map((path) => blobSha(files[path] ?? "")));
-      const content = missing.has(blob[1] ?? "") ? undefined : [...Object.values(files), ...Object.values(opts.links ?? {})].find((c) => blobSha(c) === blob[1]);
+      const known = [...Object.values(files), ...Object.values(opts.links ?? {}), ...Object.values(opts.snapshots ?? {}).flatMap((s) => Object.values(s))];
+      const content = missing.has(blob[1] ?? "") ? undefined : known.find((c) => blobSha(c) === blob[1]);
       if (content === undefined) return json({ message: "Not Found" }, 404);
       return json({ encoding: "base64", content: b64(content) });
     }
@@ -275,16 +287,75 @@ describe("indexing pipeline", () => {
   });
 
   it("incremental reindex skips unchanged blobs; deletes remove vectors and the row", async () => {
-    const h = harness({ "src/a.ts": bigTs, "src/b.ts": "export const b = 1;\n" });
+    const files: Record<string, string> = { "src/a.ts": bigTs, "src/b.ts": "export const b = 1;\n" };
+    const h = harness(files);
     await enqueueReindex(h.env, "full", h.github);
     await processIndexJob(h.env, h.github, h.sent[0]!);
     expect((await enqueueReindex(h.env, "incremental", h.github)).syncRunId).toBeNull();
 
     const before = h.vectors.size;
+    delete files["src/a.ts"]; // deletes are reconciled at HEAD: the file must really be gone
     await processIndexJob(h.env, h.github, { type: "index_files", syncRunId: 0, commitSha: COMMIT, upserts: [], deletes: ["src/a.ts"] });
     expect((await codeVectorIds("src/a.ts", 10)).filter((id) => h.vectors.has(id))).toEqual([]);
     expect(h.vectors.size).toBeLessThan(before);
     expect((await indexedRows()).map((r) => r.path)).toEqual(["src/b.ts"]);
+  });
+
+  it("a delayed message from an older commit never overwrites the newer vectors of a path", async () => {
+    const OLD = "0".repeat(40);
+    const h = harness({ "a.ts": "export const v = 2;\n" }, { snapshots: { [OLD]: { "a.ts": "export const v = 1;\n" } } });
+    await processIndexJob(h.env, h.github, { type: "index_files", syncRunId: 0, commitSha: OLD, upserts: ["a.ts"], deletes: [] });
+    const row = await env.DB.prepare("SELECT blob_sha FROM indexed_files WHERE path = 'a.ts'").first<{ blob_sha: string }>();
+    expect(row?.blob_sha).toBe(blobSha("export const v = 2;\n"));
+  });
+
+  it("a delayed delete never removes a path that exists again at HEAD", async () => {
+    const OLD = "0".repeat(40);
+    const h = harness({ "a.ts": "export const v = 2;\n" }, { snapshots: { [OLD]: {} } });
+    await processIndexJob(h.env, h.github, { type: "index_files", syncRunId: 0, commitSha: COMMIT, upserts: ["a.ts"], deletes: [] });
+    const before = h.vectors.size;
+    await processIndexJob(h.env, h.github, { type: "index_files", syncRunId: 0, commitSha: OLD, upserts: [], deletes: ["a.ts"] });
+    expect((await indexedRows()).map((r) => r.path)).toEqual(["a.ts"]);
+    expect(h.vectors.size).toBe(before);
+  });
+
+  it("vectors written before a failed bookkeeping write are still tracked and deleted later", async () => {
+    const h = harness({ "src/a.ts": bigTs });
+    // D1 fails every indexed_files write that lands after Vectorize accepted vectors of the file.
+    const failing = {
+      ...h.env,
+      DB: {
+        prepare: (sql: string) => {
+          const stmt = env.DB.prepare(sql);
+          if (!/INSERT INTO indexed_files /.test(sql)) return stmt;
+          return {
+            bind: (...args: unknown[]) => {
+              const bound = stmt.bind(...args);
+              return {
+                run: async () => {
+                  if (h.vectors.size > 0) throw new Error("D1 down");
+                  return bound.run();
+                },
+              };
+            },
+          };
+        },
+        batch: (s: D1PreparedStatement[]) => env.DB.batch(s),
+      } as unknown as D1Database,
+    } as IndexingEnv;
+    const job = { type: "index_files" as const, syncRunId: 0, commitSha: COMMIT, upserts: ["src/a.ts"], deletes: [] };
+    await expect(processIndexJob(failing, h.github, job)).rejects.toThrow("D1 down");
+    expect(h.vectors.size).toBeGreaterThan(1);
+    const pending = await env.DB.prepare("SELECT blob_sha, chunk_count FROM indexed_files WHERE path = 'src/a.ts'").first<{ blob_sha: string; chunk_count: number }>();
+    expect(pending?.chunk_count).toBeGreaterThanOrEqual(h.vectors.size); // every written id is tracked
+    expect(pending?.blob_sha).not.toBe(blobSha(bigTs)); // and it is never mistaken for an indexed blob
+
+    // A later reconcile that finds the file gone deletes every vector the failed run wrote.
+    const gone = harness({});
+    const shared = { ...gone.env, VECTORIZE: h.env.VECTORIZE } as IndexingEnv;
+    await processIndexJob(shared, gone.github, { ...job, upserts: [], deletes: ["src/a.ts"] });
+    expect(h.vectors.size).toBe(0);
+    expect(await indexedRows()).toEqual([]);
   });
 
   it("removes stale tail vectors when a file shrinks", async () => {
@@ -469,7 +540,8 @@ describe("blue/green candidate index", () => {
   });
 
   it("writes and deletes in both indexes, each with its own bookkeeping", async () => {
-    const h = harness({ "src/a.ts": bigTs, "src/b.ts": "export const b = 1;\n" }, { next: {} });
+    const files: Record<string, string> = { "src/a.ts": bigTs, "src/b.ts": "export const b = 1;\n" };
+    const h = harness(files, { next: {} });
     await enqueueReindex(h.env, "full", h.github);
     await processIndexJob(h.env, h.github, h.sent[0]!);
     expect(h.nextVectors.size).toBe(h.vectors.size);
@@ -477,18 +549,22 @@ describe("blue/green candidate index", () => {
     const status = await getIndexStatus(h.env);
     expect(status.candidate).toMatchObject({ model: "@cf/baai/bge-m3", dimensions: 1024, filesIndexed: 2, chunksTotal: h.vectors.size });
 
+    delete files["src/a.ts"];
     await processIndexJob(h.env, h.github, { type: "index_files", syncRunId: 0, commitSha: COMMIT, upserts: [], deletes: ["src/a.ts"] });
     expect((await nextRows()).map((r) => r.path)).toEqual(["src/b.ts"]);
     expect(h.nextVectors.size).toBe(h.vectors.size);
   });
 
-  it("a candidate failure never fails the job; target=next repairs the candidate later", async () => {
+  it("a candidate failure keeps the active index and retries the job; target=next repairs the candidate later", async () => {
     const files = { "src/a.ts": bigTs, "README.md": "# Hi\nok\n" };
     const broken = harness(files, { next: { failWrites: true } });
     await enqueueReindex(broken.env, "full", broken.github);
-    expect(await processIndexJob(broken.env, broken.github, broken.sent[0]!)).toMatchObject({ indexed: 2 });
+    await expect(processIndexJob(broken.env, broken.github, broken.sent[0]!)).rejects.toBeInstanceOf(CandidateWriteError);
     expect((await indexedRows()).map((r) => r.path)).toEqual(["README.md", "src/a.ts"]);
-    expect(await nextRows()).toEqual([]);
+    // The candidate only holds write intents: never counted as indexed, always redone.
+    const intents = await env.DB.prepare("SELECT DISTINCT blob_sha FROM indexed_files_next").all<{ blob_sha: string }>();
+    expect(intents.results).toEqual([{ blob_sha: "pending" }]);
+    expect((await getIndexStatus(broken.env)).candidate).toMatchObject({ filesIndexed: 0, chunksTotal: 0 });
 
     const healthy = harness(files, { next: {} });
     const plan = await enqueueReindex(healthy.env, "incremental", healthy.github, "next");
@@ -497,6 +573,27 @@ describe("blue/green candidate index", () => {
     await processIndexJob(healthy.env, healthy.github, healthy.sent[0]!);
     expect(await nextRows()).toEqual(await indexedRows());
     expect(healthy.vectors.size).toBe(0); // the "next" job never touches the active index
+  });
+
+  it("the queue retries a candidate failure, and the last attempt completes the run without failing it", async () => {
+    const h = harness({ "src/a.ts": "export const a = 1;\n" }, { next: { failWrites: true } });
+    await enqueueReindex(h.env, "full", h.github);
+    vi.stubGlobal("fetch", h.fetcher);
+    const calls: string[] = [];
+    const msg = (attempts: number) => ({
+      id: `cand-${attempts}`,
+      attempts,
+      body: h.sent[0],
+      ack: () => calls.push(`ack${attempts}`),
+      retry: () => calls.push(`retry${attempts}`),
+    });
+    await handleIndexBatch({ messages: [msg(1)] } as unknown as MessageBatch<IndexJobMessage>, h.env);
+    const run = () => env.DB.prepare("SELECT status, files_processed FROM sync_runs WHERE id = ?1").bind(h.sent[0]!.syncRunId).first();
+    expect(await run()).toMatchObject({ status: "running", files_processed: 0 }); // not counted before the retry
+    await handleIndexBatch({ messages: [msg(MAX_QUEUE_RETRIES + 1)] } as unknown as MessageBatch<IndexJobMessage>, h.env);
+    expect(calls).toEqual(["retry1", `ack${MAX_QUEUE_RETRIES + 1}`]);
+    expect(await run()).toMatchObject({ status: "done", files_processed: 1 }); // the active index is complete
+    vi.unstubAllGlobals();
   });
 
   it("a target=next job fails (and retries) when the candidate is down", async () => {
@@ -624,7 +721,7 @@ describe("vector_eval", () => {
   it("compares active and candidate and reports the delta", async () => {
     const broken = harness({ "src/a.ts": "export const a = 1;\n", "src/b.ts": "export const b = 1;\n" }, { next: { failWrites: true } });
     await enqueueReindex(broken.env, "full", broken.github);
-    await processIndexJob(broken.env, broken.github, broken.sent[0]!); // candidate stays empty
+    await expect(processIndexJob(broken.env, broken.github, broken.sent[0]!)).rejects.toBeInstanceOf(CandidateWriteError); // candidate stays empty
     const queries = [{ query: "onde fica a", expected_paths: ["src/a.ts"] }];
     const report = await vectorEval(broken.env, { k: 5, queries }, async () => {
       throw new Error("must not load defaults when queries are given");

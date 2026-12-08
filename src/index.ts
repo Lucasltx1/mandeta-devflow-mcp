@@ -7,7 +7,7 @@ import { getCoordinator } from "./do/coordinator";
 import type { AppEnv } from "./env";
 import { GitHubClient } from "./github/client";
 import { handleGithubWebhook } from "./github/webhook";
-import { handleIndexBatch } from "./indexing/queue-consumer";
+import { enqueueReindex, handleIndexBatch } from "./indexing/queue-consumer";
 import { logger } from "./logger";
 import { handleMcpRequest } from "./mcp/server";
 import type { CoordinatorApi } from "./services/workflow";
@@ -54,6 +54,7 @@ async function route(request: Request, env: AppEnv, ctx: ExecutionContext): Prom
         getRawFile: (path, ref, maxBytes) => new GitHubClient(env).getRawFile(path, ref, maxBytes),
       },
       (work) => ctx.waitUntil(work),
+      () => enqueueReindex(env, "incremental"),
     );
   }
   return new Response(JSON.stringify({ success: false, data: null, error: "not_found" }), {

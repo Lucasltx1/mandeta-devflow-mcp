@@ -24,14 +24,14 @@ const MAIN = "main";
 const skillMd = (name: string, author: string, opts: { version?: string; body?: string } = {}): string =>
   `---\nname: ${name}\ndescription: Checklist de testes antes do PR\nversion: ${opts.version ?? "1.0.0"}\nauthor_agent: ${author}\n---\n${opts.body ?? "Rode npm test e revise o diff."}\n`;
 
-type FailOn = "createBranch" | "commitFiles" | "openPullRequest" | "commentPr";
+type FailOn = "createBranch" | "commitFiles" | "openPullRequest" | "commentPr" | "listPrComments";
 type CommitFile = { path: string; content?: string; delete?: true };
 
 /**
  * Fake repository: branches with files, PRs whose head changes on every commit, and a main branch
  * that the "operator" merges into. Refuses writes to main like GitHubClient; can fail on demand.
  */
-function fakeRepo(opts: { failOn?: FailOn } = {}) {
+function fakeRepo(opts: { failOn?: FailOn | undefined } = {}) {
   const writes: { op: string; branch?: string; files?: unknown }[] = [];
   const comments: { number: number; body: string }[] = [];
   const branches = new Map<string, Map<string, string>>();
@@ -104,7 +104,14 @@ function fakeRepo(opts: { failOn?: FailOn } = {}) {
     commentPr: async (number, body) => {
       fail("commentPr");
       comments.push({ number, body });
-      return { url: `https://github.com/acme/app/pull/${number}#c` };
+      return { url: `https://github.com/acme/app/pull/${number}#c${comments.length}` };
+    },
+    listPrComments: async (number) => {
+      fail("listPrComments");
+      return comments
+        .map((c, i) => ({ ...c, url: `https://github.com/acme/app/pull/${c.number}#c${i + 1}` }))
+        .filter((c) => c.number === number)
+        .map((c) => ({ body: c.body, url: c.url, authorAssociation: "OWNER" }));
     },
     getRawFile: async (path, ref) => {
       const content = filesAt(ref)?.get(path);
@@ -130,6 +137,10 @@ function fakeRepo(opts: { failOn?: FailOn } = {}) {
     },
     closePr: (number: number): void => {
       prOf(number).state = "closed";
+    },
+    /** GitHub recovers (or breaks) after the fake was built. */
+    failOn: (op: FailOn | undefined): void => {
+      opts.failOn = op;
     },
   };
 }
@@ -318,6 +329,38 @@ describe("review_skill", () => {
     expect(res).toMatchObject({ skill: { status: "APPROVED" }, comment: null, commentError: "commentPr failed" });
   });
 
+  it("an approver resends a failed approval comment once, without recording another review", async () => {
+    const opts: { failOn?: FailOn } = { failOn: "commentPr" };
+    const p = await proposed(freshAuthor(), fakeRepo(opts));
+    await reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
+    await reviewSkill(env, p.repo, { name: p.name, agent: "codex", verdict: "APPROVED" });
+    p.failOn(undefined);
+
+    const resent = await reviewSkill(env, p.repo, { name: p.name, agent: "codex:security", verdict: "APPROVED" });
+    expect(resent).toMatchObject({ skill: { status: "APPROVED" }, commentError: null, comment: { url: expect.any(String) } });
+    expect(p.comments).toHaveLength(1);
+    expect(p.comments[0]?.body).toMatch(/^devflow-review: APPROVED [0-9a-f]{40} by claude, codex\n/);
+
+    // Idempotent: the comment is already there, so a second resend posts nothing.
+    const again = await reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
+    expect(again.comment).toEqual(resent.comment);
+    expect(p.comments).toHaveLength(1);
+    const row = await env.DB.prepare("SELECT reviews_json FROM skills WHERE name = ?1 AND status = 'APPROVED'").bind(p.name).first<{ reviews_json: string }>();
+    expect(JSON.parse(row?.reviews_json ?? "[]")).toHaveLength(2);
+  });
+
+  it("only an approving family may resend, and only while the PR still carries the approved content", async () => {
+    const p = await proposed(freshAuthor(), fakeRepo({ failOn: "commentPr" }));
+    await reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
+    await reviewSkill(env, p.repo, { name: p.name, agent: "codex", verdict: "APPROVED" });
+    p.failOn(undefined);
+    await expect(reviewSkill(env, p.repo, { name: p.name, agent: "antigravity", verdict: "APPROVED" })).rejects.toEqual(withCode("not_found"));
+    await expect(reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "CHANGES_REQUESTED", feedback: "x" })).rejects.toEqual(withCode("not_found"));
+    p.pushToPr(p.pr, [{ path: p.path, content: p.content + "tampered\n" }]);
+    await expect(reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" })).rejects.toEqual(withCode("conflict"));
+    expect(p.comments).toHaveLength(0);
+  });
+
   it("a promoted family can review", async () => {
     const family = `qwen${Date.now().toString(36)}`;
     const { name, repo } = await proposed();
@@ -386,6 +429,37 @@ describe("activation by merge into main", () => {
     const a = await activeSkill();
     expect((await activateSkillsFromPush(env, mainReader({}), "m", { upserts: [], deletes: [a.path] })).removed).toEqual([a.name]);
     expect(await listSkills(env)).not.toContainEqual(expect.objectContaining({ name: a.name }));
+  });
+
+  /** Serves `head` for the default branch and `old` for any other ref (an older commit). */
+  const refReader = (head: Record<string, string>, old: Record<string, string>): SkillFileReader => ({
+    getRawFile: async (path, ref) => {
+      const files = ref === MAIN ? head : old;
+      return path in files ? { bytes: new TextEncoder().encode(files[path] as string) } : null;
+    },
+  });
+
+  it("a delayed removal never revokes a skill whose file is back in main", async () => {
+    const a = await activeSkill();
+    const late = await activateSkillsFromPush(env, refReader({ [a.path]: a.content }, {}), "old-sha", { upserts: [], deletes: [a.path] });
+    expect(late.removed).toEqual([]);
+    expect((await getSkill(env, { name: a.name })).version).toBe("1.0.0");
+  });
+
+  it("a removal whose main lookup fails revokes nothing and is reported", async () => {
+    const a = await activeSkill();
+    const failing: SkillFileReader = { getRawFile: async () => Promise.reject(new Error("github down")) };
+    const res = await activateSkillsFromPush(env, failing, "m", { upserts: [], deletes: [a.path] });
+    expect(res.removed).toEqual([]);
+    expect(res.failed).toContain(a.name);
+    expect((await getSkill(env, { name: a.name })).version).toBe("1.0.0");
+  });
+
+  it("a delayed push never activates a skill whose file is gone from main", async () => {
+    const a = await approved();
+    a.merge(a.pr);
+    const late = await activateSkillsFromPush(env, refReader({}, { [a.path]: a.content }), "old-sha", { upserts: [a.path], deletes: [] });
+    expect(late.activated).not.toContain(a.name);
   });
 });
 

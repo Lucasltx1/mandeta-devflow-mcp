@@ -13,6 +13,7 @@ import { skillContentSha } from "../src/services/skill-format";
 import type { SkillFileReader } from "../src/services/skills";
 import {
   FILES_PER_MESSAGE,
+  MAX_PUSH_COMMITS,
   buildIndexJobs,
   collectFileChanges,
   handleGithubWebhook,
@@ -378,13 +379,19 @@ describe("handleGithubWebhook", () => {
 
   async function deliver(
     payload: unknown,
-    opts: { event?: string; signature?: string | null; skillFiles?: SkillFileReader; defer?: (work: Promise<unknown>) => void } = {},
+    opts: {
+      event?: string;
+      signature?: string | null;
+      skillFiles?: SkillFileReader;
+      defer?: (work: Promise<unknown>) => void;
+      reconcile?: () => Promise<unknown>;
+    } = {},
   ): Promise<Response> {
     const body = JSON.stringify(payload);
     const headers: Record<string, string> = { "X-GitHub-Event": opts.event ?? "push", "Content-Type": "application/json" };
     const sig = opts.signature === undefined ? await sign(WEBHOOK_SECRET, body) : opts.signature;
     if (sig !== null) headers["X-Hub-Signature-256"] = sig;
-    return handleGithubWebhook(new Request("https://devflow.example.com/webhooks/github", { method: "POST", body, headers }), webhookEnv(), opts.skillFiles, opts.defer);
+    return handleGithubWebhook(new Request("https://devflow.example.com/webhooks/github", { method: "POST", body, headers }), webhookEnv(), opts.skillFiles, opts.defer, opts.reconcile);
   }
 
   const syncRunCount = async (): Promise<number> =>
@@ -447,6 +454,42 @@ describe("handleGithubWebhook", () => {
     expect((await deliver(pushPayload({ after: "not-a-sha" }))).status).toBe(400);
   });
 
+  describe("truncated push (more commits than GitHub sends)", () => {
+    const many = (n: number, paths: string[] = []) =>
+      Array.from({ length: n }, (_, i) => ({ added: i === 0 ? paths : [], modified: [], removed: [] }));
+
+    it("a push at GitHub's 2048-commit cap reconciles from the tree and says so", async () => {
+      const reconcile = vi.fn(async () => ({}));
+      const res = await deliver(pushPayload({ commits: many(MAX_PUSH_COMMITS, ["src/a.ts"]) }), { reconcile });
+      expect(res.status).toBe(202);
+      expect(((await res.json()) as { data: Record<string, unknown> }).data).toMatchObject({ truncated: true });
+      expect(reconcile).toHaveBeenCalledTimes(1);
+      expect(queue.sendBatch).toHaveBeenCalledTimes(1); // the listed paths are still indexed
+    });
+
+    it("a truncated push with no listed file changes still reconciles", async () => {
+      const reconcile = vi.fn(async () => ({}));
+      const res = await deliver(pushPayload({ commits: many(MAX_PUSH_COMMITS) }), { reconcile });
+      expect(res.status).toBe(202);
+      expect(((await res.json()) as { data: Record<string, unknown> }).data).toMatchObject({ truncated: true });
+      expect(reconcile).toHaveBeenCalledTimes(1);
+    });
+
+    it("a failing reconcile never fails the delivery", async () => {
+      const reconcile = vi.fn(async () => Promise.reject(new Error("github down")));
+      const res = await deliver(pushPayload({ commits: many(MAX_PUSH_COMMITS, ["src/a.ts"]) }), { reconcile });
+      expect(res.status).toBe(202);
+      expect(reconcile).toHaveBeenCalledTimes(1);
+    });
+
+    it("a push below the cap does not reconcile", async () => {
+      const reconcile = vi.fn(async () => ({}));
+      const res = await deliver(pushPayload({ commits: many(MAX_PUSH_COMMITS - 1, ["src/a.ts"]) }), { reconcile });
+      expect(((await res.json()) as { data: Record<string, unknown> }).data).not.toHaveProperty("truncated");
+      expect(reconcile).not.toHaveBeenCalled();
+    });
+  });
+
   describe("skill activation (task 19)", () => {
     async function approvedSkill(): Promise<{ name: string; path: string; content: string }> {
       const name = `wh-${Date.now().toString(36)}-${Math.floor(Math.random() * 1e6)}`;
@@ -476,7 +519,7 @@ corpo
       };
       const res = await deliver(pushPayload({ commits: [{ added: [path], modified: [], removed: [] }] }), { skillFiles });
       expect(res.status).toBe(202);
-      expect(reads).toContain(`${path}@${AFTER}`); // other APPROVED skills of this file may be checked too
+      expect(reads).toContain(`${path}@main`); // checked at main's HEAD, never the push SHA (it may be stale)
       expect(await statusOf(name)).toBe("ACTIVE");
       expect(queue.sendBatch).toHaveBeenCalledTimes(1);
     });
@@ -609,6 +652,31 @@ describe("GitHubClient.listPullRequestFiles", () => {
     expect(urls[0]).toBe("https://api.github.com/repos/acme/app/pulls/7/files?per_page=100");
     expect((await client(async () => json(page(100))).listPullRequestFiles(7)).truncated).toBe(true);
     await expect(client(async () => json([])).listPullRequestFiles(0)).rejects.toThrow();
+  });
+});
+
+describe("GitHubClient.listPrComments", () => {
+  const client = (fetcher: typeof fetch) =>
+    new GitHubClient({ ...env, GITHUB_TOKEN: "t".repeat(40), GITHUB_REPO_OWNER: "acme", GITHUB_REPO_NAME: "app" } as never, { fetcher });
+  const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+  const page = (n: number, from = 0) =>
+    Array.from({ length: n }, (_, i) => ({ body: `c${from + i}`, html_url: `https://x/c${from + i}`, author_association: "OWNER" }));
+
+  it("reads every page until a short one, keeping body, url and association", async () => {
+    const urls: string[] = [];
+    const comments = await client(async (input) => {
+      const url = new URL(String(input instanceof Request ? input.url : input));
+      urls.push(url.pathname + url.search);
+      return json(url.searchParams.get("page") === "1" ? page(100) : [{ body: null, html_url: "https://x/last", author_association: "NONE" }]);
+    }).listPrComments(7);
+    expect(comments).toHaveLength(101);
+    expect(comments[100]).toEqual({ body: "", url: "https://x/last", authorAssociation: "NONE" });
+    expect(urls).toEqual(["/repos/acme/app/issues/7/comments?per_page=100&page=1", "/repos/acme/app/issues/7/comments?per_page=100&page=2"]);
+  });
+
+  it("refuses a listing it cannot finish (absence could not be proven)", async () => {
+    await expect(client(async () => json(page(100))).listPrComments(7)).rejects.toThrow(/more than 1000 comments/);
+    await expect(client(async () => json([])).listPrComments(0)).rejects.toThrow();
   });
 });
 

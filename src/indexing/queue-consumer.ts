@@ -6,10 +6,17 @@
  * the target's bookkeeping table and advances sync_runs. Unchanged blobs (same blob_sha in that
  * table) are skipped, so retries and duplicate deliveries are idempotent.
  *
+ * Every path is reconciled against the default branch's HEAD, never the job's commit: messages can
+ * arrive late or out of order, and an old one must not bring back old vectors or delete new ones.
+ *
  * Blue/green (targets.ts): a job with target "all" writes the active index and, while it is bound,
- * the candidate (VECTORIZE_NEXT); a candidate failure is logged and never fails the job, so the
- * active index keeps serving. A job with target "next" fills only the candidate, and its failures
- * retry like any job.
+ * the candidate (VECTORIZE_NEXT). A candidate failure never stops the active writes; the job then
+ * throws CandidateWriteError so the queue retries it, and the last attempt completes the run (the
+ * active index is whole) and logs the candidate as stale. A job with target "next" fills only the
+ * candidate, and its failures retry like any job.
+ *
+ * Bookkeeping is written before vectors (PENDING_BLOB_SHA, chunk_count covering every id about to
+ * be written), so a D1 failure after Vectorize accepted the vectors never leaves untracked ones.
  */
 import { GitHubClient } from "../github/client";
 import { GitHubInputError, GitHubRateLimitError, type GitHubEnv, type IndexJobMessage } from "../github/types";
@@ -18,7 +25,7 @@ import { logger } from "../logger";
 import { chunkFile, embeddingText, type Chunk } from "./chunker";
 import { checkContent, checkPath, checkSize, MAX_INDEX_FILE_BYTES } from "./filter";
 import { chunkMetadata, codeVectorIds, embedTexts } from "./search";
-import { getTarget, writeTargets, type TargetEnv, type TargetName, type VectorTarget } from "./targets";
+import { getTarget, PENDING_BLOB_SHA, writeTargets, type TargetEnv, type TargetName, type VectorTarget } from "./targets";
 
 /** Matches wrangler.jsonc queues.consumers[0].max_retries. */
 export const MAX_QUEUE_RETRIES = 3;
@@ -39,17 +46,29 @@ export type IndexingEnv = GitHubEnv &
 type FileOutcome = "indexed" | "unchanged" | "skipped" | "deleted";
 type JobScope = NonNullable<IndexJobMessage["target"]>;
 
-/** The indexes a job writes, and whether candidate failures are isolated from the job. */
+/** The candidate failed for these paths while the active index was written: retry the job. */
+export class CandidateWriteError extends Error {
+  constructor(readonly paths: readonly string[]) {
+    super(`candidate index write failed for ${paths.length} path(s)`);
+    this.name = "CandidateWriteError";
+  }
+}
+
+/** The indexes a job writes, whether candidate failures are isolated, and where they are collected. */
 interface JobTargets {
   readonly targets: readonly VectorTarget[];
   readonly isolateCandidate: boolean;
+  readonly candidateFailures: Set<string>;
 }
 
 function jobTargets(env: IndexingEnv, scope: JobScope): JobTargets {
-  return scope === "next" ? { targets: [getTarget(env, "next")], isolateCandidate: false } : { targets: writeTargets(env), isolateCandidate: true };
+  const candidateFailures = new Set<string>();
+  return scope === "next"
+    ? { targets: [getTarget(env, "next")], isolateCandidate: false, candidateFailures }
+    : { targets: writeTargets(env), isolateCandidate: true, candidateFailures };
 }
 
-/** Runs `fn` on every target in order (active first); an isolated candidate failure is only logged. */
+/** Runs `fn` on every target in order (active first); an isolated candidate failure is collected. */
 async function forEachTarget(jt: JobTargets, path: string, fn: (target: VectorTarget) => Promise<void>): Promise<void> {
   for (const target of jt.targets) {
     if (target.name !== "next" || !jt.isolateCandidate) {
@@ -60,6 +79,7 @@ async function forEachTarget(jt: JobTargets, path: string, fn: (target: VectorTa
       await fn(target);
     } catch (error) {
       log.warn("index.candidate_write_failed", { path, error });
+      jt.candidateFailures.add(path);
     }
   }
 }
@@ -113,6 +133,14 @@ async function writeFileToTarget(
   chunks: readonly Chunk[],
   existing: { chunk_count: number } | null,
 ): Promise<void> {
+  // Intent first: track every id about to be written, so a later D1 failure leaves none untracked.
+  await env.DB.prepare(
+    `INSERT INTO ${target.table} (path, blob_sha, chunk_count, size_bytes, last_indexed_at) VALUES (?1, ?2, ?3, ?4, ?5)
+     ON CONFLICT(path) DO UPDATE SET blob_sha = excluded.blob_sha, chunk_count = MAX(chunk_count, excluded.chunk_count),
+       last_indexed_at = excluded.last_indexed_at`,
+  )
+    .bind(path, PENDING_BLOB_SHA, Math.max(chunks.length, existing?.chunk_count ?? 0), file.sizeBytes, Date.now())
+    .run();
   if (chunks.length > 0) {
     const vectors = await embedTexts(env, chunks.map(embeddingText), target);
     const ids = await codeVectorIds(path, chunks.length);
@@ -232,8 +260,10 @@ export async function processIndexJob(
   }
   const jt = jobTargets(env, job.target ?? "all");
   await markRunning(env, job.syncRunId);
-  for (const path of job.deletes) counts[await removeFromIndex(env, jt, path)]++;
-  for (const path of job.upserts) counts[await indexFile(env, github, jt, path, job.commitSha, job.force === true)]++;
+  // HEAD, not job.commitSha: a deleted path that is back is indexed, an upserted one that is gone is removed.
+  const head = env.GITHUB_DEFAULT_BRANCH;
+  for (const path of [...job.deletes, ...job.upserts]) counts[await indexFile(env, github, jt, path, head, job.force === true)]++;
+  if (jt.candidateFailures.size > 0) throw new CandidateWriteError([...jt.candidateFailures]);
   await advanceRun(env, job.syncRunId, job.upserts.length + job.deletes.length, deliveryId);
   return counts;
 }
@@ -260,7 +290,12 @@ export async function handleIndexBatch(batch: MessageBatch<unknown>, env: Indexi
       log.info("index.job_done", { syncRunId: job.syncRunId, attempt: message.attempts, ...counts });
       message.ack();
     } catch (error) {
-      if (message.attempts > MAX_QUEUE_RETRIES) {
+      if (message.attempts > MAX_QUEUE_RETRIES && error instanceof CandidateWriteError) {
+        // The active index is whole: count the job, and leave the candidate to target=next reindex.
+        log.error("index.candidate_stale", { syncRunId: job.syncRunId, paths: error.paths, hint: "trigger_reindex(target=next)" });
+        await advanceRun(env, job.syncRunId, job.upserts.length + job.deletes.length, message.id);
+        message.ack();
+      } else if (message.attempts > MAX_QUEUE_RETRIES) {
         log.error("index.job_failed", { syncRunId: job.syncRunId, attempt: message.attempts, error });
         await failRun(env, job.syncRunId, error instanceof Error ? error.message : "indexing failed");
         message.ack();

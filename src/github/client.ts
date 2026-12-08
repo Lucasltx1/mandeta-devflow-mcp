@@ -108,6 +108,15 @@ export function validateBranchName(raw: unknown): string {
 
 /** Highest page list_pull_requests accepts (and therefore ever points to). */
 export const MAX_PR_PAGE = 1000;
+const COMMENTS_PER_PAGE = 100;
+/** listPrComments reads at most this many pages (1000 comments). */
+const MAX_COMMENT_PAGES = 10;
+
+export interface PrComment {
+  readonly body: string;
+  readonly url: string;
+  readonly authorAssociation: string;
+}
 
 function validatePositiveInt(value: unknown, field: string): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
@@ -527,6 +536,25 @@ export class GitHubClient {
     );
     const files = page.map((f) => ({ path: f.filename, status: f.status, previousPath: f.previous_filename ?? null }));
     return { files, truncated: page.length >= 100 };
+  }
+
+  /**
+   * Every comment of a PR, oldest first. Throws past MAX_COMMENT_PAGES: a partial listing could hide
+   * a comment, and callers use it to prove one is absent.
+   */
+  async listPrComments(rawNumber: number): Promise<PrComment[]> {
+    const number = validatePositiveInt(rawNumber, "number");
+    const comments: PrComment[] = [];
+    for (let page = 1; page <= MAX_COMMENT_PAGES; page++) {
+      const batch = await this.request<{ body?: string | null; html_url: string; author_association: string }[]>(
+        "GET",
+        this.repoPath(`/issues/${number}/comments`),
+        { query: { per_page: String(COMMENTS_PER_PAGE), page: String(page) } },
+      );
+      comments.push(...batch.map((c) => ({ body: c.body ?? "", url: c.html_url, authorAssociation: c.author_association })));
+      if (batch.length < COMMENTS_PER_PAGE) return comments;
+    }
+    throw new GitHubInputError(`PR #${number} has more than ${MAX_COMMENT_PAGES * COMMENTS_PER_PAGE} comments; cannot list them all`);
   }
 
   async getPrDiff(rawNumber: number, options: { maxBytes?: number } = {}): Promise<PrDiff> {

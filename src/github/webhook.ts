@@ -17,6 +17,8 @@ import { GitHubInputError, type IndexJobMessage } from "./types";
 export const SIGNATURE_HEADER = "X-Hub-Signature-256";
 export const MAX_WEBHOOK_BYTES = 10 * 1024 * 1024;
 export const FILES_PER_MESSAGE = 25;
+/** GitHub lists at most this many commits in a push payload; a push at the cap may hide paths. */
+export const MAX_PUSH_COMMITS = 2048;
 const QUEUE_BATCH_LIMIT = 100;
 const SIGNATURE_RE = /^sha256=([0-9a-f]{64})$/i;
 
@@ -133,7 +135,7 @@ async function readBody(request: Request): Promise<ArrayBuffer | null> {
   return body.byteLength > MAX_WEBHOOK_BYTES ? null : body;
 }
 
-async function enqueuePush(env: WebhookEnv, commitSha: string, changes: FileChanges): Promise<Response> {
+async function enqueuePush(env: WebhookEnv, commitSha: string, changes: FileChanges, truncated: boolean): Promise<Response> {
   const filesTotal = changes.upserts.length + changes.deletes.length;
   const run = await env.DB.prepare(
     `INSERT INTO sync_runs ("trigger", commit_sha, status, files_total) VALUES ('webhook', ?1, 'queued', ?2) RETURNING id`,
@@ -170,6 +172,7 @@ async function enqueuePush(env: WebhookEnv, commitSha: string, changes: FileChan
     upserts: changes.upserts.length,
     deletes: changes.deletes.length,
     messages: jobs.length,
+    ...(truncated ? { truncated: true } : {}),
   });
 }
 
@@ -189,8 +192,12 @@ async function activateSkills(env: WebhookEnv, files: SkillFileReader | undefine
 
 /** Keeps work running after the response (ctx.waitUntil in the Worker). */
 export type Defer = (work: Promise<unknown>) => void;
+/** Enqueues an incremental reindex of the default branch from its tree (truncated pushes). */
+export type Reconcile = () => Promise<unknown>;
 
-async function handlePush(env: WebhookEnv, payload: PushPayload, skillFiles?: SkillFileReader, defer?: Defer): Promise<Response> {
+async function handlePush(
+  env: WebhookEnv, payload: PushPayload, skillFiles?: SkillFileReader, defer?: Defer, reconcile?: Reconcile,
+): Promise<Response> {
   const owner = requireVar(env, "GITHUB_REPO_OWNER");
   const repo = requireVar(env, "GITHUB_REPO_NAME");
   const defaultBranch = requireVar(env, "GITHUB_DEFAULT_BRANCH");
@@ -207,22 +214,51 @@ async function handlePush(env: WebhookEnv, payload: PushPayload, skillFiles?: Sk
   }
 
   const commits = Array.isArray(payload.commits) ? (payload.commits as PushCommit[]) : [];
+  const commitSha = payload.after.toLowerCase();
   const changes = collectFileChanges(commits);
-  if (changes.upserts.length === 0 && changes.deletes.length === 0) return json(202, { ignored: "no_file_changes" });
+  const truncated = commits.length >= MAX_PUSH_COMMITS;
+  // Background work never fails the delivery: it is deferred past the response when possible.
+  const background = async (work: Promise<void>): Promise<void> => {
+    if (defer === undefined) await work;
+    else defer(work);
+  };
+  if (truncated) {
+    // Paths of the commits GitHub left out are unknown: reconcile the whole tree against the index.
+    log.warn("webhook.push_truncated", { commitSha, commits: commits.length });
+    await background(reconcileTree(reconcile, commitSha));
+  }
+  if (changes.upserts.length === 0 && changes.deletes.length === 0) {
+    return json(202, truncated ? { commitSha, truncated: true } : { ignored: "no_file_changes" });
+  }
   // Indexing is enqueued first, so slow or failing skill checks can never lose it.
-  const response = await enqueuePush(env, payload.after.toLowerCase(), changes);
+  const response = await enqueuePush(env, commitSha, changes, truncated);
   // GitHub expects a quick answer; activation never fails the delivery (activateSkills logs its errors).
-  const activation = activateSkills(env, skillFiles, payload.after.toLowerCase(), changes);
-  if (defer === undefined) await activation;
-  else defer(activation);
+  await background(activateSkills(env, skillFiles, commitSha, changes));
   return response;
+}
+
+/** Never throws: a failed reconcile is logged, and the next push or a manual reindex repairs it. */
+async function reconcileTree(reconcile: Reconcile | undefined, commitSha: string): Promise<void> {
+  if (reconcile === undefined) {
+    log.error("webhook.reconcile_unavailable", { commitSha, hint: "run trigger_reindex(mode=incremental)" });
+    return;
+  }
+  try {
+    await reconcile();
+    log.info("webhook.reconcile_enqueued", { commitSha });
+  } catch (error) {
+    log.error("webhook.reconcile_failed", { commitSha, error, hint: "run trigger_reindex(mode=incremental)" });
+  }
 }
 
 /**
  * `skillFiles` reads main to activate merged skills; without it skills are not activated.
- * With `defer`, activation runs after the response instead of delaying it.
+ * With `defer`, activation runs after the response instead of delaying it. `reconcile` runs when
+ * GitHub truncated the push's commit list (MAX_PUSH_COMMITS), deferred the same way.
  */
-export async function handleGithubWebhook(request: Request, env: WebhookEnv, skillFiles?: SkillFileReader, defer?: Defer): Promise<Response> {
+export async function handleGithubWebhook(
+  request: Request, env: WebhookEnv, skillFiles?: SkillFileReader, defer?: Defer, reconcile?: Reconcile,
+): Promise<Response> {
   if (request.method !== "POST") return json(405, null, "method_not_allowed");
   try {
     const secret = requireSecret(env, "GITHUB_WEBHOOK_SECRET");
@@ -245,7 +281,7 @@ export async function handleGithubWebhook(request: Request, env: WebhookEnv, ski
       return json(400, null, "invalid_json");
     }
     if (typeof payload !== "object" || payload === null) return json(400, null, "invalid_payload");
-    return await handlePush(env, payload, skillFiles, defer);
+    return await handlePush(env, payload, skillFiles, defer, reconcile);
   } catch (error) {
     if (error instanceof ConfigError) {
       log.error("webhook.misconfigured", { error });
