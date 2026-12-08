@@ -275,6 +275,13 @@ describe("reviewer family re-checked at write time", () => {
     assert.equal((await post({ ...task, task_id: "L-3" })).status, 201);
   });
 
+  it("a legacy family with non-ASCII capitals (left by SQLite's lower) is skipped too", async () => {
+    seed({ id: "upper", family: "ĆLAUDE", specialties: ["crud"] });
+    assert.equal((await post({ ...task, task_id: "L-4" })).status, 503);
+    await putAgent("upper", "ĆLAUDE");
+    assert.equal((await post({ ...task, task_id: "L-5" })).status, 201);
+  });
+
   it("the store refuses a same-family pair, also when the implementer changed family, and writes nothing", async () => {
     seed({ id: "codex-1", family: "codex" }, { id: "claude-1", family: "claude" });
     const store = createD1RoutingStore(env.DB);
