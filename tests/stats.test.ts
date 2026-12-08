@@ -182,10 +182,16 @@ describe("automatic demotion", () => {
     expect(await enforceDemotion(env, fam)).toBe(false);
   });
 
+  /** A row as ensureAgentProfiles creates it: default tier, tier_set_at NULL. */
+  const defaultRow = (fam: string) =>
+    env.DB.prepare(
+      "INSERT INTO agent_profiles (agent_id, display_name, capabilities_json, max_context_tokens, priority_order, tier) VALUES (?1, ?1, '[]', 100000, 99, 'light')",
+    ).bind(fam).run();
+
   it("still demotes a default-tier family whose profile row only appears while stats are computed", async () => {
     const fam = uniqueSlug("fresh");
-    await setAgentTier(env, { agent_id: fam, tier: "light" });
     await fixture(reviewedHistory(fam, 10, 2));
+    await defaultRow(fam);
     let hidden = false;
     // As on a fresh DB: the profile is missing until agentStats runs ensureAgentProfiles.
     const fresh = {
@@ -203,6 +209,42 @@ describe("automatic demotion", () => {
     expect(await enforceDemotion(fresh, fam)).toBe(true);
     expect(hidden).toBe(true);
     expect(await agentTier(env, fam)).toBe("probation");
+  });
+
+  it("a manual reaffirmation of the same tier (new window) after a missing-profile read cancels the demotion", async () => {
+    const fam = uniqueSlug("reaff");
+    await fixture(reviewedHistory(fam, 10, 2));
+    await defaultRow(fam);
+    let hidden = false;
+    let reaffirmed = false;
+    const racing = {
+      ...env,
+      DB: {
+        prepare: (sql: string) => {
+          const stmt = env.DB.prepare(sql);
+          if (!hidden && /^SELECT tier, tier_set_at FROM agent_profiles/.test(sql)) {
+            hidden = true;
+            return { bind: () => ({ first: async () => null }) };
+          }
+          // The operator restarts the window after the stats were computed, before the profile is read again.
+          if (reaffirmed || !/^(SELECT tier, tier_set_at FROM agent_profiles|\s*UPDATE agent_profiles SET tier = 'probation')/.test(sql)) return stmt;
+          return {
+            bind: (...args: unknown[]) => ({
+              first: async () => {
+                reaffirmed = true;
+                await new Promise((r) => setTimeout(r, 2));
+                await setAgentTier(env, { agent_id: fam, tier: "light" });
+                return stmt.bind(...args).first();
+              },
+            }),
+          };
+        },
+        batch: (s: D1PreparedStatement[]) => env.DB.batch(s),
+      } as unknown as D1Database,
+    };
+    expect(await enforceDemotion(racing, fam)).toBe(false);
+    expect(reaffirmed).toBe(true);
+    expect(await agentTier(env, fam)).toBe("light");
   });
 
   it("never overwrites a manual tier change that lands while the demotion is being decided", async () => {

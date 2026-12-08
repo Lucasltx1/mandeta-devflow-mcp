@@ -161,20 +161,19 @@ export async function agentStats(env: WorkflowEnv, input: { agent?: unknown } = 
 export async function enforceDemotion(env: WorkflowEnv, agent: string): Promise<boolean> {
   // The tier as the decision sees it: the demotion only applies if nobody changed it meanwhile.
   const family = agentFamily(agentId(agent));
-  const readProfile = () =>
-    env.DB.prepare("SELECT tier, tier_set_at FROM agent_profiles WHERE agent_id = ?1")
-      .bind(family)
-      .first<{ tier: string; tier_set_at: number | null }>();
-  const before = await readProfile();
+  const before = await env.DB.prepare("SELECT tier, tier_set_at FROM agent_profiles WHERE agent_id = ?1")
+    .bind(family)
+    .first<{ tier: string; tier_set_at: number | null }>();
   const [stats] = await agentStats(env, { agent });
-  // A default-tier family gets its row from agentStats (ensureAgentProfiles); nobody changed it before.
-  const seen = before ?? (await readProfile());
   if (stats === undefined || !stats.belowDemotionThreshold || stats.tier === "probation") return false;
   if (stats.tier === "heavy") {
     log.warn("stats.heavy_below_threshold", { agent: stats.agent, reviewed: stats.reviewedSinceTierSet, firstRound: stats.firstRoundSinceTierSet });
     return false;
   }
-  if (seen === null || seen.tier !== stats.tier) return false; // changed between the two reads
+  // No row yet: agentStats created the default one (tier_set_at NULL). Only that untouched row may be
+  // demoted; a manual set since then restarted the window the stats did not see.
+  const seen = before ?? { tier: stats.tier, tier_set_at: null };
+  if (seen.tier !== stats.tier) return false; // changed between the two reads
   const now = Date.now();
   const demoted = await env.DB.prepare(
     `UPDATE agent_profiles SET tier = 'probation', updated_at = ?1, tier_set_at = ?1
