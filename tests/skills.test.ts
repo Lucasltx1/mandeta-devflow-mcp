@@ -33,7 +33,7 @@ type CommitFile = { path: string; content?: string; delete?: true };
  */
 function fakeRepo(opts: { failOn?: FailOn | undefined; beforeComment?: (() => void) | undefined } = {}) {
   const writes: { op: string; branch?: string; files?: unknown }[] = [];
-  const comments: { number: number; body: string; association?: string; deleted?: true }[] = [];
+  const comments: { number: number; body: string; association?: string; deleted?: true; editedAt?: number }[] = [];
   const branches = new Map<string, Map<string, string>>();
   const heads = new Map<string, string>();
   const prs = new Map<number, { branch: string; state: string }>();
@@ -122,7 +122,7 @@ function fakeRepo(opts: { failOn?: FailOn | undefined; beforeComment?: (() => vo
           body: c.body,
           url: c.url,
           authorAssociation: c.association ?? "OWNER",
-          updatedAt: new Date(1_800_000_000_000 + c.i * 1000).toISOString(),
+          updatedAt: new Date(1_800_000_000_000 + (c.editedAt ?? c.i) * 1000).toISOString(),
         }));
     },
     getRawFile: async (path, ref) => {
@@ -152,6 +152,14 @@ function fakeRepo(opts: { failOn?: FailOn | undefined; beforeComment?: (() => vo
       prOf(number).state = "closed";
     },
     /** A comment someone else posts on the PR (a human, by default a trusted OWNER). */
+    /** Someone edits an existing comment (its update time moves past every comment so far). */
+    editComment: (url: string, body: string): void => {
+      const i = Number(url.split("#c")[1]) - 1;
+      const c = comments[i];
+      if (c === undefined) throw new Error(`no comment ${url}`);
+      c.body = body;
+      c.editedAt = comments.length + 1000;
+    },
     humanComment: (number: number, body: string, association = "OWNER"): void => {
       comments.push({ number, body, association });
     },
@@ -402,6 +410,21 @@ describe("review_skill", () => {
     expect(live.map((c) => c.body.split("\n")[0])).toEqual(["devflow-review: CHANGES_REQUESTED"]);
   });
 
+  it("a listed comment edited into a veto while the resend was in flight also withdraws the resend", async () => {
+    const p = await proposed(freshAuthor(), fakeRepo({ failOn: "commentPr" }));
+    await reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
+    await reviewSkill(env, p.repo, { name: p.name, agent: "codex", verdict: "APPROVED" });
+    p.failOn(undefined);
+    p.humanComment(p.pr, "looks fine so far");
+    const [note] = await p.repo.listPrComments(p.pr);
+    p.beforeComment(() => {
+      p.beforeComment(undefined);
+      p.editComment(note?.url ?? "", "devflow-review: CHANGES_REQUESTED");
+    });
+    await expect(reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" })).rejects.toEqual(withCode("conflict"));
+    expect((await p.repo.listPrComments(p.pr)).map((c) => c.body)).toEqual(["devflow-review: CHANGES_REQUESTED"]);
+  });
+
   it("an older veto already superseded by a later approval does not withdraw the resend", async () => {
     const p = await proposed(freshAuthor(), fakeRepo({ failOn: "commentPr" }));
     await reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
@@ -576,6 +599,26 @@ describe("activation by merge into main", () => {
     const late = await activateSkillsFromPush(env, racing, "old", { upserts: [], deletes: [a.path] });
     expect(late.removed).toEqual([]);
     expect((await getSkill(env, { name: a.name })).version).toBe("1.1.0");
+  });
+
+  it("a removal never revokes the same version restored to main while its absence was being checked", async () => {
+    const a = await activeSkill();
+    const content = a.main.get(a.path) ?? "";
+    a.main.delete(a.path); // removed from main...
+    const racing: SkillFileReader = {
+      getRawFile: a.repo.getRawFile,
+      pathExists: async () => {
+        // ...and restored, unchanged, while the late removal waits: the restore push sees it present.
+        a.main.set(a.path, content);
+        await new Promise((r) => setTimeout(r, 2));
+        await activateSkillsFromPush(env, a.repo, "restore", { upserts: [a.path], deletes: [] });
+        await new Promise((r) => setTimeout(r, 2));
+        return false;
+      },
+    };
+    const late = await activateSkillsFromPush(env, racing, "removal", { upserts: [], deletes: [a.path] });
+    expect(late.removed).toEqual([]);
+    expect(await getSkill(env, { name: a.name })).toMatchObject({ version: "1.0.0" });
   });
 
   it("reconcileAll checks every active skill: one whose file left main in an unlisted commit is revoked", async () => {

@@ -326,20 +326,23 @@ async function resendApproval(env: WorkflowEnv, repo: SkillRepoPort, row: SkillR
 }
 
 /**
- * A trusted veto posted after our listing but before our POST is older than the resent approval,
- * so the gate would read the approval as the latest verdict. Re-reads the comments and, if such a
- * veto appeared, deletes the approval and refuses (conflict). A veto posted after the re-read is
- * newer than the approval and wins at the gate by itself. When the re-read fails the approval is
- * deleted too (fail closed): the gate must never act on an unverified resend.
+ * A trusted veto posted (or edited in) after our listing but before our POST is older than the
+ * resent approval, so the gate would read the approval as the latest verdict. Re-reads the comments
+ * and, if such a veto appeared, deletes the approval and refuses (conflict). A veto posted after the
+ * re-read is newer than the approval and wins at the gate by itself. When the re-read fails the
+ * approval is deleted too (fail closed). Accepted risk: a gate run that reads the comments between
+ * our POST and the deletion can still see the approval as the latest verdict (docs/DECISIONS.md).
  */
 async function withdrawIfVetoedMeanwhile(
   repo: SkillRepoPort, number: number, head: string, before: readonly PrComment[], posted: { id: number; url: string },
 ): Promise<void> {
-  const seen = new Set(before.map((c) => c.url));
+  // A comment counts as seen only in the version we listed: an edit (new update time) is new.
+  const version = (c: PrComment): string => `${c.url} ${c.updatedAt}`;
+  const seen = new Set(before.map(version));
   let reason: string | null;
   try {
     const after = await repo.listPrComments(number);
-    const racing = after.some((c) => !seen.has(c.url) && c.url !== posted.url && isGateVeto(c, head));
+    const racing = after.some((c) => !seen.has(version(c)) && c.url !== posted.url && isGateVeto(c, head));
     reason = racing ? `PR #${number} received a CHANGES_REQUESTED verdict while the approval was being resent` : null;
   } catch (error) {
     reason = `could not confirm that PR #${number} has no new veto (${errorMessage(error)})`;
@@ -527,11 +530,6 @@ export interface SkillActivation {
   readonly removed: string[];
 }
 
-/**
- * Called for every push to the default branch: an ACTIVE skill whose file was deleted is revoked,
- * and every APPROVED skill is checked against main at `commitSha` (not only the paths of this
- * push), so a merge whose activation failed or came before the 2nd approval is reconciled later.
- */
 /** Active skills read per page when a truncated push re-checks all of them against main. */
 const ACTIVE_RECONCILE_PAGE = 200;
 
@@ -554,7 +552,8 @@ async function allActiveNames(env: WorkflowEnv): Promise<string[]> {
 
 /**
  * Revokes the ACTIVE version of `name` only if main's HEAD provably lacks its file. The row is
- * pinned before the check, so a version activated meanwhile (another delivery) is never revoked.
+ * pinned (id and updated_at) before the check, so neither a version activated meanwhile nor the
+ * same version confirmed present meanwhile (a restore push touches the row) is ever revoked.
  */
 async function revokeIfRemoved(env: WorkflowEnv, files: SkillFileReader, name: string, head: string): Promise<"removed" | "kept" | "failed"> {
   const current = await active(env, name);
@@ -566,16 +565,29 @@ async function revokeIfRemoved(env: WorkflowEnv, files: SkillFileReader, name: s
     log.warn("skills.removal_check_failed", { name, error });
     return "failed";
   }
-  if (present) return "kept";
+  if (present) {
+    // Seen present at HEAD: moves updated_at, so a removal that read the row earlier cannot revoke it.
+    await env.DB.prepare(`UPDATE skills SET updated_at = MAX(updated_at + 1, ?1) WHERE id = ?2 AND status = 'ACTIVE'`)
+      .bind(Date.now(), current.id)
+      .run();
+    return "kept";
+  }
   const revoked = await env.DB.prepare(
-    `UPDATE skills SET status = 'REVOKED', revoked_by = ?1, revoke_reason = 'removed from main', updated_at = ?2
-      WHERE id = ?3 AND status = 'ACTIVE' RETURNING id`,
+    `UPDATE skills SET status = 'REVOKED', revoked_by = ?1, revoke_reason = 'removed from main', updated_at = MAX(updated_at + 1, ?2)
+      WHERE id = ?3 AND status = 'ACTIVE' AND updated_at = ?4 RETURNING id`,
   )
-    .bind(SYSTEM_AGENT, Date.now(), current.id)
+    .bind(SYSTEM_AGENT, Date.now(), current.id, current.updated_at)
     .first<{ id: number }>();
   return revoked === null ? "kept" : "removed";
 }
 
+/**
+ * Called for every push to the default branch, against main's HEAD (never `commitSha`, which may
+ * arrive late): an ACTIVE skill whose file this push deleted is revoked once the tree proves it
+ * absent (with `reconcileAll`, every ACTIVE skill is checked), and up to MAX_APPROVED_CHECKED
+ * APPROVED skills (the most recently updated) are activated if main holds their approved content,
+ * so a merge whose activation failed or came before the 2nd approval is reconciled later.
+ */
 export async function activateSkillsFromPush(
   env: WorkflowEnv,
   files: SkillFileReader,
@@ -586,7 +598,8 @@ export async function activateSkillsFromPush(
   const result = { activated: [] as string[], mismatched: [] as string[], failed: [] as string[], removed: [] as string[] };
   // Pushes can be delivered late or out of order: reconcile against main's HEAD, never the push SHA.
   const head = env.GITHUB_DEFAULT_BRANCH;
-  const names = new Set(changes.deletes.map(skillNameFromPath).filter((n): n is string => n !== null));
+  // Upserted skill files are checked too: confirming one present protects it from a late removal.
+  const names = new Set([...changes.deletes, ...changes.upserts].map(skillNameFromPath).filter((n): n is string => n !== null));
   if (options.reconcileAll === true) {
     // A truncated push may hide removals: check every active skill against main.
     for (const name of await allActiveNames(env)) names.add(name);
