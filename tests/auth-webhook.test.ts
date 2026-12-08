@@ -11,6 +11,7 @@ import { GitHubClient, MAX_PR_PAGE } from "../src/github/client";
 import { ProtectedBranchError, type IndexJobMessage } from "../src/github/types";
 import { skillContentSha } from "../src/services/skill-format";
 import type { SkillFileReader } from "../src/services/skills";
+import { coordinatorClient } from "../src/index";
 import {
   FILES_PER_MESSAGE,
   MAX_PUSH_COMMITS,
@@ -397,6 +398,7 @@ describe("handleGithubWebhook", () => {
   /** A test reader whose existence check follows its file reads (the real one walks the Git tree). */
   const reader = (r: Pick<SkillFileReader, "getRawFile">): SkillFileReader => ({
     getRawFile: r.getRawFile,
+    locks: coordinatorClient(env),
     pathExists: async (path, ref) => (await r.getRawFile(path, ref)) !== null,
   });
 
@@ -494,6 +496,7 @@ describe("handleGithubWebhook", () => {
       const checked: string[] = [];
       const skillFiles: SkillFileReader = {
         getRawFile: async () => null,
+        locks: coordinatorClient(env),
         pathExists: async (p) => (checked.push(p), true),
       };
       await env.DB.prepare(
@@ -516,6 +519,7 @@ describe("handleGithubWebhook", () => {
       const reconcile = vi.fn(async () => ({ treeTruncated: false }));
       const skillFiles: SkillFileReader = {
         getRawFile: async () => null,
+        locks: coordinatorClient(env),
         pathExists: async () => Promise.reject(new Error("github down")),
       };
       await env.DB.prepare(

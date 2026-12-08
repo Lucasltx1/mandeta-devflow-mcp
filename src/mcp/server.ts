@@ -338,7 +338,8 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
       inputSchema: { name: skillName, agent, verdict: z.enum(["APPROVED", "CHANGES_REQUESTED", "REJECTED"]), feedback: z.string().optional() },
       annotations: GITHUB_WRITE,
     },
-    (a) => run(() => reviewSkill(env, github(), a)),
+    // The 2nd approval may activate at once: under the skill's coordinator lock, like a push.
+    (a) => run(() => reviewSkill(env, Object.assign(github(), { locks: coord }), a)),
   );
   tools.registerTool(
     "revoke_skill",

@@ -12,7 +12,7 @@ import { prNumberInRepo } from "./review";
 import { parseVerdict, TRUSTED_ASSOCIATIONS } from "../../scripts/release-gate-core";
 import { skillContentSha, skillNameFromPath, skillPath, validateSkillContent, validateSkillName } from "./skill-format";
 import { agentFamily, assertHeavy } from "./tiers";
-import type { WorkflowEnv } from "./workflow";
+import type { CoordinatorApi, WorkflowEnv } from "./workflow";
 
 const log = logger.child({ component: "skills" });
 
@@ -46,8 +46,19 @@ export interface SkillRepoPort {
   pathExists(path: string, ref: string): Promise<boolean>;
 }
 
-/** Reads a file of the repository at a ref (null when absent). */
-export type SkillFileReader = Pick<SkillRepoPort, "getRawFile" | "pathExists">;
+/** The coordinator's locks (AgentCoordinatorDO), used to reconcile one skill at a time. */
+export type SkillLocks = Pick<CoordinatorApi, "acquireFileLock" | "releaseFileLock">;
+
+/** Reads files of the repository at a ref, and serializes per-skill reconciliation with `locks`. */
+export type SkillFileReader = Pick<SkillRepoPort, "getRawFile" | "pathExists"> & { readonly locks: SkillLocks };
+
+/** How long a reconciliation may hold a skill's lock: far above its few GitHub reads. */
+const SKILL_LOCK_TTL_SEC = 120;
+/** How long a delivery waits for another delivery reconciling the same skill. */
+export const SKILL_LOCK_WAIT_MS = 15_000;
+const SKILL_LOCK_POLL_MS = 250;
+/** Skills reconciled at once: each holds only its own lock, so distinct skills never contend. */
+const RECONCILE_CONCURRENCY = 8;
 
 export interface SkillReview {
   readonly agent: string;
@@ -116,7 +127,7 @@ export function compareVersions(a: string, b: string): number {
 }
 
 /** sha256 of a file at `ref`, or null when it does not exist there. */
-async function fileSha(files: SkillFileReader, path: string, ref: string): Promise<string | null> {
+async function fileSha(files: Pick<SkillRepoPort, "getRawFile">, path: string, ref: string): Promise<string | null> {
   const file = await files.getRawFile(path, ref, MAX_SKILL_FETCH_BYTES);
   return file === null ? null : skillContentSha(new TextDecoder().decode(file.bytes));
 }
@@ -336,8 +347,8 @@ async function resendApproval(env: WorkflowEnv, repo: SkillRepoPort, row: SkillR
 async function withdrawIfVetoedMeanwhile(
   repo: SkillRepoPort, number: number, head: string, before: readonly PrComment[], posted: { id: number; url: string },
 ): Promise<void> {
-  // A comment counts as seen only in the version we listed: an edit (new update time) is new.
-  const version = (c: PrComment): string => `${c.url} ${c.updatedAt}`;
+  // A comment counts as seen only in the version we listed: any edit (time or body) is new.
+  const version = (c: PrComment): string => JSON.stringify([c.url, c.updatedAt, c.body]);
   const seen = new Set(before.map(version));
   let reason: string | null;
   try {
@@ -366,7 +377,7 @@ function isGateVeto(c: PrComment, head: string): boolean {
 
 export async function reviewSkill(
   env: WorkflowEnv,
-  repo: SkillRepoPort,
+  repo: SkillRepoPort & { readonly locks: SkillLocks },
   input: { name: unknown; agent: unknown; verdict: unknown; feedback?: unknown },
 ): Promise<SkillReviewResult> {
   const agent = agentId(input.agent);
@@ -412,7 +423,7 @@ export async function reviewSkill(
   // main may already hold the approved content (same file merged by another PR while this one is open).
   // A PR merged before its 2nd approval is closed, so verifiedHead refuses that approval: skills need
   // both reviews before the merge, and such a proposal is revoked and proposed again.
-  const activated = status === "APPROVED" && (await tryActivate(env, repo, updated, env.GITHUB_DEFAULT_BRANCH)) === "activated";
+  const activated = status === "APPROVED" && (await activateLocked(env, repo, updated, env.GITHUB_DEFAULT_BRANCH, SKILL_LOCK_WAIT_MS)) === "activated";
   return { skill: toSkill(activated ? { ...updated, status: "ACTIVE" } : updated), comment, commentError, activated };
 }
 
@@ -495,7 +506,7 @@ type ActivationOutcome = "activated" | "absent" | "mismatch" | "failed";
  * ACTIVE version is retired in the same transaction, and only if the approved row is still APPROVED.
  * Never throws: read or D1 errors are logged as "failed" (a later push retries).
  */
-async function tryActivate(env: WorkflowEnv, files: SkillFileReader, row: SkillRow, ref: string): Promise<ActivationOutcome> {
+async function tryActivate(env: WorkflowEnv, files: Pick<SkillRepoPort, "getRawFile">, row: SkillRow, ref: string): Promise<ActivationOutcome> {
   try {
     const sha = await fileSha(files, skillPath(row.name), ref);
     if (sha === null) return "absent";
@@ -533,15 +544,21 @@ export interface SkillActivation {
 /** Active skills read per page when a truncated push re-checks all of them against main. */
 const ACTIVE_RECONCILE_PAGE = 200;
 
-/** Names of every ACTIVE skill, paged by name (keyset), so none is skipped past a page. */
-async function allActiveNames(env: WorkflowEnv): Promise<string[]> {
+/**
+ * Names a truncated push re-checks, paged by name (keyset) so none is skipped past a page: every
+ * ACTIVE skill (its file may be gone) and every skill the system revoked for its removal (its file
+ * may be back).
+ */
+async function allReconciledNames(env: WorkflowEnv): Promise<string[]> {
   const names: string[] = [];
   let after = "";
   for (;;) {
     const { results } = await env.DB.prepare(
-      `SELECT DISTINCT name FROM skills WHERE status = 'ACTIVE' AND name > ?1 ORDER BY name LIMIT ${ACTIVE_RECONCILE_PAGE}`,
+      `SELECT DISTINCT name FROM skills
+        WHERE (status = 'ACTIVE' OR (status = 'REVOKED' AND revoked_by = ?2 AND revoke_reason = ?3)) AND name > ?1
+        ORDER BY name LIMIT ${ACTIVE_RECONCILE_PAGE}`,
     )
-      .bind(after)
+      .bind(after, SYSTEM_AGENT, REMOVED_FROM_MAIN)
       .all<{ name: string }>();
     for (const r of results) names.push(r.name);
     const last = results.at(-1);
@@ -550,14 +567,58 @@ async function allActiveNames(env: WorkflowEnv): Promise<string[]> {
   }
 }
 
+type PresenceOutcome = "removed" | "restored" | "kept" | "failed";
+
 /**
- * Revokes the ACTIVE version of `name` only if main's HEAD provably lacks its file. The row is
- * pinned (id and updated_at) before the check, so neither a version activated meanwhile nor the
- * same version confirmed present meanwhile (a restore push touches the row) is ever revoked.
+ * Promotes an APPROVED version under its skill's lock, so its read of main and its write cannot
+ * straddle a removal settled by another delivery. A lock that stays taken reports "failed".
  */
-async function revokeIfRemoved(env: WorkflowEnv, files: SkillFileReader, name: string, head: string): Promise<"removed" | "kept" | "failed"> {
+async function activateLocked(
+  env: WorkflowEnv, files: Pick<SkillFileReader, "getRawFile" | "locks">, row: SkillRow, ref: string, waitMs: number,
+): Promise<ActivationOutcome> {
+  const outcome = await withSkillLock(files.locks, row.name, waitMs, () => tryActivate(env, files, row, ref));
+  if (outcome !== "busy") return outcome;
+  log.warn("skills.reconcile_busy", { name: row.name });
+  return "failed";
+}
+
+/**
+ * Runs `fn` holding the coordinator lock of skill `name`, so two deliveries never reconcile the
+ * same skill at once: the later one reads main's HEAD after the earlier one wrote, whatever the
+ * order. "busy" when the lock stays taken for `waitMs`.
+ */
+async function withSkillLock<T>(
+  locks: SkillLocks, name: string, waitMs: number, fn: () => Promise<T>,
+): Promise<T | "busy"> {
+  const path = `.devflow/skill-reconcile/${name}`;
+  const holder = `${SYSTEM_AGENT}:skills:${crypto.randomUUID()}`;
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    const got = await locks.acquireFileLock({ path, agent: holder, ttlSec: SKILL_LOCK_TTL_SEC });
+    if (got.ok) break;
+    if (Date.now() >= deadline) return "busy";
+    await new Promise((resolve) => setTimeout(resolve, SKILL_LOCK_POLL_MS));
+  }
+  try {
+    return await fn();
+  } finally {
+    try {
+      await locks.releaseFileLock({ path, agent: holder });
+    } catch (error) {
+      // The lock expires by itself (SKILL_LOCK_TTL_SEC); the next delivery only waits longer.
+      log.warn("skills.lock_release_failed", { name, error });
+    }
+  }
+}
+
+/**
+ * Settles skill `name` against main's HEAD, under its lock. ACTIVE and the file provably gone:
+ * revoked (`system`, 'removed from main'; the row read before the check is pinned by id, so a
+ * version activated meanwhile is never revoked). No ACTIVE version and the file back in main with
+ * the content of the version the system revoked for its removal: that version is restored.
+ */
+async function reconcilePresence(env: WorkflowEnv, files: SkillFileReader, name: string, head: string): Promise<PresenceOutcome> {
   const current = await active(env, name);
-  if (current === null) return "kept";
   let present: boolean;
   try {
     present = await files.pathExists(skillPath(name), head);
@@ -565,26 +626,52 @@ async function revokeIfRemoved(env: WorkflowEnv, files: SkillFileReader, name: s
     log.warn("skills.removal_check_failed", { name, error });
     return "failed";
   }
-  if (present) {
-    // Seen present at HEAD: moves updated_at, so a removal that read the row earlier cannot revoke it.
-    await env.DB.prepare(`UPDATE skills SET updated_at = MAX(updated_at + 1, ?1) WHERE id = ?2 AND status = 'ACTIVE'`)
-      .bind(Date.now(), current.id)
-      .run();
-    return "kept";
+  if (current !== null) {
+    if (present) return "kept";
+    const revoked = await env.DB.prepare(
+      `UPDATE skills SET status = 'REVOKED', revoked_by = ?1, revoke_reason = ?2, updated_at = ?3
+        WHERE id = ?4 AND status = 'ACTIVE' RETURNING id`,
+    )
+      .bind(SYSTEM_AGENT, REMOVED_FROM_MAIN, Date.now(), current.id)
+      .first<{ id: number }>();
+    return revoked === null ? "kept" : "removed";
   }
-  const revoked = await env.DB.prepare(
-    `UPDATE skills SET status = 'REVOKED', revoked_by = ?1, revoke_reason = 'removed from main', updated_at = MAX(updated_at + 1, ?2)
-      WHERE id = ?3 AND status = 'ACTIVE' AND updated_at = ?4 RETURNING id`,
+  return present ? restoreIfBack(env, files, name, head) : "kept";
+}
+
+const REMOVED_FROM_MAIN = "removed from main";
+
+/** Re-activates the latest version revoked for its removal when main holds that exact content again. */
+async function restoreIfBack(env: WorkflowEnv, files: SkillFileReader, name: string, head: string): Promise<PresenceOutcome> {
+  // Only the latest revocation counts: a later manual revocation (or a newer version) wins over it.
+  const removed = await env.DB.prepare(`SELECT ${COLUMNS} FROM skills WHERE name = ?1 AND status = 'REVOKED' ORDER BY updated_at DESC, id DESC LIMIT 1`)
+    .bind(name)
+    .first<SkillRow>();
+  if (removed === null || removed.revoked_by !== SYSTEM_AGENT || removed.revoke_reason !== REMOVED_FROM_MAIN) return "kept";
+  let sha: string | null;
+  try {
+    sha = await fileSha(files, skillPath(name), head);
+  } catch (error) {
+    log.warn("skills.restore_check_failed", { name, error });
+    return "failed";
+  }
+  if (sha !== removed.content_sha) return "kept";
+  const restored = await env.DB.prepare(
+    `UPDATE skills SET status = 'ACTIVE', revoked_by = NULL, revoke_reason = NULL, updated_at = ?1
+      WHERE id = ?2 AND status = 'REVOKED' AND NOT EXISTS (SELECT 1 FROM skills WHERE name = ?3 AND status = 'ACTIVE') RETURNING id`,
   )
-    .bind(SYSTEM_AGENT, Date.now(), current.id, current.updated_at)
+    .bind(Date.now(), removed.id, name)
     .first<{ id: number }>();
-  return revoked === null ? "kept" : "removed";
+  if (restored === null) return "kept";
+  log.info("skills.restored", { name, version: removed.version, ref: head });
+  return "restored";
 }
 
 /**
  * Called for every push to the default branch, against main's HEAD (never `commitSha`, which may
- * arrive late): an ACTIVE skill whose file this push deleted is revoked once the tree proves it
- * absent (with `reconcileAll`, every ACTIVE skill is checked), and up to MAX_APPROVED_CHECKED
+ * arrive late): each skill file this push touched is settled under that skill's coordinator lock
+ * (revoked once the tree proves it absent, its removed version restored when it is back), with
+ * `reconcileAll` every ACTIVE skill is checked too, and up to MAX_APPROVED_CHECKED
  * APPROVED skills (the most recently updated) are activated if main holds their approved content,
  * so a merge whose activation failed or came before the 2nd approval is reconciled later.
  */
@@ -593,26 +680,35 @@ export async function activateSkillsFromPush(
   files: SkillFileReader,
   commitSha: string,
   changes: { readonly upserts: readonly string[]; readonly deletes: readonly string[] },
-  options: { readonly reconcileAll?: boolean } = {},
+  options: { readonly reconcileAll?: boolean; readonly lockWaitMs?: number } = {},
 ): Promise<SkillActivation> {
   const result = { activated: [] as string[], mismatched: [] as string[], failed: [] as string[], removed: [] as string[] };
   // Pushes can be delivered late or out of order: reconcile against main's HEAD, never the push SHA.
   const head = env.GITHUB_DEFAULT_BRANCH;
-  // Upserted skill files are checked too: confirming one present protects it from a late removal.
+  // Upserted skill files are checked too: a skill file back in main restores its removed version.
   const names = new Set([...changes.deletes, ...changes.upserts].map(skillNameFromPath).filter((n): n is string => n !== null));
   if (options.reconcileAll === true) {
     // A truncated push may hide removals: check every active skill against main.
-    for (const name of await allActiveNames(env)) names.add(name);
+    for (const name of await allReconciledNames(env)) names.add(name);
   }
-  for (const name of names) {
-    const outcome = await revokeIfRemoved(env, files, name, head);
-    if (outcome === "removed") result.removed.push(name);
-    if (outcome === "failed") result.failed.push(name);
-  }
+  const queue = [...names];
+  const worker = async (): Promise<void> => {
+    for (let name = queue.shift(); name !== undefined; name = queue.shift()) {
+      const outcome = await withSkillLock(files.locks, name, options.lockWaitMs ?? SKILL_LOCK_WAIT_MS, () =>
+        reconcilePresence(env, files, name as string, head),
+      );
+      if (outcome === "removed") result.removed.push(name);
+      if (outcome === "restored") result.activated.push(name);
+      if (outcome === "failed" || outcome === "busy") result.failed.push(name);
+      if (outcome === "busy") log.warn("skills.reconcile_busy", { name });
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(RECONCILE_CONCURRENCY, queue.length) }, worker));
   const { results: approved } = await env.DB.prepare(
     `SELECT ${COLUMNS} FROM skills WHERE status = 'APPROVED' ORDER BY updated_at DESC LIMIT ${MAX_APPROVED_CHECKED}`,
   ).all<SkillRow>();
-  const outcomes = await Promise.all(approved.map(async (row) => [row, await tryActivate(env, files, row, head)] as const));
+  const wait = options.lockWaitMs ?? SKILL_LOCK_WAIT_MS;
+  const outcomes = await Promise.all(approved.map(async (row) => [row, await activateLocked(env, files, row, head, wait)] as const));
   for (const [row, outcome] of outcomes) {
     if (outcome === "activated") result.activated.push(row.name);
     if (outcome === "mismatch") result.mismatched.push(row.name);
