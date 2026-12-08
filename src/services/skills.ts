@@ -9,6 +9,7 @@ import { logger } from "../logger";
 import type { CommitFilesInput } from "../github/types";
 import { agentId, oneOf, optString, reqString, ServiceError } from "./errors";
 import { prNumberInRepo } from "./review";
+import { parseVerdict, TRUSTED_ASSOCIATIONS } from "../../scripts/release-gate-core";
 import { skillContentSha, skillNameFromPath, skillPath, validateSkillContent, validateSkillName } from "./skill-format";
 import { agentFamily, assertHeavy } from "./tiers";
 import type { WorkflowEnv } from "./workflow";
@@ -37,7 +38,7 @@ export interface SkillRepoPort {
   getPullRequestHead(number: number): Promise<{ headSha: string; state: string }>;
   listPullRequestFiles(number: number): Promise<{ files: { path: string; status: string; previousPath: string | null }[]; truncated: boolean }>;
   commentPr(number: number, body: string): Promise<{ url: string }>;
-  listPrComments(number: number): Promise<readonly { body: string; url: string; authorAssociation: string }[]>;
+  listPrComments(number: number): Promise<readonly { body: string; url: string; authorAssociation: string; updatedAt: string }[]>;
   getRawFile(path: string, ref: string, maxBytes?: number): Promise<{ bytes: Uint8Array } | null>;
 }
 
@@ -255,8 +256,25 @@ async function verifiedHead(repo: SkillRepoPort, number: number, row: SkillRow):
   return head.headSha;
 }
 
-/** Same associations the release gate trusts (scripts/release-gate-core.ts TRUSTED_ASSOCIATIONS). */
-const GATE_TRUSTED_ASSOCIATIONS: ReadonlySet<string> = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
+type PrComment = Awaited<ReturnType<SkillRepoPort["listPrComments"]>>[number];
+
+/**
+ * The verdict the release gate would take for `head` from these comments: trusted authors only,
+ * for this head or without a SHA, the latest by update time (scripts/release-gate-core.ts).
+ */
+function latestGateVerdict(comments: readonly PrComment[], head: string): { verdict: string; sha: string | null; url: string } | null {
+  const relevant: { verdict: string; sha: string | null; url: string; at: number }[] = [];
+  for (const c of comments) {
+    if (!TRUSTED_ASSOCIATIONS.has(c.authorAssociation)) continue;
+    const parsed = parseVerdict(c.body);
+    if (parsed === null || (parsed.sha !== null && parsed.sha !== head)) continue;
+    const at = Date.parse(c.updatedAt);
+    if (Number.isNaN(at)) throw new ServiceError("conflict", `a PR comment has an invalid date; cannot tell the latest verdict`);
+    relevant.push({ verdict: parsed.verdict, sha: parsed.sha, url: c.url, at });
+  }
+  relevant.sort((a, b) => a.at - b.at);
+  return relevant.at(-1) ?? null;
+}
 
 function verdictCommentBody(row: SkillRow, status: "APPROVED" | "REJECTED", sha: string, reviews: readonly SkillReview[], feedback: string | null): string {
   const firstLine = status === "APPROVED" ? `devflow-review: APPROVED ${sha}` : `devflow-review: CHANGES_REQUESTED ${sha}`;
@@ -265,31 +283,40 @@ function verdictCommentBody(row: SkillRow, status: "APPROVED" | "REJECTED", sha:
 
 /**
  * An approving family asks again for an APPROVED skill whose comment failed: posts the same
- * comment, bound to the PR head verified again, unless a trusted one for that head is already
- * there. Records no review. Fails closed when the comments cannot all be read.
+ * comment, bound to the PR head verified again, unless the verdict the gate would read for that
+ * head already approves it. Never overrides a later trusted veto (conflict). Records no review.
+ * Fails closed when the comments cannot all be read. Two concurrent resends may both post: the
+ * duplicate is the same approval, so the gate's decision does not change.
  */
 async function resendApproval(env: WorkflowEnv, repo: SkillRepoPort, row: SkillRow, agent: string): Promise<SkillReviewResult> {
   const reviews = JSON.parse(row.reviews_json) as SkillReview[];
   const number = prNumber(env, row.pr_url);
   if (number === null) throw new ServiceError("conflict", `skill '${row.name}' has no PR in this repository`);
   const head = await verifiedHead(repo, number, row);
-  const firstLine = `devflow-review: APPROVED ${head}`;
-  let comment: { url: string } | null = null;
-  let commentError: string | null = null;
+  const skill = toSkill(row);
+  let comments: readonly PrComment[];
   try {
-    const existing = (await repo.listPrComments(number)).find((c) => {
-      const line = c.body.split("\n", 1)[0] ?? "";
-      return GATE_TRUSTED_ASSOCIATIONS.has(c.authorAssociation) && (line === firstLine || line.startsWith(`${firstLine} `));
-    });
-    comment = existing !== undefined
-      ? { url: existing.url }
-      : await repo.commentPr(number, verdictCommentBody(row, "APPROVED", head, reviews, reviews.at(-1)?.feedback ?? null));
-    log.info("skills.review_comment_resent", { name: row.name, pr: number, agent, alreadyPosted: existing !== undefined });
+    comments = await repo.listPrComments(number);
   } catch (error) {
     log.warn("skills.review_comment_failed", { name: row.name, pr: number, error });
-    commentError = errorMessage(error);
+    return { skill, comment: null, commentError: errorMessage(error), activated: false };
   }
-  return { skill: toSkill(row), comment, commentError, activated: false };
+  const latest = latestGateVerdict(comments, head);
+  if (latest?.verdict === "CHANGES_REQUESTED") {
+    throw new ServiceError("conflict", `PR #${number} has a later CHANGES_REQUESTED verdict; a resend cannot override it`);
+  }
+  if (latest !== null && latest.sha === head) {
+    log.info("skills.review_comment_resent", { name: row.name, pr: number, agent, alreadyPosted: true });
+    return { skill, comment: { url: latest.url }, commentError: null, activated: false };
+  }
+  try {
+    const comment = await repo.commentPr(number, verdictCommentBody(row, "APPROVED", head, reviews, reviews.at(-1)?.feedback ?? null));
+    log.info("skills.review_comment_resent", { name: row.name, pr: number, agent, alreadyPosted: false });
+    return { skill, comment, commentError: null, activated: false };
+  } catch (error) {
+    log.warn("skills.review_comment_failed", { name: row.name, pr: number, error });
+    return { skill, comment: null, commentError: errorMessage(error), activated: false };
+  }
 }
 
 export async function reviewSkill(

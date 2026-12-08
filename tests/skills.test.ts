@@ -33,7 +33,7 @@ type CommitFile = { path: string; content?: string; delete?: true };
  */
 function fakeRepo(opts: { failOn?: FailOn | undefined } = {}) {
   const writes: { op: string; branch?: string; files?: unknown }[] = [];
-  const comments: { number: number; body: string }[] = [];
+  const comments: { number: number; body: string; association?: string }[] = [];
   const branches = new Map<string, Map<string, string>>();
   const heads = new Map<string, string>();
   const prs = new Map<number, { branch: string; state: string }>();
@@ -109,9 +109,14 @@ function fakeRepo(opts: { failOn?: FailOn | undefined } = {}) {
     listPrComments: async (number) => {
       fail("listPrComments");
       return comments
-        .map((c, i) => ({ ...c, url: `https://github.com/acme/app/pull/${c.number}#c${i + 1}` }))
+        .map((c, i) => ({ ...c, url: `https://github.com/acme/app/pull/${c.number}#c${i + 1}`, i }))
         .filter((c) => c.number === number)
-        .map((c) => ({ body: c.body, url: c.url, authorAssociation: "OWNER" }));
+        .map((c) => ({
+          body: c.body,
+          url: c.url,
+          authorAssociation: c.association ?? "OWNER",
+          updatedAt: new Date(1_800_000_000_000 + c.i * 1000).toISOString(),
+        }));
     },
     getRawFile: async (path, ref) => {
       const content = filesAt(ref)?.get(path);
@@ -137,6 +142,10 @@ function fakeRepo(opts: { failOn?: FailOn | undefined } = {}) {
     },
     closePr: (number: number): void => {
       prOf(number).state = "closed";
+    },
+    /** A comment someone else posts on the PR (a human, by default a trusted OWNER). */
+    humanComment: (number: number, body: string, association = "OWNER"): void => {
+      comments.push({ number, body, association });
     },
     /** GitHub recovers (or breaks) after the fake was built. */
     failOn: (op: FailOn | undefined): void => {
@@ -347,6 +356,31 @@ describe("review_skill", () => {
     expect(p.comments).toHaveLength(1);
     const row = await env.DB.prepare("SELECT reviews_json FROM skills WHERE name = ?1 AND status = 'APPROVED'").bind(p.name).first<{ reviews_json: string }>();
     expect(JSON.parse(row?.reviews_json ?? "[]")).toHaveLength(2);
+  });
+
+  it("a resend never overrides a later trusted veto of the same head (the gate reads the latest verdict)", async () => {
+    const p = await proposed(freshAuthor(), fakeRepo({ failOn: "commentPr" }));
+    await reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
+    await reviewSkill(env, p.repo, { name: p.name, agent: "codex", verdict: "APPROVED" });
+    p.failOn(undefined);
+    p.humanComment(p.pr, "devflow-review: CHANGES_REQUESTED\n\nnão mergear ainda");
+    p.humanComment(p.pr, "devflow-review: APPROVED " + "0".repeat(40), "NONE"); // untrusted: ignored
+    const res = reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
+    await expect(res).rejects.toEqual(withCode("conflict"));
+    expect(p.comments.filter((c) => c.association === undefined)).toHaveLength(0);
+  });
+
+  it("a resend is a no-op when the latest trusted verdict already approves the head, even after an older veto", async () => {
+    const p = await proposed(freshAuthor(), fakeRepo({ failOn: "commentPr" }));
+    await reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
+    await reviewSkill(env, p.repo, { name: p.name, agent: "codex", verdict: "APPROVED" });
+    p.failOn(undefined);
+    const { headSha } = await p.repo.getPullRequestHead(p.pr);
+    p.humanComment(p.pr, "devflow-review: CHANGES_REQUESTED");
+    p.humanComment(p.pr, `devflow-review: APPROVED ${headSha} by a maintainer`);
+    const res = await reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
+    expect(res).toMatchObject({ commentError: null, comment: { url: `https://github.com/acme/app/pull/${p.pr}#c2` } });
+    expect(p.comments).toHaveLength(2); // nothing new posted
   });
 
   it("only an approving family may resend, and only while the PR still carries the approved content", async () => {

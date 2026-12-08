@@ -116,6 +116,7 @@ export interface PrComment {
   readonly body: string;
   readonly url: string;
   readonly authorAssociation: string;
+  readonly updatedAt: string;
 }
 
 function validatePositiveInt(value: unknown, field: string): number {
@@ -545,13 +546,18 @@ export class GitHubClient {
   async listPrComments(rawNumber: number): Promise<PrComment[]> {
     const number = validatePositiveInt(rawNumber, "number");
     const comments: PrComment[] = [];
-    for (let page = 1; page <= MAX_COMMENT_PAGES; page++) {
-      const batch = await this.request<{ body?: string | null; html_url: string; author_association: string }[]>(
+    // One page past the cap only proves the listing ended there.
+    for (let page = 1; page <= MAX_COMMENT_PAGES + 1; page++) {
+      const batch = await this.request<{ body?: string | null; html_url: string; author_association: string; updated_at: string }[]>(
         "GET",
         this.repoPath(`/issues/${number}/comments`),
         { query: { per_page: String(COMMENTS_PER_PAGE), page: String(page) } },
       );
-      comments.push(...batch.map((c) => ({ body: c.body ?? "", url: c.html_url, authorAssociation: c.author_association })));
+      if (page > MAX_COMMENT_PAGES) {
+        if (batch.length === 0) return comments; // exactly MAX_COMMENT_PAGES full pages
+        break;
+      }
+      comments.push(...batch.map((c) => ({ body: c.body ?? "", url: c.html_url, authorAssociation: c.author_association, updatedAt: c.updated_at })));
       if (batch.length < COMMENTS_PER_PAGE) return comments;
     }
     throw new GitHubInputError(`PR #${number} has more than ${MAX_COMMENT_PAGES * COMMENTS_PER_PAGE} comments; cannot list them all`);
