@@ -1,6 +1,9 @@
 // POST /route end to end over the D1 store (node:sqlite with the real migrations).
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { beforeEach, describe, it } from "node:test";
+import { handleAgents } from "../src/routes/agents.ts";
 import { createD1RoutingStore, handleRoute } from "../src/routes/route.ts";
 import { ReviewerFamilyConflictError } from "../src/services/router.ts";
 import type { WorkerEnv } from "../src/types.ts";
@@ -170,7 +173,7 @@ describe("POST /route over D1", () => {
 describe("reviewer family re-checked at write time", () => {
   // Runs `change` (like a concurrent POST /agents) after the registry was read but
   // before the first write, then lets the real D1 store write.
-  function storeChangingFamiliesBeforeFirstWrite(change: () => void) {
+  function storeChangingFamiliesBeforeFirstWrite(change: () => unknown) {
     const store = createD1RoutingStore(env.DB);
     let changed = false;
     return {
@@ -178,11 +181,20 @@ describe("reviewer family re-checked at write time", () => {
       async recordRoute(record: Parameters<typeof store.recordRoute>[0]) {
         if (!changed) {
           changed = true;
-          change();
+          await change();
         }
         return store.recordRoute(record);
       },
     };
+  }
+
+  // The same write a concurrent POST /agents would make.
+  async function putAgent(id: string, family: string): Promise<void> {
+    const res = await handleAgents(new Request("http://worker/agents", {
+      method: "POST", headers: { Authorization: `Bearer ${TOKEN}` },
+      body: JSON.stringify({ id, family, specialties: [], max_weight: "heavy", daily_quota: 10 }),
+    }), env);
+    assert.equal(res.status, 200);
   }
 
   function setFamily(id: string, family: string): void {
@@ -214,8 +226,8 @@ describe("reviewer family re-checked at write time", () => {
 
   it("queues the review when the only other family disappears mid-route", async () => {
     seed({ id: "codex-1", family: "codex", specialties: ["crud"] }, { id: "claude-1", family: "claude" });
-    // Case and spacing differences still count as the same family.
-    const store = storeChangingFamiliesBeforeFirstWrite(() => setFamily("claude-1", "Codex "));
+    // Case, tabs and spaces around the name still mean the same family.
+    const store = storeChangingFamiliesBeforeFirstWrite(() => putAgent("claude-1", "\tCodex\t"));
     const res = await handleRoute(new Request("http://worker/route", {
       method: "POST", headers: { Authorization: `Bearer ${TOKEN}` },
       body: JSON.stringify({ ...task, task_id: "R-2" }),
@@ -224,6 +236,19 @@ describe("reviewer family re-checked at write time", () => {
     assert.deepEqual((await res.json() as Record<string, any>).review, { status: "queued", reviewer: null });
     assert.deepEqual(storedPair("R-2"), { assignee: "codex", reviewer: null });
     assert.equal(count("routing_logs"), 1);
+  });
+
+  it("a family re-registered with tabs through POST /agents cannot pair with the implementer", async () => {
+    seed({ id: "codex-1", family: "codex", specialties: ["crud"] },
+      { id: "claude-1", family: "claude" }, { id: "copilot-1", family: "copilot", used_quota: 5 });
+    const store = storeChangingFamiliesBeforeFirstWrite(() => putAgent("claude-1", "\t CODEX\n"));
+    const res = await handleRoute(new Request("http://worker/route", {
+      method: "POST", headers: { Authorization: `Bearer ${TOKEN}` },
+      body: JSON.stringify({ ...task, task_id: "R-3" }),
+    }), env, store);
+    assert.equal(res.status, 201);
+    assert.equal((await res.json() as Record<string, any>).review.reviewer.id, "copilot-1");
+    assert.deepEqual(storedPair("R-3"), { assignee: "codex", reviewer: "copilot" });
   });
 
   it("the store refuses a same-family pair, also when the implementer changed family, and writes nothing", async () => {
@@ -242,6 +267,31 @@ describe("reviewer family re-checked at write time", () => {
     setFamily("codex-1", "codex");
     await store.recordRoute(record);
     assert.deepEqual(storedPair("S"), { assignee: "codex", reviewer: "claude" });
+  });
+});
+
+describe("family normalization", () => {
+  it("POST /agents stores the family trimmed and lower-cased", async () => {
+    const res = await handleAgents(new Request("http://worker/agents", {
+      method: "POST", headers: { Authorization: `Bearer ${TOKEN}` },
+      body: JSON.stringify({ id: "x", family: "\t Ćlaude\u00a0\n", specialties: [], max_weight: "light", daily_quota: 1 }),
+    }), env);
+    assert.equal(res.status, 200);
+    assert.equal((await res.json() as Record<string, any>).family, "ćlaude");
+    assert.equal((d1.db.prepare("SELECT family FROM agents WHERE id = 'x'").get() as { family: string }).family, "ćlaude");
+  });
+
+  it("migration 0002 normalizes families already registered", () => {
+    const db = new DatabaseSync(":memory:");
+    db.exec(readFileSync(new URL("../migrations/0001_init.sql", import.meta.url), "utf8"));
+    const insert = db.prepare(`INSERT INTO agents (id, name, family, max_weight, daily_quota)
+      VALUES (?, ?, ?, 'heavy', 1)`);
+    insert.run("a", "a", "\tCodex\r\n");
+    insert.run("b", "b", " claude ");
+    insert.run("c", "c", "copilot");
+    db.exec(readFileSync(new URL("../migrations/0002_normalize_agent_family.sql", import.meta.url), "utf8"));
+    const rows = db.prepare("SELECT id, family FROM agents ORDER BY id").all().map((r) => ({ ...r }));
+    assert.deepEqual(rows, [{ id: "a", family: "codex" }, { id: "b", family: "claude" }, { id: "c", family: "copilot" }]);
   });
 });
 

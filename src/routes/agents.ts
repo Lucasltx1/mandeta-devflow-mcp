@@ -1,3 +1,4 @@
+import { normalizeFamily } from "../services/router.ts";
 import type { AgentRow, WorkerEnv } from "../types";
 
 function serializeAgent(row: AgentRow) {
@@ -58,7 +59,7 @@ export async function handleAgents(request: Request, env: WorkerEnv): Promise<Re
       used_quota = COALESCE(?7, agents.used_quota),
       active = COALESCE(?8, agents.active)
     RETURNING *
-  `).bind(id, name ?? null, family, JSON.stringify(specialties), max_weight,
+  `).bind(id, name ?? null, normalizeFamily(family), JSON.stringify(specialties), max_weight,
     daily_quota, used_quota ?? null, activeFlag).first<AgentRow>();
 
   if (!row) {

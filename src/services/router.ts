@@ -79,6 +79,15 @@ function normalize(value: string): string {
   return value.trim().toLowerCase();
 }
 
+/**
+ * Canonical form of an agent family. POST /agents stores families in this form, so the
+ * atomic same-family check in SQL can compare with plain equality and agree with the
+ * selection done here (SQLite's trim/lower only handle spaces and ASCII).
+ */
+export function normalizeFamily(family: string): string {
+  return normalize(family);
+}
+
 function isBoundedString(value: unknown, maxLength: number): value is string {
   return typeof value === "string" && value.trim().length > 0 && value.trim().length <= maxLength;
 }

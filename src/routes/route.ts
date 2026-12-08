@@ -70,7 +70,7 @@ export function createD1RoutingStore(db: D1Database): RoutingStore {
             SELECT ?1, ?2, ?3, ?4, 'assigned', ?5, ?6
             WHERE ?6 IS NULL OR NOT EXISTS (
               SELECT 1 FROM agents i, agents r
-              WHERE i.id = ?5 AND r.id = ?6 AND lower(trim(i.family)) = lower(trim(r.family)))
+              WHERE i.id = ?5 AND r.id = ?6 AND i.family = r.family)
           `).bind(taskId, request.title, request.kind, request.weight, implementer.agent.id, reviewerId),
           db.prepare(`
             INSERT INTO routing_logs (id, task_id, selected_agent_id, reason, score)
