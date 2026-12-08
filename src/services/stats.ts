@@ -11,7 +11,7 @@
  */
 import { logger } from "../logger";
 import { agentId } from "./errors";
-import { ensureAgentProfiles, setAgentTier } from "./rebalancer";
+import { ensureAgentProfiles } from "./rebalancer";
 import { agentFamily, agentTier, type AgentTier } from "./tiers";
 import type { WorkflowEnv } from "./workflow";
 
@@ -159,13 +159,29 @@ export async function agentStats(env: WorkflowEnv, input: { agent?: unknown } = 
  * away a reviewer and could stall every review. The operator decides with set_agent_tier.
  */
 export async function enforceDemotion(env: WorkflowEnv, agent: string): Promise<boolean> {
+  // The tier as the decision sees it: the demotion only applies if nobody changed it meanwhile.
+  const family = agentFamily(agentId(agent));
+  const seen = await env.DB.prepare("SELECT tier, tier_set_at FROM agent_profiles WHERE agent_id = ?1")
+    .bind(family)
+    .first<{ tier: string; tier_set_at: number | null }>();
   const [stats] = await agentStats(env, { agent });
   if (stats === undefined || !stats.belowDemotionThreshold || stats.tier === "probation") return false;
   if (stats.tier === "heavy") {
     log.warn("stats.heavy_below_threshold", { agent: stats.agent, reviewed: stats.reviewedSinceTierSet, firstRound: stats.firstRoundSinceTierSet });
     return false;
   }
-  await setAgentTier(env, { agent_id: stats.agent, tier: "probation" });
+  if (seen === null || seen.tier !== stats.tier) return false; // changed between the two reads
+  const now = Date.now();
+  const demoted = await env.DB.prepare(
+    `UPDATE agent_profiles SET tier = 'probation', updated_at = ?1, tier_set_at = ?1
+      WHERE agent_id = ?2 AND tier = ?3 AND tier_set_at IS ?4 RETURNING agent_id`,
+  )
+    .bind(now, family, seen.tier, seen.tier_set_at)
+    .first<{ agent_id: string }>();
+  if (demoted === null) {
+    log.info("stats.demotion_skipped_concurrent_change", { agent: family });
+    return false;
+  }
   log.warn("stats.demoted", { agent: stats.agent, from: stats.tier, reviewed: stats.tasksReviewed, rate: stats.firstRoundApprovalRate });
   return true;
 }

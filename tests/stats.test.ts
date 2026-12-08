@@ -182,6 +182,42 @@ describe("automatic demotion", () => {
     expect(await enforceDemotion(env, fam)).toBe(false);
   });
 
+  it("never overwrites a manual tier change that lands while the demotion is being decided", async () => {
+    const fam = uniqueSlug("race");
+    await setAgentTier(env, { agent_id: fam, tier: "light" });
+    await fixture(reviewedHistory(fam, 10, 2));
+    let promoted = false;
+    // The operator promotes the family right before the demotion writes.
+    const racing = {
+      ...env,
+      DB: {
+        prepare: (sql: string) => {
+          const stmt = env.DB.prepare(sql);
+          if (promoted || !/agent_profiles/.test(sql) || !/probation|tier\s*=\s*(\?|excluded)/i.test(sql) || /^\s*SELECT/i.test(sql)) return stmt;
+          return {
+            bind: (...args: unknown[]) => {
+              const bound = stmt.bind(...args);
+              const promote = async () => {
+                promoted = true;
+                await new Promise((r) => setTimeout(r, 5));
+                await setAgentTier(env, { agent_id: fam, tier: "heavy" });
+              };
+              return {
+                run: async () => (await promote(), bound.run()),
+                first: async () => (await promote(), bound.first()),
+                all: async () => (await promote(), bound.all()),
+              };
+            },
+          };
+        },
+        batch: (s: D1PreparedStatement[]) => env.DB.batch(s),
+      } as unknown as D1Database,
+    };
+    expect(await enforceDemotion(racing, fam)).toBe(false);
+    expect(promoted).toBe(true);
+    expect(await agentTier(env, fam)).toBe("heavy");
+  });
+
   it("never demotes a heavy family by itself: it is only flagged", async () => {
     const fam = uniqueSlug("hvy");
     await setAgentTier(env, { agent_id: fam, tier: "heavy" });
