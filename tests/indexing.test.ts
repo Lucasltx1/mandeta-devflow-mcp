@@ -14,6 +14,7 @@ import {
 } from "../src/indexing/queue-consumer";
 import { ConfigError } from "../src/env";
 import { parseGoldenQueries, scoreHits, vectorEval } from "../src/indexing/eval";
+import { LEASE_MS, MAX_CONSUMER_WALL_MS, PathBusyError } from "../src/indexing/path-lease";
 import { codeVectorIds, getIndexStatus, SearchInputError, semanticSearch } from "../src/indexing/search";
 import { parseTargetName } from "../src/indexing/targets";
 import { backfillMemoryVectors, saveMemory } from "../src/services/memory";
@@ -155,6 +156,8 @@ interface HarnessOpts {
   deniedTrees?: string[];
   /** Paths whose blob download answers 404 although the tree lists them. */
   missingBlobs?: string[];
+  /** Runs before every embedding call (to overlap another delivery with this one). */
+  beforeEmbed?: () => Promise<void>;
   /** Root-level files at other refs (an older commit); `files` is the default branch's HEAD. */
   snapshots?: Record<string, Record<string, string>>;
 }
@@ -220,6 +223,7 @@ function harness(files: Record<string, string>, opts: HarnessOpts = {}) {
     ...env,
     AI: {
       run: async (model: string, input: { text: string[] }) => {
+        if (opts.beforeEmbed !== undefined) await opts.beforeEmbed();
         if (opts.aiFail === true) throw new Error("AI down");
         const dims = model === "@cf/baai/bge-base-en-v1.5" ? 768 : 1024;
         return { data: input.text.map((s) => Array.from({ length: dims }, (_, i) => ((s.length + i) % 7) / 7)) };
@@ -321,20 +325,20 @@ describe("indexing pipeline", () => {
 
   it("vectors written before a failed bookkeeping write are still tracked and deleted later", async () => {
     const h = harness({ "src/a.ts": bigTs });
-    // D1 fails every indexed_files write that lands after Vectorize accepted vectors of the file.
+    // D1 fails the final bookkeeping write, after Vectorize accepted the file's vectors.
     const failing = {
       ...h.env,
       DB: {
         prepare: (sql: string) => {
           const stmt = env.DB.prepare(sql);
-          if (!/INSERT INTO indexed_files /.test(sql)) return stmt;
+          if (!/UPDATE indexed_files SET blob_sha = \?1, chunk_count = \?2/.test(sql)) return stmt;
           return {
             bind: (...args: unknown[]) => {
               const bound = stmt.bind(...args);
               return {
-                run: async () => {
+                first: async () => {
                   if (h.vectors.size > 0) throw new Error("D1 down");
-                  return bound.run();
+                  return bound.first();
                 },
               };
             },
@@ -356,6 +360,85 @@ describe("indexing pipeline", () => {
     await processIndexJob(shared, gone.github, { ...job, upserts: [], deletes: ["src/a.ts"] });
     expect(h.vectors.size).toBe(0);
     expect(await indexedRows()).toEqual([]);
+  });
+
+  it("overlapping deliveries of one path are serialized: the later one waits and then indexes the newest HEAD", async () => {
+    const files: Record<string, string> = { "src/a.ts": bigTs };
+    const job = (sha: string) => ({ type: "index_files" as const, syncRunId: 0, commitSha: sha, upserts: ["src/a.ts"], deletes: [] });
+    const late = job(COMMIT);
+    let overlapped: unknown = null;
+    let h: ReturnType<typeof harness> | undefined;
+    h = harness(files, {
+      beforeEmbed: async () => {
+        if (overlapped !== null || h === undefined) return;
+        overlapped = "running";
+        files["src/a.ts"] = "export const tiny = 1;\n"; // HEAD moves while the first delivery embeds
+        overlapped = await processIndexJob(h.env, h.github, late).catch((error: unknown) => error);
+      },
+    });
+    await processIndexJob(h.env, h.github, job("1".repeat(40)));
+    expect(overlapped).toBeInstanceOf(PathBusyError); // never interleaved with the first write
+    await processIndexJob(h.env, h.github, late); // its retry
+    const row = await env.DB.prepare("SELECT blob_sha, chunk_count FROM indexed_files WHERE path = 'src/a.ts'").first<{ blob_sha: string; chunk_count: number }>();
+    expect(row).toEqual({ blob_sha: blobSha("export const tiny = 1;\n"), chunk_count: 1 });
+    expect(h.vectors.size).toBe(1); // the bigger first version left no orphan
+  });
+
+  it("a live writer can never lose its lease: it outlasts the longest a consumer may run", () => {
+    expect(LEASE_MS).toBeGreaterThan(MAX_CONSUMER_WALL_MS);
+  });
+
+  it("a busy path retries when the lease expires, so retries never run out before an abandoned lease does", async () => {
+    const h = harness({ "src/a.ts": "x\n" });
+    const startedAt = Date.now() - 5 * 60_000; // a writer that died 5 minutes ago
+    await env.DB.prepare("INSERT INTO indexed_files (path, blob_sha, chunk_count, size_bytes, last_indexed_at) VALUES ('src/a.ts', 'pending:dead', 2, 0, ?1)")
+      .bind(startedAt)
+      .run();
+    vi.stubGlobal("fetch", h.fetcher);
+    const delays: number[] = [];
+    const message = {
+      id: "busy-1",
+      attempts: 1,
+      body: { type: "index_files", syncRunId: 0, commitSha: COMMIT, upserts: ["src/a.ts"], deletes: [] },
+      ack: () => delays.push(-1),
+      retry: (o: { delaySeconds: number }) => delays.push(o.delaySeconds),
+    };
+    await handleIndexBatch({ messages: [message] } as unknown as MessageBatch<IndexJobMessage>, h.env);
+    const remaining = (startedAt + LEASE_MS - Date.now()) / 1000;
+    expect(delays).toHaveLength(1);
+    expect(delays[0]).toBeGreaterThanOrEqual(Math.floor(remaining));
+    expect(delays[0]).toBeLessThanOrEqual(Math.ceil(remaining) + 5);
+    vi.unstubAllGlobals();
+  });
+
+  it("a legacy 'pending' row (before leases had a token) is never counted, and is taken over once old", async () => {
+    const h = harness({ "src/a.ts": "export const a = 1;\n" });
+    await env.DB.prepare("INSERT INTO indexed_files (path, blob_sha, chunk_count, size_bytes, last_indexed_at) VALUES ('src/a.ts', 'pending', 3, 9, ?1)")
+      .bind(Date.now() - LEASE_MS - 1)
+      .run();
+    for (const id of await codeVectorIds("src/a.ts", 3)) h.vectors.set(id, { id, values: [], metadata: { scope: "repo-code" } });
+    expect(await getIndexStatus(h.env)).toMatchObject({ filesIndexed: 0, chunksTotal: 0 });
+    await processIndexJob(h.env, h.github, { type: "index_files", syncRunId: 0, commitSha: COMMIT, upserts: ["src/a.ts"], deletes: [] });
+    expect(await indexedRows()).toEqual([{ path: "src/a.ts", chunk_count: 1 }]);
+    expect(h.vectors.size).toBe(1); // the legacy intent's extra ids were tracked and deleted
+  });
+
+  it("a fresh legacy 'pending' row is a live writer: the path is busy, not taken over", async () => {
+    const h = harness({ "src/a.ts": "export const a = 1;\n" });
+    await env.DB.prepare("INSERT INTO indexed_files (path, blob_sha, chunk_count, size_bytes, last_indexed_at) VALUES ('src/a.ts', 'pending', 3, 9, ?1)")
+      .bind(Date.now() - 60_000)
+      .run();
+    const job = { type: "index_files" as const, syncRunId: 0, commitSha: COMMIT, upserts: ["src/a.ts"], deletes: [] };
+    await expect(processIndexJob(h.env, h.github, job)).rejects.toBeInstanceOf(PathBusyError);
+    expect(await indexedRows()).toEqual([{ path: "src/a.ts", chunk_count: 3 }]);
+  });
+
+  it("a failed write expires its lease, so the retry is not blocked", async () => {
+    const h = harness({ "src/a.ts": "x\n" }, { aiFail: true });
+    const job = { type: "index_files" as const, syncRunId: 0, commitSha: COMMIT, upserts: ["src/a.ts"], deletes: [] };
+    await expect(processIndexJob(h.env, h.github, job)).rejects.toThrow("AI down");
+    const healthy = harness({ "src/a.ts": "x\n" });
+    expect(await processIndexJob(healthy.env, healthy.github, job)).toMatchObject({ indexed: 1 });
   });
 
   it("removes stale tail vectors when a file shrinks", async () => {
@@ -468,6 +551,15 @@ describe("indexing pipeline", () => {
     expect((await indexedRows()).map((r) => r.path)).toEqual(["src/config.ts/config.ts"]);
   });
 
+  it("pathExists answers from the tree and throws when absence cannot be confirmed", async () => {
+    const h = harness({ "src/a.ts": "export const a = 1;\n" });
+    expect(await h.github.pathExists("src/a.ts", "main")).toBe(true);
+    expect(await h.github.pathExists("src/b.ts", "main")).toBe(false);
+    expect(await h.github.pathExists("lib/x.ts", "main")).toBe(false);
+    const denied = harness({ "src/a.ts": "x" }, { deniedTrees: ["src"] });
+    await expect(denied.github.pathExists("src/a.ts", "main")).rejects.toThrow();
+  });
+
   it("deletes only when a readable tree proves the path is gone", async () => {
     const files: Record<string, string> = { "src/deep/a.ts": "export const a = 1;\n", "README.md": "# r\n" };
     const h = harness(files);
@@ -563,7 +655,8 @@ describe("blue/green candidate index", () => {
     expect((await indexedRows()).map((r) => r.path)).toEqual(["README.md", "src/a.ts"]);
     // The candidate only holds write intents: never counted as indexed, always redone.
     const intents = await env.DB.prepare("SELECT DISTINCT blob_sha FROM indexed_files_next").all<{ blob_sha: string }>();
-    expect(intents.results).toEqual([{ blob_sha: "pending" }]);
+    expect(intents.results.length).toBeGreaterThan(0);
+    expect(intents.results.every((r) => r.blob_sha.startsWith("pending:"))).toBe(true);
     expect((await getIndexStatus(broken.env)).candidate).toMatchObject({ filesIndexed: 0, chunksTotal: 0 });
 
     const healthy = harness(files, { next: {} });
@@ -588,11 +681,13 @@ describe("blue/green candidate index", () => {
       retry: () => calls.push(`retry${attempts}`),
     });
     await handleIndexBatch({ messages: [msg(1)] } as unknown as MessageBatch<IndexJobMessage>, h.env);
-    const run = () => env.DB.prepare("SELECT status, files_processed FROM sync_runs WHERE id = ?1").bind(h.sent[0]!.syncRunId).first();
+    const run = () => env.DB.prepare("SELECT status, files_processed, error_message FROM sync_runs WHERE id = ?1").bind(h.sent[0]!.syncRunId).first();
     expect(await run()).toMatchObject({ status: "running", files_processed: 0 }); // not counted before the retry
     await handleIndexBatch({ messages: [msg(MAX_QUEUE_RETRIES + 1)] } as unknown as MessageBatch<IndexJobMessage>, h.env);
     expect(calls).toEqual(["retry1", `ack${MAX_QUEUE_RETRIES + 1}`]);
     expect(await run()).toMatchObject({ status: "done", files_processed: 1 }); // the active index is complete
+    expect((await run())?.error_message).toMatch(/candidate stale for 1 path\(s\)/); // and the candidate needs a repair
+    expect((await getIndexStatus(h.env)).lastSyncRun).toMatchObject({ errorMessage: expect.stringMatching(/candidate stale/) });
     vi.unstubAllGlobals();
   });
 

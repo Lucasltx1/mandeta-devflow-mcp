@@ -8,15 +8,18 @@
  *
  * Every path is reconciled against the default branch's HEAD, never the job's commit: messages can
  * arrive late or out of order, and an old one must not bring back old vectors or delete new ones.
+ * Writes of one path are serialized per index by a lease (path-lease.ts), and HEAD is read under
+ * it, so overlapping deliveries cannot interleave either; a busy path retries (PathBusyError).
  *
  * Blue/green (targets.ts): a job with target "all" writes the active index and, while it is bound,
  * the candidate (VECTORIZE_NEXT). A candidate failure never stops the active writes; the job then
  * throws CandidateWriteError so the queue retries it, and the last attempt completes the run (the
- * active index is whole) and logs the candidate as stale. A job with target "next" fills only the
+ * active index is whole) with error_message naming the stale candidate; its failed paths stay as
+ * expired leases, which index_status does not count. A job with target "next" fills only the
  * candidate, and its failures retry like any job.
  *
- * Bookkeeping is written before vectors (PENDING_BLOB_SHA, chunk_count covering every id about to
- * be written), so a D1 failure after Vectorize accepted the vectors never leaves untracked ones.
+ * Bookkeeping tracks vector ids before they are written (trackIds), so a D1 failure after Vectorize
+ * accepted the vectors never leaves untracked ones.
  */
 import { GitHubClient } from "../github/client";
 import { GitHubInputError, GitHubRateLimitError, type GitHubEnv, type IndexJobMessage } from "../github/types";
@@ -25,7 +28,17 @@ import { logger } from "../logger";
 import { chunkFile, embeddingText, type Chunk } from "./chunker";
 import { checkContent, checkPath, checkSize, MAX_INDEX_FILE_BYTES } from "./filter";
 import { chunkMetadata, codeVectorIds, embedTexts } from "./search";
-import { getTarget, PENDING_BLOB_SHA, writeTargets, type TargetEnv, type TargetName, type VectorTarget } from "./targets";
+import {
+  acquireLease,
+  dropLeasedRow,
+  expireLease,
+  finishLease,
+  PathBusyError,
+  releaseUnchanged,
+  trackIds,
+  type PathLease,
+} from "./path-lease";
+import { getTarget, writeTargets, type TargetEnv, type TargetName, type VectorTarget } from "./targets";
 
 /** Matches wrangler.jsonc queues.consumers[0].max_retries. */
 export const MAX_QUEUE_RETRIES = 3;
@@ -68,25 +81,48 @@ function jobTargets(env: IndexingEnv, scope: JobScope): JobTargets {
     : { targets: writeTargets(env), isolateCandidate: true, candidateFailures };
 }
 
-/** Runs `fn` on every target in order (active first); an isolated candidate failure is collected. */
-async function forEachTarget(jt: JobTargets, path: string, fn: (target: VectorTarget) => Promise<void>): Promise<void> {
+/**
+ * Leases `path` on every target of the job (active first). A candidate that cannot be leased is
+ * collected as a candidate failure when isolated; any other failure expires what was taken.
+ */
+async function leaseTargets(env: IndexingEnv, jt: JobTargets, path: string): Promise<PathLease[]> {
+  const leases: PathLease[] = [];
   for (const target of jt.targets) {
-    if (target.name !== "next" || !jt.isolateCandidate) {
-      await fn(target);
-      continue;
-    }
     try {
-      await fn(target);
+      leases.push(await acquireLease(env.DB, target, path));
     } catch (error) {
-      log.warn("index.candidate_write_failed", { path, error });
-      jt.candidateFailures.add(path);
+      if (target.name === "next" && jt.isolateCandidate) {
+        log.warn("index.candidate_write_failed", { path, error });
+        jt.candidateFailures.add(path);
+        continue;
+      }
+      await Promise.all(leases.map((lease) => expireLease(env.DB, lease)));
+      throw error;
+    }
+  }
+  return leases;
+}
+
+/**
+ * Runs `fn` on each lease in order. Each lease is closed by `fn` or, if it throws, expired; an
+ * isolated candidate failure is collected, any other failure expires the leases left and rethrows.
+ */
+async function eachLease(env: IndexingEnv, jt: JobTargets, leases: readonly PathLease[], fn: (lease: PathLease) => Promise<void>): Promise<void> {
+  for (const [i, lease] of leases.entries()) {
+    try {
+      await fn(lease);
+    } catch (error) {
+      await expireLease(env.DB, lease);
+      if (lease.target.name === "next" && jt.isolateCandidate) {
+        log.warn("index.candidate_write_failed", { path: lease.path, error });
+        jt.candidateFailures.add(lease.path);
+        continue;
+      }
+      await Promise.all(leases.slice(i + 1).map((rest) => expireLease(env.DB, rest)));
+      throw error;
     }
   }
 }
-
-// ---------------------------------------------------------------------------------------------
-// Vector + D1 bookkeeping (per target; table names come from targets.ts, never from input)
-// ---------------------------------------------------------------------------------------------
 
 async function deleteVectors(target: VectorTarget, path: string, count: number, from = 0): Promise<void> {
   const ids = await codeVectorIds(path, count, from);
@@ -95,29 +131,16 @@ async function deleteVectors(target: VectorTarget, path: string, count: number, 
   }
 }
 
-async function getIndexedFile(env: IndexingEnv, target: VectorTarget, path: string): Promise<{ blob_sha: string; chunk_count: number } | null> {
-  return env.DB.prepare(`SELECT blob_sha, chunk_count FROM ${target.table} WHERE path = ?1`)
-    .bind(path)
-    .first<{ blob_sha: string; chunk_count: number }>();
+/** Deletes every vector the path may have in this target, then its row. */
+async function removeUnderLease(env: IndexingEnv, lease: PathLease): Promise<void> {
+  await deleteVectors(lease.target, lease.path, lease.tracked);
+  await dropLeasedRow(env.DB, lease);
 }
 
-async function removeFromTarget(env: IndexingEnv, target: VectorTarget, path: string): Promise<void> {
-  const existing = await getIndexedFile(env, target, path);
-  if (existing === null) return;
-  await deleteVectors(target, path, existing.chunk_count);
-  await env.DB.prepare(`DELETE FROM ${target.table} WHERE path = ?1`).bind(path).run();
-}
-
-async function removeFromIndex(env: IndexingEnv, jt: JobTargets, path: string): Promise<FileOutcome> {
-  await forEachTarget(jt, path, (target) => removeFromTarget(env, target, path));
-  return "deleted";
-}
-
-/** Skips a file that must not be indexed, purging any vectors it had from an earlier run. */
-async function skipFile(env: IndexingEnv, jt: JobTargets, path: string, reason: string): Promise<FileOutcome> {
-  log.info("index.file_skipped", { path, reason });
-  await removeFromIndex(env, jt, path);
-  return "skipped";
+async function removeEverywhere(env: IndexingEnv, jt: JobTargets, leases: readonly PathLease[], outcome: "deleted" | "skipped", reason?: string): Promise<FileOutcome> {
+  if (outcome === "skipped") log.info("index.file_skipped", { path: leases[0]?.path, reason });
+  await eachLease(env, jt, leases, (lease) => removeUnderLease(env, lease));
+  return outcome;
 }
 
 interface DownloadedFile {
@@ -125,22 +148,10 @@ interface DownloadedFile {
   readonly sizeBytes: number;
 }
 
-async function writeFileToTarget(
-  env: IndexingEnv,
-  target: VectorTarget,
-  path: string,
-  file: DownloadedFile,
-  chunks: readonly Chunk[],
-  existing: { chunk_count: number } | null,
-): Promise<void> {
-  // Intent first: track every id about to be written, so a later D1 failure leaves none untracked.
-  await env.DB.prepare(
-    `INSERT INTO ${target.table} (path, blob_sha, chunk_count, size_bytes, last_indexed_at) VALUES (?1, ?2, ?3, ?4, ?5)
-     ON CONFLICT(path) DO UPDATE SET blob_sha = excluded.blob_sha, chunk_count = MAX(chunk_count, excluded.chunk_count),
-       last_indexed_at = excluded.last_indexed_at`,
-  )
-    .bind(path, PENDING_BLOB_SHA, Math.max(chunks.length, existing?.chunk_count ?? 0), file.sizeBytes, Date.now())
-    .run();
+async function writeUnderLease(env: IndexingEnv, leased: PathLease, file: DownloadedFile, chunks: readonly Chunk[]): Promise<void> {
+  // Ids are tracked before they are written, so a failure from here on leaves none untracked.
+  const lease = await trackIds(env.DB, leased, chunks.length);
+  const { target, path } = lease;
   if (chunks.length > 0) {
     const vectors = await embedTexts(env, chunks.map(embeddingText), target);
     const ids = await codeVectorIds(path, chunks.length);
@@ -149,60 +160,51 @@ async function writeFileToTarget(
       await target.index.upsert(payload.slice(i, i + VECTOR_WRITE_BATCH));
     }
   }
-  if (existing !== null && existing.chunk_count > chunks.length) {
-    await deleteVectors(target, path, existing.chunk_count, chunks.length); // stale tail of a shrunk file
-  }
-  await env.DB.prepare(
-    `INSERT INTO ${target.table} (path, blob_sha, chunk_count, size_bytes, last_indexed_at) VALUES (?1, ?2, ?3, ?4, ?5)
-     ON CONFLICT(path) DO UPDATE SET blob_sha = excluded.blob_sha, chunk_count = excluded.chunk_count,
-       size_bytes = excluded.size_bytes, last_indexed_at = excluded.last_indexed_at`,
-  )
-    .bind(path, file.blobSha, chunks.length, file.sizeBytes, Date.now())
-    .run();
+  if (lease.tracked > chunks.length) await deleteVectors(target, path, lease.tracked, chunks.length); // stale tail
+  await finishLease(env.DB, lease, file.blobSha, chunks.length, file.sizeBytes);
 }
 
 // ---------------------------------------------------------------------------------------------
-// Per-file pipeline (download and chunk once, embed and write per target)
+// Per-file pipeline (lease, read HEAD, download and chunk once, embed and write per target)
 // ---------------------------------------------------------------------------------------------
 
 async function indexFile(env: IndexingEnv, github: GitHubClient, jt: JobTargets, path: string, ref: string, force: boolean): Promise<FileOutcome> {
+  const leases = await leaseTargets(env, jt, path);
+  if (leases.length === 0) return "unchanged"; // only an isolated candidate, and it was busy (collected)
   const byPath = checkPath(path);
-  if (!byPath.ok) return skipFile(env, jt, path, byPath.reason);
+  if (!byPath.ok) return removeEverywhere(env, jt, leases, "skipped", byPath.reason);
 
-  // Resolved from the commit's Git tree: symlinks and submodules are skipped (never followed), and
-  // an unconfirmed 404 throws so the message retries instead of deleting vectors.
+  // Read under the lease: a later writer of this path reads a HEAD at least as new as this one.
+  // From the Git tree: symlinks and submodules are skipped (never followed), and an unconfirmed 404
+  // throws so the message retries instead of deleting vectors.
   let resolved: Awaited<ReturnType<GitHubClient["getIndexableFile"]>>;
   try {
     resolved = await github.getIndexableFile(path, ref, MAX_INDEX_FILE_BYTES);
   } catch (error) {
-    if (error instanceof GitHubInputError) return skipFile(env, jt, path, "not_indexable");
+    if (error instanceof GitHubInputError) return removeEverywhere(env, jt, leases, "skipped", "not_indexable");
+    await Promise.all(leases.map((lease) => expireLease(env.DB, lease)));
     throw error;
   }
-  if (resolved.kind === "absent") return removeFromIndex(env, jt, path); // gone at this ref
-  if (resolved.kind === "not_regular") return skipFile(env, jt, path, `not_regular_file_${resolved.mode}`);
-  if (resolved.kind === "too_large") return skipFile(env, jt, path, "too_large");
+  if (resolved.kind === "absent") return removeEverywhere(env, jt, leases, "deleted"); // gone at HEAD
+  if (resolved.kind === "not_regular") return removeEverywhere(env, jt, leases, "skipped", `not_regular_file_${resolved.mode}`);
+  if (resolved.kind === "too_large") return removeEverywhere(env, jt, leases, "skipped", "too_large");
   const file = resolved;
-
   const bySize = checkSize(file.sizeBytes);
-  if (!bySize.ok) return skipFile(env, jt, path, bySize.reason);
+  if (!bySize.ok) return removeEverywhere(env, jt, leases, "skipped", bySize.reason);
 
-  const stale: { target: VectorTarget; existing: { blob_sha: string; chunk_count: number } | null }[] = [];
-  // The candidate's bookkeeping read is isolated too: if it fails, only the candidate is skipped.
-  await forEachTarget(jt, path, async (target) => {
-    const existing = await getIndexedFile(env, target, path);
-    if (force || existing === null || existing.blob_sha !== file.blobSha) stale.push({ target, existing });
-  });
-  if (stale.length === 0) return "unchanged";
-
+  const stale = leases.filter((lease) => force || lease.prior !== file.blobSha);
+  const current = leases.filter((lease) => !stale.includes(lease));
+  if (stale.length === 0) {
+    await eachLease(env, jt, current, (lease) => releaseUnchanged(env.DB, lease));
+    return "unchanged";
+  }
   const { result, text } = checkContent(file.bytes);
-  if (!result.ok || text === null) return skipFile(env, jt, path, result.ok ? "unreadable" : result.reason);
-
+  // Refused content leaves no vectors anywhere, also where the blob was already indexed.
+  if (!result.ok || text === null) return removeEverywhere(env, jt, leases, "skipped", result.ok ? "unreadable" : result.reason);
+  await eachLease(env, jt, current, (lease) => releaseUnchanged(env.DB, lease));
   const chunks = chunkFile({ path, blobSha: file.blobSha, content: text });
   const downloaded = { blobSha: file.blobSha, sizeBytes: file.sizeBytes };
-  const pending = new Map(stale.map((s) => [s.target.name, s.existing]));
-  await forEachTarget({ ...jt, targets: stale.map((s) => s.target) }, path, (target) =>
-    writeFileToTarget(env, target, path, downloaded, chunks, pending.get(target.name) ?? null),
-  );
+  await eachLease(env, jt, stale, (lease) => writeUnderLease(env, lease, downloaded, chunks));
   return "indexed";
 }
 
@@ -228,6 +230,15 @@ async function advanceRun(env: IndexingEnv, syncRunId: number, processed: number
       "UPDATE sync_runs SET status = 'done', finished_at = ?1 WHERE id = ?2 AND status = 'running' AND files_processed >= files_total",
     ).bind(Date.now(), syncRunId),
   ]);
+}
+
+/** The run still completes (the active index is whole), but says the candidate needs a repair. */
+async function markCandidateStale(env: IndexingEnv, syncRunId: number, paths: number): Promise<void> {
+  await env.DB.prepare(
+    `UPDATE sync_runs SET error_message = SUBSTR(COALESCE(error_message || '; ', '') || ?1, 1, 500) WHERE id = ?2`,
+  )
+    .bind(`candidate stale for ${paths} path(s): run trigger_reindex(target=next) before promoting`, syncRunId)
+    .run();
 }
 
 async function failRun(env: IndexingEnv, syncRunId: number, message: string): Promise<void> {
@@ -269,6 +280,7 @@ export async function processIndexJob(
 }
 
 function retryDelaySec(error: unknown): number {
+  if (error instanceof PathBusyError) return Math.min(Math.max(Math.ceil(error.retryAfterMs / 1000), 1), MAX_RETRY_DELAY_SEC);
   if (error instanceof GitHubRateLimitError) {
     return Math.min(Math.max(Math.ceil((error.resetAt - Date.now()) / 1000), 1), MAX_RETRY_DELAY_SEC);
   }
@@ -293,6 +305,7 @@ export async function handleIndexBatch(batch: MessageBatch<unknown>, env: Indexi
       if (message.attempts > MAX_QUEUE_RETRIES && error instanceof CandidateWriteError) {
         // The active index is whole: count the job, and leave the candidate to target=next reindex.
         log.error("index.candidate_stale", { syncRunId: job.syncRunId, paths: error.paths, hint: "trigger_reindex(target=next)" });
+        await markCandidateStale(env, job.syncRunId, error.paths.length);
         await advanceRun(env, job.syncRunId, job.upserts.length + job.deletes.length, message.id);
         message.ack();
       } else if (message.attempts > MAX_QUEUE_RETRIES) {

@@ -52,6 +52,7 @@ async function route(request: Request, env: AppEnv, ctx: ExecutionContext): Prom
       {
         // Built per call: a missing GITHUB_TOKEN only fails skill activation (logged), never the webhook.
         getRawFile: (path, ref, maxBytes) => new GitHubClient(env).getRawFile(path, ref, maxBytes),
+        pathExists: (path, ref) => new GitHubClient(env).pathExists(path, ref),
       },
       (work) => ctx.waitUntil(work),
       () => enqueueReindex(env, "incremental"),

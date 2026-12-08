@@ -9,6 +9,7 @@ import { logger } from "../logger";
 import type { CommitFilesInput } from "../github/types";
 import { agentId, oneOf, optString, reqString, ServiceError } from "./errors";
 import { prNumberInRepo } from "./review";
+import { parseVerdict, TRUSTED_ASSOCIATIONS } from "../../scripts/release-gate-core";
 import { skillContentSha, skillNameFromPath, skillPath, validateSkillContent, validateSkillName } from "./skill-format";
 import { agentFamily, assertHeavy } from "./tiers";
 import type { WorkflowEnv } from "./workflow";
@@ -36,13 +37,17 @@ export interface SkillRepoPort {
   openPullRequest(input: { head: string; title: string; body?: string }): Promise<{ number: number; url: string }>;
   getPullRequestHead(number: number): Promise<{ headSha: string; state: string }>;
   listPullRequestFiles(number: number): Promise<{ files: { path: string; status: string; previousPath: string | null }[]; truncated: boolean }>;
-  commentPr(number: number, body: string): Promise<{ url: string }>;
-  listPrComments(number: number): Promise<readonly { body: string; url: string; authorAssociation: string }[]>;
+  commentPr(number: number, body: string): Promise<{ id: number; url: string }>;
+  /** Deletes an issue comment by id (only ever one this service just posted). */
+  deletePrComment(commentId: number): Promise<void>;
+  listPrComments(number: number): Promise<readonly { body: string; url: string; authorAssociation: string; updatedAt: string }[]>;
   getRawFile(path: string, ref: string, maxBytes?: number): Promise<{ bytes: Uint8Array } | null>;
+  /** Whether `path` exists at `ref`, proven by the Git tree; throws when it cannot be confirmed. */
+  pathExists(path: string, ref: string): Promise<boolean>;
 }
 
 /** Reads a file of the repository at a ref (null when absent). */
-export type SkillFileReader = Pick<SkillRepoPort, "getRawFile">;
+export type SkillFileReader = Pick<SkillRepoPort, "getRawFile" | "pathExists">;
 
 export interface SkillReview {
   readonly agent: string;
@@ -255,8 +260,25 @@ async function verifiedHead(repo: SkillRepoPort, number: number, row: SkillRow):
   return head.headSha;
 }
 
-/** Same associations the release gate trusts (scripts/release-gate-core.ts TRUSTED_ASSOCIATIONS). */
-const GATE_TRUSTED_ASSOCIATIONS: ReadonlySet<string> = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
+type PrComment = Awaited<ReturnType<SkillRepoPort["listPrComments"]>>[number];
+
+/**
+ * The verdict the release gate would take for `head` from these comments: trusted authors only,
+ * for this head or without a SHA, the latest by update time (scripts/release-gate-core.ts).
+ */
+function latestGateVerdict(comments: readonly PrComment[], head: string): { verdict: string; sha: string | null; url: string } | null {
+  const relevant: { verdict: string; sha: string | null; url: string; at: number }[] = [];
+  for (const c of comments) {
+    if (!TRUSTED_ASSOCIATIONS.has(c.authorAssociation)) continue;
+    const parsed = parseVerdict(c.body);
+    if (parsed === null || (parsed.sha !== null && parsed.sha !== head)) continue;
+    const at = Date.parse(c.updatedAt);
+    if (Number.isNaN(at)) throw new ServiceError("conflict", `a PR comment has an invalid date; cannot tell the latest verdict`);
+    relevant.push({ verdict: parsed.verdict, sha: parsed.sha, url: c.url, at });
+  }
+  relevant.sort((a, b) => a.at - b.at);
+  return relevant.at(-1) ?? null;
+}
 
 function verdictCommentBody(row: SkillRow, status: "APPROVED" | "REJECTED", sha: string, reviews: readonly SkillReview[], feedback: string | null): string {
   const firstLine = status === "APPROVED" ? `devflow-review: APPROVED ${sha}` : `devflow-review: CHANGES_REQUESTED ${sha}`;
@@ -265,31 +287,78 @@ function verdictCommentBody(row: SkillRow, status: "APPROVED" | "REJECTED", sha:
 
 /**
  * An approving family asks again for an APPROVED skill whose comment failed: posts the same
- * comment, bound to the PR head verified again, unless a trusted one for that head is already
- * there. Records no review. Fails closed when the comments cannot all be read.
+ * comment, bound to the PR head verified again, unless the verdict the gate would read for that
+ * head already approves it. Never overrides a later trusted veto (conflict). Records no review.
+ * Fails closed when the comments cannot all be read. Two concurrent resends may both post: the
+ * duplicate is the same approval, so the gate's decision does not change.
  */
 async function resendApproval(env: WorkflowEnv, repo: SkillRepoPort, row: SkillRow, agent: string): Promise<SkillReviewResult> {
   const reviews = JSON.parse(row.reviews_json) as SkillReview[];
   const number = prNumber(env, row.pr_url);
   if (number === null) throw new ServiceError("conflict", `skill '${row.name}' has no PR in this repository`);
   const head = await verifiedHead(repo, number, row);
-  const firstLine = `devflow-review: APPROVED ${head}`;
-  let comment: { url: string } | null = null;
-  let commentError: string | null = null;
+  const skill = toSkill(row);
+  let comments: readonly PrComment[];
   try {
-    const existing = (await repo.listPrComments(number)).find((c) => {
-      const line = c.body.split("\n", 1)[0] ?? "";
-      return GATE_TRUSTED_ASSOCIATIONS.has(c.authorAssociation) && (line === firstLine || line.startsWith(`${firstLine} `));
-    });
-    comment = existing !== undefined
-      ? { url: existing.url }
-      : await repo.commentPr(number, verdictCommentBody(row, "APPROVED", head, reviews, reviews.at(-1)?.feedback ?? null));
-    log.info("skills.review_comment_resent", { name: row.name, pr: number, agent, alreadyPosted: existing !== undefined });
+    comments = await repo.listPrComments(number);
   } catch (error) {
     log.warn("skills.review_comment_failed", { name: row.name, pr: number, error });
-    commentError = errorMessage(error);
+    return { skill, comment: null, commentError: errorMessage(error), activated: false };
   }
-  return { skill: toSkill(row), comment, commentError, activated: false };
+  const latest = latestGateVerdict(comments, head);
+  if (latest?.verdict === "CHANGES_REQUESTED") {
+    throw new ServiceError("conflict", `PR #${number} has a later CHANGES_REQUESTED verdict; a resend cannot override it`);
+  }
+  if (latest !== null && latest.sha === head) {
+    log.info("skills.review_comment_resent", { name: row.name, pr: number, agent, alreadyPosted: true });
+    return { skill, comment: { url: latest.url }, commentError: null, activated: false };
+  }
+  let posted: { id: number; url: string };
+  try {
+    posted = await repo.commentPr(number, verdictCommentBody(row, "APPROVED", head, reviews, reviews.at(-1)?.feedback ?? null));
+  } catch (error) {
+    log.warn("skills.review_comment_failed", { name: row.name, pr: number, error });
+    return { skill, comment: null, commentError: errorMessage(error), activated: false };
+  }
+  await withdrawIfVetoedMeanwhile(repo, number, head, comments, posted);
+  log.info("skills.review_comment_resent", { name: row.name, pr: number, agent, alreadyPosted: false });
+  return { skill, comment: { url: posted.url }, commentError: null, activated: false };
+}
+
+/**
+ * A trusted veto posted after our listing but before our POST is older than the resent approval,
+ * so the gate would read the approval as the latest verdict. Re-reads the comments and, if such a
+ * veto appeared, deletes the approval and refuses (conflict). A veto posted after the re-read is
+ * newer than the approval and wins at the gate by itself. When the re-read fails the approval is
+ * deleted too (fail closed): the gate must never act on an unverified resend.
+ */
+async function withdrawIfVetoedMeanwhile(
+  repo: SkillRepoPort, number: number, head: string, before: readonly PrComment[], posted: { id: number; url: string },
+): Promise<void> {
+  const seen = new Set(before.map((c) => c.url));
+  let reason: string | null;
+  try {
+    const after = await repo.listPrComments(number);
+    const racing = after.some((c) => !seen.has(c.url) && c.url !== posted.url && isGateVeto(c, head));
+    reason = racing ? `PR #${number} received a CHANGES_REQUESTED verdict while the approval was being resent` : null;
+  } catch (error) {
+    reason = `could not confirm that PR #${number} has no new veto (${errorMessage(error)})`;
+  }
+  if (reason === null) return;
+  try {
+    await repo.deletePrComment(posted.id);
+  } catch (error) {
+    log.error("skills.resend_withdraw_failed", { pr: number, comment: posted.url, error });
+    throw new ServiceError("conflict", `${reason}; the resent approval ${posted.url} could not be removed: delete it by hand`);
+  }
+  log.warn("skills.resend_withdrawn", { pr: number, comment: posted.url, reason });
+  throw new ServiceError("conflict", `${reason}; the resent approval was removed`);
+}
+
+function isGateVeto(c: PrComment, head: string): boolean {
+  if (!TRUSTED_ASSOCIATIONS.has(c.authorAssociation)) return false;
+  const parsed = parseVerdict(c.body);
+  return parsed !== null && parsed.verdict === "CHANGES_REQUESTED" && (parsed.sha === null || parsed.sha === head);
 }
 
 export async function reviewSkill(
@@ -463,37 +532,69 @@ export interface SkillActivation {
  * and every APPROVED skill is checked against main at `commitSha` (not only the paths of this
  * push), so a merge whose activation failed or came before the 2nd approval is reconciled later.
  */
+/** Active skills read per page when a truncated push re-checks all of them against main. */
+const ACTIVE_RECONCILE_PAGE = 200;
+
+/** Names of every ACTIVE skill, paged by name (keyset), so none is skipped past a page. */
+async function allActiveNames(env: WorkflowEnv): Promise<string[]> {
+  const names: string[] = [];
+  let after = "";
+  for (;;) {
+    const { results } = await env.DB.prepare(
+      `SELECT DISTINCT name FROM skills WHERE status = 'ACTIVE' AND name > ?1 ORDER BY name LIMIT ${ACTIVE_RECONCILE_PAGE}`,
+    )
+      .bind(after)
+      .all<{ name: string }>();
+    for (const r of results) names.push(r.name);
+    const last = results.at(-1);
+    if (last === undefined || results.length < ACTIVE_RECONCILE_PAGE) return names;
+    after = last.name;
+  }
+}
+
+/**
+ * Revokes the ACTIVE version of `name` only if main's HEAD provably lacks its file. The row is
+ * pinned before the check, so a version activated meanwhile (another delivery) is never revoked.
+ */
+async function revokeIfRemoved(env: WorkflowEnv, files: SkillFileReader, name: string, head: string): Promise<"removed" | "kept" | "failed"> {
+  const current = await active(env, name);
+  if (current === null) return "kept";
+  let present: boolean;
+  try {
+    present = await files.pathExists(skillPath(name), head);
+  } catch (error) {
+    log.warn("skills.removal_check_failed", { name, error });
+    return "failed";
+  }
+  if (present) return "kept";
+  const revoked = await env.DB.prepare(
+    `UPDATE skills SET status = 'REVOKED', revoked_by = ?1, revoke_reason = 'removed from main', updated_at = ?2
+      WHERE id = ?3 AND status = 'ACTIVE' RETURNING id`,
+  )
+    .bind(SYSTEM_AGENT, Date.now(), current.id)
+    .first<{ id: number }>();
+  return revoked === null ? "kept" : "removed";
+}
+
 export async function activateSkillsFromPush(
   env: WorkflowEnv,
   files: SkillFileReader,
   commitSha: string,
   changes: { readonly upserts: readonly string[]; readonly deletes: readonly string[] },
+  options: { readonly reconcileAll?: boolean } = {},
 ): Promise<SkillActivation> {
   const result = { activated: [] as string[], mismatched: [] as string[], failed: [] as string[], removed: [] as string[] };
   // Pushes can be delivered late or out of order: reconcile against main's HEAD, never the push SHA.
   const head = env.GITHUB_DEFAULT_BRANCH;
-  for (const path of changes.deletes) {
-    const name = skillNameFromPath(path);
-    if (name === null) continue;
-    let present: boolean;
-    try {
-      present = (await files.getRawFile(skillPath(name), head, MAX_SKILL_FETCH_BYTES)) !== null;
-    } catch (error) {
-      log.warn("skills.removal_check_failed", { name, commitSha, error });
-      result.failed.push(name);
-      continue;
-    }
-    if (present) {
-      log.info("skills.removal_stale", { name, commitSha });
-      continue;
-    }
-    const { results } = await env.DB.prepare(
-      `UPDATE skills SET status = 'REVOKED', revoked_by = ?1, revoke_reason = 'removed from main', updated_at = ?2
-        WHERE name = ?3 AND status = 'ACTIVE' RETURNING id`,
-    )
-      .bind(SYSTEM_AGENT, Date.now(), name)
-      .all<{ id: number }>();
-    if (results.length > 0) result.removed.push(name);
+  const names = new Set(changes.deletes.map(skillNameFromPath).filter((n): n is string => n !== null));
+  if (options.reconcileAll === true) {
+    // A truncated push may hide removals: check every active skill against main.
+    for (const name of await allActiveNames(env)) names.add(name);
+  }
+  for (const name of names) {
+    const outcome = await revokeIfRemoved(env, files, name, head);
+    if (outcome === "removed") result.removed.push(name);
+    if (outcome === "failed") result.failed.push(name);
   }
   const { results: approved } = await env.DB.prepare(
     `SELECT ${COLUMNS} FROM skills WHERE status = 'APPROVED' ORDER BY updated_at DESC LIMIT ${MAX_APPROVED_CHECKED}`,

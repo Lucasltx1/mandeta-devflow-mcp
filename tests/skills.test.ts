@@ -24,16 +24,16 @@ const MAIN = "main";
 const skillMd = (name: string, author: string, opts: { version?: string; body?: string } = {}): string =>
   `---\nname: ${name}\ndescription: Checklist de testes antes do PR\nversion: ${opts.version ?? "1.0.0"}\nauthor_agent: ${author}\n---\n${opts.body ?? "Rode npm test e revise o diff."}\n`;
 
-type FailOn = "createBranch" | "commitFiles" | "openPullRequest" | "commentPr" | "listPrComments";
+type FailOn = "createBranch" | "commitFiles" | "openPullRequest" | "commentPr" | "listPrComments" | "deletePrComment";
 type CommitFile = { path: string; content?: string; delete?: true };
 
 /**
  * Fake repository: branches with files, PRs whose head changes on every commit, and a main branch
  * that the "operator" merges into. Refuses writes to main like GitHubClient; can fail on demand.
  */
-function fakeRepo(opts: { failOn?: FailOn | undefined } = {}) {
+function fakeRepo(opts: { failOn?: FailOn | undefined; beforeComment?: (() => void) | undefined } = {}) {
   const writes: { op: string; branch?: string; files?: unknown }[] = [];
-  const comments: { number: number; body: string }[] = [];
+  const comments: { number: number; body: string; association?: string; deleted?: true }[] = [];
   const branches = new Map<string, Map<string, string>>();
   const heads = new Map<string, string>();
   const prs = new Map<number, { branch: string; state: string }>();
@@ -103,20 +103,33 @@ function fakeRepo(opts: { failOn?: FailOn | undefined } = {}) {
     },
     commentPr: async (number, body) => {
       fail("commentPr");
+      opts.beforeComment?.();
       comments.push({ number, body });
-      return { url: `https://github.com/acme/app/pull/${number}#c${comments.length}` };
+      return { id: comments.length, url: `https://github.com/acme/app/pull/${number}#c${comments.length}` };
+    },
+    deletePrComment: async (id) => {
+      fail("deletePrComment");
+      const c = comments[id - 1];
+      if (c === undefined || c.deleted === true) throw new Error(`no comment ${id}`);
+      c.deleted = true;
     },
     listPrComments: async (number) => {
       fail("listPrComments");
       return comments
-        .map((c, i) => ({ ...c, url: `https://github.com/acme/app/pull/${c.number}#c${i + 1}` }))
-        .filter((c) => c.number === number)
-        .map((c) => ({ body: c.body, url: c.url, authorAssociation: "OWNER" }));
+        .map((c, i) => ({ ...c, url: `https://github.com/acme/app/pull/${c.number}#c${i + 1}`, i }))
+        .filter((c) => c.number === number && c.deleted !== true)
+        .map((c) => ({
+          body: c.body,
+          url: c.url,
+          authorAssociation: c.association ?? "OWNER",
+          updatedAt: new Date(1_800_000_000_000 + c.i * 1000).toISOString(),
+        }));
     },
     getRawFile: async (path, ref) => {
       const content = filesAt(ref)?.get(path);
       return content === undefined ? null : { bytes: new TextEncoder().encode(content) };
     },
+    pathExists: async (path, ref) => filesAt(ref)?.has(path) ?? false,
   };
   return {
     repo,
@@ -138,17 +151,30 @@ function fakeRepo(opts: { failOn?: FailOn | undefined } = {}) {
     closePr: (number: number): void => {
       prOf(number).state = "closed";
     },
+    /** A comment someone else posts on the PR (a human, by default a trusted OWNER). */
+    humanComment: (number: number, body: string, association = "OWNER"): void => {
+      comments.push({ number, body, association });
+    },
     /** GitHub recovers (or breaks) after the fake was built. */
     failOn: (op: FailOn | undefined): void => {
       opts.failOn = op;
+    },
+    /** Runs right before the next comment is stored (another actor racing our POST). */
+    beforeComment: (hook: (() => void) | undefined): void => {
+      opts.beforeComment = hook;
     },
   };
 }
 type FakeRepo = ReturnType<typeof fakeRepo>;
 
-const mainReader = (files: Record<string, string>): SkillFileReader => ({
-  getRawFile: async (path) => (path in files ? { bytes: new TextEncoder().encode(files[path] as string) } : null),
+/** A test reader whose existence check follows its file reads (the real one walks the Git tree). */
+const reader = (r: Pick<SkillFileReader, "getRawFile">): SkillFileReader => ({
+  getRawFile: r.getRawFile,
+  pathExists: async (path, ref) => (await r.getRawFile(path, ref)) !== null,
 });
+
+const mainReader = (files: Record<string, string>): SkillFileReader =>
+  reader({ getRawFile: async (path) => (path in files ? { bytes: new TextEncoder().encode(files[path] as string) } : null) });
 
 /** A fresh author family per proposal: D1 is shared by the tests of this file and the daily limit is per family. */
 const freshAuthor = (): string => uniqueSlug("grok");
@@ -349,6 +375,87 @@ describe("review_skill", () => {
     expect(JSON.parse(row?.reviews_json ?? "[]")).toHaveLength(2);
   });
 
+  it("a resend never overrides a later trusted veto of the same head (the gate reads the latest verdict)", async () => {
+    const p = await proposed(freshAuthor(), fakeRepo({ failOn: "commentPr" }));
+    await reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
+    await reviewSkill(env, p.repo, { name: p.name, agent: "codex", verdict: "APPROVED" });
+    p.failOn(undefined);
+    p.humanComment(p.pr, "devflow-review: CHANGES_REQUESTED\n\nnão mergear ainda");
+    p.humanComment(p.pr, "devflow-review: APPROVED " + "0".repeat(40), "NONE"); // untrusted: ignored
+    const res = reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
+    await expect(res).rejects.toEqual(withCode("conflict"));
+    expect(p.comments.filter((c) => c.association === undefined)).toHaveLength(0);
+  });
+
+  it("a veto posted while the resend was in flight wins: the resent approval is deleted", async () => {
+    const p = await proposed(freshAuthor(), fakeRepo({ failOn: "commentPr" }));
+    await reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
+    await reviewSkill(env, p.repo, { name: p.name, agent: "codex", verdict: "APPROVED" });
+    p.failOn(undefined);
+    // Lands after our listing but before our POST, so it is older than the resent approval.
+    p.beforeComment(() => {
+      p.beforeComment(undefined);
+      p.humanComment(p.pr, "devflow-review: CHANGES_REQUESTED\n\nachei um problema");
+    });
+    await expect(reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" })).rejects.toEqual(withCode("conflict"));
+    const live = await p.repo.listPrComments(p.pr);
+    expect(live.map((c) => c.body.split("\n")[0])).toEqual(["devflow-review: CHANGES_REQUESTED"]);
+  });
+
+  it("an older veto already superseded by a later approval does not withdraw the resend", async () => {
+    const p = await proposed(freshAuthor(), fakeRepo({ failOn: "commentPr" }));
+    await reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
+    await reviewSkill(env, p.repo, { name: p.name, agent: "codex", verdict: "APPROVED" });
+    p.failOn(undefined);
+    p.humanComment(p.pr, "devflow-review: CHANGES_REQUESTED");
+    p.humanComment(p.pr, "devflow-review: APPROVED"); // no SHA: the gate reads it, but it does not bind this head
+    const res = await reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
+    expect(res).toMatchObject({ commentError: null, comment: { url: `https://github.com/acme/app/pull/${p.pr}#c3` } });
+    expect(await p.repo.listPrComments(p.pr)).toHaveLength(3);
+  });
+
+  it("when the comments cannot be re-read after the resend, the approval is withdrawn (fail closed)", async () => {
+    const p = await proposed(freshAuthor(), fakeRepo({ failOn: "commentPr" }));
+    await reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
+    await reviewSkill(env, p.repo, { name: p.name, agent: "codex", verdict: "APPROVED" });
+    p.failOn(undefined);
+    p.beforeComment(() => {
+      p.beforeComment(undefined);
+      p.failOn("listPrComments");
+    });
+    const res = reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
+    await expect(res).rejects.toMatchObject({ code: "conflict", message: expect.stringContaining("could not confirm") });
+    p.failOn(undefined);
+    expect(await p.repo.listPrComments(p.pr)).toEqual([]);
+  });
+
+  it("when the resent approval cannot be deleted after a racing veto, the conflict says so", async () => {
+    const p = await proposed(freshAuthor(), fakeRepo({ failOn: "commentPr" }));
+    await reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
+    await reviewSkill(env, p.repo, { name: p.name, agent: "codex", verdict: "APPROVED" });
+    p.failOn(undefined);
+    p.beforeComment(() => {
+      p.beforeComment(undefined);
+      p.humanComment(p.pr, "devflow-review: CHANGES_REQUESTED");
+      p.failOn("deletePrComment");
+    });
+    const res = reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
+    await expect(res).rejects.toMatchObject({ code: "conflict", message: expect.stringContaining("delete it by hand") });
+  });
+
+  it("a resend is a no-op when the latest trusted verdict already approves the head, even after an older veto", async () => {
+    const p = await proposed(freshAuthor(), fakeRepo({ failOn: "commentPr" }));
+    await reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
+    await reviewSkill(env, p.repo, { name: p.name, agent: "codex", verdict: "APPROVED" });
+    p.failOn(undefined);
+    const { headSha } = await p.repo.getPullRequestHead(p.pr);
+    p.humanComment(p.pr, "devflow-review: CHANGES_REQUESTED");
+    p.humanComment(p.pr, `devflow-review: APPROVED ${headSha} by a maintainer`);
+    const res = await reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
+    expect(res).toMatchObject({ commentError: null, comment: { url: `https://github.com/acme/app/pull/${p.pr}#c2` } });
+    expect(p.comments).toHaveLength(2); // nothing new posted
+  });
+
   it("only an approving family may resend, and only while the PR still carries the approved content", async () => {
     const p = await proposed(freshAuthor(), fakeRepo({ failOn: "commentPr" }));
     await reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
@@ -401,11 +508,11 @@ describe("activation by merge into main", () => {
   it("a failed activation is reconciled by a later push that does not touch skills/", async () => {
     const a = await approved();
     a.merge(a.pr);
-    const failing: SkillFileReader = {
+    const failing = reader({
       getRawFile: async () => {
         throw new Error("github down");
       },
-    };
+    });
     const first = await activateSkillsFromPush(env, failing, "merge", { upserts: [a.path], deletes: [] });
     expect(first.failed).toContain(a.name);
     const later = await activateSkillsFromPush(env, a.repo, "merge", { upserts: ["src/other.ts"], deletes: [] });
@@ -432,11 +539,67 @@ describe("activation by merge into main", () => {
   });
 
   /** Serves `head` for the default branch and `old` for any other ref (an older commit). */
-  const refReader = (head: Record<string, string>, old: Record<string, string>): SkillFileReader => ({
-    getRawFile: async (path, ref) => {
-      const files = ref === MAIN ? head : old;
-      return path in files ? { bytes: new TextEncoder().encode(files[path] as string) } : null;
-    },
+  const refReader = (head: Record<string, string>, old: Record<string, string>): SkillFileReader =>
+    reader({
+      getRawFile: async (path, ref) => {
+        const files = ref === MAIN ? head : old;
+        return path in files ? { bytes: new TextEncoder().encode(files[path] as string) } : null;
+      },
+    });
+
+  it("a removal proves absence with the tree: a raw-file 404 alone revokes nothing", async () => {
+    const a = await activeSkill();
+    // The Contents API answers 404 (lost access), but the tree walk cannot confirm the absence.
+    const lost: SkillFileReader = { getRawFile: async () => null, pathExists: async () => Promise.reject(new Error("cannot confirm")) };
+    const res = await activateSkillsFromPush(env, lost, "m", { upserts: [], deletes: [a.path] });
+    expect(res.removed).toEqual([]);
+    expect(res.failed).toContain(a.name);
+  });
+
+  it("a removal never revokes a version activated while its absence was being checked", async () => {
+    const a = await activeSkill();
+    const v2 = skillMd(a.name, a.author, { version: "1.1.0", body: "Nova versão." });
+    const prop = await proposeSkill(env, a.repo, { name: a.name, content: v2, agent: a.author });
+    await reviewSkill(env, a.repo, { name: a.name, agent: "claude", verdict: "APPROVED" });
+    await reviewSkill(env, a.repo, { name: a.name, agent: "codex", verdict: "APPROVED" });
+    a.merge(prop.pullRequest.number);
+    // A late removal of v1 sees the file absent while another delivery activates v2.
+    const racing: SkillFileReader = {
+      getRawFile: a.repo.getRawFile,
+      pathExists: async () => {
+        await new Promise((r) => setTimeout(r, 2));
+        await activateSkillsFromPush(env, a.repo, "merge", { upserts: [a.path], deletes: [] });
+        await new Promise((r) => setTimeout(r, 2));
+        return false;
+      },
+    };
+    const late = await activateSkillsFromPush(env, racing, "old", { upserts: [], deletes: [a.path] });
+    expect(late.removed).toEqual([]);
+    expect((await getSkill(env, { name: a.name })).version).toBe("1.1.0");
+  });
+
+  it("reconcileAll checks every active skill: one whose file left main in an unlisted commit is revoked", async () => {
+    const gone = await activeSkill();
+    const kept = await activeSkill();
+    const head = mainReader({ [kept.path]: kept.content });
+    const res = await activateSkillsFromPush(env, head, "truncated", { upserts: [], deletes: [] }, { reconcileAll: true });
+    expect(res.removed).toContain(gone.name);
+    expect(res.removed).not.toContain(kept.name);
+    expect((await getSkill(env, { name: kept.name })).version).toBe("1.0.0");
+  });
+
+  it("reconcileAll pages through every active skill, past any single page", async () => {
+    const names = Array.from({ length: 450 }, (_, i) => `page-skill-${String(i).padStart(3, "0")}`);
+    const stmt = env.DB.prepare(
+      `INSERT INTO skills (name, version, status, author_agent, description, content, content_sha)
+       VALUES (?1, '1.0.0', 'ACTIVE', 'grok', 'd', 'c', '${"c".repeat(64)}')`,
+    );
+    await env.DB.batch(names.map((n) => stmt.bind(n)));
+    const checked = new Set<string>();
+    const head: SkillFileReader = { getRawFile: async () => null, pathExists: async (p) => (checked.add(p), true) };
+    const res = await activateSkillsFromPush(env, head, "truncated", { upserts: [], deletes: [] }, { reconcileAll: true });
+    expect(res.failed).toEqual([]);
+    for (const n of names) expect(checked.has(`skills/${n}/SKILL.md`)).toBe(true);
   });
 
   it("a delayed removal never revokes a skill whose file is back in main", async () => {
@@ -448,7 +611,7 @@ describe("activation by merge into main", () => {
 
   it("a removal whose main lookup fails revokes nothing and is reported", async () => {
     const a = await activeSkill();
-    const failing: SkillFileReader = { getRawFile: async () => Promise.reject(new Error("github down")) };
+    const failing = reader({ getRawFile: async () => Promise.reject(new Error("github down")) });
     const res = await activateSkillsFromPush(env, failing, "m", { upserts: [], deletes: [a.path] });
     expect(res.removed).toEqual([]);
     expect(res.failed).toContain(a.name);
