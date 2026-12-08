@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "wrangler dev",
+    "test": "node scripts/run-tests.mjs",
     "typecheck": "npm run typegen && tsc --noEmit",
     "typegen": "wrangler types",
     "db:migrate:local": "wrangler d1 migrations apply extensao-mcp-db --local"
