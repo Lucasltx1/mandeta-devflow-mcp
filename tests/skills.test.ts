@@ -762,6 +762,62 @@ describe("activation by merge into main", () => {
     expect(await listSkills(env)).not.toContainEqual(expect.objectContaining({ name: a.name }));
   });
 
+  it("a 2nd approval that can activate at once waits for the skill's lock before promoting", async () => {
+    const p = await proposed();
+    await reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
+    p.main.set(p.path, p.content); // main already carries the approved content
+    const lock = { path: `.devflow/skill-reconcile/${p.name}`, agent: "system:skills:other" };
+    expect((await locks.acquireFileLock({ ...lock, ttlSec: 60 })).ok).toBe(true);
+    const watcher = contended(p.repo, p.name);
+    let review: ReturnType<typeof reviewSkill> | undefined;
+    try {
+      review = reviewSkill(env, { ...p.repo, locks: watcher.files.locks }, { name: p.name, agent: "codex", verdict: "APPROVED" });
+      // Reached the lock while another delivery holds it (bounded, so the lock is always released).
+      await Promise.race([watcher.blocked, new Promise((_, reject) => setTimeout(() => reject(new Error("never waited for the lock")), 2_000))]);
+      const row = await env.DB.prepare("SELECT status FROM skills WHERE name = ?1 ORDER BY id DESC LIMIT 1").bind(p.name).first<{ status: string }>();
+      expect(row?.status).toBe("APPROVED"); // not promoted yet
+    } finally {
+      await locks.releaseFileLock(lock);
+    }
+    expect(await review).toMatchObject({ activated: true });
+    expect(await getSkill(env, { name: p.name })).toMatchObject({ version: "1.0.0" });
+  });
+
+  it("a revocation made while a restore was reading the file wins over the restore", async () => {
+    const a = await activeSkill();
+    const content = a.main.get(a.path) ?? "";
+    a.main.delete(a.path);
+    await activateSkillsFromPush(env, a.repo, "removal", { upserts: [], deletes: [a.path] });
+    a.main.set(a.path, content);
+    let release!: () => void;
+    let entered!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const inRead = new Promise<void>((r) => (entered = r));
+    const slow: SkillFileReader = {
+      ...a.repo,
+      getRawFile: async (path, ref, max) => {
+        const file = await a.repo.getRawFile(path, ref, max);
+        if (path === a.path) {
+          entered();
+          await gate;
+        }
+        return file;
+      },
+    };
+    const restore = activateSkillsFromPush(env, slow, "restore", { upserts: [a.path], deletes: [] });
+    await inRead; // the restore chose v1 and is reading main
+    // Meanwhile a newer version is revoked by hand (revoke_skill runs outside the skill lock).
+    await env.DB.prepare(
+      `INSERT INTO skills (name, version, status, author_agent, description, content, content_sha, revoked_by, revoke_reason, updated_at)
+       VALUES (?1, '1.1.0', 'REVOKED', 'grok', 'd', 'c', ?2, 'claude', 'unsafe', ?3)`,
+    )
+      .bind(a.name, "e".repeat(64), Date.now() + 60_000)
+      .run();
+    release();
+    expect((await restore).activated).not.toContain(a.name);
+    expect(await listSkills(env)).not.toContainEqual(expect.objectContaining({ name: a.name }));
+  });
+
   it("a manual revocation is never undone by the file still being in main", async () => {
     const a = await activeSkill();
     await revokeSkill(env, a.repo, { name: a.name, agent: "claude", reason: "unsafe" });
