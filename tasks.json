@@ -27,12 +27,13 @@
       ],
       "depends_on": [],
       "id": 1,
-      "status": "pending",
-      "report": "",
-      "started_by": "",
+      "status": "complete",
+      "report": "Worker TypeScript inicial com bindings DB (D1) e STATE (KV), tipos gerados pelo Wrangler e migração 0001_init.sql das tabelas agents, tasks e routing_logs. Verificado: npx wrangler d1 migrations apply extensao-mcp-db --local (6 comandos, migração aplicada), npm run typecheck e npx wrangler deploy --dry-run. Commit local d75db3a no branch chore/worker-d1-bootstrap. O repositório não tem remoto configurado; os IDs de bindings são placeholders locais para substituir ao provisionar Cloudflare.",
+      "started_by": "codex",
       "reviewer": null,
       "rounds": 0,
-      "feedback": ""
+      "feedback": "",
+      "finished_at": "2026-12-08T11:11:30"
     },
     {
       "title": "API de agentes e healthcheck",
@@ -57,12 +58,13 @@
         1
       ],
       "id": 2,
-      "status": "pending",
-      "report": "",
-      "started_by": "",
+      "status": "complete",
+      "report": "Código revisado contra os critérios e a migração D1. Typecheck passou. O sandbox bloqueou o build do Wrangler; fora dele, wrangler dev --test-scheduled iniciou e curl confirmou GET /health 200. GET/POST /agents verificados no D1 local: autenticação, rejeição de cota inválida, cadastro, atualização e listagem. Sem alterações no código ou commit.",
+      "started_by": "codex",
       "reviewer": null,
       "rounds": 0,
-      "feedback": ""
+      "feedback": "",
+      "finished_at": "2026-12-08T11:36:39"
     },
     {
       "title": "Motor de roteamento e revisão cruzada",
@@ -88,11 +90,12 @@
       ],
       "id": 3,
       "status": "pending",
-      "report": "",
+      "report": "Rodada 1 do codex resolvida. O bloqueante (POST /agents trocando a família entre a leitura e o INSERT gravava um par da mesma família) foi corrigido em src/routes/route.ts. Agora recordRoute confere as famílias atuais dentro do próprio batch: o INSERT em tasks usa SELECT ... WHERE NOT EXISTS (mesma família, com lower(trim)), o log só entra se a tarefa entrou (changes()=1 e EXISTS), e 0 linhas gravadas viram ReviewerFamilyConflictError. A partir daí o router.ts relê o cadastro e escolhe outro revisor; depois de 3 tentativas, a revisão vai para a fila. Essa parte do router.ts tinha ficado de uma execução anterior interrompida. A correção de arredondamento do codex foi mantida. Testes novos em tests/router-d1.test.ts cobrem a corrida com o store D1 real: revisor trocado por outro de família diferente, revisão na fila quando a única outra família some (inclui 'Codex ' normalizado) e store que recusa o par e não grava nada, inclusive quando é o implementador que muda de família. Verificação: npm test deu 42/42, tsc --noEmit passou, git diff --check passou e wrangler deploy --dry-run fez o build. Mutação no route.ts: 6/6 detectados. Hipótese não verificada: changes() entre statements de um batch no D1 real segue a semântica do SQLite (testado só com node:sqlite). Sem commit.",
       "started_by": "",
       "reviewer": "codex",
-      "rounds": 0,
-      "feedback": ""
+      "rounds": 2,
+      "feedback": "Rodada 2. npm.cmd test -- router passou (42/42). Critério de seleção atendido: especialidade, peso e menor uso relativo de cota. A correção impede gravar o par da mesma família nos cenários cobertos, mas a corrida persiste para entradas aceitas pelo cadastro. Bloqueante em src/routes/route.ts:73: lower(trim(...)) no SQLite não equivale a trim().toLowerCase() em src/services/router.ts:79. Se POST /agents atualizar o revisor de claude para Codex cercado por tabulações entre a leitura e a gravação, src/routes/agents.ts:61 persiste o valor, a comparação SQL retorna falso e o par com o implementador codex é gravado, embora o seletor considere ambos da mesma família. Confirmei que JS retorna igualdade e SQLite retorna 0 para esses valores. Unifique a normalização usada pelo cadastro, seleção e validação atômica, inclusive para valores já cadastrados, e cubra a corrida com tabulações em teste. Sem commit.",
+      "finished_at": "2026-12-08T14:41:01"
     },
     {
       "title": "Webhooks GitHub e endpoints de tarefas",
@@ -218,38 +221,7 @@
       "reviewer": "codex",
       "rounds": 0,
       "feedback": ""
-    },
-    {
-      "id": 8,
-      "title": "Validacao final",
-      "description": "Revisao final do projeto inteiro pelo claude: testes completos, aderencia a SPEC, seguranca.",
-      "files": [],
-      "kind": "final",
-      "assignee": "claude",
-      "reviewer": null,
-      "acceptance": [
-        "Suite de testes completa executada e passando (ou falhas corrigidas e relatadas)",
-        "Cada requisito funcional da SPEC conferido contra o codigo; lacunas corrigidas ou listadas",
-        "Checagem de seguranca: segredos, validacao de entrada, SQL/XSS, permissoes",
-        "docs/REPORT.md encerra com resumo: o que foi feito, o que falta, riscos"
-      ],
-      "verify": "rodar todos os testes e subir a aplicacao",
-      "spec_sections": [],
-      "depends_on": [
-        1,
-        2,
-        3,
-        4,
-        5,
-        6,
-        7
-      ],
-      "status": "pending",
-      "report": "",
-      "started_by": "",
-      "rounds": 0,
-      "feedback": ""
     }
   ],
-  "updated_at": "2026-12-08T09:07:05"
+  "updated_at": "2026-12-08T14:41:01"
 }

@@ -2,7 +2,7 @@
 
 Gerado a partir de tasks.json. Para alterar, use update_task ou edite tasks.json.
 
-## 1. Setup Worker, D1 e schema inicial  [pending] -> codex  (build)
+## 1. Setup Worker, D1 e schema inicial  [complete] -> codex  (build)
 Inicializar projeto Cloudflare Worker em TypeScript, configurar wrangler.jsonc com D1 e KV e criar migrations/0001_init.sql com tabelas agents, tasks e routing_logs.
 Arquivos: wrangler.jsonc, package.json, tsconfig.json, migrations/0001_init.sql
 Criterios de aceitacao:
@@ -11,7 +11,7 @@ Criterios de aceitacao:
 Verificar: npx wrangler d1 migrations apply extensao-mcp-db --local
 Depende de: nada
 
-## 2. API de agentes e healthcheck  [pending] -> codex  (build)
+## 2. API de agentes e healthcheck  [complete] -> codex  (build)
 Implementar entrypoint do Worker com roteamento HTTP, GET /health, GET /agents e POST /agents para cadastro e atualização de cotas.
 Arquivos: src/index.ts, src/routes/agents.ts, src/types.ts
 Criterios de aceitacao:
@@ -62,13 +62,3 @@ Criterios de aceitacao:
 - Suíte completa passa, todos os requisitos da SPEC conferidos, segurança validada e docs/REPORT.md fechado
 Verificar: npm test && npx tsc --noEmit
 Depende de: 1, 2, 3, 4, 5, 6
-
-## 8. Validacao final  [pending] -> claude  (final)
-Revisao final do projeto inteiro pelo claude: testes completos, aderencia a SPEC, seguranca.
-Criterios de aceitacao:
-- Suite de testes completa executada e passando (ou falhas corrigidas e relatadas)
-- Cada requisito funcional da SPEC conferido contra o codigo; lacunas corrigidas ou listadas
-- Checagem de seguranca: segredos, validacao de entrada, SQL/XSS, permissoes
-- docs/REPORT.md encerra com resumo: o que foi feito, o que falta, riscos
-Verificar: rodar todos os testes e subir a aplicacao
-Depende de: 1, 2, 3, 4, 5, 6, 7
