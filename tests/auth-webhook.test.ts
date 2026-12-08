@@ -476,7 +476,7 @@ corpo
       };
       const res = await deliver(pushPayload({ commits: [{ added: [path], modified: [], removed: [] }] }), { skillFiles });
       expect(res.status).toBe(202);
-      expect(reads).toContain(`${path}@${AFTER}`); // other APPROVED skills of this file may be checked too
+      expect(reads).toContain(`${path}@main`); // checked at main's HEAD, never the push SHA (it may be stale)
       expect(await statusOf(name)).toBe("ACTIVE");
       expect(queue.sendBatch).toHaveBeenCalledTimes(1);
     });

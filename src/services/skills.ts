@@ -431,9 +431,23 @@ export async function activateSkillsFromPush(
   changes: { readonly upserts: readonly string[]; readonly deletes: readonly string[] },
 ): Promise<SkillActivation> {
   const result = { activated: [] as string[], mismatched: [] as string[], failed: [] as string[], removed: [] as string[] };
+  // Pushes can be delivered late or out of order: reconcile against main's HEAD, never the push SHA.
+  const head = env.GITHUB_DEFAULT_BRANCH;
   for (const path of changes.deletes) {
     const name = skillNameFromPath(path);
     if (name === null) continue;
+    let present: boolean;
+    try {
+      present = (await files.getRawFile(skillPath(name), head, MAX_SKILL_FETCH_BYTES)) !== null;
+    } catch (error) {
+      log.warn("skills.removal_check_failed", { name, commitSha, error });
+      result.failed.push(name);
+      continue;
+    }
+    if (present) {
+      log.info("skills.removal_stale", { name, commitSha });
+      continue;
+    }
     const { results } = await env.DB.prepare(
       `UPDATE skills SET status = 'REVOKED', revoked_by = ?1, revoke_reason = 'removed from main', updated_at = ?2
         WHERE name = ?3 AND status = 'ACTIVE' RETURNING id`,
@@ -445,7 +459,7 @@ export async function activateSkillsFromPush(
   const { results: approved } = await env.DB.prepare(
     `SELECT ${COLUMNS} FROM skills WHERE status = 'APPROVED' ORDER BY updated_at DESC LIMIT ${MAX_APPROVED_CHECKED}`,
   ).all<SkillRow>();
-  const outcomes = await Promise.all(approved.map(async (row) => [row, await tryActivate(env, files, row, commitSha)] as const));
+  const outcomes = await Promise.all(approved.map(async (row) => [row, await tryActivate(env, files, row, head)] as const));
   for (const [row, outcome] of outcomes) {
     if (outcome === "activated") result.activated.push(row.name);
     if (outcome === "mismatch") result.mismatched.push(row.name);

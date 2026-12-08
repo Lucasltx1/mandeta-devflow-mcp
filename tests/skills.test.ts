@@ -387,6 +387,37 @@ describe("activation by merge into main", () => {
     expect((await activateSkillsFromPush(env, mainReader({}), "m", { upserts: [], deletes: [a.path] })).removed).toEqual([a.name]);
     expect(await listSkills(env)).not.toContainEqual(expect.objectContaining({ name: a.name }));
   });
+
+  /** Serves `head` for the default branch and `old` for any other ref (an older commit). */
+  const refReader = (head: Record<string, string>, old: Record<string, string>): SkillFileReader => ({
+    getRawFile: async (path, ref) => {
+      const files = ref === MAIN ? head : old;
+      return path in files ? { bytes: new TextEncoder().encode(files[path] as string) } : null;
+    },
+  });
+
+  it("a delayed removal never revokes a skill whose file is back in main", async () => {
+    const a = await activeSkill();
+    const late = await activateSkillsFromPush(env, refReader({ [a.path]: a.content }, {}), "old-sha", { upserts: [], deletes: [a.path] });
+    expect(late.removed).toEqual([]);
+    expect((await getSkill(env, { name: a.name })).version).toBe("1.0.0");
+  });
+
+  it("a removal whose main lookup fails revokes nothing and is reported", async () => {
+    const a = await activeSkill();
+    const failing: SkillFileReader = { getRawFile: async () => Promise.reject(new Error("github down")) };
+    const res = await activateSkillsFromPush(env, failing, "m", { upserts: [], deletes: [a.path] });
+    expect(res.removed).toEqual([]);
+    expect(res.failed).toContain(a.name);
+    expect((await getSkill(env, { name: a.name })).version).toBe("1.0.0");
+  });
+
+  it("a delayed push never activates a skill whose file is gone from main", async () => {
+    const a = await approved();
+    a.merge(a.pr);
+    const late = await activateSkillsFromPush(env, refReader({}, { [a.path]: a.content }), "old-sha", { upserts: [a.path], deletes: [] });
+    expect(late.activated).not.toContain(a.name);
+  });
 });
 
 describe("revoke_skill", () => {
