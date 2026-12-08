@@ -656,11 +656,17 @@ async function restoreIfBack(env: WorkflowEnv, files: SkillFileReader, name: str
     return "failed";
   }
   if (sha !== removed.content_sha) return "kept";
+  // Atomic with the write: still no ACTIVE version, and the removal is still the latest revocation
+  // (revoke_skill runs outside the skill lock and may revoke a newer version during the read above).
   const restored = await env.DB.prepare(
     `UPDATE skills SET status = 'ACTIVE', revoked_by = NULL, revoke_reason = NULL, updated_at = ?1
-      WHERE id = ?2 AND status = 'REVOKED' AND NOT EXISTS (SELECT 1 FROM skills WHERE name = ?3 AND status = 'ACTIVE') RETURNING id`,
+      WHERE id = ?2 AND status = 'REVOKED' AND updated_at = ?4
+        AND NOT EXISTS (SELECT 1 FROM skills WHERE name = ?3 AND status = 'ACTIVE')
+        AND NOT EXISTS (SELECT 1 FROM skills WHERE name = ?3 AND status = 'REVOKED' AND id != ?2
+                          AND (updated_at > ?4 OR (updated_at = ?4 AND id > ?2)))
+      RETURNING id`,
   )
-    .bind(Date.now(), removed.id, name)
+    .bind(Date.now(), removed.id, name, removed.updated_at)
     .first<{ id: number }>();
   if (restored === null) return "kept";
   log.info("skills.restored", { name, version: removed.version, ref: head });
