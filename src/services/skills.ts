@@ -40,10 +40,12 @@ export interface SkillRepoPort {
   commentPr(number: number, body: string): Promise<{ url: string }>;
   listPrComments(number: number): Promise<readonly { body: string; url: string; authorAssociation: string; updatedAt: string }[]>;
   getRawFile(path: string, ref: string, maxBytes?: number): Promise<{ bytes: Uint8Array } | null>;
+  /** Whether `path` exists at `ref`, proven by the Git tree; throws when it cannot be confirmed. */
+  pathExists(path: string, ref: string): Promise<boolean>;
 }
 
 /** Reads a file of the repository at a ref (null when absent). */
-export type SkillFileReader = Pick<SkillRepoPort, "getRawFile">;
+export type SkillFileReader = Pick<SkillRepoPort, "getRawFile" | "pathExists">;
 
 export interface SkillReview {
   readonly agent: string;
@@ -490,37 +492,53 @@ export interface SkillActivation {
  * and every APPROVED skill is checked against main at `commitSha` (not only the paths of this
  * push), so a merge whose activation failed or came before the 2nd approval is reconciled later.
  */
+/** Upper bound of active skills a truncated push re-checks against main. */
+const MAX_ACTIVE_RECONCILED = 200;
+
+/**
+ * Revokes the ACTIVE version of `name` only if main's HEAD provably lacks its file. The row is
+ * pinned before the check, so a version activated meanwhile (another delivery) is never revoked.
+ */
+async function revokeIfRemoved(env: WorkflowEnv, files: SkillFileReader, name: string, head: string): Promise<"removed" | "kept" | "failed"> {
+  const current = await active(env, name);
+  if (current === null) return "kept";
+  let present: boolean;
+  try {
+    present = await files.pathExists(skillPath(name), head);
+  } catch (error) {
+    log.warn("skills.removal_check_failed", { name, error });
+    return "failed";
+  }
+  if (present) return "kept";
+  const revoked = await env.DB.prepare(
+    `UPDATE skills SET status = 'REVOKED', revoked_by = ?1, revoke_reason = 'removed from main', updated_at = ?2
+      WHERE id = ?3 AND status = 'ACTIVE' RETURNING id`,
+  )
+    .bind(SYSTEM_AGENT, Date.now(), current.id)
+    .first<{ id: number }>();
+  return revoked === null ? "kept" : "removed";
+}
+
 export async function activateSkillsFromPush(
   env: WorkflowEnv,
   files: SkillFileReader,
   commitSha: string,
   changes: { readonly upserts: readonly string[]; readonly deletes: readonly string[] },
+  options: { readonly reconcileAll?: boolean } = {},
 ): Promise<SkillActivation> {
   const result = { activated: [] as string[], mismatched: [] as string[], failed: [] as string[], removed: [] as string[] };
   // Pushes can be delivered late or out of order: reconcile against main's HEAD, never the push SHA.
   const head = env.GITHUB_DEFAULT_BRANCH;
-  for (const path of changes.deletes) {
-    const name = skillNameFromPath(path);
-    if (name === null) continue;
-    let present: boolean;
-    try {
-      present = (await files.getRawFile(skillPath(name), head, MAX_SKILL_FETCH_BYTES)) !== null;
-    } catch (error) {
-      log.warn("skills.removal_check_failed", { name, commitSha, error });
-      result.failed.push(name);
-      continue;
-    }
-    if (present) {
-      log.info("skills.removal_stale", { name, commitSha });
-      continue;
-    }
-    const { results } = await env.DB.prepare(
-      `UPDATE skills SET status = 'REVOKED', revoked_by = ?1, revoke_reason = 'removed from main', updated_at = ?2
-        WHERE name = ?3 AND status = 'ACTIVE' RETURNING id`,
-    )
-      .bind(SYSTEM_AGENT, Date.now(), name)
-      .all<{ id: number }>();
-    if (results.length > 0) result.removed.push(name);
+  const names = new Set(changes.deletes.map(skillNameFromPath).filter((n): n is string => n !== null));
+  if (options.reconcileAll === true) {
+    // A truncated push may hide removals: check every active skill against main.
+    const { results } = await env.DB.prepare(`SELECT name FROM skills WHERE status = 'ACTIVE' LIMIT ${MAX_ACTIVE_RECONCILED}`).all<{ name: string }>();
+    for (const r of results) names.add(r.name);
+  }
+  for (const name of names) {
+    const outcome = await revokeIfRemoved(env, files, name, head);
+    if (outcome === "removed") result.removed.push(name);
+    if (outcome === "failed") result.failed.push(name);
   }
   const { results: approved } = await env.DB.prepare(
     `SELECT ${COLUMNS} FROM skills WHERE status = 'APPROVED' ORDER BY updated_at DESC LIMIT ${MAX_APPROVED_CHECKED}`,

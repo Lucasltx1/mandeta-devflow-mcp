@@ -394,6 +394,12 @@ describe("handleGithubWebhook", () => {
     return handleGithubWebhook(new Request("https://devflow.example.com/webhooks/github", { method: "POST", body, headers }), webhookEnv(), opts.skillFiles, opts.defer, opts.reconcile);
   }
 
+  /** A test reader whose existence check follows its file reads (the real one walks the Git tree). */
+  const reader = (r: Pick<SkillFileReader, "getRawFile">): SkillFileReader => ({
+    getRawFile: r.getRawFile,
+    pathExists: async (path, ref) => (await r.getRawFile(path, ref)) !== null,
+  });
+
   const syncRunCount = async (): Promise<number> =>
     (await env.DB.prepare("SELECT count(*) AS n FROM sync_runs WHERE commit_sha = ?1").bind(AFTER).first<{ n: number }>())?.n ?? 0;
 
@@ -475,11 +481,28 @@ describe("handleGithubWebhook", () => {
       expect(reconcile).toHaveBeenCalledTimes(1);
     });
 
-    it("a failing reconcile never fails the delivery", async () => {
+    it("a failing reconcile fails the delivery (GitHub shows it and can redeliver); listed paths are still enqueued", async () => {
       const reconcile = vi.fn(async () => Promise.reject(new Error("github down")));
-      const res = await deliver(pushPayload({ commits: many(MAX_PUSH_COMMITS, ["src/a.ts"]) }), { reconcile });
-      expect(res.status).toBe(202);
+      const res = await deliver(pushPayload({ commits: many(MAX_PUSH_COMMITS, ["src/a.ts"]) }), { reconcile, defer: () => {} });
+      expect(res.status).toBe(502);
       expect(reconcile).toHaveBeenCalledTimes(1);
+      expect(queue.sendBatch).toHaveBeenCalledTimes(1);
+    });
+
+    it("a truncated push also reconciles every active skill against main", async () => {
+      const reconcile = vi.fn(async () => ({}));
+      const checked: string[] = [];
+      const skillFiles: SkillFileReader = {
+        getRawFile: async () => null,
+        pathExists: async (p) => (checked.push(p), true),
+      };
+      await env.DB.prepare(
+        `INSERT INTO skills (name, version, status, author_agent, description, content, content_sha)
+         VALUES ('trunc-skill', '1.0.0', 'ACTIVE', 'grok', 'd', 'c', '${"a".repeat(64)}')`,
+      ).run();
+      const res = await deliver(pushPayload({ commits: many(MAX_PUSH_COMMITS, ["src/a.ts"]) }), { reconcile, skillFiles });
+      expect(res.status).toBe(202);
+      expect(checked).toContain("skills/trunc-skill/SKILL.md");
     });
 
     it("a push below the cap does not reconcile", async () => {
@@ -514,9 +537,9 @@ corpo
     it("a merge into main with the approved content activates the skill and still indexes", async () => {
       const { name, path, content } = await approvedSkill();
       const reads: string[] = [];
-      const skillFiles: SkillFileReader = {
+      const skillFiles = reader({
         getRawFile: async (p, ref) => (reads.push(`${p}@${ref}`), p === path ? { bytes: new TextEncoder().encode(content) } : null),
-      };
+      });
       const res = await deliver(pushPayload({ commits: [{ added: [path], modified: [], removed: [] }] }), { skillFiles });
       expect(res.status).toBe(202);
       expect(reads).toContain(`${path}@main`); // checked at main's HEAD, never the push SHA (it may be stale)
@@ -527,12 +550,12 @@ corpo
     it("a failing GitHub read never activates nor breaks the webhook", async () => {
       const { name, path } = await approvedSkill();
       const enqueuedAtRead: number[] = [];
-      const skillFiles: SkillFileReader = {
+      const skillFiles = reader({
         getRawFile: async () => {
           enqueuedAtRead.push((queue.sendBatch as ReturnType<typeof vi.fn>).mock.calls.length);
           throw new Error("GITHUB_TOKEN missing");
         },
-      };
+      });
       const res = await deliver(pushPayload({ commits: [{ added: [path], modified: [], removed: [] }] }), { skillFiles });
       expect(res.status).toBe(202);
       expect(await statusOf(name)).toBe("APPROVED");
@@ -546,9 +569,9 @@ corpo
       const { name, path, content } = await approvedSkill();
       let release: () => void = () => {};
       const gate = new Promise<void>((resolve) => (release = resolve));
-      const skillFiles: SkillFileReader = {
+      const skillFiles = reader({
         getRawFile: async (p) => (await gate, p === path ? { bytes: new TextEncoder().encode(content) } : null),
-      };
+      });
       const deferred: Promise<unknown>[] = [];
       const res = await deliver(pushPayload({ commits: [{ added: [path], modified: [], removed: [] }] }), { skillFiles, defer: (w) => deferred.push(w) });
       expect(res.status).toBe(202);

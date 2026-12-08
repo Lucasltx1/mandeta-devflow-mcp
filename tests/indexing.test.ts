@@ -468,6 +468,15 @@ describe("indexing pipeline", () => {
     expect((await indexedRows()).map((r) => r.path)).toEqual(["src/config.ts/config.ts"]);
   });
 
+  it("pathExists answers from the tree and throws when absence cannot be confirmed", async () => {
+    const h = harness({ "src/a.ts": "export const a = 1;\n" });
+    expect(await h.github.pathExists("src/a.ts", "main")).toBe(true);
+    expect(await h.github.pathExists("src/b.ts", "main")).toBe(false);
+    expect(await h.github.pathExists("lib/x.ts", "main")).toBe(false);
+    const denied = harness({ "src/a.ts": "x" }, { deniedTrees: ["src"] });
+    await expect(denied.github.pathExists("src/a.ts", "main")).rejects.toThrow();
+  });
+
   it("deletes only when a readable tree proves the path is gone", async () => {
     const files: Record<string, string> = { "src/deep/a.ts": "export const a = 1;\n", "README.md": "# r\n" };
     const h = harness(files);

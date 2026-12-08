@@ -122,6 +122,7 @@ function fakeRepo(opts: { failOn?: FailOn | undefined } = {}) {
       const content = filesAt(ref)?.get(path);
       return content === undefined ? null : { bytes: new TextEncoder().encode(content) };
     },
+    pathExists: async (path, ref) => filesAt(ref)?.has(path) ?? false,
   };
   return {
     repo,
@@ -155,9 +156,14 @@ function fakeRepo(opts: { failOn?: FailOn | undefined } = {}) {
 }
 type FakeRepo = ReturnType<typeof fakeRepo>;
 
-const mainReader = (files: Record<string, string>): SkillFileReader => ({
-  getRawFile: async (path) => (path in files ? { bytes: new TextEncoder().encode(files[path] as string) } : null),
+/** A test reader whose existence check follows its file reads (the real one walks the Git tree). */
+const reader = (r: Pick<SkillFileReader, "getRawFile">): SkillFileReader => ({
+  getRawFile: r.getRawFile,
+  pathExists: async (path, ref) => (await r.getRawFile(path, ref)) !== null,
 });
+
+const mainReader = (files: Record<string, string>): SkillFileReader =>
+  reader({ getRawFile: async (path) => (path in files ? { bytes: new TextEncoder().encode(files[path] as string) } : null) });
 
 /** A fresh author family per proposal: D1 is shared by the tests of this file and the daily limit is per family. */
 const freshAuthor = (): string => uniqueSlug("grok");
@@ -435,11 +441,11 @@ describe("activation by merge into main", () => {
   it("a failed activation is reconciled by a later push that does not touch skills/", async () => {
     const a = await approved();
     a.merge(a.pr);
-    const failing: SkillFileReader = {
+    const failing = reader({
       getRawFile: async () => {
         throw new Error("github down");
       },
-    };
+    });
     const first = await activateSkillsFromPush(env, failing, "merge", { upserts: [a.path], deletes: [] });
     expect(first.failed).toContain(a.name);
     const later = await activateSkillsFromPush(env, a.repo, "merge", { upserts: ["src/other.ts"], deletes: [] });
@@ -466,11 +472,53 @@ describe("activation by merge into main", () => {
   });
 
   /** Serves `head` for the default branch and `old` for any other ref (an older commit). */
-  const refReader = (head: Record<string, string>, old: Record<string, string>): SkillFileReader => ({
-    getRawFile: async (path, ref) => {
-      const files = ref === MAIN ? head : old;
-      return path in files ? { bytes: new TextEncoder().encode(files[path] as string) } : null;
-    },
+  const refReader = (head: Record<string, string>, old: Record<string, string>): SkillFileReader =>
+    reader({
+      getRawFile: async (path, ref) => {
+        const files = ref === MAIN ? head : old;
+        return path in files ? { bytes: new TextEncoder().encode(files[path] as string) } : null;
+      },
+    });
+
+  it("a removal proves absence with the tree: a raw-file 404 alone revokes nothing", async () => {
+    const a = await activeSkill();
+    // The Contents API answers 404 (lost access), but the tree walk cannot confirm the absence.
+    const lost: SkillFileReader = { getRawFile: async () => null, pathExists: async () => Promise.reject(new Error("cannot confirm")) };
+    const res = await activateSkillsFromPush(env, lost, "m", { upserts: [], deletes: [a.path] });
+    expect(res.removed).toEqual([]);
+    expect(res.failed).toContain(a.name);
+  });
+
+  it("a removal never revokes a version activated while its absence was being checked", async () => {
+    const a = await activeSkill();
+    const v2 = skillMd(a.name, a.author, { version: "1.1.0", body: "Nova versão." });
+    const prop = await proposeSkill(env, a.repo, { name: a.name, content: v2, agent: a.author });
+    await reviewSkill(env, a.repo, { name: a.name, agent: "claude", verdict: "APPROVED" });
+    await reviewSkill(env, a.repo, { name: a.name, agent: "codex", verdict: "APPROVED" });
+    a.merge(prop.pullRequest.number);
+    // A late removal of v1 sees the file absent while another delivery activates v2.
+    const racing: SkillFileReader = {
+      getRawFile: a.repo.getRawFile,
+      pathExists: async () => {
+        await new Promise((r) => setTimeout(r, 2));
+        await activateSkillsFromPush(env, a.repo, "merge", { upserts: [a.path], deletes: [] });
+        await new Promise((r) => setTimeout(r, 2));
+        return false;
+      },
+    };
+    const late = await activateSkillsFromPush(env, racing, "old", { upserts: [], deletes: [a.path] });
+    expect(late.removed).toEqual([]);
+    expect((await getSkill(env, { name: a.name })).version).toBe("1.1.0");
+  });
+
+  it("reconcileAll checks every active skill: one whose file left main in an unlisted commit is revoked", async () => {
+    const gone = await activeSkill();
+    const kept = await activeSkill();
+    const head = mainReader({ [kept.path]: kept.content });
+    const res = await activateSkillsFromPush(env, head, "truncated", { upserts: [], deletes: [] }, { reconcileAll: true });
+    expect(res.removed).toContain(gone.name);
+    expect(res.removed).not.toContain(kept.name);
+    expect((await getSkill(env, { name: kept.name })).version).toBe("1.0.0");
   });
 
   it("a delayed removal never revokes a skill whose file is back in main", async () => {
@@ -482,7 +530,7 @@ describe("activation by merge into main", () => {
 
   it("a removal whose main lookup fails revokes nothing and is reported", async () => {
     const a = await activeSkill();
-    const failing: SkillFileReader = { getRawFile: async () => Promise.reject(new Error("github down")) };
+    const failing = reader({ getRawFile: async () => Promise.reject(new Error("github down")) });
     const res = await activateSkillsFromPush(env, failing, "m", { upserts: [], deletes: [a.path] });
     expect(res.removed).toEqual([]);
     expect(res.failed).toContain(a.name);

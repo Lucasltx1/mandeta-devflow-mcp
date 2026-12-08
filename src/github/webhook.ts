@@ -180,10 +180,12 @@ async function enqueuePush(env: WebhookEnv, commitSha: string, changes: FileChan
  * Skill activation (task 19) runs on every push to the default branch, so an approved skill whose
  * activation failed earlier is reconciled. It never blocks indexing: failures are only logged.
  */
-async function activateSkills(env: WebhookEnv, files: SkillFileReader | undefined, commitSha: string, changes: FileChanges): Promise<void> {
+async function activateSkills(
+  env: WebhookEnv, files: SkillFileReader | undefined, commitSha: string, changes: FileChanges, reconcileAll: boolean,
+): Promise<void> {
   if (files === undefined) return;
   try {
-    const result = await activateSkillsFromPush(env, files, commitSha, changes);
+    const result = await activateSkillsFromPush(env, files, commitSha, changes, { reconcileAll });
     log.info("webhook.skills", { commitSha, ...result });
   } catch (error) {
     log.error("webhook.skills_failed", { commitSha, error });
@@ -222,39 +224,43 @@ async function handlePush(
     if (defer === undefined) await work;
     else defer(work);
   };
-  if (truncated) {
-    // Paths of the commits GitHub left out are unknown: reconcile the whole tree against the index.
-    log.warn("webhook.push_truncated", { commitSha, commits: commits.length });
-    await background(reconcileTree(reconcile, commitSha));
-  }
-  if (changes.upserts.length === 0 && changes.deletes.length === 0) {
-    return json(202, truncated ? { commitSha, truncated: true } : { ignored: "no_file_changes" });
-  }
+  const hasChanges = changes.upserts.length > 0 || changes.deletes.length > 0;
+  if (!hasChanges && !truncated) return json(202, { ignored: "no_file_changes" });
   // Indexing is enqueued first, so slow or failing skill checks can never lose it.
-  const response = await enqueuePush(env, commitSha, changes, truncated);
+  const response = hasChanges ? await enqueuePush(env, commitSha, changes, truncated) : json(202, { commitSha, truncated: true });
+  if (response.status !== 202) return response;
+  if (truncated) {
+    // Paths of the commits GitHub left out are unknown: reconcile the whole tree before answering,
+    // so a failure shows as a failed delivery that GitHub can redeliver (jobs are idempotent).
+    log.warn("webhook.push_truncated", { commitSha, commits: commits.length });
+    if (!(await reconcileTree(reconcile, commitSha))) return json(502, { commitSha, truncated: true }, "reconcile_failed");
+  }
   // GitHub expects a quick answer; activation never fails the delivery (activateSkills logs its errors).
-  await background(activateSkills(env, skillFiles, commitSha, changes));
+  await background(activateSkills(env, skillFiles, commitSha, changes, truncated));
   return response;
 }
 
-/** Never throws: a failed reconcile is logged, and the next push or a manual reindex repairs it. */
-async function reconcileTree(reconcile: Reconcile | undefined, commitSha: string): Promise<void> {
+/** False when the reconcile could not be enqueued (logged with a manual-reindex hint). */
+async function reconcileTree(reconcile: Reconcile | undefined, commitSha: string): Promise<boolean> {
   if (reconcile === undefined) {
     log.error("webhook.reconcile_unavailable", { commitSha, hint: "run trigger_reindex(mode=incremental)" });
-    return;
+    return false;
   }
   try {
     await reconcile();
     log.info("webhook.reconcile_enqueued", { commitSha });
+    return true;
   } catch (error) {
     log.error("webhook.reconcile_failed", { commitSha, error, hint: "run trigger_reindex(mode=incremental)" });
+    return false;
   }
 }
 
 /**
  * `skillFiles` reads main to activate merged skills; without it skills are not activated.
- * With `defer`, activation runs after the response instead of delaying it. `reconcile` runs when
- * GitHub truncated the push's commit list (MAX_PUSH_COMMITS), deferred the same way.
+ * With `defer`, activation runs after the response instead of delaying it. `reconcile` runs before
+ * the response when GitHub truncated the push's commit list (MAX_PUSH_COMMITS); then every
+ * active skill is also checked against main.
  */
 export async function handleGithubWebhook(
   request: Request, env: WebhookEnv, skillFiles?: SkillFileReader, defer?: Defer, reconcile?: Reconcile,

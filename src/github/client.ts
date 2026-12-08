@@ -385,6 +385,14 @@ export class GitHubClient {
     return { kind: "file", path, blobSha: entry.sha, sizeBytes, bytes: decodeBase64(blob.encoding === "base64" ? blob.content : "") };
   }
 
+  /** Whether `rawPath` exists at `ref`, from the Git tree: an unconfirmed 404 throws, never false. */
+  async pathExists(rawPath: string, ref: string): Promise<boolean> {
+    const path = validateRepoPath(rawPath);
+    const segments = path.split("/");
+    const name = segments.pop() ?? path;
+    return (await this.findTreeEntry(ref, segments, name, path)) !== null;
+  }
+
   /**
    * Entry `name` under directory `segments`, or null when provably absent. Walks down from the
    * commit's root tree by the SHAs of each subtree (documented Get-a-tree calls only). Absence is
