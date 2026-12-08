@@ -251,6 +251,30 @@ describe("reviewer family re-checked at write time", () => {
     assert.deepEqual(storedPair("R-3"), { assignee: "codex", reviewer: "copilot" });
   });
 
+  it("a legacy family the migration could not normalize is never routed to", async () => {
+    // U+00A0 survives SQLite's trim in migration 0002; such a row must not be paired.
+    seed({ id: "claude-1", family: "claude", specialties: ["crud"] },
+      { id: "codex-legacy", family: "codex " }, { id: "copilot-1", family: "copilot", used_quota: 5 });
+    const store = storeChangingFamiliesBeforeFirstWrite(() => putAgent("claude-1", "codex"));
+    const res = await handleRoute(new Request("http://worker/route", {
+      method: "POST", headers: { Authorization: `Bearer ${TOKEN}` },
+      body: JSON.stringify({ ...task, task_id: "L-1" }),
+    }), env, store);
+    assert.equal(res.status, 201);
+    const body = await res.json() as Record<string, any>;
+    assert.equal(body.implementer.id, "claude-1");
+    assert.equal(body.review.reviewer.id, "copilot-1");
+    assert.deepEqual(storedPair("L-1"), { assignee: "codex", reviewer: "copilot" });
+  });
+
+  it("a legacy agent is not picked as implementer either, until re-registered", async () => {
+    seed({ id: "codex-legacy", family: " Codex ", specialties: ["crud"] });
+    assert.equal((await post({ ...task, task_id: "L-2" })).status, 503);
+    assert.equal(used("codex-legacy"), 0);
+    await putAgent("codex-legacy", " Codex ");
+    assert.equal((await post({ ...task, task_id: "L-3" })).status, 201);
+  });
+
   it("the store refuses a same-family pair, also when the implementer changed family, and writes nothing", async () => {
     seed({ id: "codex-1", family: "codex" }, { id: "claude-1", family: "claude" });
     const store = createD1RoutingStore(env.DB);

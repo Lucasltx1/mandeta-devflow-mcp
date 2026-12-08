@@ -1,4 +1,5 @@
 import {
+  normalizeFamily,
   parseRouteRequest,
   ReviewerFamilyConflictError,
   routeTask,
@@ -42,7 +43,16 @@ export function createD1RoutingStore(db: D1Database): RoutingStore {
   return {
     async listActiveAgents() {
       const { results } = await db.prepare("SELECT * FROM agents WHERE active = 1").all<AgentRow>();
-      return results.map(toRoutingAgent);
+      // The same-family check at write time compares stored families with plain equality,
+      // which is only sound for canonical values. A row migration 0002 could not normalize
+      // (e.g. Unicode spaces) stays out of routing until POST /agents re-registers it.
+      const legacy = results.filter((row) => row.family !== normalizeFamily(row.family));
+      if (legacy.length > 0) {
+        console.warn(JSON.stringify({
+          event: "route.skip_non_canonical_family", agent_ids: legacy.map((row) => row.id),
+        }));
+      }
+      return results.filter((row) => !legacy.includes(row)).map(toRoutingAgent);
     },
     async reserveQuota(agentId) {
       // Conditional update is atomic in D1, so concurrent routes cannot overrun the quota.
