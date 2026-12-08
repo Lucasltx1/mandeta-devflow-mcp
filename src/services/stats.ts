@@ -161,10 +161,14 @@ export async function agentStats(env: WorkflowEnv, input: { agent?: unknown } = 
 export async function enforceDemotion(env: WorkflowEnv, agent: string): Promise<boolean> {
   // The tier as the decision sees it: the demotion only applies if nobody changed it meanwhile.
   const family = agentFamily(agentId(agent));
-  const seen = await env.DB.prepare("SELECT tier, tier_set_at FROM agent_profiles WHERE agent_id = ?1")
-    .bind(family)
-    .first<{ tier: string; tier_set_at: number | null }>();
+  const readProfile = () =>
+    env.DB.prepare("SELECT tier, tier_set_at FROM agent_profiles WHERE agent_id = ?1")
+      .bind(family)
+      .first<{ tier: string; tier_set_at: number | null }>();
+  const before = await readProfile();
   const [stats] = await agentStats(env, { agent });
+  // A default-tier family gets its row from agentStats (ensureAgentProfiles); nobody changed it before.
+  const seen = before ?? (await readProfile());
   if (stats === undefined || !stats.belowDemotionThreshold || stats.tier === "probation") return false;
   if (stats.tier === "heavy") {
     log.warn("stats.heavy_below_threshold", { agent: stats.agent, reviewed: stats.reviewedSinceTierSet, firstRound: stats.firstRoundSinceTierSet });

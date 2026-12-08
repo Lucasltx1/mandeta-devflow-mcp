@@ -182,6 +182,29 @@ describe("automatic demotion", () => {
     expect(await enforceDemotion(env, fam)).toBe(false);
   });
 
+  it("still demotes a default-tier family whose profile row only appears while stats are computed", async () => {
+    const fam = uniqueSlug("fresh");
+    await setAgentTier(env, { agent_id: fam, tier: "light" });
+    await fixture(reviewedHistory(fam, 10, 2));
+    let hidden = false;
+    // As on a fresh DB: the profile is missing until agentStats runs ensureAgentProfiles.
+    const fresh = {
+      ...env,
+      DB: {
+        prepare: (sql: string) => {
+          const stmt = env.DB.prepare(sql);
+          if (hidden || !/^SELECT tier, tier_set_at FROM agent_profiles/.test(sql)) return stmt;
+          hidden = true;
+          return { bind: () => ({ first: async () => null }) };
+        },
+        batch: (s: D1PreparedStatement[]) => env.DB.batch(s),
+      } as unknown as D1Database,
+    };
+    expect(await enforceDemotion(fresh, fam)).toBe(true);
+    expect(hidden).toBe(true);
+    expect(await agentTier(env, fam)).toBe("probation");
+  });
+
   it("never overwrites a manual tier change that lands while the demotion is being decided", async () => {
     const fam = uniqueSlug("race");
     await setAgentTier(env, { agent_id: fam, tier: "light" });
