@@ -530,11 +530,6 @@ export interface SkillActivation {
   readonly removed: string[];
 }
 
-/**
- * Called for every push to the default branch: an ACTIVE skill whose file was deleted is revoked,
- * and every APPROVED skill is checked against main at `commitSha` (not only the paths of this
- * push), so a merge whose activation failed or came before the 2nd approval is reconciled later.
- */
 /** Active skills read per page when a truncated push re-checks all of them against main. */
 const ACTIVE_RECONCILE_PAGE = 200;
 
@@ -586,6 +581,13 @@ async function revokeIfRemoved(env: WorkflowEnv, files: SkillFileReader, name: s
   return revoked === null ? "kept" : "removed";
 }
 
+/**
+ * Called for every push to the default branch, against main's HEAD (never `commitSha`, which may
+ * arrive late): an ACTIVE skill whose file this push deleted is revoked once the tree proves it
+ * absent (with `reconcileAll`, every ACTIVE skill is checked), and up to MAX_APPROVED_CHECKED
+ * APPROVED skills (the most recently updated) are activated if main holds their approved content,
+ * so a merge whose activation failed or came before the 2nd approval is reconciled later.
+ */
 export async function activateSkillsFromPush(
   env: WorkflowEnv,
   files: SkillFileReader,
