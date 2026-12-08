@@ -297,12 +297,13 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
     "review_task",
     {
       description:
-        "Revisa uma tarefa em REVIEW (agente diferente do implementador). APPROVED → COMPLETE; CHANGES_REQUESTED (feedback obrigatório) → volta PENDING ao implementador. Com PR no repositório (aberto ou já mergeado; fechado sem merge é recusado), publica o veredito no PR (devflow-review: <VEREDITO> <head-sha> by <agent>).",
+        "Revisa uma tarefa em REVIEW (agente diferente do implementador). APPROVED → COMPLETE; CHANGES_REQUESTED (feedback obrigatório) → volta PENDING ao implementador. Com PR no repositório (aberto ou já mergeado; fechado sem merge é recusado), exige o headSha de get_pr_diff em head_sha e publica o veredito no PR.",
       inputSchema: {
         project_slug: project,
         task,
         agent,
         verdict: z.enum(["APPROVED", "CHANGES_REQUESTED"]),
+        head_sha: z.string().regex(/^[0-9a-f]{40}$/i).optional().describe("Obrigatório quando a tarefa tem PR. Use o headSha do diff que foi revisado."),
         feedback: z.string().optional(),
         website_security_evidence: z.object({
           input_output: z.string(),
@@ -560,7 +561,7 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
   );
   tools.registerTool(
     "get_pr_diff",
-    { description: "Diff de um PR (truncado em max_bytes).", inputSchema: { number: z.number().int().positive(), max_bytes: z.number().int().min(1024).max(1_000_000).optional() }, annotations: READ },
+    { description: "Diff de um PR (truncado em max_bytes) e o headSha do commit comparado.", inputSchema: { number: z.number().int().positive(), max_bytes: z.number().int().min(1024).max(1_000_000).optional() }, annotations: READ },
     (a) => run(() => github().getPrDiff(a.number, a.max_bytes === undefined ? {} : { maxBytes: a.max_bytes })),
   );
   tools.registerTool(
