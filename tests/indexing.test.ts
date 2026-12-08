@@ -411,6 +411,30 @@ describe("indexing pipeline", () => {
     vi.unstubAllGlobals();
   });
 
+  it("a path busy only on the candidate also retries when the candidate's lease ends", async () => {
+    const h = harness({ "src/a.ts": "x\n" }, { next: {} });
+    const startedAt = Date.now() - 5 * 60_000; // a target=next writer that died 5 minutes ago
+    await env.DB.prepare("INSERT INTO indexed_files_next (path, blob_sha, chunk_count, size_bytes, last_indexed_at) VALUES ('src/a.ts', 'pending:dead', 2, 0, ?1)")
+      .bind(startedAt)
+      .run();
+    vi.stubGlobal("fetch", h.fetcher);
+    const delays: number[] = [];
+    const message = {
+      id: "busy-next-1",
+      attempts: 1,
+      body: { type: "index_files", syncRunId: 0, commitSha: COMMIT, upserts: ["src/a.ts"], deletes: [] },
+      ack: () => delays.push(-1),
+      retry: (o: { delaySeconds: number }) => delays.push(o.delaySeconds),
+    };
+    await handleIndexBatch({ messages: [message] } as unknown as MessageBatch<IndexJobMessage>, h.env);
+    const remaining = (startedAt + LEASE_MS - Date.now()) / 1000;
+    expect(delays).toHaveLength(1);
+    expect(delays[0]).toBeGreaterThanOrEqual(Math.floor(remaining));
+    expect(delays[0]).toBeLessThanOrEqual(Math.ceil(remaining) + 5);
+    expect(await indexedRows()).toEqual([{ path: "src/a.ts", chunk_count: 1 }]); // the active index was written
+    vi.unstubAllGlobals();
+  });
+
   it("a legacy 'pending' row (before leases had a token) is never counted, and is taken over once old", async () => {
     const h = harness({ "src/a.ts": "export const a = 1;\n" });
     await env.DB.prepare("INSERT INTO indexed_files (path, blob_sha, chunk_count, size_bytes, last_indexed_at) VALUES ('src/a.ts', 'pending', 3, 9, ?1)")

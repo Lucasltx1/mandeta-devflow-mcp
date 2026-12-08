@@ -61,7 +61,11 @@ type JobScope = NonNullable<IndexJobMessage["target"]>;
 
 /** The candidate failed for these paths while the active index was written: retry the job. */
 export class CandidateWriteError extends Error {
-  constructor(readonly paths: readonly string[]) {
+  constructor(
+    readonly paths: readonly string[],
+    /** Set when a failure was a busy path: retry once its lease can end, not sooner. */
+    readonly retryAfterMs: number | null = null,
+  ) {
     super(`candidate index write failed for ${paths.length} path(s)`);
     this.name = "CandidateWriteError";
   }
@@ -72,13 +76,22 @@ interface JobTargets {
   readonly targets: readonly VectorTarget[];
   readonly isolateCandidate: boolean;
   readonly candidateFailures: Set<string>;
+  readonly candidateRetryAfterMs: { value: number | null };
+}
+
+/** Collects an isolated candidate failure, keeping the longest wait a busy path asked for. */
+function candidateFailed(jt: JobTargets, path: string, error: unknown): void {
+  log.warn("index.candidate_write_failed", { path, error });
+  jt.candidateFailures.add(path);
+  if (error instanceof PathBusyError) jt.candidateRetryAfterMs.value = Math.max(jt.candidateRetryAfterMs.value ?? 0, error.retryAfterMs);
 }
 
 function jobTargets(env: IndexingEnv, scope: JobScope): JobTargets {
   const candidateFailures = new Set<string>();
+  const candidateRetryAfterMs = { value: null };
   return scope === "next"
-    ? { targets: [getTarget(env, "next")], isolateCandidate: false, candidateFailures }
-    : { targets: writeTargets(env), isolateCandidate: true, candidateFailures };
+    ? { targets: [getTarget(env, "next")], isolateCandidate: false, candidateFailures, candidateRetryAfterMs }
+    : { targets: writeTargets(env), isolateCandidate: true, candidateFailures, candidateRetryAfterMs };
 }
 
 /**
@@ -92,8 +105,7 @@ async function leaseTargets(env: IndexingEnv, jt: JobTargets, path: string): Pro
       leases.push(await acquireLease(env.DB, target, path));
     } catch (error) {
       if (target.name === "next" && jt.isolateCandidate) {
-        log.warn("index.candidate_write_failed", { path, error });
-        jt.candidateFailures.add(path);
+        candidateFailed(jt, path, error);
         continue;
       }
       await Promise.all(leases.map((lease) => expireLease(env.DB, lease)));
@@ -114,8 +126,7 @@ async function eachLease(env: IndexingEnv, jt: JobTargets, leases: readonly Path
     } catch (error) {
       await expireLease(env.DB, lease);
       if (lease.target.name === "next" && jt.isolateCandidate) {
-        log.warn("index.candidate_write_failed", { path: lease.path, error });
-        jt.candidateFailures.add(lease.path);
+        candidateFailed(jt, lease.path, error);
         continue;
       }
       await Promise.all(leases.slice(i + 1).map((rest) => expireLease(env.DB, rest)));
@@ -274,13 +285,14 @@ export async function processIndexJob(
   // HEAD, not job.commitSha: a deleted path that is back is indexed, an upserted one that is gone is removed.
   const head = env.GITHUB_DEFAULT_BRANCH;
   for (const path of [...job.deletes, ...job.upserts]) counts[await indexFile(env, github, jt, path, head, job.force === true)]++;
-  if (jt.candidateFailures.size > 0) throw new CandidateWriteError([...jt.candidateFailures]);
+  if (jt.candidateFailures.size > 0) throw new CandidateWriteError([...jt.candidateFailures], jt.candidateRetryAfterMs.value);
   await advanceRun(env, job.syncRunId, job.upserts.length + job.deletes.length, deliveryId);
   return counts;
 }
 
 function retryDelaySec(error: unknown): number {
-  if (error instanceof PathBusyError) return Math.min(Math.max(Math.ceil(error.retryAfterMs / 1000), 1), MAX_RETRY_DELAY_SEC);
+  const busyMs = error instanceof PathBusyError ? error.retryAfterMs : error instanceof CandidateWriteError ? error.retryAfterMs : null;
+  if (busyMs !== null) return Math.min(Math.max(Math.ceil(busyMs / 1000), 1), MAX_RETRY_DELAY_SEC);
   if (error instanceof GitHubRateLimitError) {
     return Math.min(Math.max(Math.ceil((error.resetAt - Date.now()) / 1000), 1), MAX_RETRY_DELAY_SEC);
   }
