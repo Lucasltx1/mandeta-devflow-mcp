@@ -557,7 +557,8 @@ async function allActiveNames(env: WorkflowEnv): Promise<string[]> {
 
 /**
  * Revokes the ACTIVE version of `name` only if main's HEAD provably lacks its file. The row is
- * pinned before the check, so a version activated meanwhile (another delivery) is never revoked.
+ * pinned (id and updated_at) before the check, so neither a version activated meanwhile nor the
+ * same version confirmed present meanwhile (a restore push touches the row) is ever revoked.
  */
 async function revokeIfRemoved(env: WorkflowEnv, files: SkillFileReader, name: string, head: string): Promise<"removed" | "kept" | "failed"> {
   const current = await active(env, name);
@@ -569,12 +570,18 @@ async function revokeIfRemoved(env: WorkflowEnv, files: SkillFileReader, name: s
     log.warn("skills.removal_check_failed", { name, error });
     return "failed";
   }
-  if (present) return "kept";
+  if (present) {
+    // Seen present at HEAD: moves updated_at, so a removal that read the row earlier cannot revoke it.
+    await env.DB.prepare(`UPDATE skills SET updated_at = MAX(updated_at + 1, ?1) WHERE id = ?2 AND status = 'ACTIVE'`)
+      .bind(Date.now(), current.id)
+      .run();
+    return "kept";
+  }
   const revoked = await env.DB.prepare(
-    `UPDATE skills SET status = 'REVOKED', revoked_by = ?1, revoke_reason = 'removed from main', updated_at = ?2
-      WHERE id = ?3 AND status = 'ACTIVE' RETURNING id`,
+    `UPDATE skills SET status = 'REVOKED', revoked_by = ?1, revoke_reason = 'removed from main', updated_at = MAX(updated_at + 1, ?2)
+      WHERE id = ?3 AND status = 'ACTIVE' AND updated_at = ?4 RETURNING id`,
   )
-    .bind(SYSTEM_AGENT, Date.now(), current.id)
+    .bind(SYSTEM_AGENT, Date.now(), current.id, current.updated_at)
     .first<{ id: number }>();
   return revoked === null ? "kept" : "removed";
 }
@@ -589,7 +596,8 @@ export async function activateSkillsFromPush(
   const result = { activated: [] as string[], mismatched: [] as string[], failed: [] as string[], removed: [] as string[] };
   // Pushes can be delivered late or out of order: reconcile against main's HEAD, never the push SHA.
   const head = env.GITHUB_DEFAULT_BRANCH;
-  const names = new Set(changes.deletes.map(skillNameFromPath).filter((n): n is string => n !== null));
+  // Upserted skill files are checked too: confirming one present protects it from a late removal.
+  const names = new Set([...changes.deletes, ...changes.upserts].map(skillNameFromPath).filter((n): n is string => n !== null));
   if (options.reconcileAll === true) {
     // A truncated push may hide removals: check every active skill against main.
     for (const name of await allActiveNames(env)) names.add(name);

@@ -601,6 +601,26 @@ describe("activation by merge into main", () => {
     expect((await getSkill(env, { name: a.name })).version).toBe("1.1.0");
   });
 
+  it("a removal never revokes the same version restored to main while its absence was being checked", async () => {
+    const a = await activeSkill();
+    const content = a.main.get(a.path) ?? "";
+    a.main.delete(a.path); // removed from main...
+    const racing: SkillFileReader = {
+      getRawFile: a.repo.getRawFile,
+      pathExists: async () => {
+        // ...and restored, unchanged, while the late removal waits: the restore push sees it present.
+        a.main.set(a.path, content);
+        await new Promise((r) => setTimeout(r, 2));
+        await activateSkillsFromPush(env, a.repo, "restore", { upserts: [a.path], deletes: [] });
+        await new Promise((r) => setTimeout(r, 2));
+        return false;
+      },
+    };
+    const late = await activateSkillsFromPush(env, racing, "removal", { upserts: [], deletes: [a.path] });
+    expect(late.removed).toEqual([]);
+    expect(await getSkill(env, { name: a.name })).toMatchObject({ version: "1.0.0" });
+  });
+
   it("reconcileAll checks every active skill: one whose file left main in an unlisted commit is revoked", async () => {
     const gone = await activeSkill();
     const kept = await activeSkill();
