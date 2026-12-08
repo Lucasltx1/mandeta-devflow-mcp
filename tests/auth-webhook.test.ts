@@ -655,6 +655,31 @@ describe("GitHubClient.listPullRequestFiles", () => {
   });
 });
 
+describe("GitHubClient.listPrComments", () => {
+  const client = (fetcher: typeof fetch) =>
+    new GitHubClient({ ...env, GITHUB_TOKEN: "t".repeat(40), GITHUB_REPO_OWNER: "acme", GITHUB_REPO_NAME: "app" } as never, { fetcher });
+  const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+  const page = (n: number, from = 0) =>
+    Array.from({ length: n }, (_, i) => ({ body: `c${from + i}`, html_url: `https://x/c${from + i}`, author_association: "OWNER" }));
+
+  it("reads every page until a short one, keeping body, url and association", async () => {
+    const urls: string[] = [];
+    const comments = await client(async (input) => {
+      const url = new URL(String(input instanceof Request ? input.url : input));
+      urls.push(url.pathname + url.search);
+      return json(url.searchParams.get("page") === "1" ? page(100) : [{ body: null, html_url: "https://x/last", author_association: "NONE" }]);
+    }).listPrComments(7);
+    expect(comments).toHaveLength(101);
+    expect(comments[100]).toEqual({ body: "", url: "https://x/last", authorAssociation: "NONE" });
+    expect(urls).toEqual(["/repos/acme/app/issues/7/comments?per_page=100&page=1", "/repos/acme/app/issues/7/comments?per_page=100&page=2"]);
+  });
+
+  it("refuses a listing it cannot finish (absence could not be proven)", async () => {
+    await expect(client(async () => json(page(100))).listPrComments(7)).rejects.toThrow(/more than 1000 comments/);
+    await expect(client(async () => json([])).listPrComments(0)).rejects.toThrow();
+  });
+});
+
 describe("GitHubClient.listPullRequests", () => {
   const client = (fetcher: typeof fetch) =>
     new GitHubClient({ ...env, GITHUB_TOKEN: "t".repeat(40), GITHUB_REPO_OWNER: "acme", GITHUB_REPO_NAME: "app" } as never, { fetcher });
