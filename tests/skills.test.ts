@@ -15,9 +15,12 @@ import {
   type SkillFileReader,
   type SkillRepoPort,
 } from "../src/services/skills";
+import { coordinatorClient } from "../src/index";
 import { setAgentTier } from "../src/services/rebalancer";
 import { uniqueSlug } from "./helpers";
 
+/** The real coordinator (AgentCoordinatorDO) serializes skill reconciliation, as in production. */
+const locks = coordinatorClient(env);
 const withCode = (code: ServiceError["code"]) => expect.objectContaining({ name: "ServiceError", code });
 const MAIN = "main";
 
@@ -69,7 +72,8 @@ function fakeRepo(opts: { failOn?: FailOn | undefined; beforeComment?: (() => vo
     if (pr === undefined) throw new Error(`no PR #${number}`);
     return pr;
   };
-  const repo: SkillRepoPort = {
+  const repo: SkillRepoPort & SkillFileReader = {
+    locks,
     createBranch: async (branch) => {
       fail("createBranch");
       guard(branch);
@@ -179,6 +183,7 @@ type FakeRepo = ReturnType<typeof fakeRepo>;
 /** A test reader whose existence check follows its file reads (the real one walks the Git tree). */
 const reader = (r: Pick<SkillFileReader, "getRawFile">): SkillFileReader => ({
   getRawFile: r.getRawFile,
+  locks,
   pathExists: async (path, ref) => (await r.getRawFile(path, ref)) !== null,
 });
 
@@ -589,7 +594,7 @@ describe("activation by merge into main", () => {
   it("a removal proves absence with the tree: a raw-file 404 alone revokes nothing", async () => {
     const a = await activeSkill();
     // The Contents API answers 404 (lost access), but the tree walk cannot confirm the absence.
-    const lost: SkillFileReader = { getRawFile: async () => null, pathExists: async () => Promise.reject(new Error("cannot confirm")) };
+    const lost: SkillFileReader = { getRawFile: async () => null, locks, pathExists: async () => Promise.reject(new Error("cannot confirm")) };
     const res = await activateSkillsFromPush(env, lost, "m", { upserts: [], deletes: [a.path] });
     expect(res.removed).toEqual([]);
     expect(res.failed).toContain(a.name);
@@ -602,12 +607,14 @@ describe("activation by merge into main", () => {
     await reviewSkill(env, a.repo, { name: a.name, agent: "claude", verdict: "APPROVED" });
     await reviewSkill(env, a.repo, { name: a.name, agent: "codex", verdict: "APPROVED" });
     a.merge(prop.pullRequest.number);
-    // A late removal of v1 sees the file absent while another delivery activates v2.
+    // A late removal of v1 sees the file absent while another delivery (a later push that does not
+    // list the skill) activates v2 from the APPROVED reconciliation.
     const racing: SkillFileReader = {
       getRawFile: a.repo.getRawFile,
+      locks,
       pathExists: async () => {
         await new Promise((r) => setTimeout(r, 2));
-        await activateSkillsFromPush(env, a.repo, "merge", { upserts: [a.path], deletes: [] });
+        await activateSkillsFromPush(env, a.repo, "later", { upserts: [], deletes: [] });
         await new Promise((r) => setTimeout(r, 2));
         return false;
       },
@@ -617,24 +624,73 @@ describe("activation by merge into main", () => {
     expect((await getSkill(env, { name: a.name })).version).toBe("1.1.0");
   });
 
-  it("a removal never revokes the same version restored to main while its absence was being checked", async () => {
-    const a = await activeSkill();
-    const content = a.main.get(a.path) ?? "";
-    a.main.delete(a.path); // removed from main...
-    const racing: SkillFileReader = {
-      getRawFile: a.repo.getRawFile,
+  /** A reader whose existence check reports `answer` once released: a delivery paused mid-check. */
+  const paused = (base: SkillFileReader, answer: boolean) => {
+    let release!: () => void;
+    let entered!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const inCheck = new Promise<void>((r) => (entered = r));
+    const files: SkillFileReader = {
+      ...base,
       pathExists: async () => {
-        // ...and restored, unchanged, while the late removal waits: the restore push sees it present.
-        a.main.set(a.path, content);
-        await new Promise((r) => setTimeout(r, 2));
-        await activateSkillsFromPush(env, a.repo, "restore", { upserts: [a.path], deletes: [] });
-        await new Promise((r) => setTimeout(r, 2));
-        return false;
+        entered();
+        await gate;
+        return answer;
       },
     };
-    const late = await activateSkillsFromPush(env, racing, "removal", { upserts: [], deletes: [a.path] });
-    expect(late.removed).toEqual([]);
+    return { files, inCheck, release };
+  };
+
+  it("a skill restored to main while a late removal was checking it ends ACTIVE, in either order", async () => {
+    const a = await activeSkill();
+    const content = a.main.get(a.path) ?? "";
+    a.main.delete(a.path);
+    const removal = paused(a.repo, false); // saw the file gone
+    const late = activateSkillsFromPush(env, removal.files, "removal", { upserts: [], deletes: [a.path] });
+    await removal.inCheck;
+    a.main.set(a.path, content); // the same version is merged back
+    const restore = activateSkillsFromPush(env, a.repo, "restore", { upserts: [a.path], deletes: [] });
+    await new Promise((r) => setTimeout(r, 30)); // the restore push waits for the skill's lock
+    removal.release();
+    const [, restored] = await Promise.all([late, restore]);
+    expect(restored.activated).toContain(a.name);
     expect(await getSkill(env, { name: a.name })).toMatchObject({ version: "1.0.0" });
+  });
+
+  it("a late confirmation that a skill was present never keeps a removed skill ACTIVE", async () => {
+    const a = await activeSkill();
+    const edit = paused(a.repo, true); // saw the file still there
+    const early = activateSkillsFromPush(env, edit.files, "edit", { upserts: [a.path], deletes: [] });
+    await edit.inCheck;
+    a.main.delete(a.path); // then it is removed from main
+    const removal = activateSkillsFromPush(env, a.repo, "removal", { upserts: [], deletes: [a.path] });
+    await new Promise((r) => setTimeout(r, 30));
+    edit.release();
+    const [, removed] = await Promise.all([early, removal]);
+    expect(removed.removed).toEqual([a.name]);
+    expect(await listSkills(env)).not.toContainEqual(expect.objectContaining({ name: a.name }));
+  });
+
+  it("a skill whose lock stays taken is reported failed, untouched", async () => {
+    const a = await activeSkill();
+    a.main.delete(a.path);
+    const lock = { path: `.devflow/skill-reconcile/${a.name}`, agent: "system:skills:other" };
+    expect((await locks.acquireFileLock({ ...lock, ttlSec: 60 })).ok).toBe(true);
+    try {
+      const res = await activateSkillsFromPush(env, a.repo, "removal", { upserts: [], deletes: [a.path] }, { lockWaitMs: 300 });
+      expect(res.failed).toContain(a.name);
+      expect((await getSkill(env, { name: a.name })).version).toBe("1.0.0");
+    } finally {
+      await locks.releaseFileLock(lock);
+    }
+  });
+
+  it("a manual revocation is never undone by the file still being in main", async () => {
+    const a = await activeSkill();
+    await revokeSkill(env, a.repo, { name: a.name, agent: "claude", reason: "unsafe" });
+    const res = await activateSkillsFromPush(env, a.repo, "edit", { upserts: [a.path], deletes: [] });
+    expect(res.activated).not.toContain(a.name);
+    expect(await listSkills(env)).not.toContainEqual(expect.objectContaining({ name: a.name }));
   });
 
   it("reconcileAll checks every active skill: one whose file left main in an unlisted commit is revoked", async () => {
@@ -655,11 +711,11 @@ describe("activation by merge into main", () => {
     );
     await env.DB.batch(names.map((n) => stmt.bind(n)));
     const checked = new Set<string>();
-    const head: SkillFileReader = { getRawFile: async () => null, pathExists: async (p) => (checked.add(p), true) };
+    const head: SkillFileReader = { getRawFile: async () => null, locks, pathExists: async (p) => (checked.add(p), true) };
     const res = await activateSkillsFromPush(env, head, "truncated", { upserts: [], deletes: [] }, { reconcileAll: true });
     expect(res.failed).toEqual([]);
     for (const n of names) expect(checked.has(`skills/${n}/SKILL.md`)).toBe(true);
-  });
+  }, 20_000); // 450 skills, each under its own coordinator lock
 
   it("a delayed removal never revokes a skill whose file is back in main", async () => {
     const a = await activeSkill();
