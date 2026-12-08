@@ -492,8 +492,25 @@ export interface SkillActivation {
  * and every APPROVED skill is checked against main at `commitSha` (not only the paths of this
  * push), so a merge whose activation failed or came before the 2nd approval is reconciled later.
  */
-/** Upper bound of active skills a truncated push re-checks against main. */
-const MAX_ACTIVE_RECONCILED = 200;
+/** Active skills read per page when a truncated push re-checks all of them against main. */
+const ACTIVE_RECONCILE_PAGE = 200;
+
+/** Names of every ACTIVE skill, paged by name (keyset), so none is skipped past a page. */
+async function allActiveNames(env: WorkflowEnv): Promise<string[]> {
+  const names: string[] = [];
+  let after = "";
+  for (;;) {
+    const { results } = await env.DB.prepare(
+      `SELECT DISTINCT name FROM skills WHERE status = 'ACTIVE' AND name > ?1 ORDER BY name LIMIT ${ACTIVE_RECONCILE_PAGE}`,
+    )
+      .bind(after)
+      .all<{ name: string }>();
+    for (const r of results) names.push(r.name);
+    const last = results.at(-1);
+    if (last === undefined || results.length < ACTIVE_RECONCILE_PAGE) return names;
+    after = last.name;
+  }
+}
 
 /**
  * Revokes the ACTIVE version of `name` only if main's HEAD provably lacks its file. The row is
@@ -532,8 +549,7 @@ export async function activateSkillsFromPush(
   const names = new Set(changes.deletes.map(skillNameFromPath).filter((n): n is string => n !== null));
   if (options.reconcileAll === true) {
     // A truncated push may hide removals: check every active skill against main.
-    const { results } = await env.DB.prepare(`SELECT name FROM skills WHERE status = 'ACTIVE' LIMIT ${MAX_ACTIVE_RECONCILED}`).all<{ name: string }>();
-    for (const r of results) names.add(r.name);
+    for (const name of await allActiveNames(env)) names.add(name);
   }
   for (const name of names) {
     const outcome = await revokeIfRemoved(env, files, name, head);

@@ -521,6 +521,20 @@ describe("activation by merge into main", () => {
     expect((await getSkill(env, { name: kept.name })).version).toBe("1.0.0");
   });
 
+  it("reconcileAll pages through every active skill, past any single page", async () => {
+    const names = Array.from({ length: 450 }, (_, i) => `page-skill-${String(i).padStart(3, "0")}`);
+    const stmt = env.DB.prepare(
+      `INSERT INTO skills (name, version, status, author_agent, description, content, content_sha)
+       VALUES (?1, '1.0.0', 'ACTIVE', 'grok', 'd', 'c', '${"c".repeat(64)}')`,
+    );
+    await env.DB.batch(names.map((n) => stmt.bind(n)));
+    const checked = new Set<string>();
+    const head: SkillFileReader = { getRawFile: async () => null, pathExists: async (p) => (checked.add(p), true) };
+    const res = await activateSkillsFromPush(env, head, "truncated", { upserts: [], deletes: [] }, { reconcileAll: true });
+    expect(res.failed).toEqual([]);
+    for (const n of names) expect(checked.has(`skills/${n}/SKILL.md`)).toBe(true);
+  });
+
   it("a delayed removal never revokes a skill whose file is back in main", async () => {
     const a = await activeSkill();
     const late = await activateSkillsFromPush(env, refReader({ [a.path]: a.content }, {}), "old-sha", { upserts: [], deletes: [a.path] });

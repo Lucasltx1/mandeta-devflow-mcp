@@ -384,7 +384,7 @@ describe("handleGithubWebhook", () => {
       signature?: string | null;
       skillFiles?: SkillFileReader;
       defer?: (work: Promise<unknown>) => void;
-      reconcile?: () => Promise<unknown>;
+      reconcile?: () => Promise<{ readonly treeTruncated?: boolean }>;
     } = {},
   ): Promise<Response> {
     const body = JSON.stringify(payload);
@@ -503,6 +503,32 @@ describe("handleGithubWebhook", () => {
       const res = await deliver(pushPayload({ commits: many(MAX_PUSH_COMMITS, ["src/a.ts"]) }), { reconcile, skillFiles });
       expect(res.status).toBe(202);
       expect(checked).toContain("skills/trunc-skill/SKILL.md");
+    });
+
+    it("a reconcile that saw a truncated tree fails the delivery: deleted paths stay unknown", async () => {
+      const reconcile = vi.fn(async () => ({ treeTruncated: true }));
+      const res = await deliver(pushPayload({ commits: many(MAX_PUSH_COMMITS, ["src/a.ts"]) }), { reconcile });
+      expect(res.status).toBe(502);
+      expect(await res.text()).toContain("reconcile_incomplete");
+    });
+
+    it("a truncated push whose skill check fails fails the delivery, even when work could be deferred", async () => {
+      const reconcile = vi.fn(async () => ({ treeTruncated: false }));
+      const skillFiles: SkillFileReader = {
+        getRawFile: async () => null,
+        pathExists: async () => Promise.reject(new Error("github down")),
+      };
+      await env.DB.prepare(
+        `INSERT INTO skills (name, version, status, author_agent, description, content, content_sha)
+         VALUES ('trunc-fail-skill', '1.0.0', 'ACTIVE', 'grok', 'd', 'c', '${"b".repeat(64)}')`,
+      ).run();
+      const deferred: Promise<void>[] = [];
+      const res = await deliver(pushPayload({ commits: many(MAX_PUSH_COMMITS, ["src/a.ts"]) }), {
+        reconcile, skillFiles, defer: (p: Promise<unknown>) => { deferred.push(p as Promise<void>); },
+      });
+      expect(res.status).toBe(502);
+      expect(await res.text()).toContain("skills_reconcile_failed");
+      expect(deferred).toEqual([]); // ran before answering, not in the background
     });
 
     it("a push below the cap does not reconcile", async () => {
