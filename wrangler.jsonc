@@ -1,0 +1,16 @@
+{
+  "name": "extensao-mcp",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-08",
+  "d1_databases": [{
+    "binding": "DB",
+    "database_name": "extensao-mcp-db",
+    // Local placeholder. Replace with the provisioned D1 ID before deployment.
+    "database_id": "00000000-0000-0000-0000-000000000000"
+  }],
+  "kv_namespaces": [{
+    "binding": "STATE",
+    // Local placeholder. Replace with the provisioned KV namespace ID before deployment.
+    "id": "00000000000000000000000000000000"
+  }]
+}

@@ -1,0 +1,16 @@
+{
+  "name": "extensao-mcp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "typecheck": "npm run typegen && tsc --noEmit",
+    "typegen": "wrangler types",
+    "db:migrate:local": "wrangler d1 migrations apply extensao-mcp-db --local"
+  },
+  "devDependencies": {
+    "typescript": "7.0.2",
+    "wrangler": "4.171.1"
+  }
+}
