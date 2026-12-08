@@ -3,7 +3,7 @@
  * by the `scope` metadata (`repo-code` | `agent-memory`). Also index_status for the panel/MCP.
  */
 import type { Chunk } from "./chunker";
-import { getTarget, inspectCandidate, PENDING_BLOB_SHA, type TargetEnv, type TargetName } from "./targets";
+import { getTarget, inspectCandidate, PENDING_PREFIX, type TargetEnv, type TargetName } from "./targets";
 
 export const EMBEDDING_MODEL = "@cf/baai/bge-m3";
 export const EMBEDDING_DIMENSIONS = 1024;
@@ -224,7 +224,7 @@ export interface IndexStatus {
 type Totals = { files?: number; chunks?: number; last?: number | null };
 const TOTALS_SQL = (table: "indexed_files" | "indexed_files_next"): string =>
   `SELECT COUNT(*) AS files, COALESCE(SUM(chunk_count), 0) AS chunks, MAX(last_indexed_at) AS last FROM ${table}
-    WHERE blob_sha <> '${PENDING_BLOB_SHA}'`; // a write in flight (or failed midway) is not indexed yet
+    WHERE blob_sha NOT LIKE '${PENDING_PREFIX}%'`; // a write in flight (or failed midway) is not indexed yet
 
 export async function getIndexStatus(env: { readonly DB: D1Database } & TargetEnv): Promise<IndexStatus> {
   const [totals, run, nextTotals] = await env.DB.batch([
