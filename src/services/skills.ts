@@ -326,20 +326,23 @@ async function resendApproval(env: WorkflowEnv, repo: SkillRepoPort, row: SkillR
 }
 
 /**
- * A trusted veto posted after our listing but before our POST is older than the resent approval,
- * so the gate would read the approval as the latest verdict. Re-reads the comments and, if such a
- * veto appeared, deletes the approval and refuses (conflict). A veto posted after the re-read is
- * newer than the approval and wins at the gate by itself. When the re-read fails the approval is
- * deleted too (fail closed): the gate must never act on an unverified resend.
+ * A trusted veto posted (or edited in) after our listing but before our POST is older than the
+ * resent approval, so the gate would read the approval as the latest verdict. Re-reads the comments
+ * and, if such a veto appeared, deletes the approval and refuses (conflict). A veto posted after the
+ * re-read is newer than the approval and wins at the gate by itself. When the re-read fails the
+ * approval is deleted too (fail closed). Accepted risk: a gate run that reads the comments between
+ * our POST and the deletion can still see the approval as the latest verdict (docs/DECISIONS.md).
  */
 async function withdrawIfVetoedMeanwhile(
   repo: SkillRepoPort, number: number, head: string, before: readonly PrComment[], posted: { id: number; url: string },
 ): Promise<void> {
-  const seen = new Set(before.map((c) => c.url));
+  // A comment counts as seen only in the version we listed: an edit (new update time) is new.
+  const version = (c: PrComment): string => `${c.url} ${c.updatedAt}`;
+  const seen = new Set(before.map(version));
   let reason: string | null;
   try {
     const after = await repo.listPrComments(number);
-    const racing = after.some((c) => !seen.has(c.url) && c.url !== posted.url && isGateVeto(c, head));
+    const racing = after.some((c) => !seen.has(version(c)) && c.url !== posted.url && isGateVeto(c, head));
     reason = racing ? `PR #${number} received a CHANGES_REQUESTED verdict while the approval was being resent` : null;
   } catch (error) {
     reason = `could not confirm that PR #${number} has no new veto (${errorMessage(error)})`;
