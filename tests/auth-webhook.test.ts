@@ -13,6 +13,7 @@ import { skillContentSha } from "../src/services/skill-format";
 import type { SkillFileReader } from "../src/services/skills";
 import {
   FILES_PER_MESSAGE,
+  MAX_PUSH_COMMITS,
   buildIndexJobs,
   collectFileChanges,
   handleGithubWebhook,
@@ -378,13 +379,19 @@ describe("handleGithubWebhook", () => {
 
   async function deliver(
     payload: unknown,
-    opts: { event?: string; signature?: string | null; skillFiles?: SkillFileReader; defer?: (work: Promise<unknown>) => void } = {},
+    opts: {
+      event?: string;
+      signature?: string | null;
+      skillFiles?: SkillFileReader;
+      defer?: (work: Promise<unknown>) => void;
+      reconcile?: () => Promise<unknown>;
+    } = {},
   ): Promise<Response> {
     const body = JSON.stringify(payload);
     const headers: Record<string, string> = { "X-GitHub-Event": opts.event ?? "push", "Content-Type": "application/json" };
     const sig = opts.signature === undefined ? await sign(WEBHOOK_SECRET, body) : opts.signature;
     if (sig !== null) headers["X-Hub-Signature-256"] = sig;
-    return handleGithubWebhook(new Request("https://devflow.example.com/webhooks/github", { method: "POST", body, headers }), webhookEnv(), opts.skillFiles, opts.defer);
+    return handleGithubWebhook(new Request("https://devflow.example.com/webhooks/github", { method: "POST", body, headers }), webhookEnv(), opts.skillFiles, opts.defer, opts.reconcile);
   }
 
   const syncRunCount = async (): Promise<number> =>
@@ -445,6 +452,42 @@ describe("handleGithubWebhook", () => {
 
   it("rejects an invalid `after` sha with 400", async () => {
     expect((await deliver(pushPayload({ after: "not-a-sha" }))).status).toBe(400);
+  });
+
+  describe("truncated push (more commits than GitHub sends)", () => {
+    const many = (n: number, paths: string[] = []) =>
+      Array.from({ length: n }, (_, i) => ({ added: i === 0 ? paths : [], modified: [], removed: [] }));
+
+    it("a push at GitHub's 2048-commit cap reconciles from the tree and says so", async () => {
+      const reconcile = vi.fn(async () => ({}));
+      const res = await deliver(pushPayload({ commits: many(MAX_PUSH_COMMITS, ["src/a.ts"]) }), { reconcile });
+      expect(res.status).toBe(202);
+      expect(((await res.json()) as { data: Record<string, unknown> }).data).toMatchObject({ truncated: true });
+      expect(reconcile).toHaveBeenCalledTimes(1);
+      expect(queue.sendBatch).toHaveBeenCalledTimes(1); // the listed paths are still indexed
+    });
+
+    it("a truncated push with no listed file changes still reconciles", async () => {
+      const reconcile = vi.fn(async () => ({}));
+      const res = await deliver(pushPayload({ commits: many(MAX_PUSH_COMMITS) }), { reconcile });
+      expect(res.status).toBe(202);
+      expect(((await res.json()) as { data: Record<string, unknown> }).data).toMatchObject({ truncated: true });
+      expect(reconcile).toHaveBeenCalledTimes(1);
+    });
+
+    it("a failing reconcile never fails the delivery", async () => {
+      const reconcile = vi.fn(async () => Promise.reject(new Error("github down")));
+      const res = await deliver(pushPayload({ commits: many(MAX_PUSH_COMMITS, ["src/a.ts"]) }), { reconcile });
+      expect(res.status).toBe(202);
+      expect(reconcile).toHaveBeenCalledTimes(1);
+    });
+
+    it("a push below the cap does not reconcile", async () => {
+      const reconcile = vi.fn(async () => ({}));
+      const res = await deliver(pushPayload({ commits: many(MAX_PUSH_COMMITS - 1, ["src/a.ts"]) }), { reconcile });
+      expect(((await res.json()) as { data: Record<string, unknown> }).data).not.toHaveProperty("truncated");
+      expect(reconcile).not.toHaveBeenCalled();
+    });
   });
 
   describe("skill activation (task 19)", () => {
