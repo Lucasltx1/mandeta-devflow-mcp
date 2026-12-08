@@ -1,0 +1,65 @@
+# SPEC — Extensão MCP (Roteador Automático de Agentes)
+
+## Objetivo
+Construir um roteador automático de tarefas integrado ao ecossistema MCP (`devflow-cloud`) rodando na nuvem da Cloudflare (Workers + D1 + KV), capaz de distribuir tarefas entre agentes principais (`claude`, `codex`, `antigravity`) e agentes/modelos externos (ex.: GitHub Copilot), considerando especialidade, complexidade, custo/limite de cota e garantindo revisão cruzada obrigatória por outra família.
+
+## Usuários
+- **Orquestrador / Desenvolvedor:** Cadastra agentes, acompanha cotas, visualiza fila de tarefas e revisões em um painel leve.
+- **Agentes (Workers/CLI/MCP):** Consultam próximas tarefas atribuídas, reportam consumo de cota e submetem PRs para revisão.
+
+## Requisitos funcionais
+1. **Registro de agentes e capacidades:** Cadastrar agentes com `id`, `family` (`claude`, `codex`, `antigravity`, `copilot`, etc.), `specialties` (ex.: `ui`, `crud`, `security`, `tests`, `docs`), `max_weight` (`light`, `heavy`) e `daily_quota`.
+2. **Motor de roteamento automático:** Ao receber uma tarefa, calcular o melhor agente disponível com base em:
+   - Match de especialidade (`kind` / tags da tarefa).
+   - Complexidade (`light` vs `heavy`).
+   - Cota disponível (priorizar agentes ociosos ou com menor uso relativo no período).
+3. **Revisão cruzada obrigatória:** Toda tarefa concluída deve ser atribuída automaticamente a um revisor de **outra família** diferente da do implementador.
+4. **Integração GitHub + Cloudflare:** Receber webhooks de PR/push do GitHub para atualizar status de tarefas e disparar atribuição de revisão.
+5. **Painel de status (UI):** Tela web estática simples para visualizar agentes ativos, cotas consumidas, fila de tarefas e histórico de roteamento.
+
+## Requisitos não funcionais
+- Baixa latência na borda (Cloudflare Workers).
+- Persistência transacional em Cloudflare D1 e cache de cotas em Cloudflare KV.
+- Segurança: validação de assinatura HMAC nos webhooks do GitHub e autenticação por Bearer token nos endpoints administrativos.
+
+## Arquitetura
+- **Cloudflare Worker (TypeScript):** API REST, motor de roteamento, adaptador para agentes externos (ex.: GitHub Copilot) e receptor de webhooks do GitHub.
+- **Cloudflare D1 (SQLite):** Armazenamento de `agents`, `tasks`, `routing_logs` e `quotas`.
+- **Cloudflare KV:** Cache rápido de estado/disponibilidade e contadores de rate-limit.
+- **Frontend estático (HTML/CSS/JS):** Painel de monitoramento servido via Cloudflare Pages ou Assets do Worker.
+
+## Modelo de dados (D1)
+- `agents`: `id` (TEXT PK), `name` (TEXT), `family` (TEXT), `specialties` (TEXT JSON), `max_weight` (TEXT), `daily_quota` (INTEGER), `used_quota` (INTEGER), `active` (INTEGER).
+- `tasks`: `id` (TEXT PK), `title` (TEXT), `kind` (TEXT), `weight` (TEXT), `status` (TEXT), `assignee_id` (TEXT), `reviewer_id` (TEXT), `pr_url` (TEXT), `created_at` (TEXT).
+- `routing_logs`: `id` (TEXT PK), `task_id` (TEXT), `selected_agent_id` (TEXT), `reason` (TEXT), `score` (REAL), `created_at` (TEXT).
+
+## Endpoints
+- `GET /health` — Status do Worker e D1.
+- `GET /agents` e `POST /agents` — Listar e cadastrar/atualizar agentes e cotas.
+- `POST /route` — Recebe metadados da tarefa e retorna o agente e revisor escolhidos, registrando em `routing_logs`.
+- `POST /tasks/:id/complete` — Marca implementação como concluída e aciona atribuição do revisor de outra família.
+- `POST /webhooks/github` — Recebe eventos de PR do GitHub (com validação HMAC).
+- `GET /dashboard/data` — Dados agregados para o painel web.
+
+## Interface
+- **Painel de Roteamento (única página com 3 seções):**
+  1. **Cards de Agentes:** Nome, família, especialidades, barra de progresso da cota diária e badge de status (`disponível`, `ocupado`, `esgotado`).
+  2. **Fila de Tarefas e Revisões:** Tabela com tarefa, peso (`light`/`heavy`), implementador, revisor e status.
+  3. **Log de Decisões:** Lista das últimas atribuições mostrando o motivo/score do roteamento.
+- **Estados:** Loading skeleton, estado vazio ("Nenhuma tarefa na fila") e alerta visual quando um agente atingir >= 90% da cota.
+
+## Stack e comandos
+- **Stack:** TypeScript, Cloudflare Workers (`wrangler`), Cloudflare D1, Cloudflare KV, HTML/CSS/JS vanilla.
+- **Execução local:** `npx wrangler dev`
+- **Testes:** `npm test` (Vitest)
+- **Deploy:** `npx wrangler deploy`
+- **Convenções:** Sem secrets no código; usar `wrangler secret put` para tokens e chaves HMAC.
+
+## Fora de escopo
+- Machine learning para predição de tempo de tarefa.
+- Suporte a GitLab/Bitbucket no MVP (apenas GitHub).
+- Execução direta de LLMs dentro do Worker (o Worker apenas roteia e adapta).
+
+## Riscos
+- **Cota dessincronizada:** Mitigado com reset diário e atualização via KV + D1.
+- **Falta de revisor disponível:** Se todas as outras famílias estiverem sem cota, o roteador deve colocar a revisão em fila de espera em vez de atribuir à mesma família.
