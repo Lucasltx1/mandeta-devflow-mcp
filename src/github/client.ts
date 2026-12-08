@@ -497,14 +497,18 @@ export class GitHubClient {
     return { pullRequests, page, nextPage: prs.length === perPage && page < MAX_PR_PAGE ? page + 1 : null };
   }
 
-  /** Head commit and state of one PR (review_task binds its verdict to the head SHA). */
-  async getPullRequestHead(rawNumber: number): Promise<{ number: number; headSha: string; state: string; merged: boolean }> {
-    const number = validatePositiveInt(rawNumber, "number");
-    const pr = await this.request<{ number: number; state: string; merged?: boolean; head: { sha: string } }>(
+  private readPullRequest(number: number) {
+    return this.request<{ number: number; state: string; merged?: boolean; head: { sha: string }; base: { sha: string } }>(
       "GET",
       this.repoPath(`/pulls/${number}`),
     );
-    if (!SHA_RE.test(pr.head.sha)) throw new GitHubApiError(502, "pull request head sha is malformed", `/pulls/${number}`);
+  }
+
+  /** Head commit and state of one PR (review_task binds its verdict to the head SHA). */
+  async getPullRequestHead(rawNumber: number): Promise<{ number: number; headSha: string; state: string; merged: boolean }> {
+    const number = validatePositiveInt(rawNumber, "number");
+    const pr = await this.readPullRequest(number);
+    if (!SHA_RE.test(pr.head?.sha)) throw new GitHubApiError(502, "pull request head sha is malformed", `/pulls/${number}`);
     return { number: pr.number, headSha: pr.head.sha.toLowerCase(), state: pr.state, merged: pr.merged ?? false };
   }
 
@@ -528,14 +532,21 @@ export class GitHubClient {
   async getPrDiff(rawNumber: number, options: { maxBytes?: number } = {}): Promise<PrDiff> {
     const number = validatePositiveInt(rawNumber, "number");
     const maxBytes = options.maxBytes ?? DEFAULT_DIFF_MAX_BYTES;
-    const diff = await this.request<string>("GET", this.repoPath(`/pulls/${number}`), {
+    const pr = await this.readPullRequest(number);
+    if (!SHA_RE.test(pr.head?.sha) || !SHA_RE.test(pr.base?.sha)) {
+      throw new GitHubApiError(502, "pull request base or head sha is malformed", `/pulls/${number}`);
+    }
+    const headSha = pr.head.sha.toLowerCase();
+    const baseSha = pr.base.sha.toLowerCase();
+    // Compare immutable commits so a concurrent push cannot change the diff paired with headSha.
+    const diff = await this.request<string>("GET", this.repoPath(`/compare/${baseSha}...${headSha}`), {
       accept: "application/vnd.github.diff",
       text: true,
     });
     const bytes = encoder.encode(diff);
-    if (bytes.length <= maxBytes) return { number, diff, truncated: false, totalBytes: bytes.length };
+    if (bytes.length <= maxBytes) return { number, headSha, diff, truncated: false, totalBytes: bytes.length };
     const cut = new TextDecoder().decode(bytes.slice(0, maxBytes)).replace(/�$/, "");
-    return { number, diff: cut, truncated: true, totalBytes: bytes.length };
+    return { number, headSha, diff: cut, truncated: true, totalBytes: bytes.length };
   }
 
   // ------------------------------------------------------------------ writes (guarded)

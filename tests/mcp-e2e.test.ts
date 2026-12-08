@@ -265,7 +265,7 @@ describe("/mcp full workflow", () => {
     };
     expect((await tool("review_task", { ...review, website_security_evidence: { ...evidence, privacy: " " } })).isError).toBe(true);
     const approved = await ok<{ task: { status: string; reviewFeedback: string } }>("review_task", {
-      ...review, website_security_evidence: evidence,
+      ...review, head_sha: PR_HEAD_SHA, website_security_evidence: evidence,
     });
     expect(approved.task.status).toBe("COMPLETE");
     expect(approved.task.reviewFeedback).toContain(evidence.privacy);
@@ -397,7 +397,7 @@ describe("/mcp full workflow", () => {
     expect(bad.isError).toBe(true);
   });
 
-  it("complete_task → REVIEW → review_task posts the verdict on the PR and closes the task", async () => {
+  it("review_task rejects a new PR head until its diff is reviewed", async () => {
     const slug = uniqueSlug("review");
     await ok("create_project", { slug, name: "Review", tasks: [{ title: "Feature", assignee: "claude" }] });
     await ok("claim_task", { project_slug: slug, task: 1, agent: "claude" });
@@ -418,17 +418,38 @@ describe("/mcp full workflow", () => {
     expect(self.text).toContain("forbidden");
     expect(gh.prComments).toEqual([]);
 
+    const diff = await ok<{ headSha: string; diff: string }>("get_pr_diff", { number: 9 });
+    expect(diff.headSha).toBe(PR_HEAD_SHA);
+    expect(diff.diff).toContain("diff for " + PR_HEAD_SHA);
+    const review = { project_slug: slug, task: 1, agent: "codex", verdict: "APPROVED" };
+    expect((await tool("review_task", review)).text).toMatch(/^invalid_input: .*head_sha/);
+
+    const newHead = "f".repeat(40);
+    gh.pr.headSha = newHead;
+    const stale = await tool("review_task", { ...review, head_sha: diff.headSha });
+    expect(stale.isError).toBe(true);
+    expect(stale.text).toMatch(/^conflict:/);
+    expect(stale.text).toContain(newHead);
+    expect(gh.prComments).toEqual([]);
+    const status = await ok<{ tasks: { status: string }[] }>("project_status", { project_slug: slug });
+    expect(status.tasks[0]?.status).toBe("REVIEW");
+
+    const truncated = await ok<{ diff: string }>("get_pr_diff", { number: 9, max_bytes: 1024 });
+    expect(truncated).toMatchObject({ headSha: newHead, truncated: true });
+    expect(truncated.diff).toHaveLength(1024);
+    const updated = await ok<{ headSha: string }>("get_pr_diff", { number: 9 });
     const reviewed = await ok<{ task: { status: string; reviewer: string }; comment: { url: string } }>("review_task", {
       project_slug: slug,
       task: 1,
       agent: "codex",
       verdict: "APPROVED",
       feedback: "ok",
+      head_sha: updated.headSha,
     });
     expect(reviewed.task).toMatchObject({ status: "COMPLETE", reviewer: "codex" });
     expect(reviewed.comment.url).toContain("/pull/9#issuecomment-");
     expect(gh.prComments).toHaveLength(1);
-    expect(gh.prComments[0]?.body.split("\n")[0]).toBe(`devflow-review: APPROVED ${PR_HEAD_SHA} by codex`);
+    expect(gh.prComments[0]?.body.split("\n")[0]).toBe(`devflow-review: APPROVED ${newHead} by codex`);
   });
 
   it("save_memory → semantic_search (agent-memory) → query_memory", async () => {
@@ -639,7 +660,7 @@ describe("/mcp agent-bound credentials (MCP_AGENT_TOKENS)", () => {
     expect(forged.text).toMatch(/^forbidden: /);
     expect(gh.prComments).toEqual([]);
 
-    const real = await as(CODEX_TOKEN, "review_task", { project_slug: slug, task: 1, agent: "codex", verdict: "APPROVED", feedback: "ok" });
+    const real = await as(CODEX_TOKEN, "review_task", { project_slug: slug, task: 1, agent: "codex", verdict: "APPROVED", feedback: "ok", head_sha: PR_HEAD_SHA });
     expect(real.isError).toBe(false);
     expect(real.data).toMatchObject({ task: { status: "COMPLETE", reviewer: "codex" } });
   });

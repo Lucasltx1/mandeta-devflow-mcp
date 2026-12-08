@@ -108,6 +108,7 @@ export interface PullRequestSummary {
 
 export interface PrDiff {
   readonly number: number;
+  readonly headSha: string;
   readonly diff: string;
   readonly truncated: boolean;
   readonly totalBytes: number;

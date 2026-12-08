@@ -80,6 +80,7 @@ Estado transacional no **Durable Object (`AgentCoordinatorDO`)**:
 ## Fluxo de revisão e entrega
 
 - **Camada 1 — CI** (`.github/workflows/ci.yml`): `npm run typecheck` e `npm test` em todo PR.
+- **SHA revisado**: para tarefas com PR, `review_task` exige em `head_sha` o SHA completo retornado como `headSha` por `get_pr_diff`, inclusive após merge. O diff compara os SHAs fixos da base e do head. Se o head atual divergir, a ferramenta retorna `conflict` com o SHA atual e mantém a tarefa em `REVIEW` sem publicar veredito. Tarefas sem PR continuam sem exigir o campo.
 - **Revisão por IA**: `review_task` e `review_skill` registram os vereditos e preservam as regras do workflow de tarefas e skills. O deploy automático dispensa aprovação, mas um veredito confiável e vigente de CHANGES_REQUESTED ainda bloqueia.
 - **Só conta o que veio antes do merge**: o release gate (inclusive a checagem do head no recovery) ignora vereditos `devflow-review:` publicados ou editados depois do `merged_at` do PR. Um veredito que corre com o merge, ou chega depois, não libera nem bloqueia; vale como registro pós-merge.
 - **Limites da revisão**: o identificador `agent` é autodeclarado por clientes com acesso administrativo. O Worker continua bloqueando marcadores de revisão em `comment_pr` e alterações em `.github/` via `commit_files`.

@@ -91,6 +91,7 @@ export const PR_HEAD_SHA = "d".repeat(40);
 export function fakeGitHub(options: { defaultBranch?: string; files?: Record<string, string> } = {}) {
   const files = options.files ?? {};
   const calls: { method: string; path: string }[] = [];
+  const pr = { headSha: PR_HEAD_SHA, baseSha: "b".repeat(40) };
   const prComments: { number: number; body: string }[] = [];
   const json = (body: unknown, status = 200): Response =>
     new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
@@ -105,7 +106,11 @@ export function fakeGitHub(options: { defaultBranch?: string; files?: Record<str
     }
     const pull = /^\/repos\/acme\/app\/pulls\/(\d+)$/.exec(url.pathname);
     if (pull !== null && request.method === "GET") {
-      return json({ number: Number(pull[1]), state: "open", merged: false, head: { sha: PR_HEAD_SHA } });
+      return json({ number: Number(pull[1]), state: "open", merged: false, head: { sha: pr.headSha }, base: { sha: pr.baseSha } });
+    }
+    const comparison = /^\/repos\/acme\/app\/compare\/([0-9a-f]{40})\.\.\.([0-9a-f]{40})$/.exec(url.pathname);
+    if (request.method === "GET" && comparison !== null && comparison[1] === pr.baseSha) {
+      return new Response("diff for " + comparison[2] + "\n" + "x".repeat(1024));
     }
     const comment = /^\/repos\/acme\/app\/issues\/(\d+)\/comments$/.exec(url.pathname);
     if (comment !== null && request.method === "POST") {
@@ -124,5 +129,5 @@ export function fakeGitHub(options: { defaultBranch?: string; files?: Record<str
     }
     return json({ message: "Not Found" }, 404);
   };
-  return { fetcher, calls, prComments, writes: () => calls.filter((c) => c.method !== "GET") };
+  return { fetcher, calls, pr, prComments, writes: () => calls.filter((c) => c.method !== "GET") };
 }

@@ -105,7 +105,7 @@ async function recordVerdict(env: WorkflowEnv, task: Task, agent: string, verdic
 export async function reviewTask(
   env: WorkflowEnv,
   pulls: PullRequestPort,
-  input: { project_slug: unknown; task?: unknown; agent: unknown; verdict: unknown; feedback?: unknown; website_security_evidence?: unknown },
+  input: { project_slug: unknown; task?: unknown; agent: unknown; verdict: unknown; head_sha?: unknown; feedback?: unknown; website_security_evidence?: unknown },
 ): Promise<ReviewResult> {
   const agent = agentId(input.agent);
   const verdict = oneOf(input.verdict, "verdict", REVIEW_VERDICTS);
@@ -130,7 +130,16 @@ export async function reviewTask(
   if (head !== null && head.state !== "open" && head.merged !== true) {
     throw new ServiceError("conflict", `task ${task.seq} PR #${prNumber} was closed without merge; review open or merged pull requests`);
   }
-  const headSha = head === null ? null : head.headSha;
+  let headSha: string | null = null;
+  if (head !== null) {
+    if (typeof input.head_sha !== "string" || !/^[0-9a-f]{40}$/i.test(input.head_sha)) {
+      throw invalid("head_sha must be the full 40-character headSha returned by get_pr_diff for this pull request");
+    }
+    headSha = input.head_sha.toLowerCase();
+    if (headSha !== head.headSha) {
+      throw new ServiceError("conflict", `PR #${prNumber} head changed to ${head.headSha}; fetch the diff and review it again`, { headSha: head.headSha });
+    }
+  }
   const postMerge = head !== null && head.state !== "open";
 
   await recordVerdict(env, task, agent, verdict, feedback);
@@ -156,7 +165,7 @@ export async function reviewTask(
     log.warn("task.review_comment_failed", { taskId: task.id, pr: prNumber, error });
     const reason = error instanceof Error ? error.message : "unknown error";
     // comment_pr refuses verdicts, so only the operator can post this line by hand.
-    const verdictLine = formatVerdictComment(verdict, headSha, agent, task, feedback).split("\n", 1)[0] ?? "";
+    const verdictLine = formatVerdictComment(verdict, headSha, agent, task, feedback, postMerge).split("\n", 1)[0] ?? "";
     return {
       task: reviewed,
       comment: null,
