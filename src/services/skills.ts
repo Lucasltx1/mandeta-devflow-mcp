@@ -377,7 +377,7 @@ function isGateVeto(c: PrComment, head: string): boolean {
 
 export async function reviewSkill(
   env: WorkflowEnv,
-  repo: SkillRepoPort,
+  repo: SkillRepoPort & { readonly locks: SkillLocks },
   input: { name: unknown; agent: unknown; verdict: unknown; feedback?: unknown },
 ): Promise<SkillReviewResult> {
   const agent = agentId(input.agent);
@@ -423,7 +423,7 @@ export async function reviewSkill(
   // main may already hold the approved content (same file merged by another PR while this one is open).
   // A PR merged before its 2nd approval is closed, so verifiedHead refuses that approval: skills need
   // both reviews before the merge, and such a proposal is revoked and proposed again.
-  const activated = status === "APPROVED" && (await tryActivate(env, repo, updated, env.GITHUB_DEFAULT_BRANCH)) === "activated";
+  const activated = status === "APPROVED" && (await activateLocked(env, repo, updated, env.GITHUB_DEFAULT_BRANCH, SKILL_LOCK_WAIT_MS)) === "activated";
   return { skill: toSkill(activated ? { ...updated, status: "ACTIVE" } : updated), comment, commentError, activated };
 }
 
@@ -544,15 +544,21 @@ export interface SkillActivation {
 /** Active skills read per page when a truncated push re-checks all of them against main. */
 const ACTIVE_RECONCILE_PAGE = 200;
 
-/** Names of every ACTIVE skill, paged by name (keyset), so none is skipped past a page. */
-async function allActiveNames(env: WorkflowEnv): Promise<string[]> {
+/**
+ * Names a truncated push re-checks, paged by name (keyset) so none is skipped past a page: every
+ * ACTIVE skill (its file may be gone) and every skill the system revoked for its removal (its file
+ * may be back).
+ */
+async function allReconciledNames(env: WorkflowEnv): Promise<string[]> {
   const names: string[] = [];
   let after = "";
   for (;;) {
     const { results } = await env.DB.prepare(
-      `SELECT DISTINCT name FROM skills WHERE status = 'ACTIVE' AND name > ?1 ORDER BY name LIMIT ${ACTIVE_RECONCILE_PAGE}`,
+      `SELECT DISTINCT name FROM skills
+        WHERE (status = 'ACTIVE' OR (status = 'REVOKED' AND revoked_by = ?2 AND revoke_reason = ?3)) AND name > ?1
+        ORDER BY name LIMIT ${ACTIVE_RECONCILE_PAGE}`,
     )
-      .bind(after)
+      .bind(after, SYSTEM_AGENT, REMOVED_FROM_MAIN)
       .all<{ name: string }>();
     for (const r of results) names.push(r.name);
     const last = results.at(-1);
@@ -564,13 +570,26 @@ async function allActiveNames(env: WorkflowEnv): Promise<string[]> {
 type PresenceOutcome = "removed" | "restored" | "kept" | "failed";
 
 /**
+ * Promotes an APPROVED version under its skill's lock, so its read of main and its write cannot
+ * straddle a removal settled by another delivery. A lock that stays taken reports "failed".
+ */
+async function activateLocked(
+  env: WorkflowEnv, files: Pick<SkillFileReader, "getRawFile" | "locks">, row: SkillRow, ref: string, waitMs: number,
+): Promise<ActivationOutcome> {
+  const outcome = await withSkillLock(files.locks, row.name, waitMs, () => tryActivate(env, files, row, ref));
+  if (outcome !== "busy") return outcome;
+  log.warn("skills.reconcile_busy", { name: row.name });
+  return "failed";
+}
+
+/**
  * Runs `fn` holding the coordinator lock of skill `name`, so two deliveries never reconcile the
  * same skill at once: the later one reads main's HEAD after the earlier one wrote, whatever the
  * order. "busy" when the lock stays taken for `waitMs`.
  */
-async function withSkillLock(
-  locks: SkillLocks, name: string, waitMs: number, fn: () => Promise<PresenceOutcome>,
-): Promise<PresenceOutcome | "busy"> {
+async function withSkillLock<T>(
+  locks: SkillLocks, name: string, waitMs: number, fn: () => Promise<T>,
+): Promise<T | "busy"> {
   const path = `.devflow/skill-reconcile/${name}`;
   const holder = `${SYSTEM_AGENT}:skills:${crypto.randomUUID()}`;
   const deadline = Date.now() + waitMs;
@@ -624,13 +643,11 @@ const REMOVED_FROM_MAIN = "removed from main";
 
 /** Re-activates the latest version revoked for its removal when main holds that exact content again. */
 async function restoreIfBack(env: WorkflowEnv, files: SkillFileReader, name: string, head: string): Promise<PresenceOutcome> {
-  const removed = await env.DB.prepare(
-    `SELECT ${COLUMNS} FROM skills WHERE name = ?1 AND status = 'REVOKED' AND revoked_by = ?2 AND revoke_reason = ?3
-      ORDER BY updated_at DESC, id DESC LIMIT 1`,
-  )
-    .bind(name, SYSTEM_AGENT, REMOVED_FROM_MAIN)
+  // Only the latest revocation counts: a later manual revocation (or a newer version) wins over it.
+  const removed = await env.DB.prepare(`SELECT ${COLUMNS} FROM skills WHERE name = ?1 AND status = 'REVOKED' ORDER BY updated_at DESC, id DESC LIMIT 1`)
+    .bind(name)
     .first<SkillRow>();
-  if (removed === null) return "kept";
+  if (removed === null || removed.revoked_by !== SYSTEM_AGENT || removed.revoke_reason !== REMOVED_FROM_MAIN) return "kept";
   let sha: string | null;
   try {
     sha = await fileSha(files, skillPath(name), head);
@@ -672,7 +689,7 @@ export async function activateSkillsFromPush(
   const names = new Set([...changes.deletes, ...changes.upserts].map(skillNameFromPath).filter((n): n is string => n !== null));
   if (options.reconcileAll === true) {
     // A truncated push may hide removals: check every active skill against main.
-    for (const name of await allActiveNames(env)) names.add(name);
+    for (const name of await allReconciledNames(env)) names.add(name);
   }
   const queue = [...names];
   const worker = async (): Promise<void> => {
@@ -690,7 +707,8 @@ export async function activateSkillsFromPush(
   const { results: approved } = await env.DB.prepare(
     `SELECT ${COLUMNS} FROM skills WHERE status = 'APPROVED' ORDER BY updated_at DESC LIMIT ${MAX_APPROVED_CHECKED}`,
   ).all<SkillRow>();
-  const outcomes = await Promise.all(approved.map(async (row) => [row, await tryActivate(env, files, row, head)] as const));
+  const wait = options.lockWaitMs ?? SKILL_LOCK_WAIT_MS;
+  const outcomes = await Promise.all(approved.map(async (row) => [row, await activateLocked(env, files, row, head, wait)] as const));
   for (const [row, outcome] of outcomes) {
     if (outcome === "activated") result.activated.push(row.name);
     if (outcome === "mismatch") result.mismatched.push(row.name);
