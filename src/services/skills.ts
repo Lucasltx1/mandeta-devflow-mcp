@@ -336,8 +336,8 @@ async function resendApproval(env: WorkflowEnv, repo: SkillRepoPort, row: SkillR
 async function withdrawIfVetoedMeanwhile(
   repo: SkillRepoPort, number: number, head: string, before: readonly PrComment[], posted: { id: number; url: string },
 ): Promise<void> {
-  // A comment counts as seen only in the version we listed: an edit (new update time) is new.
-  const version = (c: PrComment): string => `${c.url} ${c.updatedAt}`;
+  // A comment counts as seen only in the version we listed: any edit (time or body) is new.
+  const version = (c: PrComment): string => JSON.stringify([c.url, c.updatedAt, c.body]);
   const seen = new Set(before.map(version));
   let reason: string | null;
   try {

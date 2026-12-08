@@ -153,12 +153,13 @@ function fakeRepo(opts: { failOn?: FailOn | undefined; beforeComment?: (() => vo
     },
     /** A comment someone else posts on the PR (a human, by default a trusted OWNER). */
     /** Someone edits an existing comment (its update time moves past every comment so far). */
-    editComment: (url: string, body: string): void => {
+    editComment: (url: string, body: string, opts2: { sameSecond?: boolean } = {}): void => {
       const i = Number(url.split("#c")[1]) - 1;
       const c = comments[i];
       if (c === undefined) throw new Error(`no comment ${url}`);
       c.body = body;
-      c.editedAt = comments.length + 1000;
+      // GitHub reports update times in whole seconds: an edit within the same second keeps it.
+      if (opts2.sameSecond !== true) c.editedAt = comments.length + 1000;
     },
     humanComment: (number: number, body: string, association = "OWNER"): void => {
       comments.push({ number, body, association });
@@ -420,6 +421,21 @@ describe("review_skill", () => {
     p.beforeComment(() => {
       p.beforeComment(undefined);
       p.editComment(note?.url ?? "", "devflow-review: CHANGES_REQUESTED");
+    });
+    await expect(reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" })).rejects.toEqual(withCode("conflict"));
+    expect((await p.repo.listPrComments(p.pr)).map((c) => c.body)).toEqual(["devflow-review: CHANGES_REQUESTED"]);
+  });
+
+  it("an edit into a veto within the same second (same update time) still withdraws the resend", async () => {
+    const p = await proposed(freshAuthor(), fakeRepo({ failOn: "commentPr" }));
+    await reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
+    await reviewSkill(env, p.repo, { name: p.name, agent: "codex", verdict: "APPROVED" });
+    p.failOn(undefined);
+    p.humanComment(p.pr, "looks fine so far");
+    const [note] = await p.repo.listPrComments(p.pr);
+    p.beforeComment(() => {
+      p.beforeComment(undefined);
+      p.editComment(note?.url ?? "", "devflow-review: CHANGES_REQUESTED", { sameSecond: true });
     });
     await expect(reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" })).rejects.toEqual(withCode("conflict"));
     expect((await p.repo.listPrComments(p.pr)).map((c) => c.body)).toEqual(["devflow-review: CHANGES_REQUESTED"]);
