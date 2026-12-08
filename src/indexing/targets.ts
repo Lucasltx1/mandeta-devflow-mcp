@@ -27,6 +27,8 @@ export const DEFAULT_EMBEDDING_MODEL = "@cf/baai/bge-m3";
 const TABLES = { active: "indexed_files", next: "indexed_files_next" } as const;
 /** blob_sha prefix of a row whose path is leased by a writer (path-lease.ts): never a real blob. */
 export const PENDING_PREFIX = "pending:";
+/** Any blob_sha starting with this is a write in flight, also the tokenless 'pending' of older rows. */
+export const PENDING_MARK = "pending";
 export type IndexedFilesTable = (typeof TABLES)[TargetName];
 
 export interface TargetEnv {

@@ -14,7 +14,7 @@ import {
 } from "../src/indexing/queue-consumer";
 import { ConfigError } from "../src/env";
 import { parseGoldenQueries, scoreHits, vectorEval } from "../src/indexing/eval";
-import { PathBusyError } from "../src/indexing/path-lease";
+import { LEASE_MS, MAX_CONSUMER_WALL_MS, PathBusyError } from "../src/indexing/path-lease";
 import { codeVectorIds, getIndexStatus, SearchInputError, semanticSearch } from "../src/indexing/search";
 import { parseTargetName } from "../src/indexing/targets";
 import { backfillMemoryVectors, saveMemory } from "../src/services/memory";
@@ -382,6 +382,55 @@ describe("indexing pipeline", () => {
     const row = await env.DB.prepare("SELECT blob_sha, chunk_count FROM indexed_files WHERE path = 'src/a.ts'").first<{ blob_sha: string; chunk_count: number }>();
     expect(row).toEqual({ blob_sha: blobSha("export const tiny = 1;\n"), chunk_count: 1 });
     expect(h.vectors.size).toBe(1); // the bigger first version left no orphan
+  });
+
+  it("a live writer can never lose its lease: it outlasts the longest a consumer may run", () => {
+    expect(LEASE_MS).toBeGreaterThan(MAX_CONSUMER_WALL_MS);
+  });
+
+  it("a busy path retries when the lease expires, so retries never run out before an abandoned lease does", async () => {
+    const h = harness({ "src/a.ts": "x\n" });
+    const startedAt = Date.now() - 5 * 60_000; // a writer that died 5 minutes ago
+    await env.DB.prepare("INSERT INTO indexed_files (path, blob_sha, chunk_count, size_bytes, last_indexed_at) VALUES ('src/a.ts', 'pending:dead', 2, 0, ?1)")
+      .bind(startedAt)
+      .run();
+    vi.stubGlobal("fetch", h.fetcher);
+    const delays: number[] = [];
+    const message = {
+      id: "busy-1",
+      attempts: 1,
+      body: { type: "index_files", syncRunId: 0, commitSha: COMMIT, upserts: ["src/a.ts"], deletes: [] },
+      ack: () => delays.push(-1),
+      retry: (o: { delaySeconds: number }) => delays.push(o.delaySeconds),
+    };
+    await handleIndexBatch({ messages: [message] } as unknown as MessageBatch<IndexJobMessage>, h.env);
+    const remaining = (startedAt + LEASE_MS - Date.now()) / 1000;
+    expect(delays).toHaveLength(1);
+    expect(delays[0]).toBeGreaterThanOrEqual(Math.floor(remaining));
+    expect(delays[0]).toBeLessThanOrEqual(Math.ceil(remaining) + 5);
+    vi.unstubAllGlobals();
+  });
+
+  it("a legacy 'pending' row (before leases had a token) is never counted, and is taken over once old", async () => {
+    const h = harness({ "src/a.ts": "export const a = 1;\n" });
+    await env.DB.prepare("INSERT INTO indexed_files (path, blob_sha, chunk_count, size_bytes, last_indexed_at) VALUES ('src/a.ts', 'pending', 3, 9, ?1)")
+      .bind(Date.now() - LEASE_MS - 1)
+      .run();
+    for (const id of await codeVectorIds("src/a.ts", 3)) h.vectors.set(id, { id, values: [], metadata: { scope: "repo-code" } });
+    expect(await getIndexStatus(h.env)).toMatchObject({ filesIndexed: 0, chunksTotal: 0 });
+    await processIndexJob(h.env, h.github, { type: "index_files", syncRunId: 0, commitSha: COMMIT, upserts: ["src/a.ts"], deletes: [] });
+    expect(await indexedRows()).toEqual([{ path: "src/a.ts", chunk_count: 1 }]);
+    expect(h.vectors.size).toBe(1); // the legacy intent's extra ids were tracked and deleted
+  });
+
+  it("a fresh legacy 'pending' row is a live writer: the path is busy, not taken over", async () => {
+    const h = harness({ "src/a.ts": "export const a = 1;\n" });
+    await env.DB.prepare("INSERT INTO indexed_files (path, blob_sha, chunk_count, size_bytes, last_indexed_at) VALUES ('src/a.ts', 'pending', 3, 9, ?1)")
+      .bind(Date.now() - 60_000)
+      .run();
+    const job = { type: "index_files" as const, syncRunId: 0, commitSha: COMMIT, upserts: ["src/a.ts"], deletes: [] };
+    await expect(processIndexJob(h.env, h.github, job)).rejects.toBeInstanceOf(PathBusyError);
+    expect(await indexedRows()).toEqual([{ path: "src/a.ts", chunk_count: 3 }]);
   });
 
   it("a failed write expires its lease, so the retry is not blocked", async () => {

@@ -44,8 +44,6 @@ import { getTarget, writeTargets, type TargetEnv, type TargetName, type VectorTa
 export const MAX_QUEUE_RETRIES = 3;
 const MAX_RETRY_DELAY_SEC = 3_600;
 const DEFAULT_RETRY_DELAY_SEC = 30;
-/** Another delivery is writing the path; it normally finishes within seconds. */
-const BUSY_RETRY_DELAY_SEC = 60;
 const VECTOR_WRITE_BATCH = 500;
 const QUEUE_BATCH_LIMIT = 100;
 
@@ -282,7 +280,7 @@ export async function processIndexJob(
 }
 
 function retryDelaySec(error: unknown): number {
-  if (error instanceof PathBusyError) return BUSY_RETRY_DELAY_SEC;
+  if (error instanceof PathBusyError) return Math.min(Math.max(Math.ceil(error.retryAfterMs / 1000), 1), MAX_RETRY_DELAY_SEC);
   if (error instanceof GitHubRateLimitError) {
     return Math.min(Math.max(Math.ceil((error.resetAt - Date.now()) / 1000), 1), MAX_RETRY_DELAY_SEC);
   }

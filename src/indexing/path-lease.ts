@@ -13,19 +13,36 @@
  * conditional on its token: a writer whose lease was taken over stops (PathBusyError).
  */
 import { logger } from "../logger";
-import { PENDING_PREFIX, type VectorTarget } from "./targets";
+import { PENDING_MARK, PENDING_PREFIX, type VectorTarget } from "./targets";
 
 const log = logger.child({ component: "indexing" });
 
-/** Longest a write may hold a path before another writer can take it over. */
-export const LEASE_MS = 10 * 60_000;
+/** Longest a Queues consumer invocation may run (Cloudflare Queues limits: 15 min wall time). */
+export const MAX_CONSUMER_WALL_MS = 15 * 60_000;
+/**
+ * How long a lease lasts. Longer than any consumer can run, so a lease is only ever taken over from
+ * a writer that is gone, never from one still writing.
+ */
+export const LEASE_MS = 20 * 60_000;
+/** Retry delay when the path was taken between our read and our write (another writer just started). */
+const RACE_RETRY_MS = 5_000;
 
 /** The path is being written by another delivery (or this writer lost its lease): retry later. */
 export class PathBusyError extends Error {
-  constructor(readonly path: string, readonly table: string) {
+  constructor(
+    readonly path: string,
+    readonly table: string,
+    /** When the holder's lease ends at the latest: retrying earlier is wasted. */
+    readonly retryAfterMs: number = RACE_RETRY_MS,
+  ) {
     super(`${table}: '${path}' is being written by another delivery; retry`);
     this.name = "PathBusyError";
   }
+}
+
+/** Rows written before leases had a token (blob_sha = 'pending') count as leases too. */
+function isLeased(blobSha: string): boolean {
+  return blobSha.startsWith(PENDING_MARK);
 }
 
 export interface PathLease {
@@ -56,8 +73,9 @@ export async function acquireLease(db: D1Database, target: VectorTarget, path: s
     if (created === null) throw new PathBusyError(path, target.table);
     return { target, path, token, prior: null, tracked: 0 };
   }
-  const leased = existing.blob_sha.startsWith(PENDING_PREFIX);
-  if (leased && existing.last_indexed_at > now - LEASE_MS) throw new PathBusyError(path, target.table);
+  const leased = isLeased(existing.blob_sha);
+  const endsAt = existing.last_indexed_at + LEASE_MS;
+  if (leased && endsAt > now) throw new PathBusyError(path, target.table, endsAt - now);
   const taken = await db
     .prepare(`UPDATE ${target.table} SET blob_sha = ?1, last_indexed_at = ?2 WHERE path = ?3 AND blob_sha = ?4 RETURNING chunk_count`)
     .bind(token, now, path, existing.blob_sha)
