@@ -265,10 +265,10 @@
       "finished_at": "2026-12-09T09:57:20"
     },
     {
-      "report": "",
+      "report": "Commit fac6f3d na branch feat/family-change-guard, publicado no PR https://github.com/Lucasltx1/mandeta-devflow-mcp/pull/69. Implementação: o POST /agents (src/routes/agents.ts) recusa com 409 a troca de family de um agente que é assignee ou reviewer de tarefa pending, assigned, review_pending ou in_review. A guarda está no WHERE do próprio ON CONFLICT DO UPDATE, então checagem e escrita são um comando só, sem janela entre elas. Upsert recusado devolve RETURNING vazio (confirmado no D1 local). A família gravada é comparada de forma canônica (trim e lower da migration 0002). Upsert sem troca de família continua liberado, assim como a troca quando só há tarefas em outros status. Testes em tests/agents.test.ts: 409 em cada status para implementador e revisor, upsert sem troca, maiúsculas e espaços, família antiga não normalizada, agente sem tarefas ou só com tarefas done, tarefa de outro agente, e tarefa vinculada no instante da escrita (prepare interceptado). Verificação: npm test 111/111, npx tsc --noEmit ok, mutação 9/9 detectada. docs/REPORT.md: lacuna 4 resolvida e lacuna 6 nova. Nenhuma tarefa sai de in_review, porque não há status final nem endpoint de aprovação; a guarda já libera qualquer status final que venha a ser criado.",
       "started_by": "",
-      "rounds": 0,
-      "feedback": "",
+      "rounds": 1,
+      "feedback": "Revisão do commit fac6f3d no PR https://github.com/Lucasltx1/mandeta-devflow-mcp/pull/69. Bloqueante em src/routes/agents.ts:73: lower/trim do SQLite cobre menos caracteres que normalizeFamily do JavaScript. Reproduzido pelo POST /agents com FakeD1: agente legado com family='Équipe' e tarefa assigned recebe 409 ao reenviar a própria família. A migration 0002 mantém a maiúscula não ASCII. O upsert sem troca precisa funcionar nesse cenário, preservando a guarda atômica contra trocas reais. Acrescentar regressão para esse caso. Demais critérios verificados: WHERE do ON CONFLICT DO UPDATE faz a checagem e a escrita em um comando, 409 preserva o agente, troca sem tarefa ativa e cadastro novo funcionam. npm.cmd test passou 111/111 e npx.cmd tsc --noEmit passou. Lacuna 4 marcada como resolvida no REPORT. Lacuna 6 confirmada: o fluxo não oferece saída de in_review, portanto os agentes vinculados seguem impedidos de trocar de família enquanto a tarefa permanecer nesse estado.",
       "status": "pending",
       "spec_sections": [
         "Requisitos funcionais",
@@ -294,8 +294,9 @@
       "reviewer": "codex",
       "depends_on": [
         7
-      ]
+      ],
+      "finished_at": "2026-12-09T10:03:52"
     }
   ],
-  "updated_at": "2026-12-09T09:57:20"
+  "updated_at": "2026-12-09T10:03:52"
 }
