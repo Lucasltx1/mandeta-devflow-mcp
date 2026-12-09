@@ -227,11 +227,11 @@
       "finished_at": "2026-12-09T09:45:14"
     },
     {
-      "report": "",
-      "started_by": "",
+      "report": "Implementado na branch feat/daily-quota-reset, sem commit. Migration 0003 e src/services/quota.ts guardam o período UTC no D1. /route e a atribuição de revisor reiniciam o consumo antigo no próprio débito atômico. Ranking, /agents e painel exibem a cota efetiva. Cron à meia-noite UTC em src/index.ts e wrangler.jsonc reseta apenas linhas antigas e grava o marcador no KV. docs/REPORT.md fecha a lacuna 1. tests/quota.test.ts cobre virada, KV vazio, repetição, cron atrasado e corrida. npm.cmd test passou 97/97, npx.cmd tsc --noEmit passou e npx.cmd wrangler deploy --dry-run --outdir .wtmp passou via unidade temporária para contornar restrição de acesso. .wtmp removido.",
+      "started_by": "codex",
       "rounds": 0,
       "feedback": "",
-      "status": "pending",
+      "status": "complete",
       "spec_sections": [
         "Requisitos funcionais",
         "Requisitos não funcionais",
@@ -261,7 +261,8 @@
       "reviewer": null,
       "depends_on": [
         7
-      ]
+      ],
+      "finished_at": "2026-12-09T09:57:20"
     },
     {
       "report": "",
@@ -296,5 +297,5 @@
       ]
     }
   ],
-  "updated_at": "2026-12-09T09:53:01"
+  "updated_at": "2026-12-09T09:57:20"
 }

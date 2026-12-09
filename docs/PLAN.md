@@ -63,7 +63,7 @@ Criterios de aceitacao:
 Verificar: npm test && npx tsc --noEmit
 Depende de: 1, 2, 3, 4, 5, 6
 
-## 8. Reset diario de cota (lacuna 1 do REPORT)  [pending] -> codex  (build)
+## 8. Reset diario de cota (lacuna 1 do REPORT)  [complete] -> codex  (build)
 Hoje used_quota so cresce (src/routes/route.ts, src/routes/tasks.ts) e o KV STATE (wrangler.jsonc) nao e usado: um agente esgotado nunca volta sem intervencao manual. Implementar reset diario como a SPEC preve (reset via KV + D1): Cron Trigger diario no wrangler.jsonc com handler scheduled em src/index.ts que zera used_quota no D1 e grava o periodo atual (data UTC) no KV; e, no caminho de POST /route e da atribuicao de revisor, se o periodo gravado no KV for anterior ao dia corrente, fazer o reset antes de selecionar (cobre cron atrasado). O reset deve ser idempotente e seguro com requisicoes concorrentes (UPDATE condicional por periodo, sem zerar duas vezes nem perder reservas do dia novo).
 Arquivos: src/index.ts, src/services/quota.ts, src/routes/route.ts, src/routes/tasks.ts, wrangler.jsonc, tests/quota.test.ts
 Criterios de aceitacao:
