@@ -26,3 +26,22 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+
+  # extensao-mcp/ is a separate Worker (router) with its own package, tests and D1;
+  # the root typecheck, tests and deploy never include it.
+  verify-extensao-mcp:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: extensao-mcp
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: extensao-mcp/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
