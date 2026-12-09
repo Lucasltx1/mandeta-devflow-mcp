@@ -29,7 +29,7 @@ Criterios de aceitacao:
 Verificar: npm test -- router
 Depende de: 2
 
-## 4. Webhooks GitHub e endpoints de tarefas  [partial] -> codex  (build)
+## 4. Webhooks GitHub e endpoints de tarefas  [complete] -> codex  (build)
 Implementar POST /webhooks/github com verificação HMAC, POST /tasks/:id/complete e GET /dashboard/data para o painel.
 Arquivos: src/routes/webhooks.ts, src/routes/tasks.ts, src/routes/dashboard.ts
 Criterios de aceitacao:
@@ -38,7 +38,7 @@ Criterios de aceitacao:
 Verificar: npx tsc --noEmit
 Depende de: 3
 
-## 5. Painel de monitoramento do roteador  [pending] -> antigravity | revisao: codex  (ui)
+## 5. Painel de monitoramento do roteador  [complete] -> antigravity | revisao: codex  (ui)
 Criar interface web estática responsiva (HTML/CSS/JS) consumindo GET /dashboard/data com os 3 blocos e estados previstos na SPEC.
 Arquivos: public/index.html, public/styles.css, public/app.js
 Criterios de aceitacao:
@@ -47,7 +47,7 @@ Criterios de aceitacao:
 Verificar: Abrir public/index.html ou servir via wrangler dev e validar estados vazio, carregando e alerta de cota
 Depende de: 4
 
-## 6. Suíte de testes do roteador e webhooks  [pending] -> claude | revisao: codex  (test)
+## 6. Suíte de testes do roteador e webhooks  [partial] -> claude | revisao: codex  (test)
 Criar suíte de testes automatizados com Vitest cobrindo score de roteamento, esgotamento de cota, revisão cruzada obrigatória e webhook HMAC.
 Arquivos: tests/router.test.ts, tests/webhooks.test.ts
 Criterios de aceitacao:
