@@ -76,12 +76,13 @@ export function createD1RoutingStore(db: D1Database): RoutingStore {
         // written when the pair still differs, and the log only when the task was.
         const [taskInsert] = await db.batch([
           db.prepare(`
-            INSERT INTO tasks (id, title, kind, weight, status, assignee_id, reviewer_id)
-            SELECT ?1, ?2, ?3, ?4, 'assigned', ?5, ?6
+            INSERT INTO tasks (id, title, kind, weight, status, assignee_id, reviewer_id, pr_url)
+            SELECT ?1, ?2, ?3, ?4, 'assigned', ?5, ?6, ?7
             WHERE ?6 IS NULL OR NOT EXISTS (
               SELECT 1 FROM agents i, agents r
               WHERE i.id = ?5 AND r.id = ?6 AND i.family = r.family)
-          `).bind(taskId, request.title, request.kind, request.weight, implementer.agent.id, reviewerId),
+          `).bind(taskId, request.title, request.kind, request.weight, implementer.agent.id, reviewerId,
+            request.prUrl ?? null),
           db.prepare(`
             INSERT INTO routing_logs (id, task_id, selected_agent_id, reason, score)
             SELECT ?1, ?2, ?3, ?4, ?5

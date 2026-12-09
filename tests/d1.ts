@@ -48,11 +48,16 @@ export class FakeD1 {
   }
 
   // D1 runs a batch as one transaction: every statement or none.
-  async batch(statements: FakeStatement[]): Promise<{ meta: { changes: number } }[]> {
+  async batch(statements: FakeStatement[]) {
     this.db.exec("BEGIN");
     try {
-      const results = statements.map((s) =>
-        ({ meta: { changes: Number(s.db.prepare(s.sql).run(...s.params).changes) } }));
+      const results = statements.map((s) => {
+        const statement = s.db.prepare(s.sql);
+        if (statement.columns().length) {
+          return { results: statement.all(...s.params), meta: { changes: 0 } };
+        }
+        return { results: [], meta: { changes: Number(statement.run(...s.params).changes) } };
+      });
       this.db.exec("COMMIT");
       return results;
     } catch (error) {

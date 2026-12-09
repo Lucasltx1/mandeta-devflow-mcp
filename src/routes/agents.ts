@@ -1,7 +1,7 @@
 import { normalizeFamily } from "../services/router.ts";
 import type { AgentRow, WorkerEnv } from "../types";
 
-function serializeAgent(row: AgentRow) {
+export function serializeAgent(row: AgentRow) {
   return { ...row, specialties: JSON.parse(row.specialties), active: row.active === 1 };
 }
 

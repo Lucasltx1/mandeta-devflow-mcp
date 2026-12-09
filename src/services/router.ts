@@ -1,3 +1,5 @@
+import { githubPullRequestUrl } from "./github.ts";
+
 export type Weight = "light" | "heavy";
 
 export interface RoutingAgent {
@@ -12,6 +14,7 @@ export interface RoutingAgent {
 
 export interface RouteRequest {
   taskId: string | null;
+  prUrl?: string;
   title: string;
   kind: string;
   weight: Weight;
@@ -98,10 +101,14 @@ export function parseRouteRequest(
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     return { ok: false, error: "Expected a JSON object" };
   }
-  const { task_id, title, kind, weight, tags } = body as Record<string, unknown>;
+  const { task_id, title, kind, weight, tags, pr_url } = body as Record<string, unknown>;
+  const prUrl = githubPullRequestUrl(pr_url);
 
   if (task_id !== undefined && !isBoundedString(task_id, MAX_TASK_ID_LENGTH)) {
     return { ok: false, error: `task_id must be a non-empty string up to ${MAX_TASK_ID_LENGTH} chars` };
+  }
+  if (pr_url !== undefined && !prUrl) {
+    return { ok: false, error: "pr_url must be a GitHub pull request URL" };
   }
   if (!isBoundedString(title, MAX_TITLE_LENGTH)) {
     return { ok: false, error: `title must be a non-empty string up to ${MAX_TITLE_LENGTH} chars` };
@@ -121,6 +128,7 @@ export function parseRouteRequest(
     ok: true,
     value: {
       taskId: task_id === undefined ? null : (task_id as string).trim(),
+      ...(prUrl ? { prUrl } : {}),
       title: title.trim(),
       kind: normalize(kind),
       weight,

@@ -1,5 +1,6 @@
 export interface WorkerEnv extends Env {
   ADMIN_TOKEN?: string;
+  GITHUB_WEBHOOK_SECRET?: string;
 }
 
 export interface AgentRow {

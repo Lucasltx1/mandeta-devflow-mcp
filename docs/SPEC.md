@@ -41,6 +41,12 @@ Construir um roteador automático de tarefas integrado ao ecossistema MCP (`devf
 - `POST /webhooks/github` — Recebe eventos de PR do GitHub (com validação HMAC).
 - `GET /dashboard/data` — Dados agregados para o painel web.
 
+O roteamento aceita um `pr_url` opcional para vincular a tarefa a um PR do GitHub. A conclusão administrativa também aceita esse campo quando a tarefa entra na fila ou em revisão. Concluir uma implementação coloca a tarefa em `in_review` quando há um revisor elegível ou em `review_pending` quando é preciso aguardar cota ou outra família. Repetir a solicitação permite tentar novamente uma revisão pendente.
+
+O webhook usa o segredo `GITHUB_WEBHOOK_SECRET` para validar `X-Hub-Signature-256` sobre o corpo original. Eventos `opened`, `reopened`, `synchronize` e `ready_for_review` de PRs fora de rascunho avançam a tarefa quando a URL está vinculada a uma única tarefa. A entrega de `push` é reconhecida sem transição, pois não identifica um PR vinculado.
+
+O resumo do painel exige o Bearer administrativo e retorna `agents`, `task_counts`, `tasks` e `routing_logs`. A fila inclui até 50 tarefas abertas e o histórico contém até 50 registros recentes.
+
 ## Interface
 - **Painel de Roteamento (única página com 3 seções):**
   1. **Cards de Agentes:** Nome, família, especialidades, barra de progresso da cota diária e badge de status (`disponível`, `ocupado`, `esgotado`).
