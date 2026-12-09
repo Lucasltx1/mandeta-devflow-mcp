@@ -66,7 +66,7 @@ export function createD1RoutingStore(db: D1Database, period = quotaPeriod()): Ro
           WHERE id = ?1 AND active = 1 AND (quota_period IS NULL OR quota_period <= ?2)
             AND CASE WHEN quota_period = ?2 THEN used_quota ELSE 0 END < daily_quota
         `).bind(agentId, period),
-        recordQuotaHistory(db, agentId),
+        recordQuotaHistory(db, agentId, period),
       ]);
       return result.meta.changes === 1;
     },
@@ -76,7 +76,7 @@ export function createD1RoutingStore(db: D1Database, period = quotaPeriod()): Ro
           UPDATE agents SET used_quota = used_quota - 1
           WHERE id = ?1 AND quota_period = ?2 AND used_quota > 0
         `).bind(agentId, period),
-        recordQuotaHistory(db, agentId),
+        recordQuotaHistory(db, agentId, period),
       ]);
     },
     async recordRoute(record) {

@@ -87,7 +87,7 @@ export async function handleAgents(request: Request, env: WorkerEnv, clock?: Clo
     daily_quota, used_quota ?? null, activeFlag, period,
     current?.family ?? null, current ? normalizeFamily(current.family) : null);
   // The history row is written in the same transaction, and only if the upsert wrote.
-  const [saved] = await env.DB.batch([upsert, recordQuotaHistory(env.DB, id)]);
+  const [saved] = await env.DB.batch([upsert, recordQuotaHistory(env.DB, id, period)]);
   const row = (saved.results as AgentRow[] | undefined)?.[0] ?? null;
 
   if (!row) {
