@@ -1,14 +1,15 @@
+import { isAdmin, unauthorized } from "../services/auth.ts";
+import { quotaPeriod, type Clock } from "../services/quota.ts";
 import type { AgentRow, WorkerEnv } from "../types";
 import { serializeAgent } from "./agents.ts";
 
-export async function handleDashboard(request: Request, env: WorkerEnv): Promise<Response> {
+export async function handleDashboard(request: Request, env: WorkerEnv, clock?: Clock): Promise<Response> {
   if (request.method !== "GET") {
     return new Response(null, { status: 405, headers: { Allow: "GET" } });
   }
-  if (!env.ADMIN_TOKEN || request.headers.get("Authorization") !== `Bearer ${env.ADMIN_TOKEN}`) {
-    return Response.json({ error: "Unauthorized" }, { status: 401, headers: { "WWW-Authenticate": "Bearer" } });
-  }
+  if (!isAdmin(request, env)) return unauthorized();
 
+  const period = quotaPeriod(clock);
   const [agents, taskCounts, tasks, routingLogs] = await env.DB.batch([
     env.DB.prepare("SELECT * FROM agents WHERE active = 1 ORDER BY id"),
     env.DB.prepare("SELECT status, COUNT(*) AS count FROM tasks GROUP BY status ORDER BY status"),
@@ -23,7 +24,7 @@ export async function handleDashboard(request: Request, env: WorkerEnv): Promise
     `),
   ]);
   return Response.json({
-    agents: (agents.results as AgentRow[]).map(serializeAgent),
+    agents: (agents.results as AgentRow[]).map((row) => serializeAgent(row, period)),
     task_counts: taskCounts.results,
     tasks: tasks.results,
     routing_logs: routingLogs.results,

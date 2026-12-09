@@ -1,4 +1,6 @@
+import { isAdmin, unauthorized } from "../services/auth.ts";
 import { githubPullRequestUrl } from "../services/github.ts";
+import { quotaPeriod, type Clock } from "../services/quota.ts";
 import { normalizeFamily, selectReviewer, type Weight } from "../services/router.ts";
 import type { WorkerEnv } from "../types";
 import { createD1RoutingStore } from "./route.ts";
@@ -15,8 +17,9 @@ interface Task {
   assignee_family: string | null;
 }
 
-export async function completeImplementation(db: D1Database, id: string, prUrl: string | null) {
-  const store = createD1RoutingStore(db);
+export async function completeImplementation(db: D1Database, id: string, prUrl: string | null, clock?: Clock) {
+  const period = quotaPeriod(clock);
+  const store = createD1RoutingStore(db, period);
   for (let attempt = 0; attempt < 3; attempt++) {
     const task = await db.prepare(`
       SELECT t.*, a.family AS assignee_family
@@ -56,18 +59,23 @@ export async function completeImplementation(db: D1Database, id: string, prUrl: 
         AND (?1 IS NULL OR EXISTS (
           SELECT 1 FROM agents r
           WHERE r.id = ?1 AND r.id <> ?4 AND r.family = ?6 AND r.family <> ?5
-            AND r.active = 1 AND r.used_quota < r.daily_quota
+            AND r.active = 1 AND (r.quota_period IS NULL OR r.quota_period <= ?7)
+            AND CASE WHEN r.quota_period = ?7 THEN r.used_quota ELSE 0 END < r.daily_quota
             AND (tasks.weight = 'light' OR r.max_weight = 'heavy')
         ))
-    `).bind(reviewer?.id ?? null, prUrl, id, task.assignee_id, family, reviewer?.family ?? null);
+    `).bind(reviewer?.id ?? null, prUrl, id, task.assignee_id, family, reviewer?.family ?? null, period);
     if (!reviewer) {
       if ((await assignment.run()).meta.changes === 1) return reviewResponse(id, null);
       continue;
     }
     const [updated] = await db.batch([
       assignment,
-      db.prepare("UPDATE agents SET used_quota = used_quota + 1 WHERE id = ? AND changes() = 1")
-        .bind(reviewer.id),
+      db.prepare(`
+        UPDATE agents
+        SET used_quota = CASE WHEN quota_period = ?2 THEN used_quota + 1 ELSE 1 END,
+            quota_period = ?2
+        WHERE id = ?1 AND changes() = 1
+      `).bind(reviewer.id, period),
     ]);
     if (updated.meta.changes === 1) return reviewResponse(id, reviewer.id);
   }
@@ -86,9 +94,7 @@ export async function handleTaskCompletion(request: Request, env: WorkerEnv, enc
   if (request.method !== "POST") {
     return new Response(null, { status: 405, headers: { Allow: "POST" } });
   }
-  if (!env.ADMIN_TOKEN || request.headers.get("Authorization") !== `Bearer ${env.ADMIN_TOKEN}`) {
-    return Response.json({ error: "Unauthorized" }, { status: 401, headers: { "WWW-Authenticate": "Bearer" } });
-  }
+  if (!isAdmin(request, env)) return unauthorized();
   let id: string;
   let body: unknown;
   try {

@@ -47,7 +47,7 @@ Criterios de aceitacao:
 Verificar: Abrir public/index.html ou servir via wrangler dev e validar estados vazio, carregando e alerta de cota
 Depende de: 4
 
-## 6. Suíte de testes do roteador e webhooks  [partial] -> claude | revisao: codex  (test)
+## 6. Suíte de testes do roteador e webhooks  [complete] -> claude | revisao: codex  (test)
 Criar suíte de testes automatizados com Vitest cobrindo score de roteamento, esgotamento de cota, revisão cruzada obrigatória e webhook HMAC.
 Arquivos: tests/router.test.ts, tests/webhooks.test.ts
 Criterios de aceitacao:
@@ -55,10 +55,33 @@ Criterios de aceitacao:
 Verificar: npm test
 Depende de: 3, 4
 
-## 7. Validacao final  [pending] -> claude | revisao: codex  (test)
+## 7. Validacao final  [complete] -> claude | revisao: codex  (test)
 Validacao final: rodar suíte completa de testes, conferir cada requisito da SPEC, revisar segurança (HMAC, Bearer token, sem secrets) e fechar docs/REPORT.md.
 Arquivos: docs/REPORT.md
 Criterios de aceitacao:
 - Suíte completa passa, todos os requisitos da SPEC conferidos, segurança validada e docs/REPORT.md fechado
 Verificar: npm test && npx tsc --noEmit
 Depende de: 1, 2, 3, 4, 5, 6
+
+## 8. Reset diario de cota (lacuna 1 do REPORT)  [complete] -> codex  (build)
+Hoje used_quota so cresce (src/routes/route.ts, src/routes/tasks.ts) e o KV STATE (wrangler.jsonc) nao e usado: um agente esgotado nunca volta sem intervencao manual. Implementar reset diario como a SPEC preve (reset via KV + D1): Cron Trigger diario no wrangler.jsonc com handler scheduled em src/index.ts que zera used_quota no D1 e grava o periodo atual (data UTC) no KV; e, no caminho de POST /route e da atribuicao de revisor, se o periodo gravado no KV for anterior ao dia corrente, fazer o reset antes de selecionar (cobre cron atrasado). O reset deve ser idempotente e seguro com requisicoes concorrentes (UPDATE condicional por periodo, sem zerar duas vezes nem perder reservas do dia novo).
+Arquivos: src/index.ts, src/services/quota.ts, src/routes/route.ts, src/routes/tasks.ts, wrangler.jsonc, tests/quota.test.ts
+Criterios de aceitacao:
+- Handler scheduled zera used_quota de todos os agentes e grava o periodo no KV; cron diario configurado no wrangler.jsonc
+- POST /route e a atribuicao de revisor fazem o reset sob demanda quando o periodo no KV e de um dia anterior
+- Reset idempotente: duas chamadas no mesmo dia nao zeram reservas feitas entre elas
+- Testes de sucesso, de dia novo, de repeticao no mesmo dia e de KV vazio; npm test e npx tsc --noEmit passam
+- docs/REPORT.md: lacuna 1 marcada como resolvida
+Verificar: npm test && npx tsc --noEmit && npx wrangler deploy --dry-run
+Depende de: 7
+
+## 9. Bloquear troca de familia com tarefas em andamento (lacuna 4)  [pending] -> claude | revisao: codex  (build)
+POST /agents (upsert em src/routes/agents.ts:51) aceita trocar a family de um agente que e implementador ou revisor de tarefa em assigned, review_pending ou in_review; o par fica da mesma familia e a revisao cruzada deixa de valer (src/routes/tasks.ts:30 mantem a revisao iniciada). Recusar com 409 a troca de familia enquanto o agente tiver tarefas em andamento, de forma atomica (a checagem e a escrita no mesmo comando, sem janela entre SELECT e UPDATE). Cadastro novo e upsert sem troca de familia continuam funcionando.
+Arquivos: src/routes/agents.ts, tests/agents.test.ts
+Criterios de aceitacao:
+- Troca de familia de implementador ou revisor com tarefa assigned, review_pending ou in_review responde 409 e nao altera o agente
+- Troca de familia sem tarefas em andamento (ou so com tarefas concluidas) continua permitida
+- Checagem atomica no proprio comando de escrita, coberta por teste no D1 fake
+- npm test e npx tsc --noEmit passam; docs/REPORT.md: lacuna 4 marcada como resolvida
+Verificar: npm test && npx tsc --noEmit
+Depende de: 7

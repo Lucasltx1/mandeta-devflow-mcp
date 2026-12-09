@@ -31,8 +31,8 @@ beforeEach(() => {
 
 function seed(...agents: Seed[]): void {
   const insert = d1.db.prepare(`INSERT INTO agents
-    (id, name, family, specialties, max_weight, daily_quota, used_quota, active)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+    (id, name, family, specialties, max_weight, daily_quota, used_quota, active, quota_period)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, date('now'))`);
   for (const a of agents) {
     insert.run(a.id, a.id, a.family, JSON.stringify(a.specialties ?? []), a.max_weight ?? "heavy",
       a.daily_quota ?? 10, a.used_quota ?? 0, a.active ?? 1);

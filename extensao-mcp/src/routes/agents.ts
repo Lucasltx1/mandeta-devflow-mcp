@@ -1,8 +1,14 @@
+import { isAdmin, unauthorized } from "../services/auth.ts";
+import { effectiveQuota, quotaPeriod, type Clock } from "../services/quota.ts";
 import { normalizeFamily } from "../services/router.ts";
 import type { AgentRow, WorkerEnv } from "../types";
 
-export function serializeAgent(row: AgentRow) {
-  return { ...row, specialties: JSON.parse(row.specialties), active: row.active === 1 };
+export function serializeAgent(row: AgentRow, period: string) {
+  const { quota_period, ...agent } = row;
+  return {
+    ...agent, used_quota: effectiveQuota(row, period),
+    specialties: JSON.parse(row.specialties), active: row.active === 1,
+  };
 }
 
 function isNonEmptyString(value: unknown): value is string {
@@ -13,21 +19,17 @@ function isQuota(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
-export async function handleAgents(request: Request, env: WorkerEnv): Promise<Response> {
+export async function handleAgents(request: Request, env: WorkerEnv, clock?: Clock): Promise<Response> {
   if (request.method !== "GET" && request.method !== "POST") {
     return new Response(null, { status: 405, headers: { Allow: "GET, POST" } });
   }
 
-  if (!env.ADMIN_TOKEN || request.headers.get("Authorization") !== `Bearer ${env.ADMIN_TOKEN}`) {
-    return Response.json({ error: "Unauthorized" }, {
-      status: 401,
-      headers: { "WWW-Authenticate": "Bearer" },
-    });
-  }
+  if (!isAdmin(request, env)) return unauthorized();
 
   if (request.method === "GET") {
     const { results } = await env.DB.prepare("SELECT * FROM agents ORDER BY id").all<AgentRow>();
-    return Response.json(results.map(serializeAgent));
+    const period = quotaPeriod(clock);
+    return Response.json(results.map((row) => serializeAgent(row, period)));
   }
 
   const body: unknown = await request.json().catch(() => null);
@@ -47,23 +49,27 @@ export async function handleAgents(request: Request, env: WorkerEnv): Promise<Re
   }
 
   const activeFlag = active === undefined ? null : Number(active);
+  const period = quotaPeriod(clock);
   const row = await env.DB.prepare(`
-    INSERT INTO agents (id, name, family, specialties, max_weight, daily_quota, used_quota, active)
-    VALUES (?1, COALESCE(?2, ?1), ?3, ?4, ?5, ?6, COALESCE(?7, 0), COALESCE(?8, 1))
+    INSERT INTO agents (id, name, family, specialties, max_weight, daily_quota, used_quota, active, quota_period)
+    VALUES (?1, COALESCE(?2, ?1), ?3, ?4, ?5, ?6, COALESCE(?7, 0), COALESCE(?8, 1), ?9)
     ON CONFLICT(id) DO UPDATE SET
       name = COALESCE(?2, agents.name),
       family = excluded.family,
       specialties = excluded.specialties,
       max_weight = excluded.max_weight,
       daily_quota = excluded.daily_quota,
-      used_quota = COALESCE(?7, agents.used_quota),
+      used_quota = CASE WHEN ?7 IS NOT NULL AND (agents.quota_period IS NULL OR agents.quota_period <= ?9)
+                        THEN ?7 ELSE agents.used_quota END,
+      quota_period = CASE WHEN ?7 IS NOT NULL AND (agents.quota_period IS NULL OR agents.quota_period <= ?9)
+                          THEN ?9 ELSE agents.quota_period END,
       active = COALESCE(?8, agents.active)
     RETURNING *
   `).bind(id, name ?? null, normalizeFamily(family), JSON.stringify(specialties), max_weight,
-    daily_quota, used_quota ?? null, activeFlag).first<AgentRow>();
+    daily_quota, used_quota ?? null, activeFlag, period).first<AgentRow>();
 
   if (!row) {
     return Response.json({ error: "Agent could not be saved" }, { status: 500 });
   }
-  return Response.json(serializeAgent(row));
+  return Response.json(serializeAgent(row, period));
 }

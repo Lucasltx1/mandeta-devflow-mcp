@@ -183,13 +183,13 @@
         4
       ],
       "id": 6,
-      "status": "partial",
-      "report": "Suíte já cobria score de roteamento, cota esgotada, revisão cruzada (router.test.ts, router-d1.test.ts) e HMAC (webhooks.test.ts). Acrescentei em tests/webhooks.test.ts o bloco \"linked pull request transitions\" testando o handler direto: as 4 ações de revisão levam a tarefa vinculada a in_review com revisor de outra família e debitam 1 de cota; replay cobra só uma vez; com só a mesma família tendo cota a tarefa fica review_pending e o peer não é usado; review_pending passa a in_review quando há cota; PR ligado a 2 tarefas é ignorado (202) sem mudar estado; tarefa sem assignee ou finalizada dá 409. Desvio: o projeto usa node:test (scripts/run-tests.mjs), não Vitest; mantive node:test para não trazer dependência nova. NÃO VERIFICADO: npm test e typecheck não rodaram porque a execução de comandos ficou sem aprovação nesta sessão. Falta rodar npm test e npm run typecheck. Sem commit.",
+      "status": "complete",
+      "report": "Reaberta pelo operador para registrar a verificação que o claude -p do run_next não conseguiu rodar (npm test e typecheck sem permissão na sessão dele). Suíte: tests/router.test.ts e tests/router-d1.test.ts cobrem score de roteamento (especialidade > peso > menor uso relativo de cota), esgotamento e reserva atômica de cota, e revisão cruzada obrigatória (inclusive fila e corridas de família). tests/webhooks.test.ts cobre HMAC (assinatura ausente, malformada ou de outro segredo, corpo alterado, segredo não configurado, hex maiúsculo), payload e transições de PR vinculado (in_review com revisor de outra família, débito de cota uma vez no replay, review_pending, PR duplicado, 409). Verificação: npm test deu 88/88 no checkout local e na subpasta do monorepo; npm run typecheck passou; wrangler deploy --dry-run fez o build. Desvio já registrado: node:test em vez de Vitest, para não adicionar dependência. Publicado no PR https://github.com/Lucasltx1/mandeta-devflow-mcp/pull/66 (commits 7560340 e ba64d88 via subtree, merge df34e12).\n[revisao codex] Revisado o commit 7560340 na branch feat/dashboard-and-suite. A suíte cobre a classificação por especialidade, peso e uso relativo de cota, o esgotamento de cota inclusive sob concorrência, a revisão obrigatória por outra família com fila quando indisponível e a validação HMAC de assinaturas válidas, malformadas, com segredo incorreto e com corpo alterado. npm.cmd test passou com 88/88 e npm.cmd run typecheck encerrou com código 0. O Wrangler gerou os tipos e reportou EPERM apenas ao gravar seu log fora do workspace. O uso de node:test é o desvio já aceito. Sem bloqueios. PR https://github.com/Lucasltx1/mandeta-devflow-mcp/pull/66",
       "started_by": "claude",
       "reviewer": "codex",
       "rounds": 0,
       "feedback": "",
-      "finished_at": "2026-12-09T09:21:05"
+      "finished_at": "2026-12-09T09:28:15"
     },
     {
       "title": "Validacao final",
@@ -218,13 +218,84 @@
         6
       ],
       "id": 7,
-      "status": "pending",
-      "report": "",
-      "started_by": "",
+      "status": "complete",
+      "report": "Reaberta pelo operador depois do bloqueio por limite de rodadas. A rodada 3 do codex pediu só registrar a falta de integração com o devflow-cloud. Feito no commit 1064f9e, lacuna 5 de docs/REPORT.md: o Worker não faz nenhuma chamada externa (conferido em src/). Atribuições, revisores e status ficam só no D1 dele, sem sincronizar com as tarefas do devflow-cloud. Para integrar, falta um cliente autenticado (ou o devflow-cloud consultando /route) e definir qual lado é a fonte da verdade. Os ajustes das rodadas 1 e 2 (commits 1152844 e f3ce3f8) foram mantidos. Verificação rodada de novo agora: npm test 92/92 e npx tsc --noEmit passaram. Tudo sincronizado no PR https://github.com/Lucasltx1/mandeta-devflow-mcp/pull/67 (merge e87482b).\n[revisao codex] Revisão da tarefa 7 no PR https://github.com/Lucasltx1/mandeta-devflow-mcp/pull/67. Conferidos os commits locais 57145a9, 1152844, f3ce3f8 e 1064f9e e confirmada a lacuna 5 no diff do PR. npm.cmd test passou com 92/92 e npx.cmd --no-install tsc --noEmit passou. A seção de validação final cobre a SPEC e registra as lacunas de reset diário e KV, adaptador externo, tabela quotas, mudança de família após atribuição e ausência de sincronização com o devflow-cloud. A latência consta como não medida. HMAC-SHA256 verificado sobre os bytes originais antes do acesso ao D1. Os quatro handlers administrativos rejeitam requisições sem ADMIN_TOKEN configurado e comparam o Bearer sem saída antecipada por byte divergente. A busca por padrões comuns de credenciais no código e na configuração versionados revisados não encontrou ocorrências. Relatório aprovado sem bloqueios. Nenhum commit.",
+      "started_by": "claude",
       "reviewer": "codex",
       "rounds": 0,
-      "feedback": ""
+      "feedback": "",
+      "finished_at": "2026-12-09T09:45:14"
+    },
+    {
+      "report": "Implementado na branch feat/daily-quota-reset, sem commit. Migration 0003 e src/services/quota.ts guardam o período UTC no D1. /route e a atribuição de revisor reiniciam o consumo antigo no próprio débito atômico. Ranking, /agents e painel exibem a cota efetiva. Cron à meia-noite UTC em src/index.ts e wrangler.jsonc reseta apenas linhas antigas e grava o marcador no KV. docs/REPORT.md fecha a lacuna 1. tests/quota.test.ts cobre virada, KV vazio, repetição, cron atrasado e corrida. npm.cmd test passou 97/97, npx.cmd tsc --noEmit passou e npx.cmd wrangler deploy --dry-run --outdir .wtmp passou via unidade temporária para contornar restrição de acesso. .wtmp removido.",
+      "started_by": "codex",
+      "rounds": 0,
+      "feedback": "",
+      "status": "complete",
+      "spec_sections": [
+        "Requisitos funcionais",
+        "Requisitos não funcionais",
+        "Riscos"
+      ],
+      "id": 8,
+      "title": "Reset diario de cota (lacuna 1 do REPORT)",
+      "description": "Hoje used_quota so cresce (src/routes/route.ts, src/routes/tasks.ts) e o KV STATE (wrangler.jsonc) nao e usado: um agente esgotado nunca volta sem intervencao manual. Implementar reset diario como a SPEC preve (reset via KV + D1): Cron Trigger diario no wrangler.jsonc com handler scheduled em src/index.ts que zera used_quota no D1 e grava o periodo atual (data UTC) no KV; e, no caminho de POST /route e da atribuicao de revisor, se o periodo gravado no KV for anterior ao dia corrente, fazer o reset antes de selecionar (cobre cron atrasado). O reset deve ser idempotente e seguro com requisicoes concorrentes (UPDATE condicional por periodo, sem zerar duas vezes nem perder reservas do dia novo).",
+      "files": [
+        "src/index.ts",
+        "src/services/quota.ts",
+        "src/routes/route.ts",
+        "src/routes/tasks.ts",
+        "wrangler.jsonc",
+        "tests/quota.test.ts"
+      ],
+      "acceptance": [
+        "Handler scheduled zera used_quota de todos os agentes e grava o periodo no KV; cron diario configurado no wrangler.jsonc",
+        "POST /route e a atribuicao de revisor fazem o reset sob demanda quando o periodo no KV e de um dia anterior",
+        "Reset idempotente: duas chamadas no mesmo dia nao zeram reservas feitas entre elas",
+        "Testes de sucesso, de dia novo, de repeticao no mesmo dia e de KV vazio; npm test e npx tsc --noEmit passam",
+        "docs/REPORT.md: lacuna 1 marcada como resolvida"
+      ],
+      "verify": "npm test && npx tsc --noEmit && npx wrangler deploy --dry-run",
+      "assignee": "codex",
+      "kind": "build",
+      "reviewer": null,
+      "depends_on": [
+        7
+      ],
+      "finished_at": "2026-12-09T09:57:20"
+    },
+    {
+      "report": "",
+      "started_by": "",
+      "rounds": 0,
+      "feedback": "",
+      "status": "pending",
+      "spec_sections": [
+        "Requisitos funcionais",
+        "Requisitos não funcionais",
+        "Riscos"
+      ],
+      "id": 9,
+      "title": "Bloquear troca de familia com tarefas em andamento (lacuna 4)",
+      "description": "POST /agents (upsert em src/routes/agents.ts:51) aceita trocar a family de um agente que e implementador ou revisor de tarefa em assigned, review_pending ou in_review; o par fica da mesma familia e a revisao cruzada deixa de valer (src/routes/tasks.ts:30 mantem a revisao iniciada). Recusar com 409 a troca de familia enquanto o agente tiver tarefas em andamento, de forma atomica (a checagem e a escrita no mesmo comando, sem janela entre SELECT e UPDATE). Cadastro novo e upsert sem troca de familia continuam funcionando.",
+      "files": [
+        "src/routes/agents.ts",
+        "tests/agents.test.ts"
+      ],
+      "acceptance": [
+        "Troca de familia de implementador ou revisor com tarefa assigned, review_pending ou in_review responde 409 e nao altera o agente",
+        "Troca de familia sem tarefas em andamento (ou so com tarefas concluidas) continua permitida",
+        "Checagem atomica no proprio comando de escrita, coberta por teste no D1 fake",
+        "npm test e npx tsc --noEmit passam; docs/REPORT.md: lacuna 4 marcada como resolvida"
+      ],
+      "verify": "npm test && npx tsc --noEmit",
+      "assignee": "claude",
+      "kind": "build",
+      "reviewer": "codex",
+      "depends_on": [
+        7
+      ]
     }
   ],
-  "updated_at": "2026-12-09T09:21:05"
+  "updated_at": "2026-12-09T09:57:20"
 }
