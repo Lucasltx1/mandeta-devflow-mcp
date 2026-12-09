@@ -25,7 +25,7 @@ Construir um roteador automático de tarefas integrado ao ecossistema MCP (`devf
 ## Arquitetura
 - **Cloudflare Worker (TypeScript):** API REST, motor de roteamento, adaptador para agentes externos (ex.: GitHub Copilot) e receptor de webhooks do GitHub.
 - **Adaptador para agentes externos (decisao do operador, 2026-12-09):** webhook assinado generico. Um agente com `dispatch_url` recebe por POST a tarefa atribuida a ele (como implementador ou revisor), assinada com HMAC-SHA256 no header `X-Extensao-Signature-256` usando o segredo `DISPATCH_SECRET`. As entregas ficam numa fila de saida no D1 (`dispatches`), gravada na mesma transacao da atribuicao, com retentativa por Cron e limite de tentativas.
-- **Integracao com o `devflow-cloud` (decisao do operador, 2026-12-09):** o `devflow-cloud` (Worker principal do repositorio mandeta-devflow-mcp) consulta este roteador por Service Binding (`POST /route`) para sugerir implementador e revisor. O `devflow-cloud` continua a fonte da verdade das tarefas; sem o binding configurado, ele mantem o comportamento atual.
+- **Integracao com o `devflow-cloud` (decisao do operador, 2026-12-09):** o `devflow-cloud` (Worker principal do repositorio mandeta-devflow-mcp) consulta este roteador por Service Binding (`POST /route` com `dry_run: true`, decisao do operador de 2026-12-09) para sugerir implementador e revisor, sem gravar tarefa nem debitar cota aqui. O `devflow-cloud` continua a fonte da verdade das tarefas; sem o binding configurado, ele mantem o comportamento atual.
 - **Cloudflare D1 (SQLite):** Armazenamento de `agents`, `tasks`, `routing_logs`, `quotas` (historico diario de consumo), `task_reviews` e `dispatches`.
 - **Cloudflare KV:** Cache rápido de estado/disponibilidade e contadores de rate-limit.
 - **Frontend estático (HTML/CSS/JS):** Painel de monitoramento servido via Cloudflare Pages ou Assets do Worker.
@@ -42,7 +42,7 @@ Construir um roteador automático de tarefas integrado ao ecossistema MCP (`devf
 ## Endpoints
 - `GET /health` — Status do Worker e D1.
 - `GET /agents` e `POST /agents` — Listar e cadastrar/atualizar agentes e cotas.
-- `POST /route` — Recebe metadados da tarefa e retorna o agente e revisor escolhidos, registrando em `routing_logs`.
+- `POST /route` — Recebe metadados da tarefa e retorna o agente e revisor escolhidos, registrando em `routing_logs`. Com `dry_run: true` (sem `task_id` nem `pr_url`) responde 200 com a mesma sugestao e nao grava nada: nem tarefa, nem `routing_logs`, nem cota, nem entrega.
 - `POST /tasks/:id/complete` — Marca implementação como concluída e aciona atribuição do revisor de outra família.
 - `POST /webhooks/github` — Recebe eventos de PR do GitHub (com validação HMAC).
 - `POST /tasks/:id/review` — Veredito do revisor (`approved` leva a `done`; `changes_requested` devolve ao implementador).
