@@ -76,6 +76,29 @@ describe("POST /agents family changes", () => {
     assert.equal(stored("impl").family, "codex");
   });
 
+  it("compares non-ASCII legacy families with the same normalization the Worker uses", async () => {
+    // SQLite lower() only folds ASCII, so the canonical form must come from normalizeFamily.
+    d1.db.prepare("UPDATE agents SET family = 'Équipe' WHERE id = 'impl'").run();
+    task("T-1", "assigned", "impl");
+    const response = await register("impl", "Équipe", { daily_quota: 8 });
+    assert.equal(response.status, 200);
+    assert.deepEqual(stored("impl"), { family: "équipe", daily_quota: 8 });
+    assert.equal((await register("impl", "codex")).status, 409);
+  });
+
+  it("refuses when the family changed between reading it and writing", async () => {
+    task("T-1", "assigned", "impl");
+    const original = d1.prepare.bind(d1);
+    d1.prepare = (sql: string) => {
+      // Another request moves the stored family after this one read it.
+      if (/INSERT INTO agents/.test(sql)) d1.db.prepare("UPDATE agents SET family = 'antigravity' WHERE id = 'impl'").run();
+      return original(sql);
+    };
+    const response = await register("impl", "codex");
+    assert.equal(response.status, 409);
+    assert.equal(stored("impl").family, "antigravity");
+  });
+
   it("allows a family change when the agent has no tasks in progress", async () => {
     const response = await register("impl", "antigravity");
     assert.equal(response.status, 200);
