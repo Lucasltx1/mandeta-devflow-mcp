@@ -55,7 +55,7 @@ Criterios de aceitacao:
 Verificar: npm test
 Depende de: 3, 4
 
-## 7. Validacao final  [in_progress] -> claude | revisao: codex  (test)
+## 7. Validacao final  [complete] -> claude | revisao: codex  (test)
 Validacao final: rodar suíte completa de testes, conferir cada requisito da SPEC, revisar segurança (HMAC, Bearer token, sem secrets) e fechar docs/REPORT.md.
 Arquivos: docs/REPORT.md
 Criterios de aceitacao:
