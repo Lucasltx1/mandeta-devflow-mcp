@@ -47,7 +47,7 @@ Criterios de aceitacao:
 Verificar: Abrir public/index.html ou servir via wrangler dev e validar estados vazio, carregando e alerta de cota
 Depende de: 4
 
-## 6. Suíte de testes do roteador e webhooks  [partial] -> claude | revisao: codex  (test)
+## 6. Suíte de testes do roteador e webhooks  [complete] -> claude | revisao: codex  (test)
 Criar suíte de testes automatizados com Vitest cobrindo score de roteamento, esgotamento de cota, revisão cruzada obrigatória e webhook HMAC.
 Arquivos: tests/router.test.ts, tests/webhooks.test.ts
 Criterios de aceitacao:
@@ -55,7 +55,7 @@ Criterios de aceitacao:
 Verificar: npm test
 Depende de: 3, 4
 
-## 7. Validacao final  [pending] -> claude | revisao: codex  (test)
+## 7. Validacao final  [in_progress] -> claude | revisao: codex  (test)
 Validacao final: rodar suíte completa de testes, conferir cada requisito da SPEC, revisar segurança (HMAC, Bearer token, sem secrets) e fechar docs/REPORT.md.
 Arquivos: docs/REPORT.md
 Criterios de aceitacao:

@@ -1,3 +1,4 @@
+import { isAdmin, unauthorized } from "../services/auth.ts";
 import {
   normalizeFamily,
   parseRouteRequest,
@@ -123,12 +124,7 @@ export async function handleRoute(
   if (request.method !== "POST") {
     return new Response(null, { status: 405, headers: { Allow: "POST" } });
   }
-  if (!env.ADMIN_TOKEN || request.headers.get("Authorization") !== `Bearer ${env.ADMIN_TOKEN}`) {
-    return Response.json({ error: "Unauthorized" }, {
-      status: 401,
-      headers: { "WWW-Authenticate": "Bearer" },
-    });
-  }
+  if (!isAdmin(request, env)) return unauthorized();
 
   const parsed = parseRouteRequest(await request.json().catch(() => null));
   if (!parsed.ok) {
