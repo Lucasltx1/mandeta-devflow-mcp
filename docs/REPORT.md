@@ -47,3 +47,46 @@ Conferi git status, git diff e os três arquivos novos. Validei em DOM simulado 
 
 ## Tarefa 6: Suíte de testes do roteador e webhooks [PARTIAL] (claude, 2026-12-09T09:21:05)
 Suíte já cobria score de roteamento, cota esgotada, revisão cruzada (router.test.ts, router-d1.test.ts) e HMAC (webhooks.test.ts). Acrescentei em tests/webhooks.test.ts o bloco "linked pull request transitions" testando o handler direto: as 4 ações de revisão levam a tarefa vinculada a in_review com revisor de outra família e debitam 1 de cota; replay cobra só uma vez; com só a mesma família tendo cota a tarefa fica review_pending e o peer não é usado; review_pending passa a in_review quando há cota; PR ligado a 2 tarefas é ignorado (202) sem mudar estado; tarefa sem assignee ou finalizada dá 409. Desvio: o projeto usa node:test (scripts/run-tests.mjs), não Vitest; mantive node:test para não trazer dependência nova. NÃO VERIFICADO: npm test e typecheck não rodaram porque a execução de comandos ficou sem aprovação nesta sessão. Falta rodar npm test e npm run typecheck. Sem commit.
+
+## Tarefa 6: Suíte de testes do roteador e webhooks [COMPLETE] (claude, 2026-12-09T09:27:31)
+Reaberta pelo operador para registrar a verificação que o claude -p do run_next não conseguiu rodar (npm test e typecheck sem permissão na sessão dele). Suíte: tests/router.test.ts e tests/router-d1.test.ts cobrem score de roteamento (especialidade > peso > menor uso relativo de cota), esgotamento e reserva atômica de cota, e revisão cruzada obrigatória (inclusive fila e corridas de família). tests/webhooks.test.ts cobre HMAC (assinatura ausente, malformada ou de outro segredo, corpo alterado, segredo não configurado, hex maiúsculo), payload e transições de PR vinculado (in_review com revisor de outra família, débito de cota uma vez no replay, review_pending, PR duplicado, 409). Verificação: npm test deu 88/88 no checkout local e na subpasta do monorepo; npm run typecheck passou; wrangler deploy --dry-run fez o build. Desvio já registrado: node:test em vez de Vitest, para não adicionar dependência. Publicado no PR https://github.com/Lucasltx1/mandeta-devflow-mcp/pull/66 (commits 7560340 e ba64d88 via subtree, merge df34e12).
+
+## Tarefa 6: Suíte de testes do roteador e webhooks [APPROVED] (codex, 2026-12-09T09:28:15)
+Revisado o commit 7560340 na branch feat/dashboard-and-suite. A suíte cobre a classificação por especialidade, peso e uso relativo de cota, o esgotamento de cota inclusive sob concorrência, a revisão obrigatória por outra família com fila quando indisponível e a validação HMAC de assinaturas válidas, malformadas, com segredo incorreto e com corpo alterado. npm.cmd test passou com 88/88 e npm.cmd run typecheck encerrou com código 0. O Wrangler gerou os tipos e reportou EPERM apenas ao gravar seu log fora do workspace. O uso de node:test é o desvio já aceito. Sem bloqueios. PR https://github.com/Lucasltx1/mandeta-devflow-mcp/pull/66
+
+## Validacao final (claude, 2026-12-09)
+
+### Verificacao
+- `npm test`: 92/92 (node:test). `npx tsc --noEmit` e `npm run typecheck` passaram. `wrangler deploy --dry-run` fez o build.
+- D1 local (workerd/Miniflare): migrations 0001 e 0002 aplicadas com `npm run db:migrate:local`. Confirmado no D1 real que `changes()` entre comandos do mesmo lote se comporta como no SQLite: 0 depois de um INSERT ... WHERE 0, 1 depois de um que grava. A checagem atomica de familia em `POST /route` e o debito de cota do revisor em `POST /tasks/:id/complete` dependem disso.
+- CI do mandeta-devflow-mcp: o job `verify-extensao-mcp` roda typecheck e testes desta subpasta. Os PRs #65 e #66 passaram nesse job e foram mergeados.
+
+### Requisitos da SPEC
+| Requisito | Situacao |
+|---|---|
+| 1. Registro de agentes (id, family, specialties, max_weight, daily_quota) | Atendido: `GET/POST /agents`, com a familia gravada normalizada |
+| 2. Roteamento por especialidade, peso e menor uso relativo de cota | Atendido: `POST /route`, com reserva atomica de cota |
+| 3. Revisao cruzada obrigatoria por outra familia | Atendido: na rota e na conclusao; sem revisor elegivel, a revisao vai para a fila (`review_pending`) |
+| 4. Webhooks do GitHub atualizam tarefas e disparam a revisao | Atendido: `POST /webhooks/github` com HMAC; `push` e reconhecido sem transicao |
+| 5. Painel de status | Atendido: `public/` servido como Assets do Worker, com `GET /dashboard/data` |
+| Endpoints `/health`, `/agents`, `/route`, `/tasks/:id/complete`, `/webhooks/github`, `/dashboard/data` | Todos implementados e testados |
+| NFR: cache de cotas em KV; risco "cota dessincronizada" mitigado com reset diario via KV + D1 | **Nao atendido**: ver lacunas |
+| Arquitetura: adaptador para agentes externos (ex.: GitHub Copilot) | **Nao atendido**: ver lacunas |
+| Testes com Vitest | Desvio aceito: `node:test` (Node 24+), sem dependencia nova |
+
+### Seguranca
+- HMAC: `crypto.subtle.verify` (tempo constante) sobre os bytes originais do corpo. Sem `GITHUB_WEBHOOK_SECRET`, responde 503. Assinatura ausente, malformada ou de outro segredo responde 401 antes de tocar no D1.
+- Bearer: os quatro endpoints administrativos usam `isAdmin` (`src/services/auth.ts`), com comparacao em tempo constante. Antes era `!==` em cada handler; corrigido nesta validacao, com testes. Sem `ADMIN_TOKEN` configurado, os endpoints ficam fechados.
+- Mutacao do helper: 3 de 4 mutantes detectados. O que sobrevive (ignorar a diferenca de tamanho) e equivalente na pratica, porque headers HTTP nao aceitam bytes NUL.
+- SQL: todos os comandos usam parametros (`bind`); nao ha concatenacao de entrada do usuario.
+- XSS no painel: textos da API passam por `escapeHtml`. Sem escape so entram numeros vindos do D1 (restritos pelo schema) e classes calculadas no proprio codigo.
+- Segredos: nenhum no codigo nem no historico (varredura de padroes de token e chave). `wrangler.jsonc` so tem IDs placeholder. Os segredos vao por `wrangler secret put` (`ADMIN_TOKEN`, `GITHUB_WEBHOOK_SECRET`).
+
+### Lacunas (o que falta)
+1. **Reset diario de cota (falha funcional).** `used_quota` so cresce, e o KV `STATE` nao e usado. Quando um agente gasta a `daily_quota`, ele nunca mais e escolhido. Precisa de um reset diario (Cron Trigger ou reset sob demanda por data), com o KV para o marcador do periodo, como a SPEC preve.
+2. **Adaptador para agentes externos.** `copilot` e so mais uma familia. Nao ha integracao que entregue a tarefa a um agente externo.
+3. **Tabela `quotas`.** A Arquitetura cita essa tabela, mas o Modelo de dados nao. Nao foi criada; a cota fica em `agents`.
+
+### Riscos para deploy
+- IDs de D1 e KV no `wrangler.jsonc` sao placeholders. E preciso provisionar os recursos, aplicar as migrations remotas e cadastrar os segredos antes do primeiro `wrangler deploy`.
+- O CI do monorepo testa este Worker mas nao o publica; o deploy e manual.

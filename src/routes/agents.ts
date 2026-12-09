@@ -1,3 +1,4 @@
+import { isAdmin, unauthorized } from "../services/auth.ts";
 import { normalizeFamily } from "../services/router.ts";
 import type { AgentRow, WorkerEnv } from "../types";
 
@@ -18,12 +19,7 @@ export async function handleAgents(request: Request, env: WorkerEnv): Promise<Re
     return new Response(null, { status: 405, headers: { Allow: "GET, POST" } });
   }
 
-  if (!env.ADMIN_TOKEN || request.headers.get("Authorization") !== `Bearer ${env.ADMIN_TOKEN}`) {
-    return Response.json({ error: "Unauthorized" }, {
-      status: 401,
-      headers: { "WWW-Authenticate": "Bearer" },
-    });
-  }
+  if (!isAdmin(request, env)) return unauthorized();
 
   if (request.method === "GET") {
     const { results } = await env.DB.prepare("SELECT * FROM agents ORDER BY id").all<AgentRow>();

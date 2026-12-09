@@ -1,3 +1,4 @@
+import { isAdmin, unauthorized } from "../services/auth.ts";
 import type { AgentRow, WorkerEnv } from "../types";
 import { serializeAgent } from "./agents.ts";
 
@@ -5,9 +6,7 @@ export async function handleDashboard(request: Request, env: WorkerEnv): Promise
   if (request.method !== "GET") {
     return new Response(null, { status: 405, headers: { Allow: "GET" } });
   }
-  if (!env.ADMIN_TOKEN || request.headers.get("Authorization") !== `Bearer ${env.ADMIN_TOKEN}`) {
-    return Response.json({ error: "Unauthorized" }, { status: 401, headers: { "WWW-Authenticate": "Bearer" } });
-  }
+  if (!isAdmin(request, env)) return unauthorized();
 
   const [agents, taskCounts, tasks, routingLogs] = await env.DB.batch([
     env.DB.prepare("SELECT * FROM agents WHERE active = 1 ORDER BY id"),
