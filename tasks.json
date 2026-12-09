@@ -265,11 +265,11 @@
       "finished_at": "2026-12-09T09:57:20"
     },
     {
-      "report": "Correção da rodada 1, commit 4bc0a02 na branch feat/family-change-guard, publicada no PR https://github.com/Lucasltx1/mandeta-devflow-mcp/pull/69 (merge e98eaa6). A família gravada agora é normalizada com normalizeFamily, no JavaScript, e não com o lower/trim do SQLite. O handler lê a família atual e, no WHERE do ON CONFLICT DO UPDATE, trata como \"sem troca\" apenas (agents.family = ?10 AND ?11 = excluded.family): ?10 é a família lida e ?11 é normalizeFamily dela. Se outra requisição trocar a família entre a leitura e a escrita, a primeira condição falha e vale a checagem de tarefas em andamento, no mesmo comando; a guarda continua atômica. Testes de regressão: agente legado 'Équipe' com tarefa assigned recadastrando 'Équipe' recebe 200 e fica gravado 'équipe', enquanto a troca para codex recebe 409; troca concorrente entre leitura e escrita recebe 409. npm test 113/113, npx tsc --noEmit ok, mutação 11/11 detectada. A lacuna 4 do REPORT foi atualizada com o desenho.",
-      "started_by": "",
+      "report": "Correção da rodada 2 no commit 5bdd1e9 da branch feat/family-change-guard, publicada no PR https://github.com/Lucasltx1/mandeta-devflow-mcp/pull/69 (merge 8861048). O WHERE do ON CONFLICT DO UPDATE agora aceita também a igualdade direta, agents.family = excluded.family. Ficou assim: agents.family = excluded.family OR (agents.family = ?10 AND ?11 = excluded.family) OR NOT EXISTS (tarefas em andamento). A checagem e a escrita continuam num só comando. A comparação normalizada para valores legados (ex.: 'Équipe') foi mantida. Regressão nova: a requisição lê codex e pede claude; antes da escrita, outra grava claude e uma tarefa é vinculada; o resultado é 200 com os demais campos atualizados. Verificação: npm test 114/114, npx tsc --noEmit ok, mutação 12/12 detectada (inclui remover a cláusula nova).\n[revisao codex] Revisei fac6f3d, 4bc0a02 e 5bdd1e9 no PR https://github.com/Lucasltx1/mandeta-devflow-mcp/pull/69. A verificação de tarefas vinculadas ao implementador ou revisor e a escrita ocorrem no mesmo ON CONFLICT DO UPDATE ... WHERE. Uma troca com tarefa em andamento retorna 409 e preserva o agente. Cadastro novo, upsert sem troca e troca sem tarefas em andamento, inclusive com tarefas concluídas, passam. O D1 fake cobre vínculo no momento da escrita, normalização não ASCII, troca concorrente e upsert quando outra requisição já gravou a família solicitada. npm.cmd test passou 114/114 e npx.cmd tsc --noEmit passou. O REPORT marca a lacuna 4 como resolvida. A lacuna 6 procede: o fluxo atual não oferece uma transição de saída de in_review, por isso a troca segue bloqueada enquanto o vínculo persistir. A transição final fica fora do escopo da tarefa 9.",
+      "started_by": "claude",
       "rounds": 2,
       "feedback": "Revisão dos commits fac6f3d e 4bc0a02 no PR https://github.com/Lucasltx1/mandeta-devflow-mcp/pull/69. Bloqueante em src/routes/agents.ts:77: um upsert sem troca real pode retornar 409 sob concorrência. A requisição A lê codex e pede claude. Enquanto o agente está sem tarefa, B grava claude. Uma tarefa é atribuída ao agente antes do upsert de A. Na escrita, agents.family e excluded.family já são claude, mas a igualdade com a leitura antiga falha, e a tarefa bloqueia a atualização dos demais campos. Reproduzi a condição no SQLite e confirmei RETURNING vazio. Aceitar igualdade direta entre agents.family e excluded.family no mesmo WHERE preserva a atomicidade e pode coexistir com a comparação normalizada para legados. Cobrir a corrida com regressão. A correção de família não ASCII passou. A checagem de tarefas e a escrita ocorrem no mesmo ON CONFLICT DO UPDATE, e os casos de troca real bloqueada sem alterar o agente, cadastro novo, upsert comum e troca sem tarefas ativas passaram. npm.cmd test 113/113 e npx.cmd tsc --noEmit passaram. O REPORT marca a lacuna 4 como resolvida. A lacuna 6 é válida: o fluxo atual não oferece transição de saída de in_review, mantendo a restrição enquanto houver vínculo nesse estado. A transição final está fora do escopo da tarefa 9.",
-      "status": "pending",
+      "status": "complete",
       "spec_sections": [
         "Requisitos funcionais",
         "Requisitos não funcionais",
@@ -295,8 +295,8 @@
       "depends_on": [
         7
       ],
-      "finished_at": "2026-12-09T10:06:20"
+      "finished_at": "2026-12-09T10:08:30"
     }
   ],
-  "updated_at": "2026-12-09T10:06:20"
+  "updated_at": "2026-12-09T10:08:30"
 }

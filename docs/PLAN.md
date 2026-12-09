@@ -75,7 +75,7 @@ Criterios de aceitacao:
 Verificar: npm test && npx tsc --noEmit && npx wrangler deploy --dry-run
 Depende de: 7
 
-## 9. Bloquear troca de familia com tarefas em andamento (lacuna 4)  [pending] -> claude | revisao: codex  (build)
+## 9. Bloquear troca de familia com tarefas em andamento (lacuna 4)  [complete] -> claude | revisao: codex  (build)
 POST /agents (upsert em src/routes/agents.ts:51) aceita trocar a family de um agente que e implementador ou revisor de tarefa em assigned, review_pending ou in_review; o par fica da mesma familia e a revisao cruzada deixa de valer (src/routes/tasks.ts:30 mantem a revisao iniciada). Recusar com 409 a troca de familia enquanto o agente tiver tarefas em andamento, de forma atomica (a checagem e a escrita no mesmo comando, sem janela entre SELECT e UPDATE). Cadastro novo e upsert sem troca de familia continuam funcionando.
 Arquivos: src/routes/agents.ts, tests/agents.test.ts
 Criterios de aceitacao:
