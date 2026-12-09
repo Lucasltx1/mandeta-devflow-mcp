@@ -98,7 +98,7 @@ Criterios de aceitacao:
 Verificar: npm test && npx tsc --noEmit
 Depende de: 9
 
-## 11. Historico diario de cota na tabela quotas (lacuna 3)  [pending] -> claude | revisao: codex  (build)
+## 11. Historico diario de cota na tabela quotas (lacuna 3)  [complete] -> claude | revisao: codex  (build)
 Criar a tabela quotas (migration nova) como historico por agente e dia, conforme docs/SPEC.md (Modelo de dados). Cada debito (reserveQuota em src/routes/route.ts, debito do revisor em src/routes/tasks.ts), cada devolucao (releaseQuota) e o ajuste administrativo de used_quota (POST /agents) atualizam a linha (agent_id, period) na mesma transacao do debito, so quando o debito gravou. A cota viva continua em agents. GET /dashboard/data passa a devolver quota_history (ultimos 7 dias por agente).
 Arquivos: migrations/, src/routes/route.ts, src/routes/tasks.ts, src/routes/agents.ts, src/routes/dashboard.ts, tests/quota-history.test.ts
 Criterios de aceitacao:
