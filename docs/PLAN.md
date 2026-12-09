@@ -123,7 +123,7 @@ Criterios de aceitacao:
 Verificar: npm test && npx tsc --noEmit && npx wrangler deploy --dry-run
 Depende de: 11
 
-## 13. devflow-cloud consulta o roteador por Service Binding (lacuna 5)  [review] -> claude | revisao: codex  (build)
+## 13. devflow-cloud consulta o roteador por Service Binding (lacuna 5)  [pending] -> claude | revisao: codex  (build)
 Conforme docs/SPEC.md (Arquitetura): no Worker principal do repositorio mandeta-devflow-mcp (fora desta pasta; branch + PR no monorepo), acrescentar um Service Binding opcional ROUTER para o Worker extensao-mcp e o segredo ROUTER_ADMIN_TOKEN. recommend_agents (src/services/rebalancer.ts) passa a aceitar a sugestao do roteador quando o binding existe: chama POST /route com os metadados da tarefa e devolve implementador e revisor sugeridos junto do ranking atual. Sem binding, ou se o roteador falhar ou demorar, mantem o comportamento atual e registra o motivo. O devflow-cloud segue fonte da verdade.
 Arquivos: ../mandeta-devflow-mcp/src/services/rebalancer.ts, ../mandeta-devflow-mcp/src/mcp/server.ts, ../mandeta-devflow-mcp/wrangler.jsonc
 Criterios de aceitacao:
