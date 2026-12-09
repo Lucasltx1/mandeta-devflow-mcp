@@ -19,6 +19,8 @@ export interface RouteRequest {
   kind: string;
   weight: Weight;
   tags: string[];
+  /** Suggest only: no task, routing log, quota debit or dispatch is written. */
+  dryRun?: true;
 }
 
 export interface Selection {
@@ -101,7 +103,7 @@ export function parseRouteRequest(
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     return { ok: false, error: "Expected a JSON object" };
   }
-  const { task_id, title, kind, weight, tags, pr_url } = body as Record<string, unknown>;
+  const { task_id, title, kind, weight, tags, pr_url, dry_run } = body as Record<string, unknown>;
   const prUrl = githubPullRequestUrl(pr_url);
 
   if (task_id !== undefined && !isBoundedString(task_id, MAX_TASK_ID_LENGTH)) {
@@ -109,6 +111,12 @@ export function parseRouteRequest(
   }
   if (pr_url !== undefined && !prUrl) {
     return { ok: false, error: "pr_url must be a GitHub pull request URL" };
+  }
+  if (dry_run !== undefined && typeof dry_run !== "boolean") {
+    return { ok: false, error: "dry_run must be a boolean" };
+  }
+  if (dry_run === true && (task_id !== undefined || pr_url !== undefined)) {
+    return { ok: false, error: "dry_run does not record a task: drop task_id and pr_url" };
   }
   if (!isBoundedString(title, MAX_TITLE_LENGTH)) {
     return { ok: false, error: `title must be a non-empty string up to ${MAX_TITLE_LENGTH} chars` };
@@ -133,6 +141,7 @@ export function parseRouteRequest(
       kind: normalize(kind),
       weight,
       tags: [...new Set(((tags as string[] | undefined) ?? []).map(normalize))],
+      ...(dry_run === true ? { dryRun: true as const } : {}),
     },
   };
 }
@@ -203,6 +212,17 @@ async function reserveImplementer(
     if (await store.reserveQuota(selection.agent.id)) return selection;
     lostRace.add(selection.agent.id);
   }
+}
+
+/** The pair routeTask would pick right now, from the current registry, without writing. */
+export async function previewRoute(
+  store: Pick<RoutingStore, "listActiveAgents">,
+  request: RouteRequest,
+): Promise<{ implementer: Selection; reviewer: Selection | null } | null> {
+  const agents = await store.listActiveAgents();
+  const implementer = selectAgent(agents, request);
+  if (!implementer) return null;
+  return { implementer, reviewer: selectReviewer(agents, request, implementer.agent) };
 }
 
 export async function routeTask(

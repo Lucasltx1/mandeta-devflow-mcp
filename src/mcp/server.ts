@@ -425,8 +425,8 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
   tools.registerTool(
     "recommend_agents",
     {
-      description: "Sugere candidatos disponíveis por capacidade, peso e carga, sem redistribuir tarefas.",
-      inputSchema: { capability: z.enum(AGENT_CAPABILITIES), project_slug: project.optional(), weight: z.enum(["light", "heavy"]).optional(), limit: z.number().int().min(1).max(10).optional() },
+      description: "Sugere candidatos disponíveis por capacidade, peso e carga, sem redistribuir tarefas. Com router=true a resposta vira { candidates, router } e inclui a sugestão do roteador extensao-mcp (consulta sem gravar nem debitar cota).",
+      inputSchema: { capability: z.enum(AGENT_CAPABILITIES), project_slug: project.optional(), weight: z.enum(["light", "heavy"]).optional(), limit: z.number().int().min(1).max(10).optional(), router: z.boolean().optional(), title: z.string().min(1).max(200).optional() },
       annotations: READ,
     },
     (a) => run(() => recommendAgents(env, a)),
