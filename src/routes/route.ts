@@ -1,4 +1,5 @@
 import { isAdmin, unauthorized } from "../services/auth.ts";
+import { effectiveQuota, quotaPeriod, type Clock } from "../services/quota.ts";
 import {
   normalizeFamily,
   parseRouteRequest,
@@ -21,14 +22,14 @@ function parseSpecialties(raw: string): string[] {
   }
 }
 
-function toRoutingAgent(row: AgentRow): RoutingAgent {
+function toRoutingAgent(row: AgentRow, period: string): RoutingAgent {
   return {
     id: row.id,
     family: row.family,
     specialties: parseSpecialties(row.specialties),
     max_weight: row.max_weight,
     daily_quota: row.daily_quota,
-    used_quota: row.used_quota,
+    used_quota: effectiveQuota(row, period),
     active: row.active === 1,
   };
 }
@@ -40,7 +41,7 @@ function describeRoute(record: RouteRecord): string {
   return `implementer ${record.implementer.agent.id}: ${record.implementer.reason}; ${reviewer}`;
 }
 
-export function createD1RoutingStore(db: D1Database): RoutingStore {
+export function createD1RoutingStore(db: D1Database, period = quotaPeriod()): RoutingStore {
   return {
     async listActiveAgents() {
       const { results } = await db.prepare("SELECT * FROM agents WHERE active = 1").all<AgentRow>();
@@ -53,19 +54,24 @@ export function createD1RoutingStore(db: D1Database): RoutingStore {
           event: "route.skip_non_canonical_family", agent_ids: legacy.map((row) => row.id),
         }));
       }
-      return results.filter((row) => !legacy.includes(row)).map(toRoutingAgent);
+      return results.filter((row) => !legacy.includes(row)).map((row) => toRoutingAgent(row, period));
     },
     async reserveQuota(agentId) {
       // Conditional update is atomic in D1, so concurrent routes cannot overrun the quota.
       const result = await db.prepare(`
-        UPDATE agents SET used_quota = used_quota + 1
-        WHERE id = ?1 AND active = 1 AND used_quota < daily_quota
-      `).bind(agentId).run();
+        UPDATE agents
+        SET used_quota = CASE WHEN quota_period = ?2 THEN used_quota + 1 ELSE 1 END,
+            quota_period = ?2
+        WHERE id = ?1 AND active = 1 AND (quota_period IS NULL OR quota_period <= ?2)
+          AND CASE WHEN quota_period = ?2 THEN used_quota ELSE 0 END < daily_quota
+      `).bind(agentId, period).run();
       return result.meta.changes === 1;
     },
     async releaseQuota(agentId) {
-      await db.prepare("UPDATE agents SET used_quota = used_quota - 1 WHERE id = ?1 AND used_quota > 0")
-        .bind(agentId).run();
+      await db.prepare(`
+        UPDATE agents SET used_quota = used_quota - 1
+        WHERE id = ?1 AND quota_period = ?2 AND used_quota > 0
+      `).bind(agentId, period).run();
     },
     async recordRoute(record) {
       const { taskId, request, implementer, reviewer } = record;
@@ -119,7 +125,8 @@ function serializeSelection(selection: Selection) {
 export async function handleRoute(
   request: Request,
   env: WorkerEnv,
-  store: RoutingStore = createD1RoutingStore(env.DB),
+  store?: RoutingStore,
+  clock?: Clock,
 ): Promise<Response> {
   if (request.method !== "POST") {
     return new Response(null, { status: 405, headers: { Allow: "POST" } });
@@ -132,7 +139,9 @@ export async function handleRoute(
   }
 
   try {
-    const result = await routeTask(store, parsed.value, () => crypto.randomUUID());
+    const result = await routeTask(
+      store ?? createD1RoutingStore(env.DB, quotaPeriod(clock)), parsed.value, () => crypto.randomUUID(),
+    );
     if (!result.ok) {
       return Response.json({ error: "No agent available for this task" }, { status: 503 });
     }

@@ -3,9 +3,13 @@ import { handleDashboard } from "./routes/dashboard.ts";
 import { handleRoute } from "./routes/route.ts";
 import { handleTaskCompletion } from "./routes/tasks.ts";
 import { handleGitHubWebhook } from "./routes/webhooks.ts";
+import { resetDailyQuota } from "./services/quota.ts";
 import type { WorkerEnv } from "./types";
 
 export default {
+  async scheduled(_controller, env): Promise<void> {
+    await resetDailyQuota(env);
+  },
   async fetch(request, env): Promise<Response> {
     const path = new URL(request.url).pathname;
     switch (path) {

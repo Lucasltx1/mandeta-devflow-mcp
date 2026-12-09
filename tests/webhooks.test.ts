@@ -179,7 +179,7 @@ describe("linked pull request transitions", () => {
       INSERT INTO agents (id, name, family, specialties, max_weight, daily_quota)
       VALUES ('peer', 'Peer', 'codex', '["crud"]', 'heavy', 10)
     `).run();
-    db.db.prepare("UPDATE agents SET used_quota = daily_quota WHERE id = 'reviewer'").run();
+    db.db.prepare("UPDATE agents SET used_quota = daily_quota, quota_period = date('now') WHERE id = 'reviewer'").run();
     linkTask("T-1");
 
     const response = await deliver(prEvent("opened"));
