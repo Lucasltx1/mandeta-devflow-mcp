@@ -183,13 +183,13 @@
         4
       ],
       "id": 6,
-      "status": "partial",
-      "report": "Suíte já cobria score de roteamento, cota esgotada, revisão cruzada (router.test.ts, router-d1.test.ts) e HMAC (webhooks.test.ts). Acrescentei em tests/webhooks.test.ts o bloco \"linked pull request transitions\" testando o handler direto: as 4 ações de revisão levam a tarefa vinculada a in_review com revisor de outra família e debitam 1 de cota; replay cobra só uma vez; com só a mesma família tendo cota a tarefa fica review_pending e o peer não é usado; review_pending passa a in_review quando há cota; PR ligado a 2 tarefas é ignorado (202) sem mudar estado; tarefa sem assignee ou finalizada dá 409. Desvio: o projeto usa node:test (scripts/run-tests.mjs), não Vitest; mantive node:test para não trazer dependência nova. NÃO VERIFICADO: npm test e typecheck não rodaram porque a execução de comandos ficou sem aprovação nesta sessão. Falta rodar npm test e npm run typecheck. Sem commit.",
+      "status": "complete",
+      "report": "Reaberta pelo operador para registrar a verificação que o claude -p do run_next não conseguiu rodar (npm test e typecheck sem permissão na sessão dele). Suíte: tests/router.test.ts e tests/router-d1.test.ts cobrem score de roteamento (especialidade > peso > menor uso relativo de cota), esgotamento e reserva atômica de cota, e revisão cruzada obrigatória (inclusive fila e corridas de família). tests/webhooks.test.ts cobre HMAC (assinatura ausente, malformada ou de outro segredo, corpo alterado, segredo não configurado, hex maiúsculo), payload e transições de PR vinculado (in_review com revisor de outra família, débito de cota uma vez no replay, review_pending, PR duplicado, 409). Verificação: npm test deu 88/88 no checkout local e na subpasta do monorepo; npm run typecheck passou; wrangler deploy --dry-run fez o build. Desvio já registrado: node:test em vez de Vitest, para não adicionar dependência. Publicado no PR https://github.com/Lucasltx1/mandeta-devflow-mcp/pull/66 (commits 7560340 e ba64d88 via subtree, merge df34e12).\n[revisao codex] Revisado o commit 7560340 na branch feat/dashboard-and-suite. A suíte cobre a classificação por especialidade, peso e uso relativo de cota, o esgotamento de cota inclusive sob concorrência, a revisão obrigatória por outra família com fila quando indisponível e a validação HMAC de assinaturas válidas, malformadas, com segredo incorreto e com corpo alterado. npm.cmd test passou com 88/88 e npm.cmd run typecheck encerrou com código 0. O Wrangler gerou os tipos e reportou EPERM apenas ao gravar seu log fora do workspace. O uso de node:test é o desvio já aceito. Sem bloqueios. PR https://github.com/Lucasltx1/mandeta-devflow-mcp/pull/66",
       "started_by": "claude",
       "reviewer": "codex",
       "rounds": 0,
       "feedback": "",
-      "finished_at": "2026-12-09T09:21:05"
+      "finished_at": "2026-12-09T09:28:15"
     },
     {
       "title": "Validacao final",
@@ -218,13 +218,13 @@
         6
       ],
       "id": 7,
-      "status": "pending",
+      "status": "in_progress",
       "report": "",
-      "started_by": "",
+      "started_by": "claude",
       "reviewer": "codex",
       "rounds": 0,
       "feedback": ""
     }
   ],
-  "updated_at": "2026-12-09T09:21:05"
+  "updated_at": "2026-12-09T09:28:58"
 }
