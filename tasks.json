@@ -415,8 +415,8 @@
       "finished_at": "2026-12-09T10:39:00"
     },
     {
-      "status": "in_progress",
-      "report": "",
+      "status": "review",
+      "report": "PR https://github.com/Lucasltx1/mandeta-devflow-mcp/pull/73, empilhado sobre o #72. Worker principal: commit da branch feat/devflow-router-dry-run com o mesmo conteúdo de bf035f1. src/services/router-client.ts usa o Service Binding opcional ROUTER e o segredo ROUTER_ADMIN_TOKEN e chama POST /route com dry_run:true, timeout de 3 s, aceitando só implementador e revisor de outra família. recommend_agents ganhou router=true: a resposta vira { candidates, router }; sem o parâmetro, a resposta não muda. Sem binding ou token, com erro, 503, timeout ou resposta inválida, devolve o ranking atual com router.status=unavailable e reason, registrando o motivo no log sem o token. O binding fica comentado no wrangler.jsonc até o deploy do extensao-mcp. extensao-mcp: commit 392fe1e na branch feat/route-dry-run. POST /route com dry_run:true, sem task_id nem pr_url, responde 200 com a sugestão e não grava nada (previewRoute). Decisão do operador registrada na SPEC; REPORT marca a lacuna 5 como resolvida. Verificação: Worker principal com vitest 464/464, tsc ok e wrangler deploy --dry-run sem binding; extensao-mcp com npm test 155/155 e tsc ok. Mutação: cliente 13/13; dry_run 5/6, e o sobrevivente é equivalente.",
       "started_by": "claude",
       "rounds": 0,
       "feedback": "",
@@ -446,8 +446,9 @@
       "reviewer": "codex",
       "depends_on": [
         11
-      ]
+      ],
+      "finished_at": "2026-12-09T10:58:19"
     }
   ],
-  "updated_at": "2026-12-09T10:39:00"
+  "updated_at": "2026-12-09T10:58:19"
 }
