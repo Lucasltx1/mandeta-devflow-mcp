@@ -265,11 +265,11 @@
       "finished_at": "2026-12-09T09:57:20"
     },
     {
-      "report": "Commit fac6f3d na branch feat/family-change-guard, publicado no PR https://github.com/Lucasltx1/mandeta-devflow-mcp/pull/69. Implementação: o POST /agents (src/routes/agents.ts) recusa com 409 a troca de family de um agente que é assignee ou reviewer de tarefa pending, assigned, review_pending ou in_review. A guarda está no WHERE do próprio ON CONFLICT DO UPDATE, então checagem e escrita são um comando só, sem janela entre elas. Upsert recusado devolve RETURNING vazio (confirmado no D1 local). A família gravada é comparada de forma canônica (trim e lower da migration 0002). Upsert sem troca de família continua liberado, assim como a troca quando só há tarefas em outros status. Testes em tests/agents.test.ts: 409 em cada status para implementador e revisor, upsert sem troca, maiúsculas e espaços, família antiga não normalizada, agente sem tarefas ou só com tarefas done, tarefa de outro agente, e tarefa vinculada no instante da escrita (prepare interceptado). Verificação: npm test 111/111, npx tsc --noEmit ok, mutação 9/9 detectada. docs/REPORT.md: lacuna 4 resolvida e lacuna 6 nova. Nenhuma tarefa sai de in_review, porque não há status final nem endpoint de aprovação; a guarda já libera qualquer status final que venha a ser criado.",
-      "started_by": "",
-      "rounds": 1,
-      "feedback": "Revisão do commit fac6f3d no PR https://github.com/Lucasltx1/mandeta-devflow-mcp/pull/69. Bloqueante em src/routes/agents.ts:73: lower/trim do SQLite cobre menos caracteres que normalizeFamily do JavaScript. Reproduzido pelo POST /agents com FakeD1: agente legado com family='Équipe' e tarefa assigned recebe 409 ao reenviar a própria família. A migration 0002 mantém a maiúscula não ASCII. O upsert sem troca precisa funcionar nesse cenário, preservando a guarda atômica contra trocas reais. Acrescentar regressão para esse caso. Demais critérios verificados: WHERE do ON CONFLICT DO UPDATE faz a checagem e a escrita em um comando, 409 preserva o agente, troca sem tarefa ativa e cadastro novo funcionam. npm.cmd test passou 111/111 e npx.cmd tsc --noEmit passou. Lacuna 4 marcada como resolvida no REPORT. Lacuna 6 confirmada: o fluxo não oferece saída de in_review, portanto os agentes vinculados seguem impedidos de trocar de família enquanto a tarefa permanecer nesse estado.",
-      "status": "pending",
+      "report": "Correção da rodada 2 no commit 5bdd1e9 da branch feat/family-change-guard, publicada no PR https://github.com/Lucasltx1/mandeta-devflow-mcp/pull/69 (merge 8861048). O WHERE do ON CONFLICT DO UPDATE agora aceita também a igualdade direta, agents.family = excluded.family. Ficou assim: agents.family = excluded.family OR (agents.family = ?10 AND ?11 = excluded.family) OR NOT EXISTS (tarefas em andamento). A checagem e a escrita continuam num só comando. A comparação normalizada para valores legados (ex.: 'Équipe') foi mantida. Regressão nova: a requisição lê codex e pede claude; antes da escrita, outra grava claude e uma tarefa é vinculada; o resultado é 200 com os demais campos atualizados. Verificação: npm test 114/114, npx tsc --noEmit ok, mutação 12/12 detectada (inclui remover a cláusula nova).\n[revisao codex] Revisei fac6f3d, 4bc0a02 e 5bdd1e9 no PR https://github.com/Lucasltx1/mandeta-devflow-mcp/pull/69. A verificação de tarefas vinculadas ao implementador ou revisor e a escrita ocorrem no mesmo ON CONFLICT DO UPDATE ... WHERE. Uma troca com tarefa em andamento retorna 409 e preserva o agente. Cadastro novo, upsert sem troca e troca sem tarefas em andamento, inclusive com tarefas concluídas, passam. O D1 fake cobre vínculo no momento da escrita, normalização não ASCII, troca concorrente e upsert quando outra requisição já gravou a família solicitada. npm.cmd test passou 114/114 e npx.cmd tsc --noEmit passou. O REPORT marca a lacuna 4 como resolvida. A lacuna 6 procede: o fluxo atual não oferece uma transição de saída de in_review, por isso a troca segue bloqueada enquanto o vínculo persistir. A transição final fica fora do escopo da tarefa 9.",
+      "started_by": "claude",
+      "rounds": 2,
+      "feedback": "Revisão dos commits fac6f3d e 4bc0a02 no PR https://github.com/Lucasltx1/mandeta-devflow-mcp/pull/69. Bloqueante em src/routes/agents.ts:77: um upsert sem troca real pode retornar 409 sob concorrência. A requisição A lê codex e pede claude. Enquanto o agente está sem tarefa, B grava claude. Uma tarefa é atribuída ao agente antes do upsert de A. Na escrita, agents.family e excluded.family já são claude, mas a igualdade com a leitura antiga falha, e a tarefa bloqueia a atualização dos demais campos. Reproduzi a condição no SQLite e confirmei RETURNING vazio. Aceitar igualdade direta entre agents.family e excluded.family no mesmo WHERE preserva a atomicidade e pode coexistir com a comparação normalizada para legados. Cobrir a corrida com regressão. A correção de família não ASCII passou. A checagem de tarefas e a escrita ocorrem no mesmo ON CONFLICT DO UPDATE, e os casos de troca real bloqueada sem alterar o agente, cadastro novo, upsert comum e troca sem tarefas ativas passaram. npm.cmd test 113/113 e npx.cmd tsc --noEmit passaram. O REPORT marca a lacuna 4 como resolvida. A lacuna 6 é válida: o fluxo atual não oferece transição de saída de in_review, mantendo a restrição enquanto houver vínculo nesse estado. A transição final está fora do escopo da tarefa 9.",
+      "status": "complete",
       "spec_sections": [
         "Requisitos funcionais",
         "Requisitos não funcionais",
@@ -295,8 +295,44 @@
       "depends_on": [
         7
       ],
-      "finished_at": "2026-12-09T10:03:52"
+      "finished_at": "2026-12-09T10:08:30"
+    },
+    {
+      "id": 10,
+      "title": "Saida de in_review: aprovar ou rejeitar a revisao (lacuna 6)",
+      "description": "Nenhum codigo tira uma tarefa de in_review (src/routes/tasks.ts:54 so leva a review_pending/in_review) e nao ha status final. Criar POST /tasks/:id/review (Bearer ADMIN_TOKEN, mesmo padrao de src/routes/tasks.ts) com corpo { reviewer_id, verdict: 'approved' | 'changes_requested', note? }. approved leva a tarefa a 'done'; changes_requested devolve a 'assigned' ao mesmo implementador e limpa reviewer_id, para que a conclusao seguinte (POST /tasks/:id/complete ou webhook) atribua revisor de novo pela regra de outra familia. A transicao deve ser um UPDATE condicional (WHERE status = 'in_review' AND reviewer_id = ?), sem janela entre checagem e escrita; reviewer_id diferente do registrado ou tarefa fora de in_review responde 409; tarefa inexistente 404; corpo invalido 400. Registrar a decisao em routing_logs (ou tabela propria via migration nova) com o veredito. A guarda de troca de familia (src/routes/agents.ts) ja trata 'done' como liberado; o painel ja lista so tarefas em andamento.",
+      "files": [
+        "src/routes/tasks.ts",
+        "src/index.ts",
+        "tests/task-review.test.ts",
+        "public/app.js"
+      ],
+      "acceptance": [
+        "approved leva in_review a done; changes_requested leva a assigned com reviewer_id nulo; ambos so pelo revisor registrado",
+        "409 para revisor diferente ou tarefa fora de in_review, 404 para tarefa inexistente, 400 para corpo invalido, 401 sem Bearer",
+        "Transicao atomica por UPDATE condicional, coberta por teste de corrida no D1 fake (dois vereditos simultaneos: so um vale)",
+        "Depois de changes_requested, nova conclusao atribui revisor de outra familia de novo; depois de done, a familia do agente pode trocar",
+        "npm test e npx tsc --noEmit passam; docs/REPORT.md: lacuna 6 marcada como resolvida"
+      ],
+      "verify": "npm test && npx tsc --noEmit",
+      "assignee": "codex",
+      "kind": "build",
+      "reviewer": null,
+      "depends_on": [
+        9
+      ],
+      "spec_sections": [
+        "Requisitos funcionais",
+        "Requisitos não funcionais",
+        "Riscos"
+      ],
+      "status": "complete",
+      "report": "Implementado em src/index.ts e src/routes/tasks.ts. POST /tasks/:id/review valida Bearer e corpo, executa UPDATE condicional pelo ID, estado e revisor e registra o veredito na tabela da migration 0004_task_reviews.sql no mesmo lote, condicionado a changes() = 1. tests/task-review.test.ts cobre transições, erros, corrida, rollback, nova revisão e troca de família. docs/REPORT.md fecha a lacuna 6. npm.cmd test: 123/123. npx.cmd tsc --noEmit: passou. Sem commit.",
+      "started_by": "codex",
+      "rounds": 0,
+      "feedback": "",
+      "finished_at": "2026-12-09T10:14:00"
     }
   ],
-  "updated_at": "2026-12-09T10:03:52"
+  "updated_at": "2026-12-09T10:14:00"
 }

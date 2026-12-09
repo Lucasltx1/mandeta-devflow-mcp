@@ -75,7 +75,7 @@ Criterios de aceitacao:
 Verificar: npm test && npx tsc --noEmit && npx wrangler deploy --dry-run
 Depende de: 7
 
-## 9. Bloquear troca de familia com tarefas em andamento (lacuna 4)  [pending] -> claude | revisao: codex  (build)
+## 9. Bloquear troca de familia com tarefas em andamento (lacuna 4)  [complete] -> claude | revisao: codex  (build)
 POST /agents (upsert em src/routes/agents.ts:51) aceita trocar a family de um agente que e implementador ou revisor de tarefa em assigned, review_pending ou in_review; o par fica da mesma familia e a revisao cruzada deixa de valer (src/routes/tasks.ts:30 mantem a revisao iniciada). Recusar com 409 a troca de familia enquanto o agente tiver tarefas em andamento, de forma atomica (a checagem e a escrita no mesmo comando, sem janela entre SELECT e UPDATE). Cadastro novo e upsert sem troca de familia continuam funcionando.
 Arquivos: src/routes/agents.ts, tests/agents.test.ts
 Criterios de aceitacao:
@@ -85,3 +85,15 @@ Criterios de aceitacao:
 - npm test e npx tsc --noEmit passam; docs/REPORT.md: lacuna 4 marcada como resolvida
 Verificar: npm test && npx tsc --noEmit
 Depende de: 7
+
+## 10. Saida de in_review: aprovar ou rejeitar a revisao (lacuna 6)  [complete] -> codex  (build)
+Nenhum codigo tira uma tarefa de in_review (src/routes/tasks.ts:54 so leva a review_pending/in_review) e nao ha status final. Criar POST /tasks/:id/review (Bearer ADMIN_TOKEN, mesmo padrao de src/routes/tasks.ts) com corpo { reviewer_id, verdict: 'approved' | 'changes_requested', note? }. approved leva a tarefa a 'done'; changes_requested devolve a 'assigned' ao mesmo implementador e limpa reviewer_id, para que a conclusao seguinte (POST /tasks/:id/complete ou webhook) atribua revisor de novo pela regra de outra familia. A transicao deve ser um UPDATE condicional (WHERE status = 'in_review' AND reviewer_id = ?), sem janela entre checagem e escrita; reviewer_id diferente do registrado ou tarefa fora de in_review responde 409; tarefa inexistente 404; corpo invalido 400. Registrar a decisao em routing_logs (ou tabela propria via migration nova) com o veredito. A guarda de troca de familia (src/routes/agents.ts) ja trata 'done' como liberado; o painel ja lista so tarefas em andamento.
+Arquivos: src/routes/tasks.ts, src/index.ts, tests/task-review.test.ts, public/app.js
+Criterios de aceitacao:
+- approved leva in_review a done; changes_requested leva a assigned com reviewer_id nulo; ambos so pelo revisor registrado
+- 409 para revisor diferente ou tarefa fora de in_review, 404 para tarefa inexistente, 400 para corpo invalido, 401 sem Bearer
+- Transicao atomica por UPDATE condicional, coberta por teste de corrida no D1 fake (dois vereditos simultaneos: so um vale)
+- Depois de changes_requested, nova conclusao atribui revisor de outra familia de novo; depois de done, a familia do agente pode trocar
+- npm test e npx tsc --noEmit passam; docs/REPORT.md: lacuna 6 marcada como resolvida
+Verificar: npm test && npx tsc --noEmit
+Depende de: 9

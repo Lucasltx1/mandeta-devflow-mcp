@@ -74,7 +74,10 @@ export async function handleAgents(request: Request, env: WorkerEnv, clock?: Clo
                           THEN ?9 ELSE agents.quota_period END,
       active = COALESCE(?8, agents.active)
     -- The guard runs inside the upsert, so no task can be linked between check and write.
-    WHERE (agents.family = ?10 AND ?11 = excluded.family)
+    -- Unchanged if the row already holds the canonical value, or still holds the legacy
+    -- value read above whose normalizeFamily form equals the requested one.
+    WHERE agents.family = excluded.family
+      OR (agents.family = ?10 AND ?11 = excluded.family)
       OR NOT EXISTS (
         SELECT 1 FROM tasks
         WHERE status IN (${IN_PROGRESS}) AND (assignee_id = agents.id OR reviewer_id = agents.id)
