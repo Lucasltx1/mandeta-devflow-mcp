@@ -1,5 +1,5 @@
 import { isAdmin, unauthorized } from "../services/auth.ts";
-import { effectiveQuota, quotaPeriod, type Clock } from "../services/quota.ts";
+import { effectiveQuota, quotaPeriod, recordQuotaHistory, type Clock } from "../services/quota.ts";
 import {
   normalizeFamily,
   parseRouteRequest,
@@ -58,20 +58,26 @@ export function createD1RoutingStore(db: D1Database, period = quotaPeriod()): Ro
     },
     async reserveQuota(agentId) {
       // Conditional update is atomic in D1, so concurrent routes cannot overrun the quota.
-      const result = await db.prepare(`
-        UPDATE agents
-        SET used_quota = CASE WHEN quota_period = ?2 THEN used_quota + 1 ELSE 1 END,
-            quota_period = ?2
-        WHERE id = ?1 AND active = 1 AND (quota_period IS NULL OR quota_period <= ?2)
-          AND CASE WHEN quota_period = ?2 THEN used_quota ELSE 0 END < daily_quota
-      `).bind(agentId, period).run();
+      const [result] = await db.batch([
+        db.prepare(`
+          UPDATE agents
+          SET used_quota = CASE WHEN quota_period = ?2 THEN used_quota + 1 ELSE 1 END,
+              quota_period = ?2
+          WHERE id = ?1 AND active = 1 AND (quota_period IS NULL OR quota_period <= ?2)
+            AND CASE WHEN quota_period = ?2 THEN used_quota ELSE 0 END < daily_quota
+        `).bind(agentId, period),
+        recordQuotaHistory(db, agentId, period),
+      ]);
       return result.meta.changes === 1;
     },
     async releaseQuota(agentId) {
-      await db.prepare(`
-        UPDATE agents SET used_quota = used_quota - 1
-        WHERE id = ?1 AND quota_period = ?2 AND used_quota > 0
-      `).bind(agentId, period).run();
+      await db.batch([
+        db.prepare(`
+          UPDATE agents SET used_quota = used_quota - 1
+          WHERE id = ?1 AND quota_period = ?2 AND used_quota > 0
+        `).bind(agentId, period),
+        recordQuotaHistory(db, agentId, period),
+      ]);
     },
     async recordRoute(record) {
       const { taskId, request, implementer, reviewer } = record;

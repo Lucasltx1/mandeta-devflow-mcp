@@ -24,7 +24,9 @@ Construir um roteador automático de tarefas integrado ao ecossistema MCP (`devf
 
 ## Arquitetura
 - **Cloudflare Worker (TypeScript):** API REST, motor de roteamento, adaptador para agentes externos (ex.: GitHub Copilot) e receptor de webhooks do GitHub.
-- **Cloudflare D1 (SQLite):** Armazenamento de `agents`, `tasks`, `routing_logs` e `quotas`.
+- **Adaptador para agentes externos (decisao do operador, 2026-12-09):** webhook assinado generico. Um agente com `dispatch_url` recebe por POST a tarefa atribuida a ele (como implementador ou revisor), assinada com HMAC-SHA256 no header `X-Extensao-Signature-256` usando o segredo `DISPATCH_SECRET`. As entregas ficam numa fila de saida no D1 (`dispatches`), gravada na mesma transacao da atribuicao, com retentativa por Cron e limite de tentativas.
+- **Integracao com o `devflow-cloud` (decisao do operador, 2026-12-09):** o `devflow-cloud` (Worker principal do repositorio mandeta-devflow-mcp) consulta este roteador por Service Binding (`POST /route`) para sugerir implementador e revisor. O `devflow-cloud` continua a fonte da verdade das tarefas; sem o binding configurado, ele mantem o comportamento atual.
+- **Cloudflare D1 (SQLite):** Armazenamento de `agents`, `tasks`, `routing_logs`, `quotas` (historico diario de consumo), `task_reviews` e `dispatches`.
 - **Cloudflare KV:** Cache rápido de estado/disponibilidade e contadores de rate-limit.
 - **Frontend estático (HTML/CSS/JS):** Painel de monitoramento servido via Cloudflare Pages ou Assets do Worker.
 
@@ -32,6 +34,10 @@ Construir um roteador automático de tarefas integrado ao ecossistema MCP (`devf
 - `agents`: `id` (TEXT PK), `name` (TEXT), `family` (TEXT), `specialties` (TEXT JSON), `max_weight` (TEXT), `daily_quota` (INTEGER), `used_quota` (INTEGER), `active` (INTEGER).
 - `tasks`: `id` (TEXT PK), `title` (TEXT), `kind` (TEXT), `weight` (TEXT), `status` (TEXT), `assignee_id` (TEXT), `reviewer_id` (TEXT), `pr_url` (TEXT), `created_at` (TEXT).
 - `routing_logs`: `id` (TEXT PK), `task_id` (TEXT), `selected_agent_id` (TEXT), `reason` (TEXT), `score` (REAL), `created_at` (TEXT).
+- `agents` tambem guarda `quota_period` (TEXT, data UTC do consumo em `used_quota`) e `dispatch_url` (TEXT, opcional, somente `https`).
+- `quotas`: `agent_id` (TEXT), `period` (TEXT, data UTC), `used` (INTEGER), `daily_limit` (INTEGER); chave (`agent_id`, `period`). Historico de consumo, atualizado na mesma transacao de cada debito ou devolucao; a cota viva continua em `agents`.
+- `task_reviews`: veredito de cada revisao (`task_id`, `reviewer_id`, `verdict`, `note`, `created_at`).
+- `dispatches`: fila de saida do adaptador (`id`, `agent_id`, `task_id`, `role`, `status`, `attempts`, `next_attempt_at`, `last_error`, `created_at`).
 
 ## Endpoints
 - `GET /health` — Status do Worker e D1.
@@ -39,7 +45,8 @@ Construir um roteador automático de tarefas integrado ao ecossistema MCP (`devf
 - `POST /route` — Recebe metadados da tarefa e retorna o agente e revisor escolhidos, registrando em `routing_logs`.
 - `POST /tasks/:id/complete` — Marca implementação como concluída e aciona atribuição do revisor de outra família.
 - `POST /webhooks/github` — Recebe eventos de PR do GitHub (com validação HMAC).
-- `GET /dashboard/data` — Dados agregados para o painel web.
+- `POST /tasks/:id/review` — Veredito do revisor (`approved` leva a `done`; `changes_requested` devolve ao implementador).
+- `GET /dashboard/data` — Dados agregados para o painel web, incluindo `quota_history` (consumo dos ultimos 7 dias por agente).
 
 O roteamento aceita um `pr_url` opcional para vincular a tarefa a um PR do GitHub. A conclusão administrativa também aceita esse campo quando a tarefa entra na fila ou em revisão. Concluir uma implementação coloca a tarefa em `in_review` quando há um revisor elegível ou em `review_pending` quando é preciso aguardar cota ou outra família. Repetir a solicitação permite tentar novamente uma revisão pendente.
 

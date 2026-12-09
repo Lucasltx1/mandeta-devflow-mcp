@@ -1,5 +1,5 @@
 import { isAdmin, unauthorized } from "../services/auth.ts";
-import { effectiveQuota, quotaPeriod, type Clock } from "../services/quota.ts";
+import { effectiveQuota, quotaPeriod, recordQuotaHistory, type Clock } from "../services/quota.ts";
 import { normalizeFamily } from "../services/router.ts";
 import type { AgentRow, WorkerEnv } from "../types";
 
@@ -59,7 +59,7 @@ export async function handleAgents(request: Request, env: WorkerEnv, clock?: Clo
   // so a concurrent change falls through to the task check instead of slipping past it.
   const current = await env.DB.prepare("SELECT family FROM agents WHERE id = ?").bind(id)
     .first<{ family: string }>();
-  const row = await env.DB.prepare(`
+  const upsert = env.DB.prepare(`
     INSERT INTO agents (id, name, family, specialties, max_weight, daily_quota, used_quota, active, quota_period)
     VALUES (?1, COALESCE(?2, ?1), ?3, ?4, ?5, ?6, COALESCE(?7, 0), COALESCE(?8, 1), ?9)
     ON CONFLICT(id) DO UPDATE SET
@@ -85,7 +85,10 @@ export async function handleAgents(request: Request, env: WorkerEnv, clock?: Clo
     RETURNING *
   `).bind(id, name ?? null, normalizeFamily(family), JSON.stringify(specialties), max_weight,
     daily_quota, used_quota ?? null, activeFlag, period,
-    current?.family ?? null, current ? normalizeFamily(current.family) : null).first<AgentRow>();
+    current?.family ?? null, current ? normalizeFamily(current.family) : null);
+  // The history row is written in the same transaction, and only if the upsert wrote.
+  const [saved] = await env.DB.batch([upsert, recordQuotaHistory(env.DB, id, period)]);
+  const row = (saved.results as AgentRow[] | undefined)?.[0] ?? null;
 
   if (!row) {
     // Inserts always return a row, so an empty result is an update the guard refused.
