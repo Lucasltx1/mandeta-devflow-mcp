@@ -29,7 +29,7 @@ Criterios de aceitacao:
 Verificar: npm test -- router
 Depende de: 2
 
-## 4. Webhooks GitHub e endpoints de tarefas  [in_progress] -> codex  (build)
+## 4. Webhooks GitHub e endpoints de tarefas  [partial] -> codex  (build)
 Implementar POST /webhooks/github com verificação HMAC, POST /tasks/:id/complete e GET /dashboard/data para o painel.
 Arquivos: src/routes/webhooks.ts, src/routes/tasks.ts, src/routes/dashboard.ts
 Criterios de aceitacao:

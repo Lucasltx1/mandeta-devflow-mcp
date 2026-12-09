@@ -121,12 +121,13 @@
         3
       ],
       "id": 4,
-      "status": "in_progress",
-      "report": "",
+      "status": "partial",
+      "report": "Implementação e verificações locais concluídas no commit 0c9626c, branch feat/github-task-endpoints. Webhook valida HMAC-SHA256 sobre bytes originais e avança PR vinculado para in_review ou review_pending no D1. A conclusão administrativa compartilha a transição e debita cota do revisor de outra família em batch idempotente. Painel autenticado agrega agentes ativos, fila, contagens e logs. Push autenticado é reconhecido sem transição; PR synchronize cobre atualizações do PR vinculado. Verificado: npx.cmd --no-install tsc --noEmit, npm.cmd test 54/54, smoke Miniflare D1, wrangler deploy --dry-run e git diff --check. Pendente publicar branch e abrir PR: checkout sem remoto e nenhuma correspondência na integração GitHub.",
       "started_by": "codex",
       "reviewer": null,
       "rounds": 0,
-      "feedback": ""
+      "feedback": "",
+      "finished_at": "2026-12-09T09:00:34"
     },
     {
       "title": "Painel de monitoramento do roteador",
@@ -223,5 +224,5 @@
       "feedback": ""
     }
   ],
-  "updated_at": "2026-12-09T08:37:10"
+  "updated_at": "2026-12-09T09:00:34"
 }
