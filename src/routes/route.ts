@@ -1,4 +1,5 @@
 import { isAdmin, unauthorized } from "../services/auth.ts";
+import { enqueueDispatch, scheduleTaskDispatches } from "../services/dispatch.ts";
 import { effectiveQuota, quotaPeriod, recordQuotaHistory, type Clock } from "../services/quota.ts";
 import {
   normalizeFamily,
@@ -103,6 +104,8 @@ export function createD1RoutingStore(db: D1Database, period = quotaPeriod()): Ro
               SELECT 1 FROM tasks WHERE id = ?2 AND assignee_id = ?3 AND reviewer_id IS ?6)
           `).bind(crypto.randomUUID(), taskId, implementer.agent.id,
             describeRoute(record), implementer.score, reviewerId),
+          enqueueDispatch(db, taskId, implementer.agent.id, "implementer", "assigned"),
+          enqueueDispatch(db, taskId, reviewerId, "reviewer", "assigned"),
         ]);
         inserted = taskInsert?.meta.changes ?? 0;
       } catch (error) {
@@ -133,6 +136,7 @@ export async function handleRoute(
   env: WorkerEnv,
   store?: RoutingStore,
   clock?: Clock,
+  ctx?: ExecutionContext,
 ): Promise<Response> {
   if (request.method !== "POST") {
     return new Response(null, { status: 405, headers: { Allow: "POST" } });
@@ -151,6 +155,7 @@ export async function handleRoute(
     if (!result.ok) {
       return Response.json({ error: "No agent available for this task" }, { status: 503 });
     }
+    scheduleTaskDispatches(ctx, env, result.taskId);
     return Response.json({
       task_id: result.taskId,
       implementer: serializeSelection(result.implementer),
