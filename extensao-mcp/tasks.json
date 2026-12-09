@@ -332,7 +332,120 @@
       "rounds": 0,
       "feedback": "",
       "finished_at": "2026-12-09T10:14:00"
+    },
+    {
+      "status": "in_progress",
+      "report": "",
+      "started_by": "claude",
+      "rounds": 0,
+      "feedback": "",
+      "spec_sections": [
+        "Arquitetura",
+        "Modelo de dados (D1)",
+        "Endpoints",
+        "Requisitos não funcionais"
+      ],
+      "kind": "build",
+      "id": 11,
+      "title": "Historico diario de cota na tabela quotas (lacuna 3)",
+      "description": "Criar a tabela quotas (migration nova) como historico por agente e dia, conforme docs/SPEC.md (Modelo de dados). Cada debito (reserveQuota em src/routes/route.ts, debito do revisor em src/routes/tasks.ts), cada devolucao (releaseQuota) e o ajuste administrativo de used_quota (POST /agents) atualizam a linha (agent_id, period) na mesma transacao do debito, so quando o debito gravou. A cota viva continua em agents. GET /dashboard/data passa a devolver quota_history (ultimos 7 dias por agente).",
+      "files": [
+        "migrations/",
+        "src/routes/route.ts",
+        "src/routes/tasks.ts",
+        "src/routes/agents.ts",
+        "src/routes/dashboard.ts",
+        "tests/quota-history.test.ts"
+      ],
+      "acceptance": [
+        "Tabela quotas criada por migration nova, sem alterar migrations existentes",
+        "Debito, devolucao e ajuste administrativo atualizam quotas na mesma transacao e so quando a operacao principal gravou",
+        "used em quotas fica igual ao used_quota efetivo do dia em agents, inclusive sob corrida (teste)",
+        "GET /dashboard/data devolve quota_history com no maximo 7 dias por agente",
+        "npm test e npx tsc --noEmit passam; docs/REPORT.md: lacuna 3 resolvida"
+      ],
+      "verify": "npm test && npx tsc --noEmit",
+      "assignee": "claude",
+      "reviewer": "codex",
+      "depends_on": [
+        10
+      ]
+    },
+    {
+      "status": "pending",
+      "report": "",
+      "started_by": "",
+      "rounds": 0,
+      "feedback": "",
+      "spec_sections": [
+        "Arquitetura",
+        "Modelo de dados (D1)",
+        "Endpoints",
+        "Requisitos não funcionais"
+      ],
+      "kind": "build",
+      "id": 12,
+      "title": "Adaptador de agentes externos por webhook assinado (lacuna 2)",
+      "description": "Conforme docs/SPEC.md (Arquitetura): agents ganha dispatch_url (https, validado no POST /agents). Quando POST /route ou a atribuicao de revisor escolhe um agente com dispatch_url, gravar uma entrega em dispatches na mesma transacao da atribuicao. Enviar em seguida (ctx.waitUntil) um POST JSON com a tarefa e o papel (implementer/reviewer), assinado com HMAC-SHA256 do corpo no header X-Extensao-Signature-256 (formato sha256=<hex>) usando o segredo DISPATCH_SECRET. Sucesso 2xx marca delivered; falha agenda retentativa com backoff, processada por um Cron a cada 5 minutos, ate 5 tentativas (depois failed). Sem DISPATCH_SECRET, nada e enviado e as entregas ficam pendentes. Nunca logar o segredo nem o corpo inteiro; limitar o tempo de cada envio.",
+      "files": [
+        "migrations/",
+        "src/services/dispatch.ts",
+        "src/routes/agents.ts",
+        "src/routes/route.ts",
+        "src/routes/tasks.ts",
+        "src/index.ts",
+        "wrangler.jsonc",
+        "tests/dispatch.test.ts"
+      ],
+      "acceptance": [
+        "dispatch_url aceita so https e e validado no POST /agents (400 caso contrario)",
+        "A entrega e gravada na mesma transacao da atribuicao e so se a atribuicao gravou",
+        "POST assinado com HMAC-SHA256 verificavel pelo destino; teste confere a assinatura",
+        "Retentativa por Cron com backoff e limite de 5 tentativas; idempotente se o Cron rodar duas vezes",
+        "Sem DISPATCH_SECRET nao envia; nenhum segredo em log",
+        "npm test, npx tsc --noEmit e wrangler deploy --dry-run passam; docs/REPORT.md: lacuna 2 resolvida"
+      ],
+      "verify": "npm test && npx tsc --noEmit && npx wrangler deploy --dry-run",
+      "assignee": "codex",
+      "reviewer": null,
+      "depends_on": [
+        11
+      ]
+    },
+    {
+      "status": "pending",
+      "report": "",
+      "started_by": "",
+      "rounds": 0,
+      "feedback": "",
+      "spec_sections": [
+        "Arquitetura",
+        "Modelo de dados (D1)",
+        "Endpoints",
+        "Requisitos não funcionais"
+      ],
+      "kind": "build",
+      "id": 13,
+      "title": "devflow-cloud consulta o roteador por Service Binding (lacuna 5)",
+      "description": "Conforme docs/SPEC.md (Arquitetura): no Worker principal do repositorio mandeta-devflow-mcp (fora desta pasta; branch + PR no monorepo), acrescentar um Service Binding opcional ROUTER para o Worker extensao-mcp e o segredo ROUTER_ADMIN_TOKEN. recommend_agents (src/services/rebalancer.ts) passa a aceitar a sugestao do roteador quando o binding existe: chama POST /route com os metadados da tarefa e devolve implementador e revisor sugeridos junto do ranking atual. Sem binding, ou se o roteador falhar ou demorar, mantem o comportamento atual e registra o motivo. O devflow-cloud segue fonte da verdade.",
+      "files": [
+        "../mandeta-devflow-mcp/src/services/rebalancer.ts",
+        "../mandeta-devflow-mcp/src/mcp/server.ts",
+        "../mandeta-devflow-mcp/wrangler.jsonc"
+      ],
+      "acceptance": [
+        "Com ROUTER configurado, recommend_agents inclui a sugestao do roteador (implementador e revisor de outra familia)",
+        "Sem binding, com erro ou timeout do roteador, o resultado e o atual e o motivo fica registrado",
+        "Nenhuma mudanca no deploy atual sem o binding; testes e typecheck do Worker principal passam",
+        "docs/REPORT.md: lacuna 5 resolvida"
+      ],
+      "verify": "npm test && npx tsc --noEmit (no Worker principal e nesta pasta)",
+      "assignee": "claude",
+      "reviewer": "codex",
+      "depends_on": [
+        11
+      ]
     }
   ],
-  "updated_at": "2026-12-09T10:14:00"
+  "updated_at": "2026-12-09T10:21:45"
 }
