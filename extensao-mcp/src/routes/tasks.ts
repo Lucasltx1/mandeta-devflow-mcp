@@ -1,4 +1,5 @@
 import { isAdmin, unauthorized } from "../services/auth.ts";
+import { enqueueDispatch, scheduleTaskDispatches } from "../services/dispatch.ts";
 import { githubPullRequestUrl } from "../services/github.ts";
 import { quotaPeriod, recordQuotaHistory, type Clock } from "../services/quota.ts";
 import { normalizeFamily, selectReviewer, type Weight } from "../services/router.ts";
@@ -17,7 +18,9 @@ interface Task {
   assignee_family: string | null;
 }
 
-export async function completeImplementation(db: D1Database, id: string, prUrl: string | null, clock?: Clock) {
+export async function completeImplementation(
+  db: D1Database, id: string, prUrl: string | null, clock?: Clock, onAssigned?: () => void,
+) {
   const period = quotaPeriod(clock);
   const store = createD1RoutingStore(db, period);
   for (let attempt = 0; attempt < 3; attempt++) {
@@ -77,8 +80,12 @@ export async function completeImplementation(db: D1Database, id: string, prUrl: 
         WHERE id = ?1 AND changes() = 1
       `).bind(reviewer.id, period),
       recordQuotaHistory(db, reviewer.id, period),
+      enqueueDispatch(db, id, reviewer.id, "reviewer", "in_review"),
     ]);
-    if (updated.meta.changes === 1) return reviewResponse(id, reviewer.id);
+    if (updated.meta.changes === 1) {
+      onAssigned?.();
+      return reviewResponse(id, reviewer.id);
+    }
   }
   return Response.json({ error: "Task or reviewer changed during assignment. Retry the request." }, { status: 409 });
 }
@@ -91,7 +98,9 @@ function reviewResponse(taskId: string, reviewerId: string | null): Response {
   });
 }
 
-export async function handleTaskCompletion(request: Request, env: WorkerEnv, encodedId: string) {
+export async function handleTaskCompletion(
+  request: Request, env: WorkerEnv, encodedId: string, ctx?: ExecutionContext,
+) {
   if (request.method !== "POST") {
     return new Response(null, { status: 405, headers: { Allow: "POST" } });
   }
@@ -113,10 +122,12 @@ export async function handleTaskCompletion(request: Request, env: WorkerEnv, enc
   if (pr_url !== undefined && !prUrl) {
     return Response.json({ error: "pr_url must be a GitHub pull request URL" }, { status: 400 });
   }
-  return completeImplementation(env.DB, id, prUrl);
+  return completeImplementation(env.DB, id, prUrl, undefined, () => scheduleTaskDispatches(ctx, env, id));
 }
 
-export async function handleTaskReview(request: Request, env: WorkerEnv, encodedId: string): Promise<Response> {
+export async function handleTaskReview(
+  request: Request, env: WorkerEnv, encodedId: string, ctx?: ExecutionContext,
+): Promise<Response> {
   if (request.method !== "POST") {
     return new Response(null, { status: 405, headers: { Allow: "POST" } });
   }
@@ -152,8 +163,11 @@ export async function handleTaskReview(request: Request, env: WorkerEnv, encoded
         INSERT INTO task_reviews (task_id, reviewer_id, verdict, note)
         SELECT ?, ?, ?, ? WHERE changes() = 1
       `).bind(id, reviewer_id, verdict, note ?? null),
+      // changes_requested hands the task back: notify the implementer for the new round.
+      enqueueDispatch(env.DB, id, null, "implementer", "assigned"),
     ]);
     if (updated.meta.changes === 1) {
+      if (status === "assigned") scheduleTaskDispatches(ctx, env, id);
       return Response.json({ task_id: id, status, reviewer_id: reviewerId });
     }
 

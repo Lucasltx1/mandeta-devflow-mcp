@@ -23,6 +23,22 @@ function isQuota(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
+function isDispatchUrl(value: unknown): value is string {
+  if (typeof value !== "string" || value.length > 2048) return false;
+  // Check the authority as written as well, including empty userinfo.
+  const authority = /^https:\/\/([^/?#\\]+)/i.exec(value)?.[1];
+  if (!authority || authority.includes("@")) return false;
+  try {
+    const url = new URL(value);
+    const hostname = url.hostname.replace(/\.$/, "");
+    return url.protocol === "https:" && !url.username && !url.password &&
+      hostname !== "localhost" && !hostname.endsWith(".localhost") &&
+      !hostname.startsWith("[") && !/^\d+(\.\d+){3}$/.test(hostname);
+  } catch {
+    return false;
+  }
+}
+
 export async function handleAgents(request: Request, env: WorkerEnv, clock?: Clock): Promise<Response> {
   if (request.method !== "GET" && request.method !== "POST") {
     return new Response(null, { status: 405, headers: { Allow: "GET, POST" } });
@@ -41,8 +57,11 @@ export async function handleAgents(request: Request, env: WorkerEnv, clock?: Clo
     return Response.json({ error: "Expected a JSON object" }, { status: 400 });
   }
 
-  const { id, name, family, specialties, max_weight, daily_quota, used_quota, active } =
+  const { id, name, family, specialties, max_weight, daily_quota, used_quota, active, dispatch_url } =
     body as Record<string, unknown>;
+  if (dispatch_url !== undefined && dispatch_url !== null && !isDispatchUrl(dispatch_url)) {
+    return Response.json({ error: "Invalid dispatch_url" }, { status: 400 });
+  }
   if (!isNonEmptyString(id) || !isNonEmptyString(family) ||
       (name !== undefined && !isNonEmptyString(name)) ||
       !Array.isArray(specialties) || !specialties.every(isNonEmptyString) ||
@@ -60,8 +79,9 @@ export async function handleAgents(request: Request, env: WorkerEnv, clock?: Clo
   const current = await env.DB.prepare("SELECT family FROM agents WHERE id = ?").bind(id)
     .first<{ family: string }>();
   const upsert = env.DB.prepare(`
-    INSERT INTO agents (id, name, family, specialties, max_weight, daily_quota, used_quota, active, quota_period)
-    VALUES (?1, COALESCE(?2, ?1), ?3, ?4, ?5, ?6, COALESCE(?7, 0), COALESCE(?8, 1), ?9)
+    INSERT INTO agents (id, name, family, specialties, max_weight, daily_quota, used_quota, active, quota_period,
+                        dispatch_url)
+    VALUES (?1, COALESCE(?2, ?1), ?3, ?4, ?5, ?6, COALESCE(?7, 0), COALESCE(?8, 1), ?9, ?12)
     ON CONFLICT(id) DO UPDATE SET
       name = COALESCE(?2, agents.name),
       family = excluded.family,
@@ -72,7 +92,8 @@ export async function handleAgents(request: Request, env: WorkerEnv, clock?: Clo
                         THEN ?7 ELSE agents.used_quota END,
       quota_period = CASE WHEN ?7 IS NOT NULL AND (agents.quota_period IS NULL OR agents.quota_period <= ?9)
                           THEN ?9 ELSE agents.quota_period END,
-      active = COALESCE(?8, agents.active)
+      active = COALESCE(?8, agents.active),
+      dispatch_url = CASE WHEN ?13 = 1 THEN excluded.dispatch_url ELSE agents.dispatch_url END
     -- The guard runs inside the upsert, so no task can be linked between check and write.
     -- Unchanged if the row already holds the canonical value, or still holds the legacy
     -- value read above whose normalizeFamily form equals the requested one.
@@ -85,7 +106,8 @@ export async function handleAgents(request: Request, env: WorkerEnv, clock?: Clo
     RETURNING *
   `).bind(id, name ?? null, normalizeFamily(family), JSON.stringify(specialties), max_weight,
     daily_quota, used_quota ?? null, activeFlag, period,
-    current?.family ?? null, current ? normalizeFamily(current.family) : null);
+    current?.family ?? null, current ? normalizeFamily(current.family) : null,
+    dispatch_url ?? null, Number(dispatch_url !== undefined));
   // The history row is written in the same transaction, and only if the upsert wrote.
   const [saved] = await env.DB.batch([upsert, recordQuotaHistory(env.DB, id, period)]);
   const row = (saved.results as AgentRow[] | undefined)?.[0] ?? null;

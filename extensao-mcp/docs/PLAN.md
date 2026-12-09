@@ -110,7 +110,7 @@ Criterios de aceitacao:
 Verificar: npm test && npx tsc --noEmit
 Depende de: 10
 
-## 12. Adaptador de agentes externos por webhook assinado (lacuna 2)  [pending] -> codex  (build)
+## 12. Adaptador de agentes externos por webhook assinado (lacuna 2)  [complete] -> codex  (build)
 Conforme docs/SPEC.md (Arquitetura): agents ganha dispatch_url (https, validado no POST /agents). Quando POST /route ou a atribuicao de revisor escolhe um agente com dispatch_url, gravar uma entrega em dispatches na mesma transacao da atribuicao. Enviar em seguida (ctx.waitUntil) um POST JSON com a tarefa e o papel (implementer/reviewer), assinado com HMAC-SHA256 do corpo no header X-Extensao-Signature-256 (formato sha256=<hex>) usando o segredo DISPATCH_SECRET. Sucesso 2xx marca delivered; falha agenda retentativa com backoff, processada por um Cron a cada 5 minutos, ate 5 tentativas (depois failed). Sem DISPATCH_SECRET, nada e enviado e as entregas ficam pendentes. Nunca logar o segredo nem o corpo inteiro; limitar o tempo de cada envio.
 Arquivos: migrations/, src/services/dispatch.ts, src/routes/agents.ts, src/routes/route.ts, src/routes/tasks.ts, src/index.ts, wrangler.jsonc, tests/dispatch.test.ts
 Criterios de aceitacao:
@@ -123,7 +123,7 @@ Criterios de aceitacao:
 Verificar: npm test && npx tsc --noEmit && npx wrangler deploy --dry-run
 Depende de: 11
 
-## 13. devflow-cloud consulta o roteador por Service Binding (lacuna 5)  [pending] -> claude | revisao: codex  (build)
+## 13. devflow-cloud consulta o roteador por Service Binding (lacuna 5)  [in_progress] -> claude | revisao: codex  (build)
 Conforme docs/SPEC.md (Arquitetura): no Worker principal do repositorio mandeta-devflow-mcp (fora desta pasta; branch + PR no monorepo), acrescentar um Service Binding opcional ROUTER para o Worker extensao-mcp e o segredo ROUTER_ADMIN_TOKEN. recommend_agents (src/services/rebalancer.ts) passa a aceitar a sugestao do roteador quando o binding existe: chama POST /route com os metadados da tarefa e devolve implementador e revisor sugeridos junto do ranking atual. Sem binding, ou se o roteador falhar ou demorar, mantem o comportamento atual e registra o motivo. O devflow-cloud segue fonte da verdade.
 Arquivos: ../mandeta-devflow-mcp/src/services/rebalancer.ts, ../mandeta-devflow-mcp/src/mcp/server.ts, ../mandeta-devflow-mcp/wrangler.jsonc
 Criterios de aceitacao:

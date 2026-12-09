@@ -3,14 +3,16 @@ import { handleDashboard } from "./routes/dashboard.ts";
 import { handleRoute } from "./routes/route.ts";
 import { handleTaskCompletion, handleTaskReview } from "./routes/tasks.ts";
 import { handleGitHubWebhook } from "./routes/webhooks.ts";
+import { DISPATCH_CRON, processDispatches } from "./services/dispatch.ts";
 import { resetDailyQuota } from "./services/quota.ts";
 import type { WorkerEnv } from "./types";
 
 export default {
-  async scheduled(_controller, env): Promise<void> {
-    await resetDailyQuota(env);
+  async scheduled(controller, env): Promise<void> {
+    if (controller.cron === "0 0 * * *") await resetDailyQuota(env);
+    if (controller.cron === DISPATCH_CRON) await processDispatches(env);
   },
-  async fetch(request, env): Promise<Response> {
+  async fetch(request, env, ctx?: ExecutionContext): Promise<Response> {
     const path = new URL(request.url).pathname;
     switch (path) {
       case "/health":
@@ -26,16 +28,16 @@ export default {
       case "/agents":
         return handleAgents(request, env);
       case "/route":
-        return handleRoute(request, env);
+        return handleRoute(request, env, undefined, undefined, ctx);
       case "/dashboard/data":
         return handleDashboard(request, env);
       case "/webhooks/github":
-        return handleGitHubWebhook(request, env);
+        return handleGitHubWebhook(request, env, ctx);
     }
     const completion = /^\/tasks\/([^/]+)\/complete$/.exec(path);
-    if (completion) return handleTaskCompletion(request, env, completion[1]);
+    if (completion) return handleTaskCompletion(request, env, completion[1], ctx);
     const review = /^\/tasks\/([^/]+)\/review$/.exec(path);
-    if (review) return handleTaskReview(request, env, review[1]);
+    if (review) return handleTaskReview(request, env, review[1], ctx);
     return new Response("Not Found", { status: 404 });
   },
 } satisfies ExportedHandler<WorkerEnv>;
