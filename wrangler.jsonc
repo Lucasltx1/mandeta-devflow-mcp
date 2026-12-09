@@ -2,6 +2,7 @@
   "name": "extensao-mcp",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-08",
+  "assets": { "directory": "./public" },
   "d1_databases": [{
     "binding": "DB",
     "database_name": "extensao-mcp-db",
