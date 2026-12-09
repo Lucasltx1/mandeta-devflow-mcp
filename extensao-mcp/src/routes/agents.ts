@@ -11,6 +11,10 @@ export function serializeAgent(row: AgentRow, period: string) {
   };
 }
 
+// Statuses in which an agent is still bound to a task as implementer or reviewer.
+// Changing its family then would break the cross-family pair already recorded.
+const IN_PROGRESS = "'pending', 'assigned', 'review_pending', 'in_review'";
+
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
@@ -64,11 +68,23 @@ export async function handleAgents(request: Request, env: WorkerEnv, clock?: Clo
       quota_period = CASE WHEN ?7 IS NOT NULL AND (agents.quota_period IS NULL OR agents.quota_period <= ?9)
                           THEN ?9 ELSE agents.quota_period END,
       active = COALESCE(?8, agents.active)
+    -- The guard runs inside the upsert, so no task can be linked between check and write.
+    -- The stored family is compared canonically, like migration 0002 normalizes it.
+    WHERE lower(trim(agents.family, ' ' || char(9, 10, 11, 12, 13))) = excluded.family
+      OR NOT EXISTS (
+        SELECT 1 FROM tasks
+        WHERE status IN (${IN_PROGRESS}) AND (assignee_id = agents.id OR reviewer_id = agents.id)
+      )
     RETURNING *
   `).bind(id, name ?? null, normalizeFamily(family), JSON.stringify(specialties), max_weight,
     daily_quota, used_quota ?? null, activeFlag, period).first<AgentRow>();
 
   if (!row) {
+    // Inserts always return a row, so an empty result is an update the guard refused.
+    const exists = await env.DB.prepare("SELECT 1 FROM agents WHERE id = ?").bind(id).first();
+    if (exists) {
+      return Response.json({ error: "Agent family cannot change while it has tasks in progress" }, { status: 409 });
+    }
     return Response.json({ error: "Agent could not be saved" }, { status: 500 });
   }
   return Response.json(serializeAgent(row, period));
