@@ -20,7 +20,7 @@ Criterios de aceitacao:
 Verificar: npx wrangler dev --test-scheduled & curl http://localhost:8787/health
 Depende de: 1
 
-## 3. Motor de roteamento e revisão cruzada  [pending] -> claude | revisao: codex  (build)
+## 3. Motor de roteamento e revisão cruzada  [complete] -> claude | revisao: codex  (build)
 Justificativa: lógica de negócio sutil com cálculo de score, controle de concorrência de cota em KV/D1 e garantia de revisão cruzada entre famílias. Implementar motor de roteamento e adaptador para agentes externos (ex: copilot).
 Arquivos: src/services/router.ts, src/routes/route.ts
 Criterios de aceitacao:
@@ -29,7 +29,7 @@ Criterios de aceitacao:
 Verificar: npm test -- router
 Depende de: 2
 
-## 4. Webhooks GitHub e endpoints de tarefas  [pending] -> codex  (build)
+## 4. Webhooks GitHub e endpoints de tarefas  [in_progress] -> codex  (build)
 Implementar POST /webhooks/github com verificação HMAC, POST /tasks/:id/complete e GET /dashboard/data para o painel.
 Arquivos: src/routes/webhooks.ts, src/routes/tasks.ts, src/routes/dashboard.ts
 Criterios de aceitacao:

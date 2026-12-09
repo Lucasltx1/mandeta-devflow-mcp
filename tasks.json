@@ -89,13 +89,13 @@
         2
       ],
       "id": 3,
-      "status": "pending",
-      "report": "Rodada 1 do codex resolvida. O bloqueante (POST /agents trocando a família entre a leitura e o INSERT gravava um par da mesma família) foi corrigido em src/routes/route.ts. Agora recordRoute confere as famílias atuais dentro do próprio batch: o INSERT em tasks usa SELECT ... WHERE NOT EXISTS (mesma família, com lower(trim)), o log só entra se a tarefa entrou (changes()=1 e EXISTS), e 0 linhas gravadas viram ReviewerFamilyConflictError. A partir daí o router.ts relê o cadastro e escolhe outro revisor; depois de 3 tentativas, a revisão vai para a fila. Essa parte do router.ts tinha ficado de uma execução anterior interrompida. A correção de arredondamento do codex foi mantida. Testes novos em tests/router-d1.test.ts cobrem a corrida com o store D1 real: revisor trocado por outro de família diferente, revisão na fila quando a única outra família some (inclui 'Codex ' normalizado) e store que recusa o par e não grava nada, inclusive quando é o implementador que muda de família. Verificação: npm test deu 42/42, tsc --noEmit passou, git diff --check passou e wrangler deploy --dry-run fez o build. Mutação no route.ts: 6/6 detectados. Hipótese não verificada: changes() entre statements de um batch no D1 real segue a semântica do SQLite (testado só com node:sqlite). Sem commit.",
-      "started_by": "",
+      "status": "complete",
+      "report": "Rodada 3 do codex resolvida pela opção 1, escolhida pelo operador depois do bloqueio. Linhas antigas que a migration 0002 não consegue normalizar (espaço Unicode como U+00A0, maiúsculas fora do ASCII) agora ficam fora do roteamento. listActiveAgents, em src/routes/route.ts, descarta agentes com family !== normalizeFamily(family) e registra um aviso JSON (route.skip_non_canonical_family) com os ids. Eles não viram implementador nem revisor até serem recadastrados pelo POST /agents. Assim, a comparação por igualdade no D1 só recebe valores canônicos e concorda com o seletor em JS. Testes novos em tests/router-d1.test.ts: o cenário do codex ('codex ' legado com o implementador virando codex no meio do roteamento; o revisor escolhido é o copilot), um agente legado que não vira implementador (503) até ser recadastrado (201), e o caso de maiúscula fora do ASCII ('ĆLAUDE'). Verificação: npm test deu 48/48, tsc --noEmit passou e wrangler deploy --dry-run fez o build. Mutação do filtro: 3/3 detectados (um sobrevivente inicial foi fechado com o teste de maiúscula fora do ASCII). Commits na branch feat/agents-and-routing: 1ead5d9 (filtro) e de101be (teste); antes deles d3b9567, 16e3b21 e fb84845.\n[revisao codex] Revisão do HEAD de101be na branch feat/agents-and-routing. Conferidos d3b9567, fb84845, 1ead5d9 e de101be. POST /route prioriza especialidade, peso e menor uso relativo de cota. O D1 revalida as famílias na gravação e a revisão é reatribuída ou enfileirada em caso de conflito. Confirmados os cenários de troca de família durante o roteamento, tabulações no recadastro e exclusão de famílias legadas com U+00A0 ou maiúsculas fora do ASCII até recadastro. npm.cmd test -- router: 48/48. Sem bloqueantes. Observação: se a família do implementador muda durante o roteamento, a resposta HTTP ainda pode exibir a família da seleção inicial. A atribuição persistida usa a checagem transacional.",
+      "started_by": "claude",
       "reviewer": "codex",
-      "rounds": 2,
-      "feedback": "Rodada 2. npm.cmd test -- router passou (42/42). Critério de seleção atendido: especialidade, peso e menor uso relativo de cota. A correção impede gravar o par da mesma família nos cenários cobertos, mas a corrida persiste para entradas aceitas pelo cadastro. Bloqueante em src/routes/route.ts:73: lower(trim(...)) no SQLite não equivale a trim().toLowerCase() em src/services/router.ts:79. Se POST /agents atualizar o revisor de claude para Codex cercado por tabulações entre a leitura e a gravação, src/routes/agents.ts:61 persiste o valor, a comparação SQL retorna falso e o par com o implementador codex é gravado, embora o seletor considere ambos da mesma família. Confirmei que JS retorna igualdade e SQLite retorna 0 para esses valores. Unifique a normalização usada pelo cadastro, seleção e validação atômica, inclusive para valores já cadastrados, e cubra a corrida com tabulações em teste. Sem commit.",
-      "finished_at": "2026-12-08T14:41:01"
+      "rounds": 0,
+      "feedback": "",
+      "finished_at": "2026-12-09T08:34:51"
     },
     {
       "title": "Webhooks GitHub e endpoints de tarefas",
@@ -121,9 +121,9 @@
         3
       ],
       "id": 4,
-      "status": "pending",
+      "status": "in_progress",
       "report": "",
-      "started_by": "",
+      "started_by": "codex",
       "reviewer": null,
       "rounds": 0,
       "feedback": ""
@@ -223,5 +223,5 @@
       "feedback": ""
     }
   ],
-  "updated_at": "2026-12-08T14:41:01"
+  "updated_at": "2026-12-09T08:37:10"
 }
