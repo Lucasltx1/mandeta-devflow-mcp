@@ -80,9 +80,15 @@ describe("suggestFromRouter", () => {
     ["non-JSON body", () => new Response("<html>", { status: 200 }), "invalid_response"],
     ["missing implementer", () => Response.json({ dry_run: true, review: { reviewer: null } }), "invalid_response"],
     ["malformed reviewer", () => Response.json({ dry_run: true, implementer: { id: "a", family: "claude" }, review: { reviewer: { id: 3 } } }), "invalid_response"],
+    ["assigned without a reviewer", () => Response.json({ dry_run: true, implementer: { id: "a", family: "claude" }, review: { status: "assigned", reviewer: null } }), "invalid_response"],
+    ["queued with a reviewer", () => Response.json({ dry_run: true, implementer: { id: "a", family: "claude" }, review: { status: "queued", reviewer: { id: "b", family: "codex" } } }), "invalid_response"],
+    ["review without status", () => Response.json({ dry_run: true, implementer: { id: "a", family: "claude" }, review: { reviewer: { id: "b", family: "codex" } } }), "invalid_response"],
+    ["unknown review status", () => Response.json({ dry_run: true, implementer: { id: "a", family: "claude" }, review: { status: "maybe", reviewer: null } }), "invalid_response"],
+    ["blank implementer id", () => Response.json({ dry_run: true, implementer: { id: "  ", family: "claude" }, review: { status: "queued", reviewer: null } }), "invalid_response"],
+    ["blank reviewer family", () => Response.json({ dry_run: true, implementer: { id: "a", family: "claude" }, review: { status: "assigned", reviewer: { id: "b", family: " " } } }), "invalid_response"],
     ["201 even with dry_run", () => Response.json({ dry_run: true, implementer: { id: "a", family: "claude" }, review: { status: "queued", reviewer: null } }, { status: 201 }), "invalid_response"],
-    ["same-family pair", () => Response.json({ dry_run: true, implementer: { id: "a", family: "claude" }, review: { reviewer: { id: "b", family: "claude" } } }), "invalid_response"],
-    ["same family after normalization", () => Response.json({ dry_run: true, implementer: { id: "a", family: "codex" }, review: { reviewer: { id: "b", family: " CODEX " } } }), "invalid_response"],
+    ["same-family pair", () => Response.json({ dry_run: true, implementer: { id: "a", family: "claude" }, review: { status: "assigned", reviewer: { id: "b", family: "claude" } } }), "invalid_response"],
+    ["same family after normalization", () => Response.json({ dry_run: true, implementer: { id: "a", family: "codex" }, review: { status: "assigned", reviewer: { id: "b", family: " CODEX " } } }), "invalid_response"],
     ["a recorded route (201, no dry_run)", () => Response.json({ task_id: "t", implementer: { id: "a", family: "claude" }, review: { status: "queued", reviewer: null } }, { status: 201 }), "invalid_response"],
     ["200 without dry_run", () => Response.json({ implementer: { id: "a", family: "claude" }, review: { status: "queued", reviewer: null } }), "invalid_response"],
   ] as const)("falls back on %s and logs the reason without the token", async (_label, respond, reason) => {
@@ -92,6 +98,18 @@ describe("suggestFromRouter", () => {
     const logged = warnings().join("\n");
     expect(logged).toContain(reason);
     expect(logged).not.toContain(TOKEN);
+  });
+});
+
+describe("suggestFromRouter logging", () => {
+  it("does not log the error name the binding chose", async () => {
+    const warnings = captureWarnings();
+    class LeakyError extends Error {
+      override readonly name = "binding-detail-should-not-be-logged";
+    }
+    const { router } = fakeRouter(() => Promise.reject(new LeakyError("boom")));
+    expect(await suggestFromRouter({ ROUTER: router, ROUTER_ADMIN_TOKEN: TOKEN }, QUERY)).toEqual({ status: "unavailable", reason: "error" });
+    expect(warnings().join(" ")).not.toContain("binding-detail-should-not-be-logged");
   });
 });
 
