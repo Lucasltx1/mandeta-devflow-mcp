@@ -373,9 +373,9 @@
       "finished_at": "2026-12-09T10:27:36"
     },
     {
-      "status": "pending",
-      "report": "",
-      "started_by": "",
+      "status": "complete",
+      "report": "Implementado na branch feat/dispatch-adapter, sem commit. migrations/0006_dispatches.sql, src/services/dispatch.ts, src/routes/{agents,route,tasks,webhooks}.ts, src/{index,types}.ts, wrangler.jsonc e tests/dispatch.test.ts. Validação de URL HTTPS, fila D1 no lote da atribuição, POST HMAC-SHA256 com lease, timeout de 10 s, retentativas exponenciais e Cron separado do reset diário. docs/REPORT.md marca a lacuna 2 resolvida. npm.cmd test passou 146/146; npx.cmd tsc --noEmit passou; npx.cmd wrangler deploy --dry-run --outdir .wtmp passou via unidade temporária e .wtmp foi removido.",
+      "started_by": "codex",
       "rounds": 0,
       "feedback": "",
       "spec_sections": [
@@ -411,12 +411,13 @@
       "reviewer": null,
       "depends_on": [
         11
-      ]
+      ],
+      "finished_at": "2026-12-09T10:39:00"
     },
     {
-      "status": "pending",
+      "status": "in_progress",
       "report": "",
-      "started_by": "",
+      "started_by": "claude",
       "rounds": 0,
       "feedback": "",
       "spec_sections": [
@@ -448,5 +449,5 @@
       ]
     }
   ],
-  "updated_at": "2026-12-09T10:27:36"
+  "updated_at": "2026-12-09T10:39:00"
 }
