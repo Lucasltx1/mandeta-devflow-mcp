@@ -99,6 +99,21 @@ describe("POST /agents family changes", () => {
     assert.equal(stored("impl").family, "antigravity");
   });
 
+  it("accepts the update when a concurrent request already stored the requested family", async () => {
+    const original = d1.prepare.bind(d1);
+    d1.prepare = (sql: string) => {
+      // After this request read 'codex', another one stores 'claude' and a task gets linked.
+      if (/INSERT INTO agents/.test(sql)) {
+        d1.db.prepare("UPDATE agents SET family = 'claude' WHERE id = 'impl'").run();
+        task("T-1", "assigned", "impl");
+      }
+      return original(sql);
+    };
+    const response = await register("impl", "claude", { daily_quota: 4 });
+    assert.equal(response.status, 200);
+    assert.deepEqual(stored("impl"), { family: "claude", daily_quota: 4 });
+  });
+
   it("allows a family change when the agent has no tasks in progress", async () => {
     const response = await register("impl", "antigravity");
     assert.equal(response.status, 200);

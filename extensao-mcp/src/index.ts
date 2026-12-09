@@ -1,7 +1,7 @@
 import { handleAgents } from "./routes/agents.ts";
 import { handleDashboard } from "./routes/dashboard.ts";
 import { handleRoute } from "./routes/route.ts";
-import { handleTaskCompletion } from "./routes/tasks.ts";
+import { handleTaskCompletion, handleTaskReview } from "./routes/tasks.ts";
 import { handleGitHubWebhook } from "./routes/webhooks.ts";
 import { resetDailyQuota } from "./services/quota.ts";
 import type { WorkerEnv } from "./types";
@@ -34,6 +34,8 @@ export default {
     }
     const completion = /^\/tasks\/([^/]+)\/complete$/.exec(path);
     if (completion) return handleTaskCompletion(request, env, completion[1]);
+    const review = /^\/tasks\/([^/]+)\/review$/.exec(path);
+    if (review) return handleTaskReview(request, env, review[1]);
     return new Response("Not Found", { status: 404 });
   },
 } satisfies ExportedHandler<WorkerEnv>;
