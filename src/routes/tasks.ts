@@ -114,3 +114,57 @@ export async function handleTaskCompletion(request: Request, env: WorkerEnv, enc
   }
   return completeImplementation(env.DB, id, prUrl);
 }
+
+export async function handleTaskReview(request: Request, env: WorkerEnv, encodedId: string): Promise<Response> {
+  if (request.method !== "POST") {
+    return new Response(null, { status: 405, headers: { Allow: "POST" } });
+  }
+  if (!isAdmin(request, env)) return unauthorized();
+
+  let id: string;
+  let body: unknown;
+  try {
+    id = decodeURIComponent(encodedId);
+    body = await request.json();
+  } catch {
+    return Response.json({ error: "Invalid task ID or JSON body" }, { status: 400 });
+  }
+  if (!id.trim() || id.length > 128 || !body || typeof body !== "object" || Array.isArray(body)) {
+    return Response.json({ error: "Invalid task ID or JSON body" }, { status: 400 });
+  }
+  const { reviewer_id, verdict, note } = body as Record<string, unknown>;
+  if (typeof reviewer_id !== "string" || !reviewer_id.trim() || reviewer_id.length > 128 ||
+      (verdict !== "approved" && verdict !== "changes_requested") ||
+      (note !== undefined && (typeof note !== "string" || note.length > 2000))) {
+    return Response.json({ error: "Invalid review fields" }, { status: 400 });
+  }
+
+  const status = verdict === "approved" ? "done" : "assigned";
+  const reviewerId = verdict === "approved" ? reviewer_id : null;
+  try {
+    const [updated] = await env.DB.batch([
+      env.DB.prepare(`
+        UPDATE tasks SET status = ?, reviewer_id = ?
+        WHERE id = ? AND status = 'in_review' AND reviewer_id = ?
+      `).bind(status, reviewerId, id, reviewer_id),
+      env.DB.prepare(`
+        INSERT INTO task_reviews (task_id, reviewer_id, verdict, note)
+        SELECT ?, ?, ?, ? WHERE changes() = 1
+      `).bind(id, reviewer_id, verdict, note ?? null),
+    ]);
+    if (updated.meta.changes === 1) {
+      return Response.json({ task_id: id, status, reviewer_id: reviewerId });
+    }
+
+    const task = await env.DB.prepare("SELECT 1 FROM tasks WHERE id = ?").bind(id).first();
+    if (!task) return Response.json({ error: "Task not found" }, { status: 404 });
+    return Response.json({ error: "Task is not in review for this reviewer" }, { status: 409 });
+  } catch (error) {
+    // The client gets a generic message; the cause goes to the Worker logs only.
+    console.error(JSON.stringify({
+      event: "task.review_failed", task_id: id,
+      error: error instanceof Error ? error.message : String(error),
+    }));
+    return Response.json({ error: "Task review could not be saved" }, { status: 500 });
+  }
+}
