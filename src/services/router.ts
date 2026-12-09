@@ -208,8 +208,8 @@ export async function routeTask(
 
   const taskId = request.taskId ?? newTaskId();
   try {
-    const reviewer = await recordWithCrossFamilyReviewer(store, agents, request, implementer, taskId);
-    return { ok: true, taskId, implementer, reviewer };
+    const recorded = await recordWithCrossFamilyReviewer(store, agents, request, implementer, taskId);
+    return { ok: true, taskId, ...recorded };
   } catch (error) {
     await store.releaseQuota(implementer.agent.id).catch((releaseError: unknown) => {
       throw new AggregateError([error, releaseError], "Route not recorded and quota release failed");
@@ -222,27 +222,36 @@ export async function routeTask(
  * Records the route with a reviewer from another family. The store re-checks families inside
  * the write; on a conflict the registry is re-read and the reviewer re-selected, and after
  * MAX_REVIEWER_ATTEMPTS the review is queued rather than risk a same-family pair.
+ * Returns the pair as written: the implementer carries the registry data of the attempt
+ * that succeeded, so the response and the routing log show the family that was checked.
  */
 async function recordWithCrossFamilyReviewer(
   store: RoutingStore,
   initialAgents: readonly RoutingAgent[],
   request: RouteRequest,
-  implementer: Selection,
+  selected: Selection,
   taskId: string,
-): Promise<Selection | null> {
+): Promise<{ implementer: Selection; reviewer: Selection | null }> {
   let agents = initialAgents;
+  let implementer = selected;
+  // Keeps the last known registry data; an implementer missing from a re-read keeps it.
+  const refresh = (): void => {
+    const current = agents.find((a) => a.id === selected.agent.id);
+    if (current) implementer = { ...implementer, agent: current };
+  };
   for (let attempt = 1; attempt <= MAX_REVIEWER_ATTEMPTS; attempt++) {
+    refresh();
     // Reviewer quota is only consumed when the review is actually assigned (task completion).
-    const current = agents.find((a) => a.id === implementer.agent.id) ?? implementer.agent;
-    const reviewer = selectReviewer(agents, request, current);
+    const reviewer = selectReviewer(agents, request, implementer.agent);
     try {
       await store.recordRoute({ taskId, request, implementer, reviewer });
-      return reviewer;
+      return { implementer, reviewer };
     } catch (error) {
       if (!(error instanceof ReviewerFamilyConflictError)) throw error;
       agents = await store.listActiveAgents();
     }
   }
+  refresh();
   await store.recordRoute({ taskId, request, implementer, reviewer: null });
-  return null;
+  return { implementer, reviewer: null };
 }

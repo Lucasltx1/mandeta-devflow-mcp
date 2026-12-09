@@ -251,6 +251,25 @@ describe("reviewer family re-checked at write time", () => {
     assert.deepEqual(storedPair("R-3"), { assignee: "codex", reviewer: "copilot" });
   });
 
+  it("when the implementer changes family mid-route, the response and log show the family written", async () => {
+    seed({ id: "impl", family: "claude", specialties: ["crud"] },
+      { id: "codex-2", family: "codex" }, { id: "claude-2", family: "claude", used_quota: 1 });
+    const store = storeChangingFamiliesBeforeFirstWrite(() => putAgent("impl", "codex"));
+    const res = await handleRoute(new Request("http://worker/route", {
+      method: "POST", headers: { Authorization: `Bearer ${TOKEN}` },
+      body: JSON.stringify({ ...task, task_id: "R-4" }),
+    }), env, store);
+    assert.equal(res.status, 201);
+    const body = await res.json() as Record<string, any>;
+    assert.deepEqual(storedPair("R-4"), { assignee: "codex", reviewer: "claude" });
+    assert.equal(body.implementer.id, "impl");
+    assert.equal(body.implementer.family, "codex");
+    assert.equal(body.review.reviewer.id, "claude-2");
+    assert.equal(body.review.reviewer.family, "claude");
+    const log = d1.db.prepare("SELECT reason FROM routing_logs WHERE task_id = 'R-4'").get() as { reason: string };
+    assert.match(log.reason, /reviewer claude-2 \(claude\)/);
+  });
+
   it("a legacy family the migration could not normalize is never routed to", async () => {
     // U+00A0 survives SQLite's trim in migration 0002; such a row must not be paired.
     seed({ id: "claude-1", family: "claude", specialties: ["crud"] },
