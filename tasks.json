@@ -266,10 +266,10 @@
     },
     {
       "report": "",
-      "started_by": "",
+      "started_by": "claude",
       "rounds": 0,
       "feedback": "",
-      "status": "pending",
+      "status": "in_progress",
       "spec_sections": [
         "Requisitos funcionais",
         "Requisitos não funcionais",
@@ -297,5 +297,5 @@
       ]
     }
   ],
-  "updated_at": "2026-12-09T09:57:20"
+  "updated_at": "2026-12-09T10:00:31"
 }
