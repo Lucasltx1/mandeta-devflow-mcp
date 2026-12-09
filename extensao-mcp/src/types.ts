@@ -11,5 +11,6 @@ export interface AgentRow {
   max_weight: "light" | "heavy";
   daily_quota: number;
   used_quota: number;
+  quota_period: string | null;
   active: 0 | 1;
 }
