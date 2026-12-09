@@ -78,9 +78,13 @@ describe("suggestFromRouter", () => {
     ["unauthorized", () => new Response(null, { status: 401 }), "error"],
     ["no agent", () => Response.json({ error: "No agent available for this task" }, { status: 503 }), "no_agent"],
     ["non-JSON body", () => new Response("<html>", { status: 200 }), "invalid_response"],
-    ["missing implementer", () => Response.json({ review: { reviewer: null } }), "invalid_response"],
-    ["malformed reviewer", () => Response.json({ implementer: { id: "a", family: "claude" }, review: { reviewer: { id: 3 } } }), "invalid_response"],
-    ["same-family pair", () => Response.json({ implementer: { id: "a", family: "claude" }, review: { reviewer: { id: "b", family: "claude" } } }), "invalid_response"],
+    ["missing implementer", () => Response.json({ dry_run: true, review: { reviewer: null } }), "invalid_response"],
+    ["malformed reviewer", () => Response.json({ dry_run: true, implementer: { id: "a", family: "claude" }, review: { reviewer: { id: 3 } } }), "invalid_response"],
+    ["201 even with dry_run", () => Response.json({ dry_run: true, implementer: { id: "a", family: "claude" }, review: { status: "queued", reviewer: null } }, { status: 201 }), "invalid_response"],
+    ["same-family pair", () => Response.json({ dry_run: true, implementer: { id: "a", family: "claude" }, review: { reviewer: { id: "b", family: "claude" } } }), "invalid_response"],
+    ["same family after normalization", () => Response.json({ dry_run: true, implementer: { id: "a", family: "codex" }, review: { reviewer: { id: "b", family: " CODEX " } } }), "invalid_response"],
+    ["a recorded route (201, no dry_run)", () => Response.json({ task_id: "t", implementer: { id: "a", family: "claude" }, review: { status: "queued", reviewer: null } }, { status: 201 }), "invalid_response"],
+    ["200 without dry_run", () => Response.json({ implementer: { id: "a", family: "claude" }, review: { status: "queued", reviewer: null } }), "invalid_response"],
   ] as const)("falls back on %s and logs the reason without the token", async (_label, respond, reason) => {
     const warnings = captureWarnings();
     const { router } = fakeRouter(respond);
@@ -88,6 +92,37 @@ describe("suggestFromRouter", () => {
     const logged = warnings().join("\n");
     expect(logged).toContain(reason);
     expect(logged).not.toContain(TOKEN);
+  });
+});
+
+describe("suggestFromRouter deadline", () => {
+  it("gives up after the deadline even when the body never finishes", async () => {
+    vi.useFakeTimers();
+    try {
+      const warnings = captureWarnings();
+      const stalled = new ReadableStream<Uint8Array>({ start: (controller) => controller.enqueue(new TextEncoder().encode("{")) });
+      const { router } = fakeRouter(() => new Response(stalled, { status: 200, headers: { "Content-Type": "application/json" } }));
+      const pending = suggestFromRouter({ ROUTER: router, ROUTER_ADMIN_TOKEN: TOKEN }, QUERY);
+      await vi.advanceTimersByTimeAsync(ROUTER_TIMEOUT_MS + 1);
+      expect(await pending).toEqual({ status: "unavailable", reason: "timeout" });
+      expect(warnings().join(" ")).toContain("timeout");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("gives up after the deadline when the binding ignores the abort signal", async () => {
+    vi.useFakeTimers();
+    try {
+      captureWarnings();
+      const { router, calls } = fakeRouter(() => new Promise<Response>(() => {}));
+      const pending = suggestFromRouter({ ROUTER: router, ROUTER_ADMIN_TOKEN: TOKEN }, QUERY);
+      await vi.advanceTimersByTimeAsync(ROUTER_TIMEOUT_MS + 1);
+      expect(await pending).toEqual({ status: "unavailable", reason: "timeout" });
+      expect(calls[0]!.init?.signal?.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

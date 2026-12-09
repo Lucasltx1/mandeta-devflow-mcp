@@ -47,33 +47,68 @@ function unavailable(reason: RouterUnavailableReason, detail?: Record<string, un
   return { status: "unavailable", reason };
 }
 
-export async function suggestFromRouter(env: RouterEnv, query: RouterQuery): Promise<RouterSuggestion> {
-  if (!env.ROUTER || !env.ROUTER_ADMIN_TOKEN) return unavailable("not_configured");
+/** Same normalization as the router (trim + lower case), so " CODEX " and "codex" are one family. */
+function sameFamily(a: RouterPick, b: RouterPick): boolean {
+  return a.family.trim().toLowerCase() === b.family.trim().toLowerCase();
+}
 
-  let response: Response;
-  try {
-    response = await env.ROUTER.fetch(ROUTE_URL, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${env.ROUTER_ADMIN_TOKEN}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ ...query, dry_run: true }),
-      signal: AbortSignal.timeout(ROUTER_TIMEOUT_MS),
-    });
-  } catch (error) {
-    const name = error instanceof Error ? error.name : "unknown";
-    return name === "TimeoutError" ? unavailable("timeout") : unavailable("error", { error: name });
-  }
-
-  if (response.status === 503) return unavailable("no_agent");
-  if (!response.ok) return unavailable("error", { status: response.status });
-
-  // Same shape as a recorded route: { implementer, review: { status, reviewer } }.
-  const body: unknown = await response.json().catch(() => null);
+/** Validates a dry-run answer: 200, dry_run: true, { implementer, review: { reviewer } }. */
+function parseSuggestion(status: number, body: unknown): RouterSuggestion {
+  if (status === 503) return unavailable("no_agent");
+  if (status < 200 || status > 299) return unavailable("error", { status });
   const record = body && typeof body === "object" ? body as Record<string, unknown> : {};
+  // A 201 or a missing dry_run means the router recorded a task: not the contract asked for.
+  if (status !== 200 || record.dry_run !== true) return unavailable("invalid_response", { status });
   const review = record.review && typeof record.review === "object" ? record.review as Record<string, unknown> : {};
   const implementer = asPick(record.implementer);
   const reviewer = review.reviewer === null ? null : asPick(review.reviewer);
   if (!implementer || (review.reviewer !== null && !reviewer)) return unavailable("invalid_response");
   // The router never pairs one family with itself; refuse a response that does.
-  if (reviewer && reviewer.family === implementer.family) return unavailable("invalid_response");
+  if (reviewer && sameFamily(reviewer, implementer)) return unavailable("invalid_response");
   return { status: "ok", implementer, reviewer };
+}
+
+class RouterDeadline extends Error {
+  override readonly name = "TimeoutError";
+}
+
+/**
+ * One deadline for the whole exchange (headers and body). On expiry the request is aborted and
+ * the caller gets the local ranking, even if the binding ignores the abort signal.
+ */
+export async function suggestFromRouter(env: RouterEnv, query: RouterQuery): Promise<RouterSuggestion> {
+  const { ROUTER: router, ROUTER_ADMIN_TOKEN: token } = env;
+  if (!router || !token) return unavailable("not_configured");
+
+  const controller = new AbortController();
+  const exchange = (async () => {
+    const response = await router.fetch(ROUTE_URL, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ ...query, dry_run: true }),
+      signal: controller.signal,
+    });
+    const body: unknown = response.ok ? await response.json().catch(() => null) : null;
+    if (!response.ok) await response.body?.cancel().catch(() => {});
+    return { status: response.status, body };
+  })();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new RouterDeadline("router did not answer in time"));
+    }, ROUTER_TIMEOUT_MS);
+  });
+
+  try {
+    const { status, body } = await Promise.race([exchange, deadline]);
+    return parseSuggestion(status, body);
+  } catch (error) {
+    const name = error instanceof Error ? error.name : "unknown";
+    return name === "TimeoutError" ? unavailable("timeout") : unavailable("error", { error: name });
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    // The losing exchange may still reject (aborted); it is already accounted for.
+    exchange.catch(() => {});
+  }
 }
