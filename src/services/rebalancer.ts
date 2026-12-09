@@ -9,6 +9,7 @@
  */
 import { logger } from "../logger";
 import { ServiceError, agentId, invalid, oneOf, parseJsonArray, reqInt, reqString, stringArray } from "./errors";
+import { suggestFromRouter, type RouterEnv, type RouterSuggestion } from "./router-client";
 import { AGENT_TIERS, DEFAULT_TIERS, agentFamily, canTake, type AgentTier } from "./tiers";
 import { getProject, getTaskById, toTask, type Task, type TaskKind, type TaskRow, type WorkflowEnv } from "./workflow";
 
@@ -356,10 +357,23 @@ export async function configureAgentProfile(
   return toProfile(row);
 }
 
+export interface AgentRecommendation {
+  agentId: string;
+  tier: AgentTier;
+  openTasks: number;
+  maxContextTokens: number | null;
+}
+
+/**
+ * Local shortlist. With `router: true` the answer becomes `{ candidates, router }`, where router is
+ * the extensao-mcp suggestion (or why it is unavailable); without it the shape is unchanged.
+ */
 export async function recommendAgents(
-  env: WorkflowEnv,
-  input: { capability: unknown; project_slug?: unknown; weight?: unknown; limit?: unknown },
-): Promise<{ agentId: string; tier: AgentTier; openTasks: number; maxContextTokens: number | null }[]> {
+  env: WorkflowEnv & RouterEnv,
+  input: { capability: unknown; project_slug?: unknown; weight?: unknown; limit?: unknown; router?: unknown; title?: unknown },
+): Promise<AgentRecommendation[] | { candidates: AgentRecommendation[]; router: RouterSuggestion }> {
+  if (input.router !== undefined && typeof input.router !== "boolean") throw invalid("router must be a boolean");
+  const title = input.title === undefined ? null : reqString(input.title, "title", 200);
   const capability = oneOf(input.capability, "capability", AGENT_CAPABILITIES);
   const requestedWeight = input.weight === undefined ? "light" : oneOf(input.weight, "weight", ["light", "heavy"] as const);
   const weight = capability === "review" ? "heavy" : requestedWeight;
@@ -367,7 +381,10 @@ export async function recommendAgents(
   const projectId = input.project_slug === undefined ? null : (await getProject(env, input.project_slug)).id;
   const profiles = await listAgentProfiles(env);
   const load = agentLoad(await loadOpenTasks(env, projectId), profiles);
-  return rankAgents(profiles, load, capability, weight).slice(0, limit).map((profile) => ({
+  const candidates = rankAgents(profiles, load, capability, weight).slice(0, limit).map((profile) => ({
     agentId: profile.agentId, tier: profile.tier, openTasks: load.get(profile.agentId) ?? 0, maxContextTokens: profile.maxContextTokens,
   }));
+  if (input.router !== true) return candidates;
+  const router = await suggestFromRouter(env, { title: title ?? `${capability} task`, kind: capability, weight });
+  return { candidates, router };
 }
