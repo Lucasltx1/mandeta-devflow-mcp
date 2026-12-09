@@ -1,6 +1,6 @@
 import { isAdmin, unauthorized } from "../services/auth.ts";
 import { githubPullRequestUrl } from "../services/github.ts";
-import { quotaPeriod, type Clock } from "../services/quota.ts";
+import { quotaPeriod, recordQuotaHistory, type Clock } from "../services/quota.ts";
 import { normalizeFamily, selectReviewer, type Weight } from "../services/router.ts";
 import type { WorkerEnv } from "../types";
 import { createD1RoutingStore } from "./route.ts";
@@ -76,6 +76,7 @@ export async function completeImplementation(db: D1Database, id: string, prUrl: 
             quota_period = ?2
         WHERE id = ?1 AND changes() = 1
       `).bind(reviewer.id, period),
+      recordQuotaHistory(db, reviewer.id),
     ]);
     if (updated.meta.changes === 1) return reviewResponse(id, reviewer.id);
   }
