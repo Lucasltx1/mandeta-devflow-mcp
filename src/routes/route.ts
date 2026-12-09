@@ -5,6 +5,7 @@ import {
   normalizeFamily,
   parseRouteRequest,
   ReviewerFamilyConflictError,
+  previewRoute,
   routeTask,
   TaskConflictError,
   type RouteRecord,
@@ -149,6 +150,17 @@ export async function handleRoute(
   }
 
   try {
+    if (parsed.value.dryRun) {
+      const preview = await previewRoute(store ?? createD1RoutingStore(env.DB, quotaPeriod(clock)), parsed.value);
+      if (!preview) return Response.json({ error: "No agent available for this task" }, { status: 503 });
+      return Response.json({
+        dry_run: true,
+        implementer: serializeSelection(preview.implementer),
+        review: preview.reviewer
+          ? { status: "assigned", reviewer: serializeSelection(preview.reviewer) }
+          : { status: "queued", reviewer: null },
+      });
+    }
     const result = await routeTask(
       store ?? createD1RoutingStore(env.DB, quotaPeriod(clock)), parsed.value, () => crypto.randomUUID(),
     );
