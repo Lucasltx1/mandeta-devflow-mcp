@@ -30,6 +30,9 @@ export type AppEnv = Omit<Env, ConfigVarName | "COORDINATOR_DO"> &
   Readonly<Record<ConfigVarName, string>> &
   AppSecrets & {
     readonly COORDINATOR_DO: DurableObjectNamespace<AgentCoordinatorDO>;
+    /** Optional Service Binding to the extensao-mcp router; absent until that Worker is deployed. */
+    readonly ROUTER?: Fetcher;
+    readonly ROUTER_ADMIN_TOKEN?: string;
   };
 
 export type SecretName = keyof AppSecrets;

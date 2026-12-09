@@ -1,9 +1,11 @@
 import { isAdmin, unauthorized } from "../services/auth.ts";
+import { enqueueDispatch, scheduleTaskDispatches } from "../services/dispatch.ts";
 import { effectiveQuota, quotaPeriod, recordQuotaHistory, type Clock } from "../services/quota.ts";
 import {
   normalizeFamily,
   parseRouteRequest,
   ReviewerFamilyConflictError,
+  previewRoute,
   routeTask,
   TaskConflictError,
   type RouteRecord,
@@ -103,6 +105,8 @@ export function createD1RoutingStore(db: D1Database, period = quotaPeriod()): Ro
               SELECT 1 FROM tasks WHERE id = ?2 AND assignee_id = ?3 AND reviewer_id IS ?6)
           `).bind(crypto.randomUUID(), taskId, implementer.agent.id,
             describeRoute(record), implementer.score, reviewerId),
+          // The reviewer is notified when the task enters review (completeImplementation).
+          enqueueDispatch(db, taskId, implementer.agent.id, "implementer", "assigned"),
         ]);
         inserted = taskInsert?.meta.changes ?? 0;
       } catch (error) {
@@ -133,6 +137,7 @@ export async function handleRoute(
   env: WorkerEnv,
   store?: RoutingStore,
   clock?: Clock,
+  ctx?: ExecutionContext,
 ): Promise<Response> {
   if (request.method !== "POST") {
     return new Response(null, { status: 405, headers: { Allow: "POST" } });
@@ -145,12 +150,24 @@ export async function handleRoute(
   }
 
   try {
+    if (parsed.value.dryRun) {
+      const preview = await previewRoute(store ?? createD1RoutingStore(env.DB, quotaPeriod(clock)), parsed.value);
+      if (!preview) return Response.json({ error: "No agent available for this task" }, { status: 503 });
+      return Response.json({
+        dry_run: true,
+        implementer: serializeSelection(preview.implementer),
+        review: preview.reviewer
+          ? { status: "assigned", reviewer: serializeSelection(preview.reviewer) }
+          : { status: "queued", reviewer: null },
+      });
+    }
     const result = await routeTask(
       store ?? createD1RoutingStore(env.DB, quotaPeriod(clock)), parsed.value, () => crypto.randomUUID(),
     );
     if (!result.ok) {
       return Response.json({ error: "No agent available for this task" }, { status: 503 });
     }
+    scheduleTaskDispatches(ctx, env, result.taskId);
     return Response.json({
       task_id: result.taskId,
       implementer: serializeSelection(result.implementer),

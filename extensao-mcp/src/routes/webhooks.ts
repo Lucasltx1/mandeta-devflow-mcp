@@ -1,4 +1,5 @@
 import { githubPullRequestUrl } from "../services/github.ts";
+import { scheduleTaskDispatches } from "../services/dispatch.ts";
 import type { WorkerEnv } from "../types";
 import { completeImplementation } from "./tasks.ts";
 
@@ -10,7 +11,9 @@ function asObject(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
-export async function handleGitHubWebhook(request: Request, env: WorkerEnv): Promise<Response> {
+export async function handleGitHubWebhook(
+  request: Request, env: WorkerEnv, ctx?: ExecutionContext,
+): Promise<Response> {
   if (request.method !== "POST") {
     return new Response(null, { status: 405, headers: { Allow: "POST" } });
   }
@@ -53,5 +56,6 @@ export async function handleGitHubWebhook(request: Request, env: WorkerEnv): Pro
   const { results } = await env.DB.prepare("SELECT id FROM tasks WHERE pr_url = ? LIMIT 2")
     .bind(prUrl).all<{ id: string }>();
   if (results.length !== 1) return Response.json({ status: "ignored" }, { status: 202 });
-  return completeImplementation(env.DB, results[0].id, prUrl);
+  const { id } = results[0];
+  return completeImplementation(env.DB, id, prUrl, undefined, () => scheduleTaskDispatches(ctx, env, id));
 }
