@@ -37,7 +37,7 @@ export default {
     const completion = /^\/tasks\/([^/]+)\/complete$/.exec(path);
     if (completion) return handleTaskCompletion(request, env, completion[1], ctx);
     const review = /^\/tasks\/([^/]+)\/review$/.exec(path);
-    if (review) return handleTaskReview(request, env, review[1]);
+    if (review) return handleTaskReview(request, env, review[1], ctx);
     return new Response("Not Found", { status: 404 });
   },
 } satisfies ExportedHandler<WorkerEnv>;

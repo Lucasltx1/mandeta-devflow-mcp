@@ -12,16 +12,22 @@ const MAX_ATTEMPTS = 5;
 const BATCH_LIMIT = 50;
 const encoder = new TextEncoder();
 
+/**
+ * Queues one delivery for the agent the task currently holds in `role`, if the task is in
+ * `status` and the agent has a dispatch_url. The round is the number of verdicts already given,
+ * so a replayed request is a no-op while a new review round notifies again.
+ * Pass agentId = null to target whoever holds the role.
+ */
 export function enqueueDispatch(
   db: D1Database, taskId: string, agentId: string | null, role: Role, status: AssignmentStatus,
 ): D1PreparedStatement {
   const agentColumn = role === "implementer" ? "assignee_id" : "reviewer_id";
   return db.prepare(`
-    INSERT INTO dispatches (id, task_id, agent_id, role, next_attempt_at)
-    SELECT ?1, t.id, a.id, ?4, ?6
+    INSERT INTO dispatches (id, task_id, agent_id, role, next_attempt_at, round)
+    SELECT ?1, t.id, a.id, ?4, ?6, (SELECT COUNT(*) FROM task_reviews r WHERE r.task_id = t.id)
     FROM tasks t JOIN agents a ON a.id = t.${agentColumn}
-    WHERE t.id = ?2 AND a.id = ?3 AND t.status = ?5 AND a.dispatch_url IS NOT NULL
-    ON CONFLICT(task_id, agent_id, role) DO NOTHING
+    WHERE t.id = ?2 AND (?3 IS NULL OR a.id = ?3) AND t.status = ?5 AND a.dispatch_url IS NOT NULL
+    ON CONFLICT(task_id, agent_id, role, round) DO NOTHING
   `).bind(crypto.randomUUID(), taskId, agentId, role, status, new Date().toISOString());
 }
 
@@ -30,6 +36,7 @@ interface PendingDispatch {
   task_id: string;
   agent_id: string;
   role: Role;
+  round: number;
   status: "pending" | "sending";
   attempts: number;
   next_attempt_at: string;
@@ -45,6 +52,7 @@ async function sendDispatch(delivery: PendingDispatch, key: CryptoKey): Promise<
     event: "task.assigned",
     dispatch_id: delivery.id,
     role: delivery.role,
+    round: delivery.round,
     agent_id: delivery.agent_id,
     task: {
       id: delivery.task_id, title: delivery.title, kind: delivery.kind,

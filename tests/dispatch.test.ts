@@ -58,11 +58,12 @@ test("routing records both configured roles once and skips agents without URLs",
   seed("a", endpoint);
   seed("b", endpoint);
   assert.equal((await route()).status, 201);
+  // The reviewer is notified when the task enters review, not at routing time.
   assert.deepEqual(deliveries().map((row) => [row.agent_id, row.role, row.status]), [
-    ["a", "implementer", "pending"], ["b", "reviewer", "pending"],
+    ["a", "implementer", "pending"],
   ]);
   assert.equal((await route()).status, 409);
-  assert.equal(deliveries().length, 2);
+  assert.equal(deliveries().length, 1);
   const partial = fixture();
   partial.seed("a", endpoint);
   partial.seed("b");
@@ -136,7 +137,7 @@ test("route uses waitUntil to send a verifiable webhook and marks 2xx delivered"
   assert.equal(headers.get("X-Extensao-Signature-256"),
     `sha256=${createHmac("sha256", secret).update(body).digest("hex")}`);
   assert.deepEqual(JSON.parse(body), {
-    event: "task.assigned", dispatch_id: delivery.id, agent_id: "a", role: "implementer",
+    event: "task.assigned", dispatch_id: delivery.id, agent_id: "a", role: "implementer", round: 0,
     task: { id: "t", title: task.title, kind: task.kind, weight: task.weight, pr_url: null },
   });
   assert.equal(delivery.status, "delivered");
@@ -190,8 +191,9 @@ test("concurrent processors send pending and expired deliveries only once each",
   seed("a", endpoint);
   seed("b", endpoint);
   assert.equal((await route()).status, 201);
-  db.db.exec(`UPDATE dispatches SET status = 'sending', next_attempt_at = '2000-01-01T00:00:00.000Z'
-    WHERE role = 'reviewer'`);
+  // A delivery left in 'sending' by a processor that died: its lease expired long ago.
+  db.db.exec(`INSERT INTO dispatches (id, task_id, agent_id, role, status, next_attempt_at)
+    VALUES ('stale', 't', 'b', 'reviewer', 'sending', '2000-01-01T00:00:00.000Z')`);
   const fetch = t.mock.method(globalThis, "fetch", async (_url: string, _init: RequestInit) =>
     new Response(null, { status: 200 }));
   await Promise.all([processDispatches(env), processDispatches(env)]);
@@ -231,4 +233,80 @@ test("scheduled separates quota reset and webhook dispatch", async (t) => {
   assert.deepEqual(resets, ["quota_period"]);
   assert.equal(fetch.mock.callCount(), 1);
   assert.equal(deliveries()[0].status, "delivered");
+});
+
+test("each review round notifies the reviewer when review starts and the implementer when changes come back", async (t) => {
+  const { env, seed, deliveries, route, request } = fixture();
+  seed("a", endpoint);
+  seed("b", endpoint);
+  t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 204 }));
+  const rows = () => deliveries().map((row) => [row.agent_id, row.role, row.round])
+    .sort((x, y) => String(x).localeCompare(String(y)));
+  const flush = () => processDispatches(env);
+  const complete = () => worker.fetch(request("/tasks/t/complete", {}), env);
+  const verdict = (value: string) => worker.fetch(request("/tasks/t/review", { reviewer_id: "b", verdict: value }), env);
+
+  assert.equal((await route()).status, 201);
+  assert.deepEqual(rows(), [["a", "implementer", 0]], "the reviewer is not notified before there is work to review");
+  await flush();
+  assert.equal((await complete()).status, 200);
+  assert.deepEqual(rows(), [["a", "implementer", 0], ["b", "reviewer", 0]]);
+  await flush();
+  assert.equal((await verdict("changes_requested")).status, 200);
+  assert.deepEqual(rows(), [["a", "implementer", 0], ["a", "implementer", 1], ["b", "reviewer", 0]]);
+  await flush();
+  assert.equal((await complete()).status, 200);
+  assert.equal((await complete()).status, 200);
+  assert.deepEqual(rows(), [
+    ["a", "implementer", 0], ["a", "implementer", 1], ["b", "reviewer", 0], ["b", "reviewer", 1],
+  ]);
+  assert.equal((await verdict("approved")).status, 200);
+  assert.equal(deliveries().length, 4, "approval notifies nobody");
+});
+
+test("a processor that read a delivery before another one delivered it does not send it again", async (t) => {
+  const { env, seed, deliveries, route } = fixture();
+  seed("a", endpoint);
+  assert.equal((await route()).status, 201);
+  // Processor B reads the pending row, then stalls just before its claim.
+  let openGate = () => {};
+  const gate = new Promise<void>((resolve) => { openGate = resolve; });
+  const gated = {
+    prepare(sql: string) {
+      const statement = env.DB.prepare(sql);
+      if (!sql.includes("SET status = 'sending'")) return statement;
+      return { bind: (...values: unknown[]) => {
+        const bound = statement.bind(...values);
+        return { run: async () => { await gate; return bound.run(); } };
+      } };
+    },
+  };
+  const fetch = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 200 }));
+  // B's clock runs 5 s ahead, a realistic skew, so only the status fence stops it.
+  const late = processDispatches({ ...env, DB: gated } as unknown as WorkerEnv, undefined,
+    () => new Date(Date.now() + 5_000));
+  await processDispatches(env);
+  assert.deepEqual(deliveries().map((row) => row.status), ["delivered"]);
+  openGate();
+  await late;
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.deepEqual(deliveries().map((row) => row.status), ["delivered"]);
+});
+
+test("changes_requested schedules the implementer's notification right away", async (t) => {
+  const { env, seed, route, request } = fixture();
+  seed("a", endpoint);
+  seed("b");
+  const fetch = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 204 }));
+  assert.equal((await route()).status, 201);
+  await processDispatches(env);
+  assert.equal((await worker.fetch(request("/tasks/t/complete", {}), env)).status, 200);
+  const work: Promise<unknown>[] = [];
+  const ctx = { waitUntil: (promise: Promise<unknown>) => work.push(promise) } as ExecutionContext;
+  const response = await worker.fetch(
+    request("/tasks/t/review", { reviewer_id: "b", verdict: "changes_requested" }), env, ctx);
+  assert.equal(response.status, 200);
+  assert.equal(work.length, 1);
+  await Promise.all(work);
+  assert.equal(fetch.mock.callCount(), 2);
 });

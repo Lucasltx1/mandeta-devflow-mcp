@@ -125,7 +125,9 @@ export async function handleTaskCompletion(
   return completeImplementation(env.DB, id, prUrl, undefined, () => scheduleTaskDispatches(ctx, env, id));
 }
 
-export async function handleTaskReview(request: Request, env: WorkerEnv, encodedId: string): Promise<Response> {
+export async function handleTaskReview(
+  request: Request, env: WorkerEnv, encodedId: string, ctx?: ExecutionContext,
+): Promise<Response> {
   if (request.method !== "POST") {
     return new Response(null, { status: 405, headers: { Allow: "POST" } });
   }
@@ -161,8 +163,11 @@ export async function handleTaskReview(request: Request, env: WorkerEnv, encoded
         INSERT INTO task_reviews (task_id, reviewer_id, verdict, note)
         SELECT ?, ?, ?, ? WHERE changes() = 1
       `).bind(id, reviewer_id, verdict, note ?? null),
+      // changes_requested hands the task back: notify the implementer for the new round.
+      enqueueDispatch(env.DB, id, null, "implementer", "assigned"),
     ]);
     if (updated.meta.changes === 1) {
+      if (status === "assigned") scheduleTaskDispatches(ctx, env, id);
       return Response.json({ task_id: id, status, reviewer_id: reviewerId });
     }
 

@@ -104,8 +104,8 @@ export function createD1RoutingStore(db: D1Database, period = quotaPeriod()): Ro
               SELECT 1 FROM tasks WHERE id = ?2 AND assignee_id = ?3 AND reviewer_id IS ?6)
           `).bind(crypto.randomUUID(), taskId, implementer.agent.id,
             describeRoute(record), implementer.score, reviewerId),
+          // The reviewer is notified when the task enters review (completeImplementation).
           enqueueDispatch(db, taskId, implementer.agent.id, "implementer", "assigned"),
-          enqueueDispatch(db, taskId, reviewerId, "reviewer", "assigned"),
         ]);
         inserted = taskInsert?.meta.changes ?? 0;
       } catch (error) {
