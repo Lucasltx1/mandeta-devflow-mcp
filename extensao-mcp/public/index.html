@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Extensão MCP — Painel de Roteamento</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-brand">
+      <h1>Extensão MCP</h1>
+      <span class="subtitle">Roteador Automático de Agentes</span>
+    </div>
+    <div class="topbar-controls">
+      <input
+        id="token-input"
+        type="password"
+        placeholder="Bearer ADMIN_TOKEN"
+        aria-label="Bearer ADMIN_TOKEN"
+      />
+      <button id="refresh-btn" class="btn btn-primary" type="button">Atualizar</button>
+      <button id="demo-btn" class="btn btn-secondary" type="button">Simular Estados</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="alert-banner" class="alert-banner hidden" role="alert"></div>
+
+    <section aria-labelledby="agents-heading" class="panel-section">
+      <div class="section-header">
+        <h2 id="agents-heading">Agentes Ativos</h2>
+        <span id="agents-summary" class="section-meta"></span>
+      </div>
+      <div id="agents-grid" class="agents-grid"></div>
+    </section>
+
+    <section aria-labelledby="tasks-heading" class="panel-section">
+      <div class="section-header">
+        <h2 id="tasks-heading">Fila de Tarefas e Revisões</h2>
+        <span id="tasks-summary" class="section-meta"></span>
+      </div>
+      <div id="tasks-container" class="table-wrapper"></div>
+    </section>
+
+    <section aria-labelledby="logs-heading" class="panel-section">
+      <div class="section-header">
+        <h2 id="logs-heading">Log de Decisões</h2>
+        <span id="logs-summary" class="section-meta"></span>
+      </div>
+      <div id="logs-container" class="logs-list"></div>
+    </section>
+  </main>
+
+  <script src="./app.js"></script>
+</body>
+</html>
