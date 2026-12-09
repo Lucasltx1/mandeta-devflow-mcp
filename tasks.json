@@ -326,12 +326,13 @@
         "Requisitos não funcionais",
         "Riscos"
       ],
-      "status": "pending",
-      "report": "",
-      "started_by": "",
+      "status": "complete",
+      "report": "Implementado em src/index.ts e src/routes/tasks.ts. POST /tasks/:id/review valida Bearer e corpo, executa UPDATE condicional pelo ID, estado e revisor e registra o veredito na tabela da migration 0004_task_reviews.sql no mesmo lote, condicionado a changes() = 1. tests/task-review.test.ts cobre transições, erros, corrida, rollback, nova revisão e troca de família. docs/REPORT.md fecha a lacuna 6. npm.cmd test: 123/123. npx.cmd tsc --noEmit: passou. Sem commit.",
+      "started_by": "codex",
       "rounds": 0,
-      "feedback": ""
+      "feedback": "",
+      "finished_at": "2026-12-09T10:14:00"
     }
   ],
-  "updated_at": "2026-12-09T10:11:40"
+  "updated_at": "2026-12-09T10:14:00"
 }
