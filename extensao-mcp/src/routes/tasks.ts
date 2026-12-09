@@ -76,7 +76,7 @@ export async function completeImplementation(db: D1Database, id: string, prUrl: 
             quota_period = ?2
         WHERE id = ?1 AND changes() = 1
       `).bind(reviewer.id, period),
-      recordQuotaHistory(db, reviewer.id),
+      recordQuotaHistory(db, reviewer.id, period),
     ]);
     if (updated.meta.changes === 1) return reviewResponse(id, reviewer.id);
   }

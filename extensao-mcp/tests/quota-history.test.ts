@@ -154,3 +154,30 @@ test("a limit change after today's first debit updates the existing history row"
   assert.equal(response.status, 200);
   assert.deepEqual(history("a"), [{ period: today, used: 1, daily_limit: 9 }]);
 });
+
+test("an administrative update before today's first debit never rewrites a previous day", async () => {
+  const { db, env, seed, history } = fixture();
+  seed("a", "codex", 3, 1, "2026-12-08");
+  db.db.prepare("INSERT INTO quotas (agent_id, period, used, daily_limit) VALUES ('a', '2026-12-08', 1, 3)").run();
+  const response = await handleAgents(new Request("http://worker/agents", {
+    method: "POST", headers,
+    body: JSON.stringify({ id: "a", family: "codex", specialties: ["crud"], max_weight: "heavy", daily_quota: 9 }),
+  }), env, () => new Date(`${today}T00:00:01Z`));
+  assert.equal(response.status, 200);
+  assert.deepEqual(history("a"), [{ period: "2026-12-08", used: 1, daily_limit: 3 }]);
+  assert.equal(await createD1RoutingStore(env.DB, today).reserveQuota("a"), true);
+  assert.deepEqual(history("a"), [
+    { period: "2026-12-08", used: 1, daily_limit: 3 },
+    { period: today, used: 1, daily_limit: 9 },
+  ]);
+});
+
+test("an administrative update with a lagging clock does not write history for the newer day", async () => {
+  const { env, seed, history } = fixture();
+  seed("a", "codex", 3, 2, today);
+  await handleAgents(new Request("http://worker/agents", {
+    method: "POST", headers,
+    body: JSON.stringify({ id: "a", family: "codex", specialties: ["crud"], max_weight: "heavy", daily_quota: 7 }),
+  }), env, () => new Date("2026-12-08T23:59:59Z"));
+  assert.deepEqual(history("a"), []);
+});
