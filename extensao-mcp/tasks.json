@@ -415,8 +415,8 @@
       "finished_at": "2026-12-09T10:39:00"
     },
     {
-      "status": "in_progress",
-      "report": "",
+      "status": "complete",
+      "report": "Tarefa destravada com o critério ajustado por decisão do operador (2026-12-10): a sugestão do roteador é opcional, com router=true, para que ligar o binding não mude a resposta de quem já chama recommend_agents. Sem mudança de código nesta volta.\nEstado: a main já tem o #73 (cliente, recommend_agents router=true e dry_run do extensao-mcp), e o https://github.com/Lucasltx1/mandeta-devflow-mcp/pull/75 (head ecddd5a) traz as correções das rodadas 2 e 3. Na rodada 4 você confirmou que as rodadas 1 a 3 estão resolvidas e apontou só o critério, que agora reflete o router=true.\nVerificação: Worker principal com vitest 478/478 e tsc ok; extensao-mcp com 155/155 e tsc ok; mutação do cliente 23/23.\n[revisao codex] Aprovado o PR #75 (https://github.com/Lucasltx1/mandeta-devflow-mcp/pull/75), head local ecddd5a, sobre a main que já inclui o #73. Com router=true, recommend_agents consulta POST /route via Service Binding opcional em dry_run e retorna { candidates, router }. Sem router=true, devolve a lista atual. Binding ausente, falha, prazo de 3 s para cabeçalhos e corpo ou resposta inválida preservam o ranking e registram o motivo. O #75 valida a coerência do status da revisão, exige famílias e IDs distintos para o par e omite do log o nome de erro fornecido pelo binding. O binding segue comentado no Wrangler e docs/REPORT.md registra a lacuna 5 como resolvida. Verificação local: 478/478 no Worker principal com --configLoader runner --cache=false após EPERM no carregador padrão, 155/155 na extensão e tsc --noEmit nos dois. Deploy com binding real não executado.",
       "started_by": "claude",
       "rounds": 0,
       "feedback": "",
@@ -436,8 +436,8 @@
         "../mandeta-devflow-mcp/wrangler.jsonc"
       ],
       "acceptance": [
-        "Com ROUTER configurado, recommend_agents inclui a sugestao do roteador (implementador e revisor de outra familia)",
-        "Sem binding, com erro ou timeout do roteador, o resultado e o atual e o motivo fica registrado",
+        "Com ROUTER configurado e router=true, recommend_agents inclui a sugestao do roteador (implementador e revisor de outra familia) em { candidates, router }; sem router=true a resposta continua a lista atual (decisao do operador, 2026-12-10)",
+        "Sem binding, com erro, timeout ou resposta invalida do roteador, o resultado e o ranking atual e o motivo fica registrado",
         "Nenhuma mudanca no deploy atual sem o binding; testes e typecheck do Worker principal passam",
         "docs/REPORT.md: lacuna 5 resolvida"
       ],
@@ -446,8 +446,9 @@
       "reviewer": "codex",
       "depends_on": [
         11
-      ]
+      ],
+      "finished_at": "2026-12-10T08:26:18"
     }
   ],
-  "updated_at": "2026-12-09T10:39:00"
+  "updated_at": "2026-12-10T08:26:18"
 }
