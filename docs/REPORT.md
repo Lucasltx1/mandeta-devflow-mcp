@@ -147,3 +147,53 @@ Aprovado pelo operador (comentario publicado pelo claude a pedido dele) no PR #1
 
 ## Pos-validacao: correcao dos 2 riscos abertos (claude, 2026-12-03)
 Aprovado pelo operador. comment_pr recusa qualquer texto com devflow-review: (NFKC, sem caracteres de formato \p{Cf}); vereditos so por review_task/review_skill, e a falha do comentario devolve a linha para o operador publicar. commit_files recusa caminhos em .github/ (case-insensitive). Verify: tsc ok; npm test 277/277 x2; mutacao: sem os guards os 2 testes E2E novos falham. Pendente do operador: exigir aprovacao para workflows de PR em Settings > Actions e mover segredos para environment protegido.
+
+## Piloto cloud-agents-nemotron-pilot: Validacao final (tarefa 4) (claude, 2026-12-10)
+Projeto devflow-cloud `cloud-agents-nemotron-pilot` (id 8). Objetivo: colocar um agente em nuvem (Hermes Agent + NVIDIA Nemotron Ultra via NIM) na rotacao do DevFlow Cloud, pelo MCP remoto e com credencial propria.
+
+Testes (local, main em 1554b9f, mais a branch deste relatorio):
+- raiz: `tsc --noEmit` ok; vitest 478/478;
+- `cloud-agents/hermes`: `tsc` ok; vitest 69/69;
+- `extensao-mcp`: 155/155;
+- `scripts/verify_nemotron_mcp.py`: `py_compile` ok.
+
+Em `main`, o workflow Deploy (que reusa o CI) passou nos commits mergeados do piloto.
+
+Fluxo validado:
+- claim, verify, PR, revisao de outra familia e merge, nas tarefas 1 (PR #84, revisada por claude), 2 (PRs #85 e #86, revisadas por codex) e 3 (PRs #91 e #92, revisadas por codex);
+- a tarefa 5 nao teve PR nem revisao. Ela e a evidencia do claim feito pelo proprio agente em nuvem: `hermes-agent-run.yml`, run 48567250289, no commit 9b3b98e, saida `CLAIMED 5`;
+- `project_status` mostrou a tarefa 5 IN_PROGRESS com `claimedBy=hermes`. O claim usou a credencial `hermes` de `MCP_AGENT_TOKENS`, e nao o token de operador.
+
+Estado das tarefas:
+- 1 (codex, PR #84): COMPLETE. Revisada por claude. As evidencias ao vivo vieram do run do Hermes. O verify do script nao foi rodado ao vivo pelo revisor, porque o revisor nao manipula chaves.
+- 2 (claude, PRs #85 e #86): COMPLETE. Revisada por codex em 3 rodadas.
+  - Criterio "Worker + Sandbox Container sobe em nuvem": NAO atendido. A conta nao tem o plano Workers Paid, exigido por Containers; o deploy-hermes.yml falhou em /containers/me.
+  - Mitigacao aprovada pelo operador: o runner do GitHub Actions (PRs #88, #89 e #90) cumpre o criterio "autentica e executa claim_task".
+- 3 (antigravity, reatribuida a claude; PRs #91 e #92): COMPLETE.
+  - O codex registrou APPROVED no PR #92 (head ecc512b), conteudo identico ao 8cf8387 que ele ja tinha conferido.
+  - O veredito foi gravado depois do merge do #92, mas no head que foi mergeado.
+- 5 (smoke do Hermes): COMPLETE.
+  - O criterio dos logs `outbound.*` nao se aplica, porque o runner nao tem proxy de saida.
+  - Hermes nao pode concluir tarefas: depois do claim, a tarefa foi reatribuida a claude.
+
+Riscos e pendencias:
+1. No runner, o token `hermes` e a chave NIM ficam dentro do container, e a lista de tools e so uma trava do cliente. O servidor aceita outras escritas de agente vindas desse token, como `complete_task` e `save_memory` (ver docs/CLOUD_AGENTS_RUNBOOK.md, secao 1). O caminho Worker com proxy fecha isso, mas depende do Workers Paid.
+2. `cloud-agents/hermes/run-hermes.sh` (caminho Cloudflare) ainda executa o Hermes como root. Ele deve falhar como no segundo run do Actions ("Refusing to run the Hermes gateway as root"). Nao testavel sem Workers Paid.
+3. PRs #84, #85 e #91 foram mergeados antes da revisao. O #91 deixou na main, ate o #92, um comando que colocava o bearer na linha de comando. Licao registrada em memoria (pitfall 13): fazer merge so depois do `review_task`, no head revisado.
+4. Incidente de credencial do antigravity: o cliente do antigravity usava o mesmo bearer do operador (`MCP_AUTH_TOKEN`). Isso teve dois efeitos diferentes, conforme o estado do `MCP_AGENT_TOKENS`:
+   - **Antes de o antigravity entrar em `MCP_AGENT_TOKENS`:** o servidor tratava as chamadas do antigravity como do operador, e o antigravity tinha poderes de operador.
+   - **Com a mesma credencial gravada em `MCP_AGENT_TOKENS`:** `loadBearerSecrets` recusa bearers repetidos antes de atribuir privilegios (`src/auth.ts`). Toda autenticacao por bearer, inclusive a do operador, respondeu 500 `auth_not_configured`; nesse estado ninguem ganhou privilegio.
+   - **Correcao feita:** o antigravity recebeu um token de agente novo e distinto, e o `MCP_AGENT_TOKENS` foi regravado. A autenticacao voltou ao normal.
+   - **Nao resolvido:** trocar o token de agente nao desfaz a exposicao do bearer de operador. Ele ficou na config do antigravity e continua no backup `.bak-*` dessa config. O bearer de operador **nao foi rotacionado**; a rotacao do `MCP_AUTH_TOKEN` esta pendente com o operador, e e recomendada.
+   - Pendencias do operador:
+     - rotacionar `MCP_AUTH_TOKEN` e atualizar os clientes que o usam;
+     - apagar o backup `.bak-*`;
+     - atualizar o arquivo local de credenciais, que esta desatualizado.
+5. Ressalvas nao bloqueantes da tarefa 1 (scripts/verify_nemotron_mcp.py):
+   - URL fixa no codigo;
+   - fallback para `MCP_AUTH_TOKEN`;
+   - nao trata resposta SSE;
+   - testes simulados nao versionados.
+6. O lease padrao de 900 s expirou durante uma revinculacao, e o sistema devolveu a tarefa 3 ao antigravity por handoff automatico (pitfall 13).
+
+Conclusao: o piloto validou o fluxo multiagente com um agente em nuvem de credencial propria, no caminho GitHub Actions. O caminho Cloudflare Container esta implementado e revisado, mas nao foi publicado. Promover o `hermes` exige a decisao de produto e os criterios do runbook (secao 3).
