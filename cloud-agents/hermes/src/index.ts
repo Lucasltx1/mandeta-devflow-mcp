@@ -13,11 +13,16 @@
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import {
   CREDENTIAL_PLACEHOLDER,
+  type AgentConfig,
+  type McpTarget,
   agentConfig,
   buildPrompt,
+  checkMcpBody,
   decideOutbound,
-  devflowHostOf,
+  exceedsMcpBodyLimit,
+  forwardRequest,
   isAuthorized,
+  mcpTargetOf,
   parseRunRequest,
   truncate,
 } from "./policy";
@@ -44,32 +49,47 @@ function log(event: string, fields: Record<string, unknown> = {}): void {
 export class Outbound extends WorkerEntrypoint<Env> {
   override async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
-    let devflowHost: string;
+    let target: McpTarget;
+    let config: AgentConfig;
     try {
-      devflowHost = devflowHostOf(this.env.DEVFLOW_MCP_URL);
+      target = mcpTargetOf(this.env.DEVFLOW_MCP_URL);
+      config = agentConfig(this.env.DEVFLOW_PROJECT, this.env.HERMES_AGENT_ID);
     } catch (error) {
       log("outbound.misconfigured", { error: String(error) });
-      return new Response("devflow host not configured\n", { status: 500 });
+      return new Response("outbound policy not configured\n", { status: 500 });
     }
-    const decision = decideOutbound(url, devflowHost);
-    if (decision.action === "deny") {
-      log("outbound.denied", { method: request.method, host: url.hostname, reason: decision.reason });
-      return new Response(`${decision.reason}\n`, { status: 403 });
-    }
+    const decision = decideOutbound(url, request.method, target);
+    if (decision.action === "deny") return deny(request, url, decision.reason);
     const token = decision.credential === "nvidia" ? this.env.NVIDIA_API_KEY : this.env.DEVFLOW_AGENT_TOKEN;
     if (!token) {
       log("outbound.credential_missing", { credential: decision.credential });
       return new Response("credential not configured\n", { status: 500 });
     }
-    log("outbound.allowed", { method: request.method, host: url.hostname, credential: decision.credential });
     const headers = new Headers(request.headers);
     headers.set("Authorization", `Bearer ${token}`);
-    return fetch(new Request(request, { headers }));
+    if (decision.credential === "devflow" && decision.inspectBody) {
+      // The bearer can do more than the agent should (e.g. complete_task); only allowed calls pass.
+      if (exceedsMcpBodyLimit(request.headers.get("Content-Length"))) return deny(request, url, "body too large");
+      const body = await request.text();
+      const check = checkMcpBody(body, config);
+      if (!check.ok) return deny(request, url, check.reason);
+      log("outbound.allowed", { method: request.method, host: url.hostname, credential: decision.credential });
+      return fetch(forwardRequest(request, headers, body));
+    }
+    log("outbound.allowed", { method: request.method, host: url.hostname, credential: decision.credential });
+    return fetch(forwardRequest(request, headers));
   }
+}
+
+function deny(request: Request, url: URL, reason: string): Response {
+  log("outbound.denied", { method: request.method, host: url.hostname, path: url.pathname, reason });
+  return new Response(`${reason}\n`, { status: 403 });
 }
 
 export class HermesSandbox extends DurableObject<Env> {
   #busy = false;
+  /** True only after this instance registered the intercepts and started the current container. */
+  #configured = false;
 
   /** Runs one non-interactive Hermes turn. Throws "busy" if a run is already in progress. */
   async run(prompt: string): Promise<RunResult> {
@@ -108,19 +128,37 @@ export class HermesSandbox extends DurableObject<Env> {
     }
   }
 
+  /**
+   * Returns a container whose intercepts this instance registered. A container that is running
+   * without that guarantee (a failed setup, or one inherited after the Durable Object restarted)
+   * is destroyed and started again, so Hermes never runs without the Outbound proxy.
+   */
   async #ensureStarted(): Promise<Container> {
     const container = this.ctx.container;
     if (!container) throw new Error("container binding is not configured");
-    if (container.running) return container;
+    if (container.running && this.#configured) return container;
+    this.#configured = false;
+    if (container.running) {
+      log("sandbox.reset", { sandbox: SANDBOX_NAME, reason: "running without confirmed intercepts" });
+      await container.destroy();
+    }
     const image = container.images.hermes;
     if (!image) throw new Error("image 'hermes' is not configured");
-    container.start({ image, instance: "lite", enableInternet: false, labels: { agent: SANDBOX_NAME } });
-    // Only HTTP(S) leaves the container, and only through Outbound. Other ports time out.
+    // Intercepts first: the HTTPS one must exist before start() so the Containers CA file is
+    // there when the container boots. They last for one container run.
     const exportsWithOutbound = this.ctx.exports as unknown as { Outbound: (opts: { props?: unknown }) => Fetcher };
     const outbound = exportsWithOutbound.Outbound({});
-    await container.interceptAllOutboundHttp(outbound);
     await container.interceptOutboundHttps("*", outbound);
-    await container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS);
+    await container.interceptAllOutboundHttp(outbound);
+    try {
+      // Only HTTP(S) leaves the container, and only through Outbound. Other ports time out.
+      container.start({ image, instance: "lite", enableInternet: false, labels: { agent: SANDBOX_NAME } });
+      await container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS);
+    } catch (error) {
+      if (container.running) await container.destroy().catch(() => undefined);
+      throw error;
+    }
+    this.#configured = true;
     log("sandbox.started", { sandbox: SANDBOX_NAME });
     return container;
   }
@@ -142,7 +180,7 @@ async function handleRun(request: Request, env: Env): Promise<Response> {
   }
   let prompt: string;
   try {
-    devflowHostOf(env.DEVFLOW_MCP_URL);
+    mcpTargetOf(env.DEVFLOW_MCP_URL);
     prompt = buildPrompt(agentConfig(env.DEVFLOW_PROJECT, env.HERMES_AGENT_ID), parseRunRequest(await readJson(request)));
   } catch (error) {
     const message = error instanceof SyntaxError ? "body must be JSON" : (error as Error).message;

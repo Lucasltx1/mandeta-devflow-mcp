@@ -8,7 +8,13 @@ This Worker is separate from the root devflow-cloud Worker. `deploy.yml` never d
 
 - `POST /run` (with `Authorization: Bearer $RUN_TOKEN`, and a body of `{}` or `{"task": n}`) starts the container if needed and runs `hermes -z "<prompt>"`. The prompt is fixed in [src/policy.ts](src/policy.ts). It asks Hermes to call `claim_task` once, with `agent = HERMES_AGENT_ID`. Callers can choose only the task number.
 - The container starts with `enableInternet: false`. Every HTTP/HTTPS request goes through the `Outbound` entrypoint, which allows only HTTPS to `integrate.api.nvidia.com` and to the host of `DEVFLOW_MCP_URL`. It also replaces `Authorization` with the matching secret. The container only sees placeholders, so a prompt injection cannot exfiltrate the keys.
-- Hermes reaches only these MCP tools: `claim_task`, `project_status` and `get_context_pack` ([hermes-config.yaml](hermes-config.yaml)).
+- The proxy injects the devflow bearer only on the exact `DEVFLOW_MCP_URL` origin and path, using `GET`, `POST` or `DELETE`. It injects the NIM key only under `/v1/`.
+- Every MCP `POST` body is inspected in the Worker before it leaves ([`checkMcpBody`](src/policy.ts)). The only messages that pass are:
+  - the handshake (`initialize`, `notifications/*`), `ping` and `tools/list`;
+  - `tools/call` for `claim_task`, `project_status` and `get_context_pack`, when `project_slug` and `agent` are the configured ones.
+
+  The agent token can do more (for example `complete_task`), so the Worker enforces this allowlist rather than relying on Hermes. `hermes-config.yaml` sets the same list so Hermes does not offer the other tools to the model.
+- Intercepts are registered before `start()`, because the HTTPS intercept must exist for the Containers CA to be mounted. If an instance finds the container running without having confirmed the intercepts itself, it destroys and restarts it.
 - `GET /health` returns `{"ok": true}` and nothing else.
 
 ## Commands

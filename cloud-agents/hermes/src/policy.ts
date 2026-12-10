@@ -16,26 +16,56 @@ const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
 /** Same shape devflow-cloud accepts for agent ids (src/services/errors.ts validateAgentId). */
 const AGENT_RE = /^[A-Za-z0-9_.:-]{1,100}$/;
 
+/** NIM's OpenAI-compatible API lives under this path; nothing else on the host is needed. */
+export const NVIDIA_PATH_PREFIX = "/v1/";
+
+/** The only devflow MCP tools the agent may call. Enforced by the Worker, not only by Hermes. */
+export const ALLOWED_MCP_TOOLS: readonly string[] = ["claim_task", "project_status", "get_context_pack"];
+
+/** JSON-RPC methods other than tools/call that an MCP client needs; notifications/* also pass. */
+const ALLOWED_MCP_METHODS: readonly string[] = ["initialize", "ping", "tools/list"];
+
+/** Upper bound on a JSON-RPC request body the Worker inspects and forwards. */
+export const MAX_MCP_BODY_BYTES = 64 * 1024;
+
+/** Exact origin and path of the devflow MCP endpoint, from DEVFLOW_MCP_URL. */
+export interface McpTarget {
+  host: string;
+  port: string;
+  path: string;
+}
+
 export type OutboundDecision =
   | { action: "deny"; reason: string }
-  | { action: "inject"; credential: "nvidia" | "devflow" };
+  | { action: "inject"; credential: "nvidia" }
+  | { action: "inject"; credential: "devflow"; inspectBody: boolean };
 
 /**
- * Every HTTP(S) request leaving the container passes here. Only HTTPS to NVIDIA or to the
- * configured devflow-cloud host goes out, and each gets its own bearer added by the Worker.
+ * Every HTTP(S) request leaving the container passes here. Only HTTPS to NIM's /v1/ API or to the
+ * exact devflow MCP endpoint goes out, and each gets its own bearer added by the Worker. MCP POSTs
+ * carry JSON-RPC and must also pass checkMcpBody.
  */
-export function decideOutbound(url: URL, devflowHost: string): OutboundDecision {
+export function decideOutbound(url: URL, method: string, mcp: McpTarget): OutboundDecision {
   if (url.protocol !== "https:") {
     return { action: "deny", reason: "only HTTPS leaves the sandbox" };
   }
   const host = url.hostname.toLowerCase();
-  if (host === NVIDIA_HOST) return { action: "inject", credential: "nvidia" };
-  if (host === devflowHost) return { action: "inject", credential: "devflow" };
+  if (host === NVIDIA_HOST && url.port === "") {
+    if (!url.pathname.startsWith(NVIDIA_PATH_PREFIX)) return { action: "deny", reason: "only /v1/ on the model host" };
+    return { action: "inject", credential: "nvidia" };
+  }
+  if (host === mcp.host && url.port === mcp.port) {
+    if (url.pathname !== mcp.path) return { action: "deny", reason: "only the MCP endpoint on the devflow host" };
+    // Streamable HTTP: POST carries JSON-RPC, GET opens the server stream, DELETE ends the session.
+    if (method === "POST") return { action: "inject", credential: "devflow", inspectBody: true };
+    if (method === "GET" || method === "DELETE") return { action: "inject", credential: "devflow", inspectBody: false };
+    return { action: "deny", reason: `method ${method} is not allowed on the MCP endpoint` };
+  }
   return { action: "deny", reason: `host ${host} is not allowed` };
 }
 
-/** Validates DEVFLOW_MCP_URL and returns its host. Throws on anything but an https URL. */
-export function devflowHostOf(mcpUrl: string): string {
+/** Validates DEVFLOW_MCP_URL and returns its exact target. Throws on anything but an https URL. */
+export function mcpTargetOf(mcpUrl: string): McpTarget {
   let parsed: URL;
   try {
     parsed = new URL(mcpUrl);
@@ -44,9 +74,79 @@ export function devflowHostOf(mcpUrl: string): string {
   }
   if (parsed.protocol !== "https:") throw new Error("DEVFLOW_MCP_URL must use https");
   if (parsed.username || parsed.password) throw new Error("DEVFLOW_MCP_URL must not embed credentials");
+  if (parsed.search || parsed.hash) throw new Error("DEVFLOW_MCP_URL must not have a query or fragment");
   const host = parsed.hostname.toLowerCase();
   if (host === NVIDIA_HOST) throw new Error("DEVFLOW_MCP_URL must not point at the model host");
-  return host;
+  return { host, port: parsed.port, path: parsed.pathname };
+}
+
+/**
+ * The request the Worker sends on behalf of the container, with the injected headers. It never
+ * follows redirects: a 3xx goes back to the container, so a next hop is a new request that passes
+ * decideOutbound again instead of carrying the bearer (and an inspected body) somewhere unchecked.
+ * With `body`, it replaces the original (already consumed) body, e.g. an inspected MCP POST.
+ */
+export function forwardRequest(request: Request, headers: Headers, body?: string): Request {
+  if (body === undefined) return new Request(request, { headers, redirect: "manual" });
+  return new Request(request.url, { method: request.method, headers, body, redirect: "manual" });
+}
+
+/** True when a declared Content-Length already exceeds the MCP body limit (checked before reading). */
+export function exceedsMcpBodyLimit(contentLength: string | null): boolean {
+  if (contentLength === null) return false;
+  const length = Number(contentLength);
+  return !Number.isFinite(length) || length > MAX_MCP_BODY_BYTES;
+}
+
+export type BodyCheck = { ok: true } | { ok: false; reason: string };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function checkMcpMessage(message: unknown, config: AgentConfig): BodyCheck {
+  if (!isRecord(message)) return { ok: false, reason: "JSON-RPC message must be an object" };
+  const { method } = message;
+  // A reply to a server-initiated request (no method) invokes nothing on the server.
+  if (method === undefined) {
+    return "id" in message && ("result" in message || "error" in message)
+      ? { ok: true }
+      : { ok: false, reason: "JSON-RPC message without method must be a response" };
+  }
+  if (typeof method !== "string") return { ok: false, reason: "method must be a string" };
+  if (method.startsWith("notifications/") || ALLOWED_MCP_METHODS.includes(method)) return { ok: true };
+  if (method !== "tools/call") return { ok: false, reason: `method ${method} is not allowed` };
+  const params = message.params;
+  if (!isRecord(params) || typeof params.name !== "string") return { ok: false, reason: "tools/call needs params.name" };
+  if (!ALLOWED_MCP_TOOLS.includes(params.name)) return { ok: false, reason: `tool ${params.name} is not allowed` };
+  const args = params.arguments ?? {};
+  if (!isRecord(args)) return { ok: false, reason: "tools/call arguments must be an object" };
+  if ("project_slug" in args && args.project_slug !== config.project) {
+    return { ok: false, reason: "project_slug must be the configured project" };
+  }
+  if ("agent" in args && args.agent !== config.agent) return { ok: false, reason: "agent must be the configured agent" };
+  return { ok: true };
+}
+
+/**
+ * Inspects a JSON-RPC body (single message or batch) POSTed to the MCP endpoint. Only the
+ * protocol handshake, tools/list and the allowed tools, for this project and agent, pass.
+ */
+export function checkMcpBody(text: string, config: AgentConfig): BodyCheck {
+  if (new TextEncoder().encode(text).length > MAX_MCP_BODY_BYTES) return { ok: false, reason: "body too large" };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { ok: false, reason: "body must be JSON" };
+  }
+  const messages = Array.isArray(parsed) ? parsed : [parsed];
+  if (messages.length === 0) return { ok: false, reason: "empty batch" };
+  for (const message of messages) {
+    const result = checkMcpMessage(message, config);
+    if (!result.ok) return result;
+  }
+  return { ok: true };
 }
 
 export interface AgentConfig {

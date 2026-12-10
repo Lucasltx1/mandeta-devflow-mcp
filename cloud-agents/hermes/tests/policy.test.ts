@@ -1,55 +1,93 @@
 import { describe, expect, it } from "vitest";
 import {
+  ALLOWED_MCP_TOOLS,
+  MAX_MCP_BODY_BYTES,
   MAX_OUTPUT_CHARS,
   NVIDIA_HOST,
+  type McpTarget,
   agentConfig,
   buildPrompt,
+  checkMcpBody,
   decideOutbound,
-  devflowHostOf,
+  exceedsMcpBodyLimit,
+  forwardRequest,
   isAuthorized,
+  mcpTargetOf,
   parseRunRequest,
   safeEqual,
   truncate,
 } from "../src/policy";
 
 const DEVFLOW_HOST = "devflow.example.workers.dev";
+const MCP: McpTarget = { host: DEVFLOW_HOST, port: "", path: "/mcp" };
 const RUN_TOKEN = "run-token-0123456789abcdef0123456789abcdef";
+const CONFIG = { project: "cloud-agents-nemotron-pilot", agent: "hermes" };
 
 describe("decideOutbound", () => {
-  it("injects the NVIDIA credential for HTTPS to the NIM host", () => {
-    expect(decideOutbound(new URL(`https://${NVIDIA_HOST}/v1/chat/completions`), DEVFLOW_HOST)).toEqual({
+  it("injects the NVIDIA credential for HTTPS to the NIM /v1/ API", () => {
+    expect(decideOutbound(new URL(`https://${NVIDIA_HOST}/v1/chat/completions`), "POST", MCP)).toEqual({
       action: "inject",
       credential: "nvidia",
     });
   });
 
-  it("injects the devflow credential for HTTPS to the configured host, case-insensitively", () => {
-    expect(decideOutbound(new URL("https://DEVFLOW.example.workers.dev/mcp"), DEVFLOW_HOST)).toEqual({
+  it("denies other paths and ports on the NIM host", () => {
+    expect(decideOutbound(new URL(`https://${NVIDIA_HOST}/admin`), "GET", MCP).action).toBe("deny");
+    expect(decideOutbound(new URL(`https://${NVIDIA_HOST}:8443/v1/models`), "GET", MCP).action).toBe("deny");
+  });
+
+  it("injects the devflow credential only on the exact MCP endpoint, inspecting POST bodies", () => {
+    expect(decideOutbound(new URL("https://DEVFLOW.example.workers.dev/mcp"), "POST", MCP)).toEqual({
       action: "inject",
       credential: "devflow",
+      inspectBody: true,
     });
+    for (const method of ["GET", "DELETE"]) {
+      expect(decideOutbound(new URL(`https://${DEVFLOW_HOST}/mcp`), method, MCP)).toEqual({
+        action: "inject",
+        credential: "devflow",
+        inspectBody: false,
+      });
+    }
+  });
+
+  it("denies other paths, ports and methods on the devflow host", () => {
+    for (const [url, method] of [
+      [`https://${DEVFLOW_HOST}/api/tasks`, "GET"],
+      [`https://${DEVFLOW_HOST}/mcp/`, "POST"],
+      [`https://${DEVFLOW_HOST}/webhooks/github`, "POST"],
+      [`https://${DEVFLOW_HOST}:8443/mcp`, "POST"],
+      [`https://${DEVFLOW_HOST}/mcp`, "PUT"],
+    ]) {
+      expect(decideOutbound(new URL(url), method, MCP)).toMatchObject({ action: "deny" });
+    }
   });
 
   it("denies plain HTTP even to an allowed host, so no bearer crosses the network unencrypted", () => {
-    expect(decideOutbound(new URL(`http://${NVIDIA_HOST}/v1`), DEVFLOW_HOST).action).toBe("deny");
-    expect(decideOutbound(new URL(`http://${DEVFLOW_HOST}/mcp`), DEVFLOW_HOST).action).toBe("deny");
+    expect(decideOutbound(new URL(`http://${NVIDIA_HOST}/v1/models`), "GET", MCP).action).toBe("deny");
+    expect(decideOutbound(new URL(`http://${DEVFLOW_HOST}/mcp`), "POST", MCP).action).toBe("deny");
   });
 
   it("denies any other host, including look-alike suffixes and subdomains", () => {
     for (const url of [
       "https://pypi.org/simple/",
-      `https://${NVIDIA_HOST}.evil.example/v1`,
+      `https://${NVIDIA_HOST}.evil.example/v1/x`,
       `https://evil.${DEVFLOW_HOST}/mcp`,
       "https://api.github.com/",
     ]) {
-      expect(decideOutbound(new URL(url), DEVFLOW_HOST)).toMatchObject({ action: "deny" });
+      expect(decideOutbound(new URL(url), "GET", MCP)).toMatchObject({ action: "deny" });
     }
   });
 });
 
-describe("devflowHostOf", () => {
-  it("returns the lower-cased host of an https URL", () => {
-    expect(devflowHostOf("https://Devflow.Example.workers.dev/mcp")).toBe("devflow.example.workers.dev");
+describe("mcpTargetOf", () => {
+  it("returns the lower-cased host, port and path of an https URL", () => {
+    expect(mcpTargetOf("https://Devflow.Example.workers.dev/mcp")).toEqual(MCP);
+    expect(mcpTargetOf("https://devflow.example.workers.dev:8443/x/mcp")).toEqual({
+      host: DEVFLOW_HOST,
+      port: "8443",
+      path: "/x/mcp",
+    });
   });
 
   it.each([
@@ -57,9 +95,113 @@ describe("devflowHostOf", () => {
     ["devflow.example/mcp", "not a valid URL"],
     ["http://devflow.example/mcp", "https"],
     ["https://user:pass@devflow.example/mcp", "credentials"],
+    ["https://devflow.example/mcp?x=1", "query"],
     [`https://${NVIDIA_HOST}/mcp`, "model host"],
   ])("rejects %j", (value, message) => {
-    expect(() => devflowHostOf(value)).toThrow(message);
+    expect(() => mcpTargetOf(value)).toThrow(message);
+  });
+});
+
+describe("checkMcpBody", () => {
+  const call = (name: string, args?: unknown) =>
+    JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } });
+
+  it("lets the protocol handshake, notifications, ping and tools/list through", () => {
+    for (const method of ["initialize", "ping", "tools/list", "notifications/initialized", "notifications/cancelled"]) {
+      expect(checkMcpBody(JSON.stringify({ jsonrpc: "2.0", id: 1, method }), CONFIG)).toEqual({ ok: true });
+    }
+  });
+
+  it("lets each allowed tool through for the configured project and agent", () => {
+    for (const name of ALLOWED_MCP_TOOLS) {
+      expect(checkMcpBody(call(name, { project_slug: CONFIG.project, agent: CONFIG.agent }), CONFIG)).toEqual({ ok: true });
+    }
+    expect(checkMcpBody(call("claim_task", { project_slug: CONFIG.project, agent: "hermes", task: 2 }), CONFIG).ok).toBe(true);
+  });
+
+  it("lets a reply to a server request through, since it invokes nothing", () => {
+    expect(checkMcpBody(JSON.stringify({ jsonrpc: "2.0", id: 9, result: {} }), CONFIG).ok).toBe(true);
+  });
+
+  it.each(["complete_task", "handoff_task", "review_task", "update_task", "command", "save_memory"])(
+    "denies the tool %s, which the agent token could otherwise call",
+    (name) => {
+      expect(checkMcpBody(call(name, { project_slug: CONFIG.project, agent: "hermes" }), CONFIG)).toEqual({
+        ok: false,
+        reason: `tool ${name} is not allowed`,
+      });
+    },
+  );
+
+  it("denies an allowed tool aimed at another project or agent", () => {
+    expect(checkMcpBody(call("claim_task", { project_slug: "other", agent: "hermes" }), CONFIG).ok).toBe(false);
+    expect(checkMcpBody(call("claim_task", { project_slug: CONFIG.project, agent: "claude" }), CONFIG).ok).toBe(false);
+  });
+
+  it("denies a batch if any message is not allowed", () => {
+    const batch = `[${call("project_status", { project_slug: CONFIG.project })},${call("complete_task", {})}]`;
+    expect(checkMcpBody(batch, CONFIG)).toEqual({ ok: false, reason: "tool complete_task is not allowed" });
+  });
+
+  it.each([
+    ["not json", "body must be JSON"],
+    ["[]", "empty batch"],
+    ["42", "must be an object"],
+    [JSON.stringify({ jsonrpc: "2.0", id: 1, method: "resources/read" }), "method resources/read is not allowed"],
+    [JSON.stringify({ jsonrpc: "2.0", id: 1, method: 7 }), "method must be a string"],
+    [JSON.stringify({ jsonrpc: "2.0", id: 1 }), "must be a response"],
+    [JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: {} }), "params.name"],
+    [JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "claim_task", arguments: [] } }), "arguments"],
+  ])("rejects %j", (body, reason) => {
+    const result = checkMcpBody(body, CONFIG);
+    expect(result.ok).toBe(false);
+    expect(result.ok ? "" : result.reason).toContain(reason);
+  });
+
+  it("rejects bodies above the size limit", () => {
+    expect(checkMcpBody(" ".repeat(MAX_MCP_BODY_BYTES + 1), CONFIG)).toEqual({ ok: false, reason: "body too large" });
+  });
+});
+
+describe("exceedsMcpBodyLimit", () => {
+  it("rejects a declared length above the limit or an invalid one before reading the body", () => {
+    expect(exceedsMcpBodyLimit(null)).toBe(false);
+    expect(exceedsMcpBodyLimit(String(MAX_MCP_BODY_BYTES))).toBe(false);
+    expect(exceedsMcpBodyLimit(String(MAX_MCP_BODY_BYTES + 1))).toBe(true);
+    expect(exceedsMcpBodyLimit("abc")).toBe(true);
+  });
+});
+
+describe("forwardRequest", () => {
+  const headers = new Headers({ Authorization: "Bearer real-token", "Mcp-Session-Id": "s1" });
+
+  it("never follows redirects, so a 3xx cannot carry the bearer past the policy", () => {
+    const original = new Request(`https://${DEVFLOW_HOST}/mcp`, { method: "GET" });
+    expect(forwardRequest(original, headers).redirect).toBe("manual");
+    const post = new Request(`https://${DEVFLOW_HOST}/mcp`, { method: "POST", body: "{}" });
+    expect(forwardRequest(post, headers, "{}").redirect).toBe("manual");
+  });
+
+  it("stops at the first hop: a redirect response is returned as is, not fetched", async () => {
+    const seen: string[] = [];
+    const fakeFetch = async (req: Request): Promise<Response> => {
+      seen.push(req.url);
+      // A real fetch with redirect "manual" hands the 3xx back instead of following it.
+      if (req.redirect !== "manual") throw new Error("would follow the redirect");
+      return new Response(null, { status: 307, headers: { Location: `https://${DEVFLOW_HOST}/api/admin` } });
+    };
+    const response = await fakeFetch(forwardRequest(new Request(`https://${DEVFLOW_HOST}/mcp`, { method: "POST", body: "{}" }), headers, "{}"));
+    expect(response.status).toBe(307);
+    expect(seen).toEqual([`https://${DEVFLOW_HOST}/mcp`]);
+  });
+
+  it("keeps method, injected headers and the inspected body", async () => {
+    const post = new Request(`https://${DEVFLOW_HOST}/mcp`, { method: "POST", body: "original" });
+    const forwarded = forwardRequest(post, headers, '{"jsonrpc":"2.0"}');
+    expect(forwarded.method).toBe("POST");
+    expect(forwarded.headers.get("Authorization")).toBe("Bearer real-token");
+    expect(forwarded.headers.get("Mcp-Session-Id")).toBe("s1");
+    expect(await forwarded.text()).toBe('{"jsonrpc":"2.0"}');
   });
 });
 
