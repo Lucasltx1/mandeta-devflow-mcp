@@ -1,5 +1,10 @@
 # DECISIONS
 
+## 2026-12-10 — PR sempre contra `main` (sem PR empilhado)
+- **Decisão:** todo PR deste repositório tem base `main`. Trabalho que depende de outro PR ainda aberto espera o merge e sai de uma branch nova a partir de `main`, ou entra no mesmo PR.
+- **Motivo:** o release gate (`scripts/release-gate-core.ts`, `evaluateRelease`) exige que cada commit desde `deployed/production` esteja associado a um PR mergeado em `main`, e o GitHub associa o commit só ao PR por onde ele entrou. O #73 foi aberto com base `feat/extensao-mcp-dispatch-adapter` (empilhado sobre o #72); o commit `392fe1e` ficou ligado só ao #73, e todo deploy a partir do merge do #72 foi bloqueado ("direct push: commit 392fe1e is not part of a PR merged into main"; issues #74 e #76).
+- **Consequência:** a saída é o recovery auditado (decisão de 2026-12-04), que exige aprovação de IA publicada antes do merge no PR do head de `main`; este PR existe também para servir de head aprovado. Mudanças grandes com dependência entre PRs passam a ser sequenciais.
+
 ## 2026-12-08 — Consistência com eventos fora de ordem (v3, tarefa 7)
 - **Decisão:** webhook, fila e skills reconciliam pelo estado atual (HEAD de `main`), não pelo commit do evento. Falha no índice candidato volta à fila. A escrita de vetores é precedida por uma intenção no D1. Push truncado dispara reconciliação pela árvore. O rebaixamento automático é um UPDATE condicionado a `tier`/`tier_set_at`. O comentário de aprovação de skill tem reenvio idempotente.
 - **Motivo:** mensagens atrasadas sobrescreviam vetores novos e revogavam skills novas. Falhas no candidato e no D1 deixavam o índice desatualizado ou com vetores órfãos sem sinal. Um rebaixamento concorrente apagava uma promoção manual. Um comentário de aprovação perdido travava o gate sem caminho de volta.
