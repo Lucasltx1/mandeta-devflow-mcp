@@ -88,6 +88,8 @@ qwen mcp add --transport http devflow-cloud https://mandeta-devflow-mcp.mandetal
 { "mcpServers": { "devflow-cloud": { "url": "https://mandeta-devflow-mcp.mandetalucas.workers.dev/mcp", "bearerTokenEnvVar": "DEVFLOW_MCP_TOKEN" } } }
 ```
 
+**GitHub Copilot CLI** (`agent_id`: `copilot`). Use a configuração de sessão e o fluxo de ativação em [GitHub Copilot no DevFlow Cloud](cloud-agents/copilot/README.md).
+
 ### Fluxo de trabalho pelo MCP
 
 1. **Criar o projeto**: peça a uma IA conectada para chamar `create_project` com `slug`, `name`, `spec_md` e a lista de `tasks` (cada uma com `assignee`, `kind`, `depends_on`, `files`, `acceptance`).

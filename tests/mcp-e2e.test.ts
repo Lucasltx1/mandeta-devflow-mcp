@@ -582,7 +582,11 @@ describe("/mcp command tool (natural language)", () => {
 describe("/mcp agent-bound credentials (MCP_AGENT_TOKENS)", () => {
   const CLAUDE_TOKEN = "claude-agent-token-0123456789abcdef-xyz";
   const CODEX_TOKEN = "codex-agent-token-0123456789abcdef-xyzw";
-  const agentEnv = (): Harness["env"] => ({ ...h.env, MCP_AGENT_TOKENS: JSON.stringify({ claude: CLAUDE_TOKEN, codex: CODEX_TOKEN }) });
+  const COPILOT_FIXTURE = "copilot-test-fixture-0123456789abcdef";
+  const agentEnv = (): Harness["env"] => ({
+    ...h.env,
+    MCP_AGENT_TOKENS: JSON.stringify({ claude: CLAUDE_TOKEN, codex: CODEX_TOKEN, copilot: COPILOT_FIXTURE }),
+  });
 
   async function as(token: string, name: string, args: Record<string, unknown> = {}): Promise<ToolOutcome> {
     rpcId += 1;
@@ -598,6 +602,22 @@ describe("/mcp agent-bound credentials (MCP_AGENT_TOKENS)", () => {
     }
     return { isError: body.result.isError === true, text, data };
   }
+
+  it("returns the authenticated identity and sends Copilot work to independent review", async () => {
+    expect(await ok("connection_identity", {})).toEqual({ mode: "operator" });
+    expect((await as(COPILOT_FIXTURE, "connection_identity")).data).toEqual({ mode: "agent", agent: "copilot" });
+
+    await ok("configure_agent_profile", { agent_id: "copilot", display_name: "GitHub Copilot CLI", capabilities: ["build", "test"] });
+    const slug = uniqueSlug("copilot");
+    await ok("create_project", { slug, name: "Copilot pilot", tasks: [{ title: "Check integration", assignee: "copilot", weight: "light" }] });
+    const task = { project_slug: slug, task: 1 };
+    const claim = await as(COPILOT_FIXTURE, "claim_task", { ...task, agent: "copilot" });
+    expect(claim.data).toMatchObject({ task: { status: "IN_PROGRESS", claimedBy: "copilot" } });
+    const delivery = await as(COPILOT_FIXTURE, "complete_task", { ...task, agent: "copilot", status: "REVIEW", report: "Pilot verified" });
+    expect(delivery.data).toMatchObject({ status: "REVIEW", implementedBy: "copilot" });
+    const approved = await as(CODEX_TOKEN, "review_task", { ...task, agent: "codex", verdict: "APPROVED" });
+    expect(approved.data).toMatchObject({ task: { status: "COMPLETE", reviewer: "codex" } });
+  });
 
   it.each<[string, Record<string, unknown>]>([
     ["set_agent_tier", { agent_id: "claude", tier: "heavy" }],
