@@ -1,0 +1,15 @@
+# Hermes config baked into the image ($HERMES_HOME/config.yaml). ${VAR} values are read from the
+# environment that the Worker passes to container.exec(). The keys there are placeholders: the
+# Worker's outbound intercept replaces Authorization with the real bearer, so no secret is here.
+model:
+  provider: "nvidia"
+  default: "nvidia/nemotron-3-ultra-550b-a55b"
+
+mcp_servers:
+  devflow:
+    url: "${DEVFLOW_MCP_URL}"
+    headers:
+      Authorization: "Bearer ${DEVFLOW_MCP_TOKEN}"
+    tools:
+      # Read context and claim a task; nothing that reviews, completes or administers.
+      include: [claim_task, project_status, get_context_pack]

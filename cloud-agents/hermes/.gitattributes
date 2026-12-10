@@ -1,0 +1,4 @@
+# The container runs these with /bin/sh; CRLF would break the shebang and `set -eu`.
+*.sh text eol=lf
+Dockerfile text eol=lf
+*.yaml text eol=lf

@@ -1,0 +1,42 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  // Pilot cloud agent: Hermes Agent (Nous Research) in a Cloudflare Container, driven by this
+  // Worker. Separate from the root devflow-cloud Worker; the root deploy never includes it.
+  "name": "hermes-cloud-agent",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "durable_objects": {
+    "bindings": [{ "name": "HERMES", "class_name": "HermesSandbox" }]
+  },
+  "containers": [
+    {
+      "class_name": "HermesSandbox",
+      "scheduling_policy": "durable_object",
+      "images": { "hermes": { "dockerfile": "./Dockerfile" } }
+    }
+  ],
+  "exports": {
+    "HermesSandbox": { "type": "durable-object", "storage": "sqlite" }
+  },
+  "vars": {
+    "DEVFLOW_PROJECT": "cloud-agents-nemotron-pilot",
+    // Agent family of the token in DEVFLOW_AGENT_TOKEN (a key of MCP_AGENT_TOKENS in devflow-cloud).
+    "HERMES_AGENT_ID": "hermes"
+  },
+  // Secrets (wrangler secret put), see README.md:
+  //   DEVFLOW_MCP_URL     https URL of the devflow-cloud /mcp endpoint; its host is the only one
+  //                       besides NVIDIA NIM that the container can reach
+  //   DEVFLOW_AGENT_TOKEN bearer of the HERMES_AGENT_ID family in devflow-cloud MCP_AGENT_TOKENS
+  //   NVIDIA_API_KEY      NVIDIA NIM key
+  //   RUN_TOKEN           >= 32 chars, protects POST /run
+  // They stay in the Worker: the outbound intercept adds the bearers to requests; the container
+  // never receives them.
+  "secrets": {
+    "required": ["DEVFLOW_MCP_URL", "DEVFLOW_AGENT_TOKEN", "NVIDIA_API_KEY", "RUN_TOKEN"]
+  },
+  "observability": {
+    "enabled": true,
+    "traces": { "enabled": true }
+  }
+}
