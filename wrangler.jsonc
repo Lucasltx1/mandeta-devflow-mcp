@@ -7,12 +7,10 @@
   "d1_databases": [{
     "binding": "DB",
     "database_name": "extensao-mcp-db",
-    // Local placeholder. Replace with the provisioned D1 ID before deployment.
-    "database_id": "00000000-0000-0000-0000-000000000000"
+    "database_id": "c1e56ed0-1c3b-429e-9f7c-540e5d1a0d56"
   }],
   "kv_namespaces": [{
     "binding": "STATE",
-    // Local placeholder. Replace with the provisioned KV namespace ID before deployment.
-    "id": "00000000000000000000000000000000"
+    "id": "eb0eaef79a884e08971a6ecbd3afd3f0"
   }]
 }
