@@ -135,6 +135,19 @@ describe("selectAgent", () => {
 });
 
 describe("selectReviewer", () => {
+  for (const weight of ["light", "heavy"] as const) {
+    it(`requires a heavy reviewer for a ${weight} task`, () => {
+      const implementer = agent({ id: "claude", family: "claude" });
+      const lightSpecialist = agent({
+        id: "copilot", family: "copilot", max_weight: "light", specialties: ["ui"],
+      });
+      const heavyReviewer = agent({ id: "codex", family: "codex" });
+      assert.equal(selectReviewer([lightSpecialist, heavyReviewer], request({ weight }), implementer)?.agent.id,
+        heavyReviewer.id);
+      assert.equal(selectReviewer([lightSpecialist], request({ weight }), implementer), null);
+    });
+  }
+
   it("never picks a reviewer from the implementer's family", () => {
     const implementer = agent({ id: "claude-main", family: "claude", specialties: ["ui"] });
     const agents = [
