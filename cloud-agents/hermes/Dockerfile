@@ -10,14 +10,22 @@ USER root
 # Kept outside the /opt/data VOLUME; run-hermes copies it into $HERMES_HOME on each run.
 COPY hermes-config.yaml /etc/hermes-cloud/config.yaml
 COPY run-hermes.sh /usr/local/bin/run-hermes
-# The checks fail the build if the image ever drops the hermes user or setpriv (util-linux).
-RUN chmod 0644 /etc/hermes-cloud/config.yaml \
+# The checks fail the build if the image ever drops the hermes user (uid 10000) or setpriv.
+# TLS: certifi's cacert.pem becomes a link to /etc/hermes-cloud/tls/ca-bundle.pem, which run-hermes
+# rebuilds as root from certifi-base.pem + the Containers CA. Root-owned, readable by hermes.
+RUN set -eu \
+ && chmod 0644 /etc/hermes-cloud/config.yaml \
  && chmod 0755 /usr/local/bin/run-hermes \
- && id hermes \
- && command -v setpriv \
+ && test "$(/usr/bin/id -u hermes)" = 10000 \
+ && test -x /usr/bin/setpriv \
  && mkdir -p /workspace \
  && chown hermes:hermes /workspace \
- && setpriv --reuid=hermes --regid=hermes --clear-groups -- /opt/hermes/.venv/bin/hermes --version
+ && bundle="$(cd / && /opt/hermes/.venv/bin/python -I -c 'import certifi; print(certifi.where())')" \
+ && install -d -o root -g root -m 0755 /etc/hermes-cloud/tls \
+ && install -o root -g root -m 0644 "$bundle" /etc/hermes-cloud/tls/certifi-base.pem \
+ && install -o root -g root -m 0644 "$bundle" /etc/hermes-cloud/tls/ca-bundle.pem \
+ && ln -sf /etc/hermes-cloud/tls/ca-bundle.pem "$bundle" \
+ && /usr/bin/setpriv --reuid=hermes --regid=hermes --clear-groups -- /opt/hermes/.venv/bin/hermes --version
 
 # No s6 supervisor or gateway: the Worker runs one command at a time with container.exec().
 ENTRYPOINT []

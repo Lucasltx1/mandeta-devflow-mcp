@@ -28,7 +28,13 @@ Trade-off: there is no outbound proxy on the runner. The `hermes` token and the 
 
   The agent token can do more (for example `complete_task`), so the Worker enforces this allowlist rather than relying on Hermes. `hermes-config.yaml` sets the same list so Hermes does not offer the other tools to the model.
 - Intercepts are registered before `start()`, because the HTTPS intercept must exist for the Containers CA to be mounted. If an instance finds the container running without having confirmed the intercepts itself, it destroys and restarts it.
-- Hermes runs as the image's non-root `hermes` user (uid 10000), as on the runner: it refuses to run its gateway as root inside the official image. `container.exec()` starts [run-hermes.sh](run-hermes.sh) as root, which only appends the Containers CA to certifi's bundle (left root-owned, so the agent cannot change what it trusts) and gives `HERMES_HOME` (`/opt/data`) to `hermes`. It then drops to `hermes` with `setpriv`, which also clears the supplementary groups and capabilities. As `hermes`, it copies the config and runs `hermes -z`. `HOME` is `/opt/data` and `XDG_RUNTIME_DIR` is `/opt/data/.runtime`, because the image's `/tmp/hermes-runtime` is root-only. `HERMES_ALLOW_ROOT_GATEWAY` is not set. The image build fails if the `hermes` user or `setpriv` is missing.
+- Hermes runs as the image's non-root `hermes` user (uid 10000), as on the runner: it refuses to run its gateway as root inside the official image. `HERMES_ALLOW_ROOT_GATEWAY` is not set. `container.exec()` starts [run-hermes.sh](run-hermes.sh) as root, which:
+  - pins `PATH` to the system dirs and uses absolute paths, and runs no Python. The image's `PATH` puts `/opt/data/.local/bin`, which the agent can write, first. So does the `/workspace` cwd: nothing the agent plants there runs as root;
+  - rebuilds `/etc/hermes-cloud/tls/ca-bundle.pem` from certifi's roots plus the Containers CA. certifi's `cacert.pem` links to it (see the [Dockerfile](Dockerfile)), and `SSL_CERT_FILE` and `REQUESTS_CA_BUNDLE` point at it. It is root-owned and world-readable, so Hermes trusts the CA even if the mounted CA file is unreadable by uid 10000, and cannot change what it trusts;
+  - gives `HERMES_HOME` (`/opt/data`) to `hermes`, without writing inside it as root;
+  - drops to `hermes` with `setpriv`, which clears supplementary groups and all capabilities (inheritable, ambient and bounding) and sets `no_new_privs`. As `hermes` it copies the config and runs `hermes -z`, with `HOME=/opt/data` and `XDG_RUNTIME_DIR=/opt/data/.runtime`, because the image's `/tmp/hermes-runtime` is root-only.
+
+  The image build fails if the `hermes` user (uid 10000) or `setpriv` is missing. [scripts/image-test.sh](scripts/image-test.sh), run by CI, builds the image and runs the wrapper the way `container.exec()` does, with a stand-in `hermes`. It asserts uid 10000 with no capabilities and `no_new_privs`, writable `HERMES_HOME` and `XDG_RUNTIME_DIR`, and real TLS handshakes through the bundle with a CA file that hermes cannot read. It also checks that look-alike commands planted by the agent never run as root on the next run.
 - `GET /health` returns `{"ok": true}` and nothing else.
 
 ## Commands
@@ -38,6 +44,7 @@ npm ci
 npm run typecheck
 npm test
 npx wrangler deploy --dry-run   # needs a running Docker daemon: it builds the image
+sh scripts/image-test.sh        # needs Docker and openssl: non-root, TLS and PATH checks in the image
 ```
 
 ## Provisioning (operator)
