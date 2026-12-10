@@ -24,11 +24,15 @@ O GitHub Copilot CLI usa o MCP remoto como a família `copilot`. A configuraçã
 
 ## Sessão do Copilot CLI
 
-Abra a sessão a partir da raiz do checkout. A configuração vale para essa sessão e referencia a credencial por variável de ambiente. `--secret-env-vars` remove a variável dos ambientes de comandos de shell e servidores MCP locais que a sessão iniciar.
+Abra a sessão a partir da raiz do checkout. A configuração vale para essa sessão e referencia a credencial por variável de ambiente.
 
 ```shell
-copilot --additional-mcp-config=@cloud-agents/copilot/mcp-config.json --secret-env-vars=DEVFLOW_COPILOT_TOKEN
+copilot --additional-mcp-config=@cloud-agents/copilot/mcp-config.json
 ```
+
+Não use `--secret-env-vars=DEVFLOW_COPILOT_TOKEN`. No Copilot CLI, essa opção também apaga a variável antes de o cabeçalho `Authorization` ser montado, e o servidor fica em `needs-auth`. Sem ela, os comandos de shell que a sessão executar conseguem ler a credencial. Por isso use a credencial da família `copilot`, que não tem ferramentas de operador e, em `probation`, não revisa tarefas.
+
+Um terminal herda as variáveis do processo que o abriu. Se `DEVFLOW_COPILOT_TOKEN` foi definida depois que o terminal ou o editor foi aberto, a sessão não a recebe, e `/mcp` mostra `needs-auth`. Reinicie o terminal ou carregue a variável na sessão atual antes de abrir o Copilot.
 
 No Copilot CLI, peça para chamar `connection_identity` no servidor `devflow-cloud`. O resultado esperado contém `mode: agent` e `agent: copilot`. Depois peça `project_status` com o slug do piloto. Confira as chamadas da ferramenta na sessão.
 
