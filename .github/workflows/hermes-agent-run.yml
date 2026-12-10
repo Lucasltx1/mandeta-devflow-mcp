@@ -63,22 +63,26 @@ jobs:
           DEVFLOW_MCP_URL: ${{ secrets.DEVFLOW_MCP_URL }}
           DEVFLOW_MCP_TOKEN: ${{ secrets.HERMES_DEVFLOW_TOKEN }}
           NVIDIA_API_KEY: ${{ secrets.HERMES_NVIDIA_API_KEY }}
+          HERMES_UID: "10000"
         run: |
           for name in DEVFLOW_MCP_URL DEVFLOW_MCP_TOKEN NVIDIA_API_KEY; do
             if [ -z "${!name}" ]; then echo "::error::secret for ${name} is not set"; exit 1; fi
           done
           home="${RUNNER_TEMP}/hermes-home"
-          mkdir -p "${home}"
+          mkdir -p "${home}/.runtime"
           cp hermes-config.yaml "${home}/config.yaml"
-          # Hermes runs as root here and refuses a HERMES_HOME owned by another uid
-          # (unsafe_control_path); the runner user is uid 1001.
-          sudo chown -R 0:0 "${home}"
-          sudo chmod 0700 "${home}"
+          # Hermes refuses to run its gateway as root in the official image, and refuses a
+          # HERMES_HOME owned by another uid (unsafe_control_path). Run as the image's `hermes`
+          # user (uid 10000) and give it the mounted home; the runner user is uid 1001.
+          # The image's XDG_RUNTIME_DIR (/tmp/hermes-runtime) is root-only, so use one in the home.
+          sudo chown -R "${HERMES_UID}:${HERMES_UID}" "${home}"
+          sudo chmod -R u=rwX,go= "${home}"
           # -e NAME passes the value from this step's env without putting it on the command line.
           # --init reaps child processes, since the image's s6 entrypoint is overridden.
           docker run --rm --init \
+            --user "${HERMES_UID}:${HERMES_UID}" \
             --entrypoint /opt/hermes/.venv/bin/hermes \
-            -e HERMES_HOME=/opt/data \
+            -e HERMES_HOME=/opt/data -e HOME=/opt/data -e XDG_RUNTIME_DIR=/opt/data/.runtime \
             -e DEVFLOW_MCP_URL -e DEVFLOW_MCP_TOKEN -e NVIDIA_API_KEY \
             -v "${home}:/opt/data" \
             "${IMAGE}" -z "$(cat "${RUNNER_TEMP}/prompt.txt")"
