@@ -31,6 +31,11 @@ const SANDBOX_NAME = "hermes";
 const INACTIVITY_TIMEOUT_MS = 10 * 60 * 1_000;
 const RUN_TIMEOUT_MS = 5 * 60 * 1_000;
 const CA_PATH = "/etc/cloudflare/certs/cloudflare-containers-ca.crt";
+/**
+ * certifi's roots + the Containers CA, rebuilt by run-hermes as root (see Dockerfile). Hermes runs
+ * as uid 10000 and may not be able to read CA_PATH itself.
+ */
+const CA_BUNDLE = "/etc/hermes-cloud/tls/ca-bundle.pem";
 /** The official image's data dir; /opt/hermes is its install dir and must not hold state. */
 const HERMES_HOME = "/opt/data";
 
@@ -103,14 +108,18 @@ export class HermesSandbox extends DurableObject<Env> {
       const process = await container.exec(["/usr/local/bin/run-hermes", prompt], {
         cwd: "/workspace",
         // exec() does not inherit start() env. Keys are placeholders; Outbound swaps in the real ones.
+        // run-hermes drops to the image's `hermes` user; HOME and XDG_RUNTIME_DIR live in its
+        // HERMES_HOME (the image's /tmp/hermes-runtime is root-only). run-hermes enforces both.
         env: {
           HERMES_HOME,
+          HOME: HERMES_HOME,
+          XDG_RUNTIME_DIR: `${HERMES_HOME}/.runtime`,
           DEVFLOW_MCP_URL: this.env.DEVFLOW_MCP_URL,
           DEVFLOW_MCP_TOKEN: CREDENTIAL_PLACEHOLDER,
           NVIDIA_API_KEY: CREDENTIAL_PLACEHOLDER,
           CONTAINERS_CA: CA_PATH,
-          SSL_CERT_FILE: CA_PATH,
-          REQUESTS_CA_BUNDLE: CA_PATH,
+          SSL_CERT_FILE: CA_BUNDLE,
+          REQUESTS_CA_BUNDLE: CA_BUNDLE,
         },
         signal: abort.signal,
       });
