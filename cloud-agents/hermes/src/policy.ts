@@ -80,6 +80,24 @@ export function mcpTargetOf(mcpUrl: string): McpTarget {
   return { host, port: parsed.port, path: parsed.pathname };
 }
 
+/**
+ * The request the Worker sends on behalf of the container, with the injected headers. It never
+ * follows redirects: a 3xx goes back to the container, so a next hop is a new request that passes
+ * decideOutbound again instead of carrying the bearer (and an inspected body) somewhere unchecked.
+ * With `body`, it replaces the original (already consumed) body, e.g. an inspected MCP POST.
+ */
+export function forwardRequest(request: Request, headers: Headers, body?: string): Request {
+  if (body === undefined) return new Request(request, { headers, redirect: "manual" });
+  return new Request(request.url, { method: request.method, headers, body, redirect: "manual" });
+}
+
+/** True when a declared Content-Length already exceeds the MCP body limit (checked before reading). */
+export function exceedsMcpBodyLimit(contentLength: string | null): boolean {
+  if (contentLength === null) return false;
+  const length = Number(contentLength);
+  return !Number.isFinite(length) || length > MAX_MCP_BODY_BYTES;
+}
+
 export type BodyCheck = { ok: true } | { ok: false; reason: string };
 
 function isRecord(value: unknown): value is Record<string, unknown> {

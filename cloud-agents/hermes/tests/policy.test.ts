@@ -9,6 +9,8 @@ import {
   buildPrompt,
   checkMcpBody,
   decideOutbound,
+  exceedsMcpBodyLimit,
+  forwardRequest,
   isAuthorized,
   mcpTargetOf,
   parseRunRequest,
@@ -158,6 +160,48 @@ describe("checkMcpBody", () => {
 
   it("rejects bodies above the size limit", () => {
     expect(checkMcpBody(" ".repeat(MAX_MCP_BODY_BYTES + 1), CONFIG)).toEqual({ ok: false, reason: "body too large" });
+  });
+});
+
+describe("exceedsMcpBodyLimit", () => {
+  it("rejects a declared length above the limit or an invalid one before reading the body", () => {
+    expect(exceedsMcpBodyLimit(null)).toBe(false);
+    expect(exceedsMcpBodyLimit(String(MAX_MCP_BODY_BYTES))).toBe(false);
+    expect(exceedsMcpBodyLimit(String(MAX_MCP_BODY_BYTES + 1))).toBe(true);
+    expect(exceedsMcpBodyLimit("abc")).toBe(true);
+  });
+});
+
+describe("forwardRequest", () => {
+  const headers = new Headers({ Authorization: "Bearer real-token", "Mcp-Session-Id": "s1" });
+
+  it("never follows redirects, so a 3xx cannot carry the bearer past the policy", () => {
+    const original = new Request(`https://${DEVFLOW_HOST}/mcp`, { method: "GET" });
+    expect(forwardRequest(original, headers).redirect).toBe("manual");
+    const post = new Request(`https://${DEVFLOW_HOST}/mcp`, { method: "POST", body: "{}" });
+    expect(forwardRequest(post, headers, "{}").redirect).toBe("manual");
+  });
+
+  it("stops at the first hop: a redirect response is returned as is, not fetched", async () => {
+    const seen: string[] = [];
+    const fakeFetch = async (req: Request): Promise<Response> => {
+      seen.push(req.url);
+      // A real fetch with redirect "manual" hands the 3xx back instead of following it.
+      if (req.redirect !== "manual") throw new Error("would follow the redirect");
+      return new Response(null, { status: 307, headers: { Location: `https://${DEVFLOW_HOST}/api/admin` } });
+    };
+    const response = await fakeFetch(forwardRequest(new Request(`https://${DEVFLOW_HOST}/mcp`, { method: "POST", body: "{}" }), headers, "{}"));
+    expect(response.status).toBe(307);
+    expect(seen).toEqual([`https://${DEVFLOW_HOST}/mcp`]);
+  });
+
+  it("keeps method, injected headers and the inspected body", async () => {
+    const post = new Request(`https://${DEVFLOW_HOST}/mcp`, { method: "POST", body: "original" });
+    const forwarded = forwardRequest(post, headers, '{"jsonrpc":"2.0"}');
+    expect(forwarded.method).toBe("POST");
+    expect(forwarded.headers.get("Authorization")).toBe("Bearer real-token");
+    expect(forwarded.headers.get("Mcp-Session-Id")).toBe("s1");
+    expect(await forwarded.text()).toBe('{"jsonrpc":"2.0"}');
   });
 });
 

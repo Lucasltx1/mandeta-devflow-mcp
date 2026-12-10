@@ -19,6 +19,8 @@ import {
   buildPrompt,
   checkMcpBody,
   decideOutbound,
+  exceedsMcpBodyLimit,
+  forwardRequest,
   isAuthorized,
   mcpTargetOf,
   parseRunRequest,
@@ -67,14 +69,15 @@ export class Outbound extends WorkerEntrypoint<Env> {
     headers.set("Authorization", `Bearer ${token}`);
     if (decision.credential === "devflow" && decision.inspectBody) {
       // The bearer can do more than the agent should (e.g. complete_task); only allowed calls pass.
+      if (exceedsMcpBodyLimit(request.headers.get("Content-Length"))) return deny(request, url, "body too large");
       const body = await request.text();
       const check = checkMcpBody(body, config);
       if (!check.ok) return deny(request, url, check.reason);
       log("outbound.allowed", { method: request.method, host: url.hostname, credential: decision.credential });
-      return fetch(url, { method: "POST", headers, body });
+      return fetch(forwardRequest(request, headers, body));
     }
     log("outbound.allowed", { method: request.method, host: url.hostname, credential: decision.credential });
-    return fetch(new Request(request, { headers }));
+    return fetch(forwardRequest(request, headers));
   }
 }
 
