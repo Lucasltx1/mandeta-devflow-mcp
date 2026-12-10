@@ -20,7 +20,7 @@ Diferença de segurança entre os dois caminhos:
 Credenciais:
 - **Runner:** secrets do repositório `DEVFLOW_MCP_URL`, `HERMES_DEVFLOW_TOKEN` e `HERMES_NVIDIA_API_KEY`.
 - **Worker:** secrets do Worker `DEVFLOW_MCP_URL`, `DEVFLOW_AGENT_TOKEN`, `NVIDIA_API_KEY` e `RUN_TOKEN`.
-- **DevFlow Cloud:** o token do `hermes` fica no secret `MCP_AGENT_TOKENS`, mapeando a família para o token. Cada token precisa ter pelo menos 32 caracteres e ser diferente de todos os outros bearers, inclusive `MCP_AUTH_TOKEN` e `MCP_READ_ONLY_TOKEN`. Se houver qualquer erro nesse JSON, **todas** as requisições passam a responder 500 `auth_not_configured`.
+- **DevFlow Cloud:** o token do `hermes` fica no secret `MCP_AGENT_TOKENS`, mapeando a família para o token. Cada token precisa ter pelo menos 32 caracteres e ser diferente de todos os outros bearers, inclusive `MCP_AUTH_TOKEN` e `MCP_READ_ONLY_TOKEN`. Se houver qualquer erro nesse JSON, **toda** autenticação por bearer passa a responder 500 `auth_not_configured`, inclusive a do operador. Requisições autenticadas pelo Cloudflare Access, sem o cabeçalho `Authorization`, seguem outro caminho (`src/auth.ts`, `authenticate`).
 
 ## 2. Healthcheck
 
@@ -114,9 +114,12 @@ Os passos vão do mais leve ao mais forte. Pare quando o problema estiver contid
 
    Reatribua cada uma que sobrar com `update_task(project_slug=..., task=<seq>, assignee="<família>")`.
 3. Tarefas `IN_PROGRESS` com `claimedBy: "hermes"` também não são movidas. Faça `update_task(project_slug=..., task=<seq>, assignee="<família>", reset=true)` e avise a família que recebeu a tarefa.
-4. Confirme em `project_status` que nenhuma tarefa ficou com `assignee` ou `claimedBy` igual a `hermes`.
+4. Confirme que nenhuma tarefa **aberta** ficou com `assignee` ou `claimedBy` igual a `hermes`. Aberta quer dizer qualquer status diferente de `COMPLETE`. Tarefas COMPLETE guardam a atribuição no histórico e não contam.
+   - `set_agent_quota` com `rebalance=true` age em **todos os projetos**.
+   - `project_status` mostra **um projeto só**.
+   - Por isso, rode `project_status` em cada projeto onde o `hermes` recebeu tarefa, não só em `cloud-agents-nemotron-pilot`.
 
-A cota `exhausted` **não** bloqueia `claim_task`. Uma tarefa que continue atribuída ao `hermes` ainda pode ser reivindicada por ele. Se alguma não puder ser reatribuída, ou se for preciso impedir qualquer claim novo, passe para a seção 4.4.
+A cota `exhausted` **não** bloqueia `claim_task`. Uma tarefa **elegível** que continue atribuída ao `hermes` ainda pode ser reivindicada por ele: está PENDING, com as dependências concluídas, e é compatível com o nível dele. A cota só tira o agente do roteamento. Se alguma não puder ser reatribuída, ou se for preciso impedir qualquer claim novo, passe para a seção 4.4.
 
 ### 4.4 Revogar a credencial (corte definitivo)
 
@@ -129,7 +132,7 @@ A cota `exhausted` **não** bloqueia `claim_task`. Uma tarefa que continue atrib
    - cada token é uma string com pelo menos 32 caracteres;
    - todos os bearers são distintos entre si. Isso inclui os tokens das famílias, o `MCP_AUTH_TOKEN` do operador e o `MCP_READ_ONLY_TOKEN`, se existir.
 
-   Qualquer falha nessas regras faz o servidor inteiro responder `auth_not_configured`.
+   Qualquer falha nessas regras faz toda autenticação por bearer, inclusive a do operador, responder 500 `auth_not_configured`.
 3. Confirme assim:
    - `project_status` continua funcionando para o operador e para as outras famílias;
    - uma execução do runner falha com 401.
