@@ -2,7 +2,7 @@
 
 Pilot for the `cloud-agents-nemotron-pilot` project (task 2). It runs [Hermes Agent](https://github.com/NousResearch/hermes-agent) v1.0.0 in a Cloudflare Container, using the official image `nousresearch/hermes-agent:v1.0.0` pinned by digest. The model is NVIDIA Nemotron Ultra via NIM. Hermes connects to devflow-cloud with its own agent credential.
 
-This Worker is separate from the root devflow-cloud Worker. `deploy.yml` never deploys it, and CI only builds it (`wrangler deploy --dry-run`).
+This Worker is separate from the root devflow-cloud Worker. `deploy.yml` never deploys it, and CI only builds it (`wrangler deploy --dry-run`). It is published only through the manual workflow `deploy-hermes.yml`, from `main`.
 
 ## How it works
 
@@ -37,7 +37,11 @@ npx wrangler deploy --dry-run   # needs a running Docker daemon: it builds the i
    npx wrangler secret put NVIDIA_API_KEY
    npx wrangler secret put RUN_TOKEN            # >= 32 random chars
    ```
-4. Run `npx wrangler deploy`. This needs Docker and a Workers Paid plan for Containers. The image takes a few minutes to provision after the first deploy (`npx wrangler containers list`).
+4. Deploy using one of these, both of which need a Workers Paid plan for Containers:
+   - **GitHub Actions:** the manual workflow `Deploy Hermes cloud agent` (`.github/workflows/deploy-hermes.yml`) runs only from `main`. It runs CI and then `wrangler deploy` on a runner that has Docker. Start it with `gh workflow run deploy-hermes.yml --ref main`. The repository secret `CLOUDFLARE_API_TOKEN` needs Workers Scripts edit and Containers edit.
+   - **Locally:** run `npx wrangler deploy` in this directory. This needs a running Docker daemon.
+
+   After the first deploy, the image takes a few minutes to provision. Check it with `npx wrangler containers list`.
 5. Accept the deploy with `curl -X POST -H "Authorization: Bearer $RUN_TOKEN" https://hermes-cloud-agent.<subdomain>.workers.dev/run -d '{}'`. A pass is `exitCode: 0` with `CLAIMED ...` in `stdout`, and the task `IN_PROGRESS` with `claimedBy: hermes` in `project_status`. The Worker logs `outbound.allowed` and `outbound.denied` show every host the container tried to reach.
 
 Rollback: run `npx wrangler delete` in this directory and remove `hermes` from `MCP_AGENT_TOKENS`.
