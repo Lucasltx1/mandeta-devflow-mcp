@@ -190,13 +190,15 @@ export function selectAgent(
   return selected ? { ...selected, score: Math.round(selected.score * 10_000) / 10_000 } : null;
 }
 
-/** Picks a reviewer that never belongs to the implementer's family; null means "queue the review". */
+/** Picks a heavy reviewer from another family; null means "queue the review". */
 export function selectReviewer(
   agents: readonly RoutingAgent[],
   request: RouteRequest,
   implementer: RoutingAgent,
 ): Selection | null {
-  return selectAgent(agents, request, { excludeFamily: implementer.family });
+  return selectAgent(agents.filter((agent) => agent.max_weight === "heavy"), request, {
+    excludeFamily: implementer.family,
+  });
 }
 
 async function reserveImplementer(

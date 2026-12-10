@@ -51,7 +51,7 @@ export async function completeImplementation(
     }, assignee)?.agent;
 
     // Award the review and debit its quota as one transaction. The update checks the
-    // same family snapshots and the live quota before either change is allowed.
+    // family snapshots, the reviewer's current weight capability, and the live quota.
     const assignment = db.prepare(`
       UPDATE tasks
       SET status = CASE WHEN ?1 IS NULL THEN 'review_pending' ELSE 'in_review' END,
@@ -64,7 +64,7 @@ export async function completeImplementation(
           WHERE r.id = ?1 AND r.id <> ?4 AND r.family = ?6 AND r.family <> ?5
             AND r.active = 1 AND (r.quota_period IS NULL OR r.quota_period <= ?7)
             AND CASE WHEN r.quota_period = ?7 THEN r.used_quota ELSE 0 END < r.daily_quota
-            AND (tasks.weight = 'light' OR r.max_weight = 'heavy')
+            AND r.max_weight = 'heavy'
         ))
     `).bind(reviewer?.id ?? null, prUrl, id, task.assignee_id, family, reviewer?.family ?? null, period);
     if (!reviewer) {
