@@ -1,0 +1,24 @@
+{
+  "mcpServers": {
+    "devflow-cloud": {
+      "type": "http",
+      "url": "https://mandeta-devflow-mcp.mandetalucas.workers.dev/mcp",
+      "headers": {
+        "Authorization": "Bearer ${DEVFLOW_COPILOT_TOKEN}"
+      },
+      "tools": [
+        "connection_identity",
+        "project_status",
+        "claim_task",
+        "get_context_pack",
+        "heartbeat_task",
+        "acquire_file_lock",
+        "release_file_lock",
+        "create_branch",
+        "commit_files",
+        "open_pull_request",
+        "complete_task"
+      ]
+    }
+  }
+}

@@ -158,6 +158,13 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
     annotations: READ,
   }, (a) => run(async () => routeSpecialist(a.role, a.available_families ?? [])));
   if (readOnly === true) return server;
+  server.registerTool("connection_identity", {
+    description: "Retorna o modo e a família autenticada da conexão MCP.",
+    inputSchema: {},
+    annotations: READ,
+  }, () => run(async () => boundAgent === undefined
+    ? { mode: "operator" }
+    : { mode: "agent", agent: boundAgent }));
   const tools = boundAgent === undefined ? server : agentRegistrar(server, boundAgent);
 
   const github = (): GitHubClient => new GitHubClient(env);
