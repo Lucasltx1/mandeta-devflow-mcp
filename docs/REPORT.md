@@ -193,3 +193,6 @@ Aprovado o PR #75 (https://github.com/Lucasltx1/mandeta-devflow-mcp/pull/75), he
 
 ## Tarefa 14: Revisor sugerido pelo roteador deve ser agente heavy [PARTIAL] (codex, 2026-12-10T14:59:46)
 Codex implementou a exigência de revisor heavy de outra família e a validação SQL, com testes de POST /route, dry_run e POST /tasks/:id/complete e atualização da SPEC. npm test: 167 passaram, 0 falharam. npm run typecheck: passou. Commit local pendente: o sandbox bloqueou .git/index.lock e a solicitação de autorização falhou.
+
+## Tarefa 14: Revisor sugerido pelo roteador deve ser agente heavy [COMPLETE] (codex, 2026-12-10T15:13:57)
+Implemented heavy-only reviewer selection (router.ts selectReviewer) and SQL guard (tasks.ts r.max_weight = 'heavy'), SPEC updated. Commit df9676d, PR #99 merged (aea1221), deployed as extensao-mcp c4ff021c. npm test 167/167, typecheck ok. Earlier PARTIAL was only the sandbox blocking git commit.
