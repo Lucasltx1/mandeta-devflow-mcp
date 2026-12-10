@@ -30,7 +30,7 @@ Rode na ordem. Se algum passo falhar, pare e vá para a seção 4.
 
 1. **Disponibilidade e autenticação do DevFlow Cloud**
    - Com qualquer cliente MCP autenticado, chame `project_status(project_slug="cloud-agents-nemotron-pilot")`. A resposta precisa ser JSON com `tasks`.
-   - Se aparecer 500 `auth_not_configured`, rode `wrangler tail` no Worker raiz e leia o motivo **antes** de mexer em qualquer secret. A causa pode estar no `MCP_AGENT_TOKENS`, no `MCP_AUTH_TOKEN`, no `MCP_READ_ONLY_TOKEN` (por exemplo, curto demais ou repetido) ou na configuração do Cloudflare Access.
+   - Se aparecer 500 `auth_not_configured`, rode `wrangler tail` no Worker raiz e leia o motivo **antes** de mexer em qualquer secret. A causa pode estar no `MCP_AGENT_TOKENS`, no `MCP_AUTH_TOKEN`, no `MCP_READ_ONLY_TOKEN` (por exemplo, curto demais ou repetido), na configuração do Cloudflare Access ou na variável `ALLOWED_USER_EMAIL`, que o servidor valida antes de qualquer autenticação (`src/auth.ts`, `authenticate`).
 2. **Perfil do agente:** chame `list_agent_profiles` e confira a entrada `agentId: "hermes"`.
    - `tier` deve ser `probation` enquanto durar o piloto.
    - `quotaStatus` deve ser `available`.
@@ -43,7 +43,7 @@ Rode na ordem. Se algum passo falhar, pare e vá para a seção 4.
    - O log do passo "Run one Hermes turn" precisa mostrar `CLAIMED <seq> ...`.
    - `project_status` precisa mostrar a tarefa `IN_PROGRESS` com `claimedBy: "hermes"`.
    - `NO_TASK ...` ou exit diferente de 0 contam como falha.
-   - Depois de conferir, limpe a tarefa de teste para não deixar o lease aberto até expirar: `update_task(project_slug=..., task=<seq>, assignee="claude", reset=true)`. Em seguida, conclua a tarefa como `claude` com a evidência, ou deixe-a para o próximo healthcheck.
+   - Depois de conferir, limpe a tarefa de teste para não deixar o lease aberto até expirar: `update_task(project_slug=..., task=<seq>, assignee="claude", reset=true)`. O reset deixa a tarefa PENDING e sem claim. Para concluí-la com a evidência, faça primeiro `claim_task(project_slug=..., agent="claude", task=<seq>)` e só depois `complete_task` como `claude`; sem o claim, `complete_task` responde `conflict`. Também dá para deixá-la PENDING para o próximo healthcheck.
 5. **Só no caminho Worker:** confira estes três sinais.
    - `GET /health` responde `{"ok":true}`.
    - Em `wrangler tail`, só aparecem `outbound.allowed` para o host do NIM e para o host do `DEVFLOW_MCP_URL`.
@@ -92,6 +92,8 @@ Pause na hora (seção 4) quando acontecer qualquer um destes casos:
 
 Os passos vão do mais leve ao mais forte. Pare quando o problema estiver contido.
 
+**Com suspeita de vazamento do token `hermes`, a ordem muda:** faça 4.1 e, logo em seguida, **4.4** (revogar e confirmar o 401). Só depois faça 4.2 e 4.3. Enquanto o token valer, quem o tiver pode reivindicar uma tarefa sem dono pelo número, mesmo depois de a consulta da seção 4.3 voltar vazia. Feche a apuração com a consulta de indícios de escrita da seção 4.4, passo 5.
+
 ### 4.1 Parar novas execuções
 
 - **Runner:** `gh workflow disable hermes-agent-run.yml`. Para cancelar uma execução em andamento, use `gh run cancel <id>`.
@@ -124,9 +126,10 @@ Os passos vão do mais leve ao mais forte. Pare quando o problema estiver contid
    - `project_status` mostra um projeto só, e a lista interna de projetos traz no máximo os 50 mais recentes (`MAX_LISTED_PROJECTS`). Nenhum dos dois serve de inventário completo.
    - Use esta consulta só de leitura no D1, que cobre todos os projetos e confere `assignee` e `claimed_by` pela família:
      ```powershell
-     npx wrangler d1 execute mandeta-devflow-db --remote --command "SELECT p.slug, t.seq_num, t.status, t.assignee, t.claimed_by FROM tasks t JOIN projects p ON p.id = t.project_id WHERE t.status <> 'COMPLETE' AND (t.assignee = 'hermes' OR t.assignee LIKE 'hermes:%' OR t.assignee LIKE 'hermes.%' OR t.claimed_by = 'hermes' OR t.claimed_by LIKE 'hermes:%' OR t.claimed_by LIKE 'hermes.%')"
+     npx wrangler d1 execute mandeta-devflow-db --remote --command "SELECT p.slug, t.seq_num, t.status, t.assignee, t.claimed_by FROM tasks t JOIN projects p ON p.id = t.project_id WHERE t.status <> 'COMPLETE' AND (t.assignee = 'hermes' OR t.assignee GLOB 'hermes:*' OR t.assignee GLOB 'hermes.*' OR t.claimed_by = 'hermes' OR t.claimed_by GLOB 'hermes:*' OR t.claimed_by GLOB 'hermes.*')"
      ```
    - O resultado esperado é nenhuma linha.
+   - A consulta usa `GLOB`, que diferencia maiúsculas de minúsculas, como o servidor. Com `LIKE`, o SQLite ignoraria a diferença e uma tarefa de `Hermes:x`, que é de outra família, entraria no resultado.
 
 A cota `exhausted` **não** bloqueia `claim_task`; ela só tira o agente do roteamento. Esvaziar as atribuições também não basta para impedir claims:
 - uma tarefa elegível que continue atribuída ao `hermes` ainda pode ser reivindicada por ele;
@@ -148,12 +151,23 @@ Para impedir **qualquer** claim novo com a credencial `hermes`, a revogação da
    Qualquer falha nessas regras faz toda autenticação por bearer, inclusive a do operador, responder 500 `auth_not_configured`.
 3. Confirme assim:
    - `project_status` continua funcionando para o operador e para as outras famílias;
-   - uma chamada direta ao MCP com o token antigo do `hermes` responde 401. Não use o runner para isso, porque ele pode estar desabilitado desde a seção 4.1. Rode no PowerShell, lendo o token de forma oculta, sem gravá-lo em arquivo nem em histórico:
+   - uma chamada direta ao MCP com o token antigo do `hermes` responde 401. Não use o runner para isso, porque ele pode estar desabilitado desde a seção 4.1. Faça a chamada **dentro do próprio PowerShell**, com `Invoke-WebRequest`. Não use `curl.exe`: o token iria para a linha de comando do processo, que ferramentas de auditoria e de monitoramento conseguem ler.
      ```powershell
-     $t = Read-Host 'Token antigo do hermes' -AsSecureString; $b = [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($t)); curl.exe -s -o NUL -w "%{http_code}`n" -X POST -H "Authorization: Bearer $b" -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" "<DEVFLOW_MCP_URL>" -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}'; Remove-Variable t, b
+     $t = Read-Host 'Token antigo do hermes' -AsSecureString; $p = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($t); try { $h = @{ Authorization = 'Bearer ' + [Runtime.InteropServices.Marshal]::PtrToStringBSTR($p); Accept = 'application/json, text/event-stream' }; try { $r = Invoke-WebRequest -UseBasicParsing -Method Post -Uri '<DEVFLOW_MCP_URL>' -Headers $h -ContentType 'application/json' -Body '{"jsonrpc":"2.0","id":1,"method":"ping"}'; [int]$r.StatusCode } catch { [int]$_.Exception.Response.StatusCode } } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($p); Remove-Variable t, p, h -ErrorAction SilentlyContinue }
      ```
-     O resultado esperado é `401`.
+     O resultado esperado é `401`. O comando mostra só o status HTTP, nunca o token.
 4. Apague o secret `HERMES_DEVFLOW_TOKEN` do repositório (`gh secret delete HERMES_DEVFLOW_TOKEN`) e, no caminho Worker, o `DEVFLOW_AGENT_TOKEN`.
+
+5. **Indícios de escrita do `hermes`.** Rode as consultas abaixo, só de leitura, em todos os projetos e com a mesma comparação por família. Elas incluem tarefas COMPLETE, que a consulta da seção 4.3 ignora. Qualquer linha que você não esperava deve ser investigada.
+   ```powershell
+   npx wrangler d1 execute mandeta-devflow-db --remote --command "SELECT p.slug, t.seq_num, t.status, t.implemented_by, t.reviewer FROM tasks t JOIN projects p ON p.id = t.project_id WHERE t.implemented_by = 'hermes' OR t.implemented_by GLOB 'hermes:*' OR t.implemented_by GLOB 'hermes.*' OR t.reviewer = 'hermes' OR t.reviewer GLOB 'hermes:*' OR t.reviewer GLOB 'hermes.*'"
+   ```
+   ```powershell
+   npx wrangler d1 execute mandeta-devflow-db --remote --command "SELECT h.task_id, h.from_agent, h.to_agent, h.created_at FROM task_handoffs h WHERE h.from_agent = 'hermes' OR h.from_agent GLOB 'hermes:*' OR h.from_agent GLOB 'hermes.*' OR h.to_agent = 'hermes' OR h.to_agent GLOB 'hermes:*' OR h.to_agent GLOB 'hermes.*'"
+   ```
+   ```powershell
+   npx wrangler d1 execute mandeta-devflow-db --remote --command "SELECT m.id, m.project_id, m.category, m.created_at FROM memories m WHERE m.author_agent = 'hermes' OR m.author_agent GLOB 'hermes:*' OR m.author_agent GLOB 'hermes.*'"
+   ```
 
 Se houver suspeita de vazamento, faça também a revogação da chave NIM no painel da NVIDIA (build.nvidia.com) e a troca dos secrets que a guardam.
 
