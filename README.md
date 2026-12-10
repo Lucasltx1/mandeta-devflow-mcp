@@ -243,7 +243,7 @@ npm run deploy             # npx wrangler deploy
 ```
 
 ### Fluxo de revisão e deploy automático
-Toda mudança entra por branch + PR e passa por três camadas (detalhes em `docs/SPEC.md`, "Fluxo de revisão e entrega"):
+Toda mudança entra por branch + PR com base `main` e passa por três camadas (detalhes em `docs/SPEC.md`, "Fluxo de revisão e entrega"). Não abra PR empilhado (com base em outra branch de trabalho): o commit fica associado só a esse PR, e o release gate bloqueia todos os deploys seguintes (ver `docs/DECISIONS.md`, 2026-12-10).
 1. **CI** (`.github/workflows/ci.yml`): typecheck + testes no PR.
 2. **Revisão por IA**: o revisor comenta no PR com a 1ª linha `devflow-review: APPROVED <head-sha>` ou `devflow-review: CHANGES_REQUESTED <head-sha>` + motivo, onde `<head-sha>` é o SHA completo do último commit do PR (`gh pr view <n> --json headRefOid -q .headRefOid`); a tool MCP `review_task` faz isso. Vale o veredito mais recente de OWNER/MEMBER/COLLABORATOR para o head atual: a aprovação é opcional para o deploy automático. Um CHANGES_REQUESTED confiável e vigente ainda bloqueia a publicação.
 3. **Merge com CI verde pelo operador ou agente autorizado.**
