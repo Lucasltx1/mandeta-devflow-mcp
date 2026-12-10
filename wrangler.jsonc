@@ -60,10 +60,10 @@
     { "tag": "v1", "new_sqlite_classes": ["AgentCoordinatorDO"] }
   ],
 
-  // Optional router (extensao-mcp/, recommend_agents with router=true). Kept commented: a Service
-  // Binding to a Worker that is not deployed yet would fail this deploy. Once extensao-mcp is
-  // deployed, uncomment and run `wrangler secret put ROUTER_ADMIN_TOKEN` (its ADMIN_TOKEN).
-  // "services": [{ "binding": "ROUTER", "service": "extensao-mcp" }],
+  // Optional router (extensao-mcp/, recommend_agents with router=true). extensao-mcp is deployed
+  // (2026-12-10); the router answers only with ROUTER_ADMIN_TOKEN (`wrangler secret put`, the
+  // router's ADMIN_TOKEN). Without that secret the suggestion reports not_configured.
+  "services": [{ "binding": "ROUTER", "service": "extensao-mcp" }],
 
   // Non-secret config. Secrets (MCP_AUTH_TOKEN, GITHUB_TOKEN, GITHUB_WEBHOOK_SECRET) go through `wrangler secret put` and .dev.vars locally — never in this file.
   "vars": {
