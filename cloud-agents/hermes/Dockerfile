@@ -1,16 +1,18 @@
 # Hermes Agent (Nous Research) for the Cloudflare Container started by src/index.ts.
-# Hermes pins its direct deps for Python 3.14 (pyproject.toml), hence this base image.
-FROM python:3.14-slim-trixie
+# Official image, release v1.0.0, pinned by digest so a moved tag cannot change the build.
+# (pip-installing the v1.0.0 source on python:3.14-slim fails to resolve; the image ships the
+# project's own locked venv in /opt/hermes/.venv.)
+FROM docker.io/nousresearch/hermes-agent:v1.0.0@sha256:0e964bd756f03328d591d12e5457259fdc494f014defc800dfe36798f9d392a8
 
-# Release v1.0.0 (tag object c53eb4e), pinned by commit so a moved tag cannot change the build.
-ARG HERMES_COMMIT=2e0157dd930767521e3f9ed1a7f61a7b59a0576d
-RUN pip install --no-cache-dir "https://github.com/NousResearch/hermes-agent/archive/${HERMES_COMMIT}.tar.gz" \
- && hermes --version
-
-ENV HERMES_HOME=/opt/hermes
-COPY hermes-config.yaml /opt/hermes/config.yaml
+USER root
+# Kept outside the /opt/data VOLUME; run-hermes copies it into $HERMES_HOME on each run.
+COPY hermes-config.yaml /etc/hermes-cloud/config.yaml
 COPY run-hermes.sh /usr/local/bin/run-hermes
-RUN chmod 0755 /usr/local/bin/run-hermes && mkdir -p /workspace
+RUN chmod 0644 /etc/hermes-cloud/config.yaml \
+ && chmod 0755 /usr/local/bin/run-hermes \
+ && mkdir -p /workspace \
+ && /opt/hermes/.venv/bin/hermes --version
 
-# The Worker runs commands with container.exec(); the container itself only stays alive.
+# No s6 supervisor or gateway: the Worker runs one command at a time with container.exec().
+ENTRYPOINT []
 CMD ["sleep", "infinity"]

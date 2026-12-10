@@ -1,6 +1,6 @@
 # hermes-cloud-agent
 
-Pilot for the `cloud-agents-nemotron-pilot` project (task 2). It runs [Hermes Agent](https://github.com/NousResearch/hermes-agent) v1.0.0 in a Cloudflare Container. The model is NVIDIA Nemotron Ultra via NIM. Hermes connects to devflow-cloud with its own agent credential.
+Pilot for the `cloud-agents-nemotron-pilot` project (task 2). It runs [Hermes Agent](https://github.com/NousResearch/hermes-agent) v1.0.0 in a Cloudflare Container, using the official image `nousresearch/hermes-agent:v1.0.0` pinned by digest. The model is NVIDIA Nemotron Ultra via NIM. Hermes connects to devflow-cloud with its own agent credential.
 
 This Worker is separate from the root devflow-cloud Worker. `deploy.yml` never deploys it, and CI only builds it (`wrangler deploy --dry-run`).
 

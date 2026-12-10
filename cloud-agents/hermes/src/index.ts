@@ -26,7 +26,8 @@ const SANDBOX_NAME = "hermes";
 const INACTIVITY_TIMEOUT_MS = 10 * 60 * 1_000;
 const RUN_TIMEOUT_MS = 5 * 60 * 1_000;
 const CA_PATH = "/etc/cloudflare/certs/cloudflare-containers-ca.crt";
-const HERMES_HOME = "/opt/hermes";
+/** The official image's data dir; /opt/hermes is its install dir and must not hold state. */
+const HERMES_HOME = "/opt/data";
 
 export interface RunResult {
   exitCode: number;
