@@ -28,6 +28,7 @@ Trade-off: there is no outbound proxy on the runner. The `hermes` token and the 
 
   The agent token can do more (for example `complete_task`), so the Worker enforces this allowlist rather than relying on Hermes. `hermes-config.yaml` sets the same list so Hermes does not offer the other tools to the model.
 - Intercepts are registered before `start()`, because the HTTPS intercept must exist for the Containers CA to be mounted. If an instance finds the container running without having confirmed the intercepts itself, it destroys and restarts it.
+- Hermes runs as the image's non-root `hermes` user (uid 10000), as on the runner: it refuses to run its gateway as root inside the official image. `container.exec()` starts [run-hermes.sh](run-hermes.sh) as root, which only appends the Containers CA to certifi's bundle (left root-owned, so the agent cannot change what it trusts) and gives `HERMES_HOME` (`/opt/data`) to `hermes`. It then drops to `hermes` with `setpriv`, which also clears the supplementary groups and capabilities. As `hermes`, it copies the config and runs `hermes -z`. `HOME` is `/opt/data` and `XDG_RUNTIME_DIR` is `/opt/data/.runtime`, because the image's `/tmp/hermes-runtime` is root-only. `HERMES_ALLOW_ROOT_GATEWAY` is not set. The image build fails if the `hermes` user or `setpriv` is missing.
 - `GET /health` returns `{"ok": true}` and nothing else.
 
 ## Commands

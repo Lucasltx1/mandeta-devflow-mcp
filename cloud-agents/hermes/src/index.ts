@@ -103,8 +103,12 @@ export class HermesSandbox extends DurableObject<Env> {
       const process = await container.exec(["/usr/local/bin/run-hermes", prompt], {
         cwd: "/workspace",
         // exec() does not inherit start() env. Keys are placeholders; Outbound swaps in the real ones.
+        // run-hermes drops to the image's `hermes` user; HOME and XDG_RUNTIME_DIR live in its
+        // HERMES_HOME (the image's /tmp/hermes-runtime is root-only). run-hermes enforces both.
         env: {
           HERMES_HOME,
+          HOME: HERMES_HOME,
+          XDG_RUNTIME_DIR: `${HERMES_HOME}/.runtime`,
           DEVFLOW_MCP_URL: this.env.DEVFLOW_MCP_URL,
           DEVFLOW_MCP_TOKEN: CREDENTIAL_PLACEHOLDER,
           NVIDIA_API_KEY: CREDENTIAL_PLACEHOLDER,
