@@ -448,7 +448,41 @@
         11
       ],
       "finished_at": "2026-12-10T08:26:18"
+    },
+    {
+      "status": "pending",
+      "report": "",
+      "started_by": null,
+      "rounds": 0,
+      "feedback": "",
+      "spec_sections": [
+        "Requisitos",
+        "Endpoints",
+        "Casos de borda"
+      ],
+      "kind": "build",
+      "id": 14,
+      "title": "Revisor sugerido pelo roteador deve ser agente heavy",
+      "description": "O devflow-cloud so aceita revisao de agentes heavy (mandeta-devflow-mcp src/services/review.ts:8), mas o roteador escolhe o revisor so excluindo a familia do implementador: selectReviewer (src/services/router.ts:194) chama selectAgent, cujo filtro isEligible (router.ts:156) aceita agente light quando a tarefa e light. Assim, numa tarefa light implementada por claude ou codex, POST /route (inclusive dry_run, usado por recommend_agents router=true) pode sugerir copilot ou antigravity (max_weight light) como revisor, e o devflow-cloud recusaria essa revisao. O mesmo vale na atribuicao do revisor em src/routes/tasks.ts:49 e na guarda SQL de tasks.ts:67 ((tasks.weight = 'light' OR r.max_weight = 'heavy')). Fazer selectReviewer considerar so agentes com max_weight = 'heavy' (qualquer peso de tarefa), mantendo a regra de outra familia, a reserva de cota e a fila review_pending quando nao houver revisor heavy elegivel. Alinhar a guarda SQL de tasks.ts para exigir r.max_weight = 'heavy'. Atualizar docs/SPEC.md (Requisitos item 3 e Casos de borda) com a regra. Decisao do operador, 2026-12-10.",
+      "files": [
+        "src/services/router.ts",
+        "src/routes/tasks.ts",
+        "tests/router.test.ts",
+        "tests/task-endpoints.test.ts",
+        "docs/SPEC.md"
+      ],
+      "acceptance": [
+        "Tarefa light implementada por agente heavy nunca recebe revisor light (copilot/antigravity) em POST /route, dry_run ou POST /tasks/:id/complete",
+        "Sem revisor heavy de outra familia com cota, a revisao vai para review_pending (sem atribuir light nem a mesma familia)",
+        "A guarda SQL de tasks.ts recusa revisor light tambem em tarefa light",
+        "Implementador continua podendo ser light em tarefa light; testes cobrem tarefa light e heavy, com e sem revisor heavy disponivel",
+        "docs/SPEC.md registra que so agentes heavy revisam"
+      ],
+      "verify": "npm test && npm run typecheck",
+      "assignee": "codex",
+      "reviewer": null,
+      "depends_on": []
     }
   ],
-  "updated_at": "2026-12-10T08:26:18"
+  "updated_at": "2026-12-10T14:54:03"
 }
