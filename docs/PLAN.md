@@ -123,12 +123,12 @@ Criterios de aceitacao:
 Verificar: npm test && npx tsc --noEmit && npx wrangler deploy --dry-run
 Depende de: 11
 
-## 13. devflow-cloud consulta o roteador por Service Binding (lacuna 5)  [pending] -> claude | revisao: codex  (build)
+## 13. devflow-cloud consulta o roteador por Service Binding (lacuna 5)  [complete] -> claude | revisao: codex  (build)
 Conforme docs/SPEC.md (Arquitetura): no Worker principal do repositorio mandeta-devflow-mcp (fora desta pasta; branch + PR no monorepo), acrescentar um Service Binding opcional ROUTER para o Worker extensao-mcp e o segredo ROUTER_ADMIN_TOKEN. recommend_agents (src/services/rebalancer.ts) passa a aceitar a sugestao do roteador quando o binding existe: chama POST /route com os metadados da tarefa e devolve implementador e revisor sugeridos junto do ranking atual. Sem binding, ou se o roteador falhar ou demorar, mantem o comportamento atual e registra o motivo. O devflow-cloud segue fonte da verdade.
 Arquivos: ../mandeta-devflow-mcp/src/services/rebalancer.ts, ../mandeta-devflow-mcp/src/mcp/server.ts, ../mandeta-devflow-mcp/wrangler.jsonc
 Criterios de aceitacao:
-- Com ROUTER configurado, recommend_agents inclui a sugestao do roteador (implementador e revisor de outra familia)
-- Sem binding, com erro ou timeout do roteador, o resultado e o atual e o motivo fica registrado
+- Com ROUTER configurado e router=true, recommend_agents inclui a sugestao do roteador (implementador e revisor de outra familia) em { candidates, router }; sem router=true a resposta continua a lista atual (decisao do operador, 2026-12-10)
+- Sem binding, com erro, timeout ou resposta invalida do roteador, o resultado e o ranking atual e o motivo fica registrado
 - Nenhuma mudanca no deploy atual sem o binding; testes e typecheck do Worker principal passam
 - docs/REPORT.md: lacuna 5 resolvida
 Verificar: npm test && npx tsc --noEmit (no Worker principal e nesta pasta)

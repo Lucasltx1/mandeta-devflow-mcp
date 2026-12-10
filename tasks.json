@@ -415,11 +415,11 @@
       "finished_at": "2026-12-09T10:39:00"
     },
     {
-      "status": "pending",
-      "report": "PR https://github.com/Lucasltx1/mandeta-devflow-mcp/pull/73, empilhado sobre o #72. Worker principal: commit da branch feat/devflow-router-dry-run com o mesmo conteúdo de bf035f1. src/services/router-client.ts usa o Service Binding opcional ROUTER e o segredo ROUTER_ADMIN_TOKEN e chama POST /route com dry_run:true, timeout de 3 s, aceitando só implementador e revisor de outra família. recommend_agents ganhou router=true: a resposta vira { candidates, router }; sem o parâmetro, a resposta não muda. Sem binding ou token, com erro, 503, timeout ou resposta inválida, devolve o ranking atual com router.status=unavailable e reason, registrando o motivo no log sem o token. O binding fica comentado no wrangler.jsonc até o deploy do extensao-mcp. extensao-mcp: commit 392fe1e na branch feat/route-dry-run. POST /route com dry_run:true, sem task_id nem pr_url, responde 200 com a sugestão e não grava nada (previewRoute). Decisão do operador registrada na SPEC; REPORT marca a lacuna 5 como resolvida. Verificação: Worker principal com vitest 464/464, tsc ok e wrangler deploy --dry-run sem binding; extensao-mcp com npm test 155/155 e tsc ok. Mutação: cliente 13/13; dry_run 5/6, e o sobrevivente é equivalente.",
-      "started_by": "",
-      "rounds": 1,
-      "feedback": "Revisados 392fe1e (extensão) e 47846a8 (Worker principal, PR #73, head local 37121f9). Bloqueantes: (1) src/services/router-client.ts:55 e :70 — o prazo de 3 s depende do fetch e não cobre explicitamente a leitura do corpo. Com binding simulado que retorna cabeçalhos imediatamente e mantém o corpo aberto, a consulta continua pendente após 3,1 s; se a leitura abortar e rejeitar, cai em invalid_response. Aplicar prazo à operação inteira e registrar timeout mantendo o ranking. (2) src/services/router-client.ts:67-78 — aceita HTTP 201 sem dry_run:true e compara famílias sem normalização. Confirmei com binding simulado que uma resposta 201 com codex e ' CODEX ' retorna status ok. Exigir a confirmação de dry-run e validar a coerência da revisão e as famílias canônicas antes de aceitar. Verificado que uma resposta válida inclui o par junto do ranking, falta de binding/token e erros HTTP/de transporte preservam o ranking e registram motivo, e o binding fica comentado no Wrangler. O dry_run autenticado valida o corpo e apenas lê o cadastro, sem gravar tarefa, routing_logs, cota, histórico ou fila de entrega. REPORT marca lacuna 5 resolvida. Não encontrei token nos logs dos fluxos normais revisados. Extensão: 155 testes e tsc passaram. Worker principal: tsc passou e 464 testes passaram com npm.cmd test -- --configLoader runner --no-cache, pois o modo padrão recebeu EPERM ao gravar node_modules/.vite-temp. Deploy real com binding não executado.",
+      "status": "complete",
+      "report": "Tarefa destravada com o critério ajustado por decisão do operador (2026-12-10): a sugestão do roteador é opcional, com router=true, para que ligar o binding não mude a resposta de quem já chama recommend_agents. Sem mudança de código nesta volta.\nEstado: a main já tem o #73 (cliente, recommend_agents router=true e dry_run do extensao-mcp), e o https://github.com/Lucasltx1/mandeta-devflow-mcp/pull/75 (head ecddd5a) traz as correções das rodadas 2 e 3. Na rodada 4 você confirmou que as rodadas 1 a 3 estão resolvidas e apontou só o critério, que agora reflete o router=true.\nVerificação: Worker principal com vitest 478/478 e tsc ok; extensao-mcp com 155/155 e tsc ok; mutação do cliente 23/23.\n[revisao codex] Aprovado o PR #75 (https://github.com/Lucasltx1/mandeta-devflow-mcp/pull/75), head local ecddd5a, sobre a main que já inclui o #73. Com router=true, recommend_agents consulta POST /route via Service Binding opcional em dry_run e retorna { candidates, router }. Sem router=true, devolve a lista atual. Binding ausente, falha, prazo de 3 s para cabeçalhos e corpo ou resposta inválida preservam o ranking e registram o motivo. O #75 valida a coerência do status da revisão, exige famílias e IDs distintos para o par e omite do log o nome de erro fornecido pelo binding. O binding segue comentado no Wrangler e docs/REPORT.md registra a lacuna 5 como resolvida. Verificação local: 478/478 no Worker principal com --configLoader runner --cache=false após EPERM no carregador padrão, 155/155 na extensão e tsc --noEmit nos dois. Deploy com binding real não executado.",
+      "started_by": "claude",
+      "rounds": 0,
+      "feedback": "",
       "spec_sections": [
         "Arquitetura",
         "Modelo de dados (D1)",
@@ -436,8 +436,8 @@
         "../mandeta-devflow-mcp/wrangler.jsonc"
       ],
       "acceptance": [
-        "Com ROUTER configurado, recommend_agents inclui a sugestao do roteador (implementador e revisor de outra familia)",
-        "Sem binding, com erro ou timeout do roteador, o resultado e o atual e o motivo fica registrado",
+        "Com ROUTER configurado e router=true, recommend_agents inclui a sugestao do roteador (implementador e revisor de outra familia) em { candidates, router }; sem router=true a resposta continua a lista atual (decisao do operador, 2026-12-10)",
+        "Sem binding, com erro, timeout ou resposta invalida do roteador, o resultado e o ranking atual e o motivo fica registrado",
         "Nenhuma mudanca no deploy atual sem o binding; testes e typecheck do Worker principal passam",
         "docs/REPORT.md: lacuna 5 resolvida"
       ],
@@ -447,8 +447,8 @@
       "depends_on": [
         11
       ],
-      "finished_at": "2026-12-09T11:00:15"
+      "finished_at": "2026-12-10T08:26:18"
     }
   ],
-  "updated_at": "2026-12-09T11:00:15"
+  "updated_at": "2026-12-10T08:26:18"
 }
