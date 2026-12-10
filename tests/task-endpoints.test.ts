@@ -47,6 +47,93 @@ function reviewerQuota() {
   return db.db.prepare("SELECT used_quota FROM agents WHERE id = 'reviewer'").get()?.used_quota;
 }
 
+function addLightAgent() {
+  db.db.prepare(`
+    INSERT INTO agents (id, name, family, specialties, max_weight, daily_quota)
+    VALUES ('copilot', 'Copilot', 'copilot', '["ui"]', 'light', 10)
+  `).run();
+}
+
+for (const weight of ["light", "heavy"] as const) {
+  for (const reviewerAvailable of [true, false]) {
+    const scenario = `${weight} task with ${reviewerAvailable ? "an" : "no"} eligible heavy reviewer`;
+    const reviewerId = reviewerAvailable ? "reviewer" : null;
+
+    function setUpReviewers() {
+      addLightAgent();
+      if (!reviewerAvailable) {
+        db.db.prepare("UPDATE agents SET daily_quota = 0 WHERE id = 'reviewer'").run();
+      }
+    }
+
+    it(`suggests the same reviewer in POST /route and dry_run for a ${scenario}`, async () => {
+      setUpReviewers();
+      const headers = { Authorization: `Bearer ${admin}` };
+      const request = { title: "Task", kind: "crud", weight };
+      const preview = await send("/route", JSON.stringify({ ...request, dry_run: true }), headers);
+      assert.equal(preview.status, 200);
+      assert.equal(db.db.prepare("SELECT COUNT(*) AS count FROM tasks").get()?.count, 0);
+      assert.equal(db.db.prepare("SELECT SUM(used_quota) AS used FROM agents").get()?.used, 0);
+
+      const routed = await send("/route", JSON.stringify({ ...request, task_id: "task" }), headers);
+      assert.equal(routed.status, 201);
+      const previewBody = await preview.json();
+      const routedBody = await routed.json();
+      assert.equal(previewBody.implementer.id, "author");
+      assert.equal(routedBody.implementer.id, "author");
+      assert.deepEqual(previewBody.review, routedBody.review);
+      assert.equal(routedBody.review.status, reviewerAvailable ? "assigned" : "queued");
+      assert.equal(routedBody.review.reviewer === null ? null : routedBody.review.reviewer.id, reviewerId);
+      assert.equal(db.db.prepare("SELECT reviewer_id FROM tasks WHERE id = 'task'").get()?.reviewer_id, reviewerId);
+      assert.equal(reviewerQuota(), 0);
+    });
+
+    it(`completes a ${scenario}`, async () => {
+      setUpReviewers();
+      db.db.prepare(`
+        INSERT INTO tasks (id, title, kind, weight, status, assignee_id)
+        VALUES ('task', 'Task', 'ui', ?, 'assigned', 'author')
+      `).run(weight);
+
+      const response = await complete("task");
+      assert.equal(response.status, 200);
+      const expected = { status: reviewerAvailable ? "in_review" : "review_pending", reviewer_id: reviewerId };
+      assert.deepEqual(await response.json(), { task_id: "task", ...expected });
+      const task = db.db.prepare("SELECT status, reviewer_id FROM tasks WHERE id = 'task'").get();
+      assert.deepEqual({ ...task }, expected);
+      assert.equal(reviewerQuota(), reviewerAvailable ? 1 : 0);
+      assert.equal(db.db.prepare("SELECT used_quota FROM agents WHERE id = 'copilot'").get()?.used_quota, 0);
+    });
+  }
+}
+
+it("still routes a light task to a light implementer", async () => {
+  addLightAgent();
+  const response = await send("/route", JSON.stringify({ title: "UI", kind: "ui", weight: "light" }),
+    { Authorization: `Bearer ${admin}` });
+  assert.equal(response.status, 201);
+  const result = await response.json();
+  assert.equal(result.implementer.id, "copilot");
+  assert.equal(result.review.reviewer.id, "author");
+});
+
+it("rejects a reviewer downgraded to light between selection and assignment", async () => {
+  db.db.prepare(`
+    INSERT INTO tasks (id, title, kind, weight, status, assignee_id)
+    VALUES ('task', 'Task', 'crud', 'light', 'assigned', 'author')
+  `).run();
+  const batch = db.batch.bind(db);
+  db.batch = (statements) => {
+    db.db.prepare("UPDATE agents SET max_weight = 'light' WHERE id = 'reviewer'").run();
+    return batch(statements);
+  };
+
+  const response = await complete("task");
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { task_id: "task", status: "review_pending", reviewer_id: null });
+  assert.equal(reviewerQuota(), 0);
+});
+
 it("verifies the raw PR body, assigns a cross-family reviewer and charges repeated deliveries once", async () => {
   assert.equal((await route("task/1", prUrl)).status, 201);
   const body = JSON.stringify({ action: "ready_for_review", pull_request: { html_url: prUrl, draft: false } });

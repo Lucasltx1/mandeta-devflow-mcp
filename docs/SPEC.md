@@ -13,7 +13,7 @@ Construir um roteador automático de tarefas integrado ao ecossistema MCP (`devf
    - Match de especialidade (`kind` / tags da tarefa).
    - Complexidade (`light` vs `heavy`).
    - Cota disponível (priorizar agentes ociosos ou com menor uso relativo no período).
-3. **Revisão cruzada obrigatória:** Toda tarefa concluída deve ser atribuída automaticamente a um revisor de **outra família** diferente da do implementador.
+3. **Revisão cruzada obrigatória:** Para tarefas `light` e `heavy`, só agentes com `max_weight = 'heavy'` de **outra família** podem ser sugeridos ou atribuídos como revisores.
 4. **Integração GitHub + Cloudflare:** Receber webhooks de PR/push do GitHub para atualizar status de tarefas e disparar atribuição de revisão.
 5. **Painel de status (UI):** Tela web estática simples para visualizar agentes ativos, cotas consumidas, fila de tarefas e histórico de roteamento.
 
@@ -75,4 +75,4 @@ O resumo do painel exige o Bearer administrativo e retorna `agents`, `task_count
 
 ## Riscos
 - **Cota dessincronizada:** Mitigado com reset diário e atualização via KV + D1.
-- **Falta de revisor disponível:** Se todas as outras famílias estiverem sem cota, o roteador deve colocar a revisão em fila de espera em vez de atribuir à mesma família.
+- **Falta de revisor disponível:** Se nenhuma outra família tiver um agente ativo com `max_weight = 'heavy'` e cota disponível, a sugestão fica em fila e a tarefa entra em `review_pending` ao concluir a implementação.

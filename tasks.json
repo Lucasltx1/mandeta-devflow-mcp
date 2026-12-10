@@ -450,9 +450,9 @@
       "finished_at": "2026-12-10T08:26:18"
     },
     {
-      "status": "pending",
-      "report": "",
-      "started_by": null,
+      "status": "partial",
+      "report": "Codex implementou a exigência de revisor heavy de outra família e a validação SQL, com testes de POST /route, dry_run e POST /tasks/:id/complete e atualização da SPEC. npm test: 167 passaram, 0 falharam. npm run typecheck: passou. Commit local pendente: o sandbox bloqueou .git/index.lock e a solicitação de autorização falhou.",
+      "started_by": "codex",
       "rounds": 0,
       "feedback": "",
       "spec_sections": [
@@ -481,8 +481,9 @@
       "verify": "npm test && npm run typecheck",
       "assignee": "codex",
       "reviewer": null,
-      "depends_on": []
+      "depends_on": [],
+      "finished_at": "2026-12-10T14:59:46"
     }
   ],
-  "updated_at": "2026-12-10T14:54:03"
+  "updated_at": "2026-12-10T14:59:46"
 }

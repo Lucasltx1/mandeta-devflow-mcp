@@ -134,7 +134,7 @@ Criterios de aceitacao:
 Verificar: npm test && npx tsc --noEmit (no Worker principal e nesta pasta)
 Depende de: 11
 
-## 14. Revisor sugerido pelo roteador deve ser agente heavy  [pending] -> codex  (build)
+## 14. Revisor sugerido pelo roteador deve ser agente heavy  [partial] -> codex  (build)
 O devflow-cloud so aceita revisao de agentes heavy (mandeta-devflow-mcp src/services/review.ts:8), mas o roteador escolhe o revisor so excluindo a familia do implementador: selectReviewer (src/services/router.ts:194) chama selectAgent, cujo filtro isEligible (router.ts:156) aceita agente light quando a tarefa e light. Assim, numa tarefa light implementada por claude ou codex, POST /route (inclusive dry_run, usado por recommend_agents router=true) pode sugerir copilot ou antigravity (max_weight light) como revisor, e o devflow-cloud recusaria essa revisao. O mesmo vale na atribuicao do revisor em src/routes/tasks.ts:49 e na guarda SQL de tasks.ts:67 ((tasks.weight = 'light' OR r.max_weight = 'heavy')). Fazer selectReviewer considerar so agentes com max_weight = 'heavy' (qualquer peso de tarefa), mantendo a regra de outra familia, a reserva de cota e a fila review_pending quando nao houver revisor heavy elegivel. Alinhar a guarda SQL de tasks.ts para exigir r.max_weight = 'heavy'. Atualizar docs/SPEC.md (Requisitos item 3 e Casos de borda) com a regra. Decisao do operador, 2026-12-10.
 Arquivos: src/services/router.ts, src/routes/tasks.ts, tests/router.test.ts, tests/task-endpoints.test.ts, docs/SPEC.md
 Criterios de aceitacao:
