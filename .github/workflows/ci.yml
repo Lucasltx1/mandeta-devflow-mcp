@@ -45,3 +45,24 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+
+  # cloud-agents/hermes/ is the pilot Hermes Agent Worker + Container (project
+  # cloud-agents-nemotron-pilot). Never deployed by deploy.yml. The dry-run builds the Docker image,
+  # so it checks that Hermes installs and starts (`hermes --version`) without publishing anything.
+  verify-hermes-cloud-agent:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: cloud-agents/hermes
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: cloud-agents/hermes/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npx wrangler deploy --dry-run

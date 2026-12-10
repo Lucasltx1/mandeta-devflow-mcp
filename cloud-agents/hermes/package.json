@@ -1,0 +1,23 @@
+{
+  "name": "hermes-cloud-agent",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "typegen": "wrangler types",
+    "typecheck": "npm run typegen && tsc --noEmit",
+    "test": "vitest run",
+    "verify": "wrangler deploy --dry-run",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "typescript": "7.0.2",
+    "vitest": "4.1.12",
+    "wrangler": "4.171.1"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "workerd@1.20261203.1": true
+  }
+}

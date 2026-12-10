@@ -1,0 +1,37 @@
+# hermes-cloud-agent
+
+Pilot for the `cloud-agents-nemotron-pilot` project (task 2). It runs [Hermes Agent](https://github.com/NousResearch/hermes-agent) v1.0.0 in a Cloudflare Container. The model is NVIDIA Nemotron Ultra via NIM. Hermes connects to devflow-cloud with its own agent credential.
+
+This Worker is separate from the root devflow-cloud Worker. `deploy.yml` never deploys it, and CI only builds it (`wrangler deploy --dry-run`).
+
+## How it works
+
+- `POST /run` (with `Authorization: Bearer $RUN_TOKEN`, and a body of `{}` or `{"task": n}`) starts the container if needed and runs `hermes -z "<prompt>"`. The prompt is fixed in [src/policy.ts](src/policy.ts). It asks Hermes to call `claim_task` once, with `agent = HERMES_AGENT_ID`. Callers can choose only the task number.
+- The container starts with `enableInternet: false`. Every HTTP/HTTPS request goes through the `Outbound` entrypoint, which allows only HTTPS to `integrate.api.nvidia.com` and to the host of `DEVFLOW_MCP_URL`. It also replaces `Authorization` with the matching secret. The container only sees placeholders, so a prompt injection cannot exfiltrate the keys.
+- Hermes reaches only these MCP tools: `claim_task`, `project_status` and `get_context_pack` ([hermes-config.yaml](hermes-config.yaml)).
+- `GET /health` returns `{"ok": true}` and nothing else.
+
+## Commands
+
+```sh
+npm ci
+npm run typecheck
+npm test
+npx wrangler deploy --dry-run   # needs a running Docker daemon: it builds the image
+```
+
+## Provisioning (operator)
+
+1. In devflow-cloud, add the family `hermes` to the `MCP_AGENT_TOKENS` secret with a new token of at least 32 characters. Keep the existing families unchanged. That token is the agent's own credential: it can act only as `hermes` and gets `forbidden` on operator tools.
+2. Create or reassign a task in `cloud-agents-nemotron-pilot` with `assignee = hermes`. `claim_task` checks the assignee.
+3. In this directory, set the secrets:
+   ```sh
+   npx wrangler secret put DEVFLOW_MCP_URL      # https://<devflow-cloud host>/mcp
+   npx wrangler secret put DEVFLOW_AGENT_TOKEN  # the hermes token from step 1
+   npx wrangler secret put NVIDIA_API_KEY
+   npx wrangler secret put RUN_TOKEN            # >= 32 random chars
+   ```
+4. Run `npx wrangler deploy`. This needs Docker and a Workers Paid plan for Containers. The image takes a few minutes to provision after the first deploy (`npx wrangler containers list`).
+5. Accept the deploy with `curl -X POST -H "Authorization: Bearer $RUN_TOKEN" https://hermes-cloud-agent.<subdomain>.workers.dev/run -d '{}'`. A pass is `exitCode: 0` with `CLAIMED ...` in `stdout`, and the task `IN_PROGRESS` with `claimedBy: hermes` in `project_status`. The Worker logs `outbound.allowed` and `outbound.denied` show every host the container tried to reach.
+
+Rollback: run `npx wrangler delete` in this directory and remove `hermes` from `MCP_AGENT_TOKENS`.
