@@ -36,10 +36,12 @@ export interface RouterQuery {
   readonly weight: "light" | "heavy";
 }
 
+const isFilled = (value: unknown): value is string => typeof value === "string" && value.trim() !== "";
+
 function asPick(value: unknown): RouterPick | null {
   if (!value || typeof value !== "object") return null;
   const { id, family } = value as Record<string, unknown>;
-  return typeof id === "string" && id && typeof family === "string" && family ? { id, family } : null;
+  return isFilled(id) && isFilled(family) ? { id, family } : null;
 }
 
 function unavailable(reason: RouterUnavailableReason, detail?: Record<string, unknown>): RouterSuggestion {
@@ -52,7 +54,10 @@ function sameFamily(a: RouterPick, b: RouterPick): boolean {
   return a.family.trim().toLowerCase() === b.family.trim().toLowerCase();
 }
 
-/** Validates a dry-run answer: 200, dry_run: true, { implementer, review: { reviewer } }. */
+/**
+ * Validates a dry-run answer: 200, dry_run: true, { implementer, review: { status, reviewer } }
+ * where "assigned" carries a reviewer of another family and "queued" carries null.
+ */
 function parseSuggestion(status: number, body: unknown): RouterSuggestion {
   if (status === 503) return unavailable("no_agent");
   if (status < 200 || status > 299) return unavailable("error", { status });
@@ -61,10 +66,14 @@ function parseSuggestion(status: number, body: unknown): RouterSuggestion {
   if (status !== 200 || record.dry_run !== true) return unavailable("invalid_response", { status });
   const review = record.review && typeof record.review === "object" ? record.review as Record<string, unknown> : {};
   const implementer = asPick(record.implementer);
-  const reviewer = review.reviewer === null ? null : asPick(review.reviewer);
-  if (!implementer || (review.reviewer !== null && !reviewer)) return unavailable("invalid_response");
+  if (!implementer) return unavailable("invalid_response");
+  if (review.status === "queued" && review.reviewer === null) return { status: "ok", implementer, reviewer: null };
+  const reviewer = asPick(review.reviewer);
+  if (review.status !== "assigned" || !reviewer) return unavailable("invalid_response");
   // The router never pairs one family with itself; refuse a response that does.
   if (reviewer && sameFamily(reviewer, implementer)) return unavailable("invalid_response");
+  // Nor reviews an agent's own work, whatever families the answer claims.
+  if (reviewer && reviewer.id.trim() === implementer.id.trim()) return unavailable("invalid_response");
   return { status: "ok", implementer, reviewer };
 }
 
@@ -105,7 +114,8 @@ export async function suggestFromRouter(env: RouterEnv, query: RouterQuery): Pro
     return parseSuggestion(status, body);
   } catch (error) {
     const name = error instanceof Error ? error.name : "unknown";
-    return name === "TimeoutError" ? unavailable("timeout") : unavailable("error", { error: name });
+    // Only our own deadline is named here; a name chosen by the binding is not logged.
+    return name === "TimeoutError" ? unavailable("timeout") : unavailable("error");
   } finally {
     if (timer !== undefined) clearTimeout(timer);
     // The losing exchange may still reject (aborted); it is already accounted for.
