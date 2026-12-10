@@ -1,0 +1,131 @@
+# Runbook: agentes em nuvem (piloto Hermes + Nemotron Ultra)
+
+Como operar, checar a saúde, pausar e reverter os agentes em nuvem que trabalham no DevFlow Cloud pelo MCP remoto. O piloto é o projeto `cloud-agents-nemotron-pilot`, com o agente `hermes` (Hermes Agent v1.0.0 usando o modelo `nvidia/nemotron-3-ultra-550b-a55b` via NVIDIA NIM).
+
+Tudo o que está marcado como **operador** exige o token de operador. Agentes não podem chamar essas operações (`src/mcp/access.ts`, `OPERATOR_TOOLS`).
+
+## 1. Como o Hermes roda hoje
+
+| Caminho | Estado | Onde |
+|---|---|---|
+| Runner do GitHub Actions | **Ativo.** Workflow manual `Hermes agent run`, só a partir da `main` | `.github/workflows/hermes-agent-run.yml` |
+| Cloudflare Worker + Container | **Não publicado.** Containers exige o plano Workers Paid | `cloud-agents/hermes/`, `.github/workflows/deploy-hermes.yml` |
+
+Cada execução faz um único turno do `hermes -z`, com um prompt fixo ([`buildPrompt`](../cloud-agents/hermes/src/policy.ts)). Esse turno chama `claim_task` uma vez como `agent=hermes`. Hermes só tem acesso a `claim_task`, `project_status` e `get_context_pack` (`cloud-agents/hermes/hermes-config.yaml`).
+
+Diferença de segurança entre os dois caminhos:
+- **Runner:** não tem proxy de saída. O token `hermes` e a chave NIM ficam dentro do container, e a lista de tools é aplicada apenas pela config do Hermes.
+- **Worker:** o proxy inspeciona o corpo das chamadas MCP e o container só recebe placeholders. É o caminho preferido assim que o plano permitir.
+
+Credenciais:
+- **Runner:** secrets do repositório `DEVFLOW_MCP_URL`, `HERMES_DEVFLOW_TOKEN` e `HERMES_NVIDIA_API_KEY`.
+- **Worker:** secrets do Worker `DEVFLOW_MCP_URL`, `DEVFLOW_AGENT_TOKEN`, `NVIDIA_API_KEY` e `RUN_TOKEN`.
+- **DevFlow Cloud:** o token do `hermes` fica no secret `MCP_AGENT_TOKENS`, mapeando a família para o token. Cada token precisa ter pelo menos 32 caracteres e ser diferente de todos os outros bearers, inclusive `MCP_AUTH_TOKEN` e `MCP_READ_ONLY_TOKEN`. Se houver qualquer erro nesse JSON, **todas** as requisições passam a responder 500 `auth_not_configured`.
+
+## 2. Healthcheck
+
+Rode na ordem. Se algum passo falhar, pare e vá para a seção 4.
+
+1. **Disponibilidade e autenticação do DevFlow Cloud**
+   - Com qualquer cliente MCP autenticado, chame `project_status(project_slug="cloud-agents-nemotron-pilot")`. A resposta precisa ser JSON com `tasks`.
+   - Se aparecer 500 `auth_not_configured`, o `MCP_AGENT_TOKENS` está inválido: rode `wrangler tail` no Worker raiz para ver o motivo.
+2. **Perfil do agente:** chame `list_agent_profiles` e confira a entrada `agentId: "hermes"`.
+   - `tier` deve ser `probation` enquanto durar o piloto.
+   - `quotaStatus` deve ser `available`.
+   - `routingEnabled` deve ser `false` enquanto o roteamento automático não for aprovado (seção 3.1).
+3. **NIM com tool calling:** com `NVIDIA_API_KEY` e `DEVFLOW_MCP_TOKEN` no ambiente do processo, rode `python scripts/verify_nemotron_mcp.py`.
+   - Um HTTP 200 sozinho **não** basta. O script exige `finish_reason == "tool_calls"`, exatamente um `tool_call` do tipo `function`, com `name == "get_weather"` e argumentos JSON iguais a `{"city": "Sao Paulo"}`.
+   - Ele também exige o handshake MCP (`initialize`, `notifications/initialized` e `tools/list` contendo `project_status`).
+   - O resultado esperado é `NVIDIA NIM: PASS` e `DevFlow Cloud MCP: PASS`, com exit 0.
+4. **Turno ponta a ponta:** atribua ao `hermes` uma tarefa light de teste e rode `gh workflow run hermes-agent-run.yml --ref main -f task=<seq>`.
+   - O log do passo "Run one Hermes turn" precisa mostrar `CLAIMED <seq> ...`.
+   - `project_status` precisa mostrar a tarefa `IN_PROGRESS` com `claimedBy: "hermes"`.
+   - `NO_TASK ...` ou exit diferente de 0 contam como falha.
+5. **Só no caminho Worker:** confira estes três sinais.
+   - `GET /health` responde `{"ok":true}`.
+   - Em `wrangler tail`, só aparecem `outbound.allowed` para o host do NIM e para o host do `DEVFLOW_MCP_URL`.
+   - Qualquer `outbound.denied` é investigado e anotado no relatório.
+
+## 3. Critérios: piloto e níveis do DevFlow
+
+São duas coisas distintas. Não confunda a aprovação do piloto com o nível da família no DevFlow.
+
+### 3.1 Critérios do piloto (decisão do operador)
+
+Para liberar o roteamento automático (`routing_enabled=true`) do `hermes`, **todos** os critérios abaixo precisam valer:
+- pelo menos 10 turnos ponta a ponta (seção 2, passo 4) em dias diferentes, todos com `CLAIMED` e sem tarefa presa em lease expirado;
+- nenhum vazamento de segredo em logs, PRs ou relatórios;
+- nenhum `outbound.denied` sem explicação, no caminho Worker;
+- nenhuma escrita fora de `claim_task` por parte do `hermes`. Para checar, olhe nas tarefas do projeto se há `implementedBy`, `reviewer` ou handoff com `hermes`.
+
+Cumprir esses critérios **não muda o nível**. O nível segue a seção 3.2.
+
+### 3.2 Níveis do DevFlow (`heavy`, `light`, `probation`)
+
+- Há só três níveis: `heavy` (tarefas pesadas, revisa e divide), `light` (só tarefas light) e `probation` (só tarefas light, e toda entrega vai para REVIEW). Não existe nível "ativo".
+- Uma família sem perfil fica em `probation`. O `hermes` está em `probation`.
+- A promoção **nunca é automática**. `agent_stats` só marca `eligibleForPromotion` quando há **pelo menos 10 tarefas revisadas desde a última mudança de nível** (`tier_set_at`) **e** pelo menos **80% delas aprovadas na primeira rodada** (`src/services/stats.ts`, `MIN_REVIEWED_FOR_TIER_CHANGE` e `PROMOTION_MIN_RATE`).
+- Quem aplica a promoção é o **operador**, com `set_agent_tier(agent_id="hermes", tier="light")`, e só depois de conferir `agent_stats(agent="hermes")`.
+- O rebaixamento para `probation` é automático quando, com pelo menos 10 tarefas revisadas desde a última mudança, a aprovação na primeira rodada fica abaixo de 50% (`DEMOTION_BELOW_RATE`).
+- Toda mudança de nível reinicia a contagem, porque só contam as revisões posteriores a `tier_set_at`.
+- O `hermes` hoje só pode chamar `claim_task`. Enquanto isso valer, ele não entrega trabalho para revisão, então nunca vai acumular as 10 revisões. Promover o `hermes` exige primeiro uma decisão de produto que amplie as tools dele.
+
+### 3.3 Pausa ou reversão imediata
+
+Pause na hora (seção 4) quando acontecer qualquer um destes casos:
+- `NO_TASK`, ou falha de tool calling, em 2 turnos seguidos com uma tarefa válida atribuída;
+- 401 ou 403 no MCP com o token `hermes`, ou um 500 `auth_not_configured`;
+- lease expirando em loop, com a mesma tarefa reivindicada e abandonada;
+- qualquer tentativa do `hermes` de chamar uma tool fora da lista permitida, ou qualquer `outbound.denied` inesperado;
+- suspeita de vazamento do token `hermes` ou da chave NIM;
+- custo do NIM acima do teto que o operador definiu.
+
+## 4. Pausar e reverter
+
+Os passos vão do mais leve ao mais forte. Pare quando o problema estiver contido.
+
+### 4.1 Parar novas execuções
+
+- **Runner:** `gh workflow disable hermes-agent-run.yml`. Para cancelar uma execução em andamento, use `gh run cancel <id>`.
+- **Worker:** não exponha o `RUN_TOKEN`. Para cortar de vez, troque o secret com `wrangler secret put RUN_TOKEN` usando um valor novo que não é compartilhado com ninguém, ou volte a versão com `wrangler rollback`.
+
+### 4.2 Tirar o agente do roteamento (operador)
+
+`configure_agent_profile` sobrescreve `display_name` e `capabilities` em toda chamada. Por isso, envie os valores **atuais** lidos em `list_agent_profiles`. Os campos `routing_enabled`, `max_context_tokens` e `priority_order` são opcionais e ficam como estão quando omitidos (`src/services/rebalancer.ts`, `configureAgentProfile`).
+
+1. Chame `list_agent_profiles` e copie `displayName` e `capabilities` da entrada `hermes`. Hoje: `"Hermes Agent"`, `["docs","test"]`.
+2. Chame `configure_agent_profile` com esses valores e o roteamento desligado:
+   ```json
+   {"agent_id": "hermes", "display_name": "Hermes Agent", "capabilities": ["docs", "test"], "routing_enabled": false}
+   ```
+3. Confirme em `list_agent_profiles` que `hermes` está com `routingEnabled: false` e com o mesmo `displayName` e as mesmas `capabilities` de antes.
+
+`routing_enabled=false` só tira o agente do roteamento automático (`rebalance_tasks` e recomendações). **Não** impede o `hermes` de chamar `claim_task` numa tarefa atribuída diretamente a ele. Para impedir isso, use as seções 4.3 e 4.4.
+
+### 4.3 Devolver as tarefas (operador)
+
+1. Chame `set_agent_quota(agent_id="hermes", quota_status="exhausted", rebalance=true)`. Isso move para outras famílias as tarefas PENDING e BLOCKED do `hermes`.
+2. Tarefas `IN_PROGRESS` com `claimedBy: "hermes"` não são movidas. Faça `update_task(project_slug=..., task=<seq>, assignee="<família>", reset=true)` e avise a família que recebeu a tarefa.
+3. Confirme em `project_status` que nenhuma tarefa ficou com `assignee` ou `claimedBy` igual a `hermes`.
+
+### 4.4 Revogar a credencial (corte definitivo)
+
+1. Remova a chave `hermes` do JSON de `MCP_AGENT_TOKENS` e regrave o secret no Worker raiz, colando o valor no prompt de `wrangler secret put MCP_AGENT_TOKENS`. Não passe o valor por pipe.
+2. Faça a validação local **antes** de gravar:
+   - o JSON é válido;
+   - cada token tem pelo menos 32 caracteres;
+   - nenhum token se repete, nem coincide com o token do operador.
+
+   Se o JSON estiver inválido, o servidor inteiro passa a responder `auth_not_configured`.
+3. Confirme assim:
+   - `project_status` continua funcionando para o operador e para as outras famílias;
+   - uma execução do runner falha com 401.
+4. Apague o secret `HERMES_DEVFLOW_TOKEN` do repositório (`gh secret delete HERMES_DEVFLOW_TOKEN`) e, no caminho Worker, o `DEVFLOW_AGENT_TOKEN`.
+
+Se houver suspeita de vazamento, faça também a revogação da chave NIM no painel da NVIDIA (build.nvidia.com) e a troca dos secrets que a guardam.
+
+## 5. Segurança
+
+- Nunca registre tokens, `NVIDIA_API_KEY`, `RUN_TOKEN` ou bearers do MCP em logs, PRs, relatórios ou memória do devflow.
+- O token `hermes` é um token de agente. Nunca use o token de operador no runner ou no Worker.
+- Mudanças de nível, de perfil e de secrets são do operador. Merges também são feitos pelo operador.
