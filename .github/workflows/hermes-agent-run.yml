@@ -70,8 +70,13 @@ jobs:
           home="${RUNNER_TEMP}/hermes-home"
           mkdir -p "${home}"
           cp hermes-config.yaml "${home}/config.yaml"
+          # Hermes runs as root here and refuses a HERMES_HOME owned by another uid
+          # (unsafe_control_path); the runner user is uid 1001.
+          sudo chown -R 0:0 "${home}"
+          sudo chmod 0700 "${home}"
           # -e NAME passes the value from this step's env without putting it on the command line.
-          docker run --rm \
+          # --init reaps child processes, since the image's s6 entrypoint is overridden.
+          docker run --rm --init \
             --entrypoint /opt/hermes/.venv/bin/hermes \
             -e HERMES_HOME=/opt/data \
             -e DEVFLOW_MCP_URL -e DEVFLOW_MCP_TOKEN -e NVIDIA_API_KEY \
