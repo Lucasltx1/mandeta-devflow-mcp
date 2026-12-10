@@ -17,7 +17,12 @@ export async function verifyCopilotConnection(client, requiredTools) {
     throw new Error("The endpoint did not return a DevFlow credential identity. Check the server deployment and access.");
   }
 
-  const identity = JSON.parse(identityText.text);
+  let identity;
+  try {
+    identity = JSON.parse(identityText.text);
+  } catch {
+    throw new Error("The endpoint did not return a DevFlow credential identity. Check the server deployment and access.");
+  }
   if (identity?.mode !== "agent" || identity.agent !== "copilot") {
     throw new Error("The endpoint requires a credential bound to the copilot agent family.");
   }
