@@ -86,6 +86,7 @@ describe("suggestFromRouter", () => {
     ["unknown review status", () => Response.json({ dry_run: true, implementer: { id: "a", family: "claude" }, review: { status: "maybe", reviewer: null } }), "invalid_response"],
     ["blank implementer id", () => Response.json({ dry_run: true, implementer: { id: "  ", family: "claude" }, review: { status: "queued", reviewer: null } }), "invalid_response"],
     ["blank reviewer family", () => Response.json({ dry_run: true, implementer: { id: "a", family: "claude" }, review: { status: "assigned", reviewer: { id: "b", family: " " } } }), "invalid_response"],
+    ["same agent as implementer and reviewer", () => Response.json({ dry_run: true, implementer: { id: "a", family: "claude" }, review: { status: "assigned", reviewer: { id: "a", family: "codex" } } }), "invalid_response"],
     ["201 even with dry_run", () => Response.json({ dry_run: true, implementer: { id: "a", family: "claude" }, review: { status: "queued", reviewer: null } }, { status: 201 }), "invalid_response"],
     ["same-family pair", () => Response.json({ dry_run: true, implementer: { id: "a", family: "claude" }, review: { status: "assigned", reviewer: { id: "b", family: "claude" } } }), "invalid_response"],
     ["same family after normalization", () => Response.json({ dry_run: true, implementer: { id: "a", family: "codex" }, review: { status: "assigned", reviewer: { id: "b", family: " CODEX " } } }), "invalid_response"],

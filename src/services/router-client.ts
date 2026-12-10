@@ -72,6 +72,8 @@ function parseSuggestion(status: number, body: unknown): RouterSuggestion {
   if (review.status !== "assigned" || !reviewer) return unavailable("invalid_response");
   // The router never pairs one family with itself; refuse a response that does.
   if (reviewer && sameFamily(reviewer, implementer)) return unavailable("invalid_response");
+  // Nor reviews an agent's own work, whatever families the answer claims.
+  if (reviewer && reviewer.id.trim() === implementer.id.trim()) return unavailable("invalid_response");
   return { status: "ok", implementer, reviewer };
 }
 
