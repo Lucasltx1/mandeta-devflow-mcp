@@ -4,6 +4,19 @@ Pilot for the `cloud-agents-nemotron-pilot` project (task 2). It runs [Hermes Ag
 
 This Worker is separate from the root devflow-cloud Worker. `deploy.yml` never deploys it, and CI only builds it (`wrangler deploy --dry-run`). It is published only through the manual workflow `deploy-hermes.yml`, from `main`.
 
+## Running without Cloudflare Containers (GitHub Actions)
+
+Containers needs the Workers Paid plan. Until the account has it, the pilot runs Hermes on a GitHub-hosted runner with the manual workflow `Hermes agent run` (`.github/workflows/hermes-agent-run.yml`). It uses the same pinned image (read from the [Dockerfile](Dockerfile)), [hermes-config.yaml](hermes-config.yaml) and fixed prompt ([scripts/runner-prompt.mjs](scripts/runner-prompt.mjs), which reuses `src/policy.ts`).
+
+1. Set the repository secrets in GitHub → Settings → Secrets and variables → Actions:
+   - `DEVFLOW_MCP_URL`: the devflow-cloud `/mcp` URL.
+   - `HERMES_DEVFLOW_TOKEN`: the `hermes` token of `MCP_AGENT_TOKENS`.
+   - `HERMES_NVIDIA_API_KEY`: your NIM key.
+2. Run `gh workflow run hermes-agent-run.yml --ref main -f task=<seq>`. Leave out `-f task` to claim the next task assigned to `hermes`.
+3. The run log shows Hermes' reply: `CLAIMED <seq> ...` or `NO_TASK ...`. Confirm the claim with `project_status` (`claimedBy: hermes`).
+
+Trade-off: there is no outbound proxy on the runner. The `hermes` token and the NIM key are inside the container, and only Hermes' config limits the tools. The token is still an agent token, so the operator tools are refused by devflow-cloud.
+
 ## How it works
 
 - `POST /run` (with `Authorization: Bearer $RUN_TOKEN`, and a body of `{}` or `{"task": n}`) starts the container if needed and runs `hermes -z "<prompt>"`. The prompt is fixed in [src/policy.ts](src/policy.ts). It asks Hermes to call `claim_task` once, with `agent = HERMES_AGENT_ID`. Callers can choose only the task number.

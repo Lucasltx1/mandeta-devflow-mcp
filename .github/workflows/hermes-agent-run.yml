@@ -1,0 +1,79 @@
+# Runs one Hermes Agent turn on a GitHub-hosted runner: the pilot cloud agent of
+# cloud-agents-nemotron-pilot, without Cloudflare Containers (Workers Paid). Same pinned image,
+# hermes-config.yaml and fixed prompt (src/policy.ts) as cloud-agents/hermes/.
+#
+# Manual only, from main. Required repo secrets:
+#   DEVFLOW_MCP_URL        https URL of the devflow-cloud /mcp endpoint
+#   HERMES_DEVFLOW_TOKEN   the `hermes` family token of MCP_AGENT_TOKENS (an agent token, never the operator's)
+#   HERMES_NVIDIA_API_KEY  NVIDIA NIM key
+#
+# Unlike the Worker, there is no outbound proxy here: the token is inside the container, and the
+# tool allowlist (claim_task, project_status, get_context_pack) is enforced only by Hermes'
+# config. Its limits are those of an agent token: it cannot use operator tools.
+name: Hermes agent run
+
+on:
+  workflow_dispatch:
+    inputs:
+      task:
+        description: Task number (seq) to claim; empty claims the next task assigned to hermes
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hermes-agent-run
+  cancel-in-progress: false
+
+jobs:
+  run:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: cloud-agents/hermes
+    env:
+      DEVFLOW_PROJECT: cloud-agents-nemotron-pilot
+      HERMES_AGENT_ID: hermes
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: Build the prompt (validates project, agent, task and URL)
+        id: prompt
+        env:
+          TASK: ${{ inputs.task }}
+          DEVFLOW_MCP_URL: ${{ secrets.DEVFLOW_MCP_URL }}
+        run: |
+          node scripts/runner-prompt.mjs > "${RUNNER_TEMP}/prompt.txt"
+          cat "${RUNNER_TEMP}/prompt.txt"; echo
+      - name: Resolve the pinned Hermes image from the Dockerfile
+        id: image
+        run: |
+          image=$(sed -n 's/^FROM[[:space:]]\+\(docker\.io\/nousresearch\/hermes-agent:[^[:space:]]*@sha256:[0-9a-f]\{64\}\)$/\1/p' Dockerfile)
+          if [ -z "${image}" ]; then echo "::error::pinned hermes-agent image not found in Dockerfile"; exit 1; fi
+          echo "image=${image}" >> "$GITHUB_OUTPUT"
+      - name: Run one Hermes turn
+        env:
+          IMAGE: ${{ steps.image.outputs.image }}
+          DEVFLOW_MCP_URL: ${{ secrets.DEVFLOW_MCP_URL }}
+          DEVFLOW_MCP_TOKEN: ${{ secrets.HERMES_DEVFLOW_TOKEN }}
+          NVIDIA_API_KEY: ${{ secrets.HERMES_NVIDIA_API_KEY }}
+        run: |
+          for name in DEVFLOW_MCP_URL DEVFLOW_MCP_TOKEN NVIDIA_API_KEY; do
+            if [ -z "${!name}" ]; then echo "::error::secret for ${name} is not set"; exit 1; fi
+          done
+          home="${RUNNER_TEMP}/hermes-home"
+          mkdir -p "${home}"
+          cp hermes-config.yaml "${home}/config.yaml"
+          # -e NAME passes the value from this step's env without putting it on the command line.
+          docker run --rm \
+            --entrypoint /opt/hermes/.venv/bin/hermes \
+            -e HERMES_HOME=/opt/data \
+            -e DEVFLOW_MCP_URL -e DEVFLOW_MCP_TOKEN -e NVIDIA_API_KEY \
+            -v "${home}:/opt/data" \
+            "${IMAGE}" -z "$(cat "${RUNNER_TEMP}/prompt.txt")"
