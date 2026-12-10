@@ -43,6 +43,18 @@ test("the smoke check rejects an operator credential or a different family", asy
   }
 });
 
+test("the smoke check rejects malformed identity text", async () => {
+  const malformedEndpoint = {
+    async callTool() {
+      return { content: [{ type: "text", text: "not json" }] };
+    },
+  };
+  await assert.rejects(
+    verifyCopilotConnection(malformedEndpoint, config.tools),
+    /did not return a DevFlow credential identity/,
+  );
+});
+
 test("the smoke check rejects a missing identity tool or an incomplete catalog", async () => {
   const olderEndpoint = { callTool: async () => ({ isError: true, content: [] }) };
   await assert.rejects(verifyCopilotConnection(olderEndpoint, config.tools), /did not return a DevFlow credential identity/);
