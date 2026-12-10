@@ -66,9 +66,12 @@ Cumprir esses critérios **não muda o nível**. O nível segue a seção 3.2.
 - Uma família sem perfil fica em `probation`. O `hermes` está em `probation`.
 - A promoção **nunca é automática**. `agent_stats` só marca `eligibleForPromotion` quando há **pelo menos 10 tarefas revisadas desde a última mudança de nível** (`tier_set_at`) **e** pelo menos **80% delas aprovadas na primeira rodada** (`src/services/stats.ts`, `MIN_REVIEWED_FOR_TIER_CHANGE` e `PROMOTION_MIN_RATE`).
 - Quem aplica a promoção é o **operador**, com `set_agent_tier(agent_id="hermes", tier="light")`, e só depois de conferir `agent_stats(agent="hermes")`.
-- O rebaixamento para `probation` é automático quando, com pelo menos 10 tarefas revisadas desde a última mudança, a aprovação na primeira rodada fica abaixo de 50% (`DEMOTION_BELOW_RATE`).
+  - Na conferência, use `eligibleForPromotion`, `reviewedSinceTierSet` e `firstRoundSinceTierSet`.
+  - **Não** use `firstRoundApprovalRate` nem `tasksReviewed`: esses dois cobrem o histórico inteiro, não só o período desde a última mudança de nível.
+- O rebaixamento automático vale **só para famílias `light`**. Quando há pelo menos 10 tarefas revisadas desde a última mudança e a aprovação na primeira rodada fica abaixo de 50% (`DEMOTION_BELOW_RATE`), uma família `light` cai para `probation`.
+- Uma família `heavy` nessa situação **não** é rebaixada. Ela só recebe a marcação `belowDemotionThreshold` e o log `stats.heavy_below_threshold`, e o operador decide se muda o nível com `set_agent_tier` (`src/services/stats.ts`, `enforceDemotion`).
 - Toda mudança de nível reinicia a contagem, porque só contam as revisões posteriores a `tier_set_at`.
-- O `hermes` hoje só pode chamar `claim_task`. Enquanto isso valer, ele não entrega trabalho para revisão, então nunca vai acumular as 10 revisões. Promover o `hermes` exige primeiro uma decisão de produto que amplie as tools dele.
+- No piloto, `claim_task` é a **única operação de escrita** permitida ao `hermes`. As outras duas tools dele, `project_status` e `get_context_pack`, são só de leitura. Enquanto isso valer, ele não entrega trabalho para revisão, então nunca vai acumular as 10 revisões. Promover o `hermes` exige primeiro uma decisão de produto que amplie as tools dele.
 
 ### 3.3 Pausa ou reversão imediata
 
@@ -104,19 +107,29 @@ Os passos vão do mais leve ao mais forte. Pare quando o problema estiver contid
 
 ### 4.3 Devolver as tarefas (operador)
 
-1. Chame `set_agent_quota(agent_id="hermes", quota_status="exhausted", rebalance=true)`. Isso move para outras famílias as tarefas PENDING e BLOCKED do `hermes`.
-2. Tarefas `IN_PROGRESS` com `claimedBy: "hermes"` não são movidas. Faça `update_task(project_slug=..., task=<seq>, assignee="<família>", reset=true)` e avise a família que recebeu a tarefa.
-3. Confirme em `project_status` que nenhuma tarefa ficou com `assignee` ou `claimedBy` igual a `hermes`.
+1. Chame `set_agent_quota(agent_id="hermes", quota_status="exhausted", rebalance=true)`. Isso tenta mover para outras famílias as tarefas PENDING e BLOCKED do `hermes`.
+2. **Confira o resultado do rebalanceamento.** Ele não move:
+   - tarefas sem destino elegível, que aparecem em `rebalance.unassignable`;
+   - tarefas-pai de um `split_task` com subtarefas abertas, que ficam com quem dividiu até as filhas fecharem.
+
+   Reatribua cada uma que sobrar com `update_task(project_slug=..., task=<seq>, assignee="<família>")`.
+3. Tarefas `IN_PROGRESS` com `claimedBy: "hermes"` também não são movidas. Faça `update_task(project_slug=..., task=<seq>, assignee="<família>", reset=true)` e avise a família que recebeu a tarefa.
+4. Confirme em `project_status` que nenhuma tarefa ficou com `assignee` ou `claimedBy` igual a `hermes`.
+
+A cota `exhausted` **não** bloqueia `claim_task`. Uma tarefa que continue atribuída ao `hermes` ainda pode ser reivindicada por ele. Se alguma não puder ser reatribuída, ou se for preciso impedir qualquer claim novo, passe para a seção 4.4.
 
 ### 4.4 Revogar a credencial (corte definitivo)
 
-1. Remova a chave `hermes` do JSON de `MCP_AGENT_TOKENS` e regrave o secret no Worker raiz, colando o valor no prompt de `wrangler secret put MCP_AGENT_TOKENS`. Não passe o valor por pipe.
-2. Faça a validação local **antes** de gravar:
-   - o JSON é válido;
-   - cada token tem pelo menos 32 caracteres;
-   - nenhum token se repete, nem coincide com o token do operador.
+1. Remova a chave `hermes` do JSON de `MCP_AGENT_TOKENS`.
+   - **Se ainda sobrar alguma família,** regrave o secret no Worker raiz colando o JSON no prompt de `wrangler secret put MCP_AGENT_TOKENS`. Não passe o valor por pipe.
+   - **Se o `hermes` era a única família,** não grave `{}`: o servidor rejeita o JSON vazio (`MCP_AGENT_TOKENS is empty`) e todas as chamadas com bearer passam a responder 500 `auth_not_configured`, inclusive as do operador. Nesse caso, apague o secret com `wrangler secret delete MCP_AGENT_TOKENS`.
+2. Valide localmente **antes** de gravar, seguindo as regras de `parseAgentTokens` e `loadBearerSecrets` em `src/auth.ts`:
+   - o JSON é um objeto, sem chave de família repetida;
+   - cada chave é um id de família válido (`^[a-z0-9][a-z0-9_-]{0,63}$`): minúsculas, sem `:`, até 64 caracteres;
+   - cada token é uma string com pelo menos 32 caracteres;
+   - todos os bearers são distintos entre si. Isso inclui os tokens das famílias, o `MCP_AUTH_TOKEN` do operador e o `MCP_READ_ONLY_TOKEN`, se existir.
 
-   Se o JSON estiver inválido, o servidor inteiro passa a responder `auth_not_configured`.
+   Qualquer falha nessas regras faz o servidor inteiro responder `auth_not_configured`.
 3. Confirme assim:
    - `project_status` continua funcionando para o operador e para as outras famílias;
    - uma execução do runner falha com 401.
