@@ -1,0 +1,138 @@
+# Production deploy of the extensao-mcp router Worker (extensao-mcp/: own package, D1 and KV).
+# Runs on pushes to main that touch extensao-mcp/ (or this file), and on demand from main.
+# Same rules as deploy.yml: tests and typecheck on the pushed SHA, and every commit since the last
+# router deploy (tag deployed/extensao-mcp) must belong to a PR merged into main.
+# Required repo secrets: CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID (the token needs D1 edit for the
+# migrations and Workers Scripts edit; the Worker also binds a KV namespace and cron triggers).
+name: Deploy extensao-mcp
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'extensao-mcp/**'
+      - '.github/workflows/deploy-extensao-mcp.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-extensao-mcp
+  cancel-in-progress: false
+
+env:
+  DEPLOYED_TAG: deployed/extensao-mcp
+
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: extensao-mcp
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: extensao-mcp/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npx wrangler deploy --dry-run
+
+  release-gate:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: Resolve range start (last router deploy)
+        id: range
+        run: |
+          # Without the tag, a push starts from its previous commit; a manual run has none and blocks.
+          if out=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${DEPLOYED_TAG}" --jq .object.sha 2>&1); then
+            echo "before=${out}" >> "$GITHUB_OUTPUT"
+          elif printf '%s' "${out}" | grep -q 'HTTP 404' && [ -n "${EVENT_BEFORE}" ]; then
+            echo "::warning::tag ${DEPLOYED_TAG} not found; bootstrapping from the push's previous commit"
+            echo "before=${EVENT_BEFORE}" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::could not resolve the last router deploy (tag ${DEPLOYED_TAG}): ${out}"
+            exit 1
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_BEFORE: ${{ github.event.before }}
+      - name: Check every commit since the last router deploy
+        run: node scripts/release-gate.mjs
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          BEFORE_SHA: ${{ steps.range.outputs.before }}
+          GATE_BRANCH: main
+          GATE_REQUIRE_REVIEW: 'false'
+          GATE_REASON_FILE: ${{ runner.temp }}/gate-reason.txt
+      - name: Alert on blocked release
+        if: failure()
+        run: |
+          reason="(sem motivo registrado: falha antes do release gate)"
+          if [ -s "${REASON_FILE}" ]; then reason=$(cat "${REASON_FILE}"); fi
+          printf 'O push %s em main não passou no release gate do extensao-mcp e nada foi publicado.\n\nMotivo: %s\n\nRegra: todo commit desde a tag `%s` precisa estar em PR mergeado no main.\n\nLog: %s/%s/actions/runs/%s\n' \
+            "${GITHUB_SHA}" "${reason}" "${DEPLOYED_TAG}" "${GITHUB_SERVER_URL}" "${GITHUB_REPOSITORY}" "${GITHUB_RUN_ID}" > "${RUNNER_TEMP}/issue.md"
+          gh issue create --title "Deploy do extensao-mcp bloqueado: ${GITHUB_SHA::7} em main" --body-file "${RUNNER_TEMP}/issue.md"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REASON_FILE: ${{ runner.temp }}/gate-reason.txt
+
+  deploy:
+    needs: [verify, release-gate]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: extensao-mcp
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: extensao-mcp/package-lock.json
+      - run: npm ci
+      - name: Apply D1 migrations
+        run: npx wrangler d1 migrations apply extensao-mcp-db --remote
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      - name: Deploy Worker
+        run: npx wrangler deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
+  # Separate job so the write token never coexists with npm ci / wrangler and the Cloudflare secrets.
+  record-deploy:
+    needs: deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write # only to move the deployed/extensao-mcp tag
+    steps:
+      - name: Record deployed commit
+        run: |
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${DEPLOYED_TAG}" >/dev/null 2>&1; then
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${DEPLOYED_TAG}" -f sha="${GITHUB_SHA}" -F force=true >/dev/null
+          else
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" -f ref="refs/tags/${DEPLOYED_TAG}" -f sha="${GITHUB_SHA}" >/dev/null
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
