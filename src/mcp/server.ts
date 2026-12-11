@@ -21,6 +21,7 @@ import { executeCommand } from "../services/command-interpreter";
 import { getContextPack } from "../services/context-pack";
 import { ServiceError } from "../services/errors";
 import { accessDenial, isGuardedTool } from "./access";
+import { agentWriteDenial } from "./agent-guards";
 import { backfillMemoryVectors, queryMemory, saveMemory } from "../services/memory";
 import { AGENT_CAPABILITIES, configureAgentProfile, listAgentProfiles, recommendAgents, rebalanceTasks, setAgentQuota, setAgentTier } from "../services/rebalancer";
 import { reviewTask } from "../services/review";
@@ -66,13 +67,19 @@ type ToolCallback = (...args: unknown[]) => unknown;
  * Registrar for an agent-bound credential: guarded tools first check src/mcp/access.ts; `command`
  * without `agent` runs as the credential's family instead of the anonymous "user".
  */
-function agentRegistrar(server: McpServer, family: string): Pick<McpServer, "registerTool"> {
+function agentRegistrar(server: McpServer, family: string, env: AppEnv): Pick<McpServer, "registerTool"> {
   const wrap = (name: string, cb: ToolCallback): ToolCallback => {
     if (!isGuardedTool(name)) return cb;
-    return (args: unknown, ...rest: unknown[]) => {
+    return async (args: unknown, ...rest: unknown[]) => {
       const input = (args ?? {}) as Record<string, unknown>;
       const denial = accessDenial(name, input, family);
       if (denial !== null) return toolError(denial);
+      try {
+        const writeDenial = await agentWriteDenial(env, () => new GitHubClient(env), name, input, family);
+        if (writeDenial !== null) return toolError(writeDenial);
+      } catch (error) {
+        return toolError(error);
+      }
       const scoped = name === "command" && input.agent === undefined ? { ...input, agent: family } : input;
       return cb(scoped, ...rest);
     };
@@ -165,7 +172,7 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
   }, () => run(async () => boundAgent === undefined
     ? { mode: "operator" }
     : { mode: "agent", agent: boundAgent }));
-  const tools = boundAgent === undefined ? server : agentRegistrar(server, boundAgent);
+  const tools = boundAgent === undefined ? server : agentRegistrar(server, boundAgent, env);
 
   const github = (): GitHubClient => new GitHubClient(env);
 

@@ -530,6 +530,16 @@ export class GitHubClient {
     return { number: pr.number, headSha: pr.head.sha.toLowerCase(), state: pr.state, merged: pr.merged ?? false };
   }
 
+  /** State and head/base branch names of one PR (agent guards bind a PR to its task branch). */
+  async getPullRequestRefs(rawNumber: number): Promise<{ number: number; state: string; merged: boolean; headRef: string; baseRef: string }> {
+    const number = validatePositiveInt(rawNumber, "number");
+    const pr = await this.request<{ number: number; state: string; merged?: boolean; head: { ref: string }; base: { ref: string } }>(
+      "GET",
+      this.repoPath(`/pulls/${number}`),
+    );
+    return { number: pr.number, state: pr.state, merged: pr.merged ?? false, headRef: pr.head?.ref ?? "", baseRef: pr.base?.ref ?? "" };
+  }
+
   /**
    * Files changed by a PR (first page, up to 100). `truncated` is true when there may be more, so a
    * caller that needs the exact set must treat it as "too many".
