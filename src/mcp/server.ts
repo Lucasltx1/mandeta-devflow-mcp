@@ -27,7 +27,7 @@ import { AGENT_CAPABILITIES, configureAgentProfile, listAgentProfiles, recommend
 import { reviewTask } from "../services/review";
 import { routeSpecialist, SPECIALIST_FAMILIES } from "../services/specialist-routing";
 import { agentStats } from "../services/stats";
-import { getSkill, listSkills, proposeSkill, reviewSkill, revokeSkill } from "../services/skills";
+import { PROTOCOL_SKILL, getSkill, listSkills, proposeSkill, reviewSkill, revokeSkill } from "../services/skills";
 import { MAX_SUBTASKS, splitTask } from "../services/split";
 import * as workflow from "../services/workflow";
 
@@ -160,7 +160,7 @@ const GITHUB_WRITE = { readOnlyHint: false, destructiveHint: false, openWorldHin
 
 export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpDeps): McpServer {
   const server = new McpServer({ name: MCP_SERVER_NAME, version: MCP_SERVER_VERSION }, {
-    instructions: "Ao delegar uma análise curta a um especialista DevFlow, use run_specialist_local se o cliente oferecer essa ferramenta. Sem executor local, route_specialist informa a rota com base nas famílias disponíveis. Se a rota for native, use a delegação do próprio cliente. Não envie o conteúdo da análise a route_specialist.",
+    instructions: `Ao delegar uma análise curta a um especialista DevFlow, use run_specialist_local se o cliente oferecer essa ferramenta. Sem executor local, route_specialist informa a rota com base nas famílias disponíveis. Se a rota for native, use a delegação do próprio cliente. Não envie o conteúdo da análise a route_specialist. Antes de agir num projeto devflow, carregue a skill ${PROTOCOL_SKILL} com get_skill; get_context_pack e list_skills listam as skills ACTIVE.`,
   });
   server.registerTool(
     "project_status",
@@ -477,7 +477,7 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
   tools.registerTool(
     "get_context_pack",
     {
-      description: "Pacote compacto (tarefa, spec, ADRs, trechos de código, locks) dentro de max_tokens.",
+      description: "Pacote compacto (tarefa, skills ACTIVE, spec, ADRs, trechos de código, locks) dentro de max_tokens.",
       inputSchema: { project_slug: project, agent, task: task.optional(), query: text(QUERY_MAX).optional(), max_tokens: z.number().int().min(300).max(32_000).optional(), format: z.enum(["full", "markdown", "sections"]).optional(), include_retrieval: z.boolean().optional() },
       annotations: READ,
     },
