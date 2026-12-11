@@ -1,7 +1,7 @@
 ---
 name: devflow-handoff-planning
 description: "Prepare or review a compact DevFlow task handoff, dependency plan, acceptance criteria, or ownership split."
-version: 1.0.0
+version: 1.0.1
 author_agent: codex
 ---
 
