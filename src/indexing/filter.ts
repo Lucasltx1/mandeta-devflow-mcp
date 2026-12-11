@@ -44,6 +44,11 @@ const SECRET_CONTENT_PATTERNS: readonly RegExp[] = [
   /\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{32,}\b/, // OpenAI / Anthropic style keys
 ];
 
+/** True when `text` carries a well-known credential format (same patterns the index rejects). */
+export function containsCredential(text: string): boolean {
+  return SECRET_CONTENT_PATTERNS.some((re) => re.test(text));
+}
+
 /** Evaluation fixtures would match their own golden queries and skew vector_eval. */
 const DENIED_PATHS = new Set(["tests/fixtures/golden-queries.json"]);
 
@@ -79,6 +84,6 @@ export function checkContent(bytes: Uint8Array): { result: FilterResult; text: s
   } catch {
     return { result: deny("not_utf8"), text: null };
   }
-  if (SECRET_CONTENT_PATTERNS.some((re) => re.test(text))) return { result: deny("secret_content"), text: null };
+  if (containsCredential(text)) return { result: deny("secret_content"), text: null };
   return { result: OK, text };
 }

@@ -7,7 +7,7 @@
 import { logger } from "../logger";
 import { embedTexts, memoryVectorId, semanticSearch, METADATA_TEXT_CHARS, type MemoryHit } from "../indexing/search";
 import { activeTarget, getTarget, nextTarget, type TargetEnv, type TargetName, type VectorTarget } from "../indexing/targets";
-import { agentId, oneOf, parseJsonArray, reqInt, reqString, stringArray } from "./errors";
+import { agentId, oneOf, parseJsonArray, reqInt, reqString, stringArray, withoutCredential } from "./errors";
 import { getProject, type WorkflowEnv } from "./workflow";
 
 const log = logger.child({ component: "memory" });
@@ -66,8 +66,8 @@ export async function saveMemory(
 ): Promise<Memory> {
   const project = await getProject(env, input.project_slug);
   const category = oneOf(input.category, "category", MEMORY_CATEGORIES);
-  const title = reqString(input.title, "title", 300);
-  const content = reqString(input.content, "content", MAX_CONTENT);
+  const title = withoutCredential(reqString(input.title, "title", 300), "title");
+  const content = withoutCredential(reqString(input.content, "content", MAX_CONTENT), "content");
   const tags = normalizeTags(stringArray(input.tags, "tags", 20, 50));
   const author = agentId(input.author_agent, "author_agent");
 
