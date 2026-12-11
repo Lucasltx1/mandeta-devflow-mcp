@@ -720,8 +720,10 @@ describe("/mcp agent-bound credentials (MCP_AGENT_TOKENS)", () => {
     await deny(CLAUDE_TOKEN, "commit_files", { branch: `claude/${slug}-2`, message: "x", files }, /does not hold task/);
     await deny(CLAUDE_TOKEN, "create_branch", { name: `claude/${slug}-9` }, /names no task/);
     await deny(CLAUDE_TOKEN, "create_branch", { name: "claude/no-such-project-1" }, /names no task/);
-    // A PR only against the default branch.
+    // A PR only against the default branch, spelled exactly.
     await deny(CLAUDE_TOKEN, "open_pull_request", { head: own, base: `codex/${slug}-2`, title: "x" }, /only against 'main'/);
+    await deny(CLAUDE_TOKEN, "open_pull_request", { head: own, base: "MAIN", title: "x" }, /only against 'main', spelled exactly/);
+    await deny(CLAUDE_TOKEN, "open_pull_request", { head: own, base: " main", title: "x" }, /spelled exactly/);
     expect(gh.writes()).toEqual([]);
 
     // Past the guards the request reaches GitHub (the fake answers 404, which is not a forbidden).
@@ -729,13 +731,27 @@ describe("/mcp agent-bound credentials (MCP_AGENT_TOKENS)", () => {
       [CLAUDE_TOKEN, "create_branch", { name: own, from_ref: "c".repeat(40) }],
       [CLAUDE_TOKEN, "commit_files", { branch: own, message: "x", files }],
       [CLAUDE_TOKEN, "open_pull_request", { head: own, title: "x" }],
-      [CLAUDE_TOKEN, "open_pull_request", { head: own, base: "MAIN", title: "x" }],
+      [CLAUDE_TOKEN, "open_pull_request", { head: own, base: "main", title: "x" }],
       [CODEX_TOKEN, "create_branch", { name: `codex/${slug}-2`, from_ref: "c".repeat(40) }],
     ];
     for (const [token, name, args] of allowed) {
       expect((await as(token, name, args)).text, `${name} ${JSON.stringify(args)}`).not.toMatch(/^forbidden:/);
     }
     expect(gh.writes().length).toBeGreaterThanOrEqual(3);
+
+    // A project slug up to the 100 characters projectSlug accepts, ending in digits.
+    const suffix = `-${Date.now() % 1_000_000}`;
+    const longSlug = `${"p".repeat(100 - suffix.length)}${suffix}`;
+    expect(longSlug).toHaveLength(100);
+    await ok("create_project", { slug: longSlug, name: "Long", tasks: [{ title: "L", assignee: "claude" }] });
+    await as(CLAUDE_TOKEN, "claim_task", { project_slug: longSlug, task: 1, agent: "claude" });
+    expect((await as(CLAUDE_TOKEN, "create_branch", { name: `claude/${longSlug}-1`, from_ref: "c".repeat(40) })).text).not.toMatch(/^forbidden:/);
+
+    // An expired lease closes the branch, even while the task still reads IN_PROGRESS.
+    await h.env.DB.prepare("UPDATE tasks SET lease_expires_at = ?1 WHERE claimed_by = 'claude' AND status = 'IN_PROGRESS' AND seq_num = 1 AND project_id = (SELECT id FROM projects WHERE slug = ?2)")
+      .bind(Date.now() - 1, longSlug).run();
+    await deny(CLAUDE_TOKEN, "commit_files", { branch: `claude/${longSlug}-1`, message: "x", files }, /lease expired/);
+    await deny(CLAUDE_TOKEN, "complete_task", { project_slug: longSlug, task: 1, agent: "claude", status: "REVIEW", report: "r" }, /lease expired.*claim it before completing it/);
 
     // Once the task leaves IN_PROGRESS, its branch is closed to the agent again.
     await as(CLAUDE_TOKEN, "complete_task", { project_slug: slug, task: 1, agent: "claude", status: "BLOCKED", report: "r" });
@@ -762,13 +778,45 @@ describe("/mcp agent-bound credentials (MCP_AGENT_TOKENS)", () => {
     await deny({ status: "COMPLETE" }, /on probation: REVIEW needs pr_url/);
     await deny({ status: "REVIEW", pr_url: "https://github.com/other/app/pull/12" }, /on probation: REVIEW needs pr_url/);
     gh.pr.headRef = "copilot/other-1";
-    await deny({ status: "REVIEW", pr_url: pr }, new RegExp(`must be open and come from '${own}'`));
+    await deny({ status: "REVIEW", pr_url: pr }, new RegExp(`must be open, from '${own}' in acme/app.*head 'acme/app:copilot/other-1'`));
     gh.pr.headRef = own;
     gh.pr.state = "closed";
     await deny({ status: "REVIEW", pr_url: pr }, /must be open/);
     gh.pr.state = "open";
+    // Same branch name, but from a fork (or a deleted fork), or into another base.
+    for (const repo of ["mallory/app", null]) {
+      gh.pr.headRepo = repo;
+      await deny({ status: "REVIEW", pr_url: pr }, new RegExp(`head '${repo ?? ""}:${own}'`));
+    }
+    gh.pr.headRepo = "acme/app";
+    gh.pr.baseRef = "release";
+    await deny({ status: "REVIEW", pr_url: pr }, /into 'main'.*base 'release'/);
+    gh.pr.baseRef = null;
+    // GitHub failing is an error, and the task stays IN_PROGRESS under the agent.
+    gh.pr.failWith = 500;
+    const failed = await as(COPILOT_FIXTURE, "complete_task", { ...task, status: "REVIEW", pr_url: pr });
+    expect(failed.isError).toBe(true);
+    expect(failed.text).toMatch(/^github_error:/);
+    gh.pr.failWith = null;
+    const still = await ok<{ tasks: { status: string; claimedBy: string | null }[] }>("project_status", { project_slug: slug });
+    expect(still.tasks[0]).toMatchObject({ status: "IN_PROGRESS", claimedBy: "copilot" });
 
-    const done = await as(COPILOT_FIXTURE, "complete_task", { ...task, status: "REVIEW", pr_url: pr, branch_name: own });
+    // A lease that runs out while GitHub is being asked does not finish the task.
+    const setLease = (at: number) => h.env.DB.prepare(
+      "UPDATE tasks SET lease_expires_at = ?1 WHERE seq_num = 1 AND project_id = (SELECT id FROM projects WHERE slug = ?2)",
+    ).bind(at, slug).run();
+    gh.pr.onGet = async () => { await setLease(Date.now() - 1); };
+    const late = await as(COPILOT_FIXTURE, "complete_task", { ...task, status: "REVIEW", pr_url: pr });
+    gh.pr.onGet = null;
+    expect(late.isError).toBe(true);
+    expect(late.text).toMatch(/^conflict:.*with a live lease.*lease expired/);
+    const held = await ok<{ tasks: { status: string; claimedBy: string | null }[] }>("project_status", { project_slug: slug });
+    expect(held.tasks[0]).toMatchObject({ status: "IN_PROGRESS", claimedBy: "copilot" });
+    await setLease(Date.now() + 600_000);
+
+    // COMPLETE from a probation agent becomes REVIEW, as for any of its work.
+    const done = await as(COPILOT_FIXTURE, "complete_task", { ...task, status: "COMPLETE", pr_url: pr, branch_name: own });
+    expect(done.isError, done.text).toBe(false);
     expect(done.data).toMatchObject({ status: "REVIEW", prUrl: pr, implementedBy: "copilot" });
   });
 
@@ -776,8 +824,15 @@ describe("/mcp agent-bound credentials (MCP_AGENT_TOKENS)", () => {
     const slug = uniqueSlug("probblk");
     await ok("create_project", { slug, name: "Blocked", tasks: [{ title: "A", assignee: "copilot", weight: "light" }, { title: "B", assignee: "codex" }] });
     await as(COPILOT_FIXTURE, "claim_task", { project_slug: slug, task: 1, agent: "copilot" });
-    const blocked = await as(COPILOT_FIXTURE, "complete_task", { project_slug: slug, task: 1, agent: "copilot", status: "BLOCKED", report: "unclear" });
-    expect(blocked.data).toMatchObject({ status: "BLOCKED" });
+    // Without the GitHub configuration: BLOCKED never builds a GitHub client.
+    const noGitHub = { ...agentEnv(), GITHUB_REPO_OWNER: undefined } as unknown as Harness["env"];
+    const res = await send(mcpRequest({
+      jsonrpc: "2.0", id: 9001, method: "tools/call",
+      params: { name: "complete_task", arguments: { project_slug: slug, task: 1, agent: "copilot", status: "BLOCKED", report: "unclear" } },
+    }, COPILOT_FIXTURE), noGitHub);
+    const body = (await res.json()) as { result: { content: { text: string }[]; isError?: boolean } };
+    expect(body.result.isError ?? false, body.result.content[0]?.text).toBe(false);
+    expect(JSON.parse(body.result.content[0]!.text)).toMatchObject({ status: "BLOCKED" });
     await as(CODEX_TOKEN, "claim_task", { project_slug: slug, task: 2, agent: "codex" });
     const heavy = await as(CODEX_TOKEN, "complete_task", { project_slug: slug, task: 2, agent: "codex", status: "REVIEW", report: "r" });
     expect(heavy.data).toMatchObject({ status: "REVIEW" });

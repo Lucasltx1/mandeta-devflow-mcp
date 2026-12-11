@@ -100,6 +100,8 @@ export interface PullRequestSummary {
   readonly state: string;
   readonly draft: boolean;
   readonly head: string;
+  /** True when the head branch lives in another repository (a fork, or a deleted one). */
+  readonly fromFork: boolean;
   readonly base: string;
   readonly author: string | null;
   readonly url: string;

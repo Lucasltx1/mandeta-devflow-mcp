@@ -774,6 +774,13 @@ describe("GitHubClient.listPullRequests", () => {
     expect(new URL(urls[1]!).searchParams.get("page")).toBe("3");
   });
 
+  it("marks pull requests whose head is not a branch of this repository", async () => {
+    const heads = [{ ref: "a", repo: { full_name: "Acme/App" } }, { ref: "b", repo: { full_name: "mallory/app" } }, { ref: "c", repo: null }];
+    const fetcher = (async () => json(heads.map((head, i) => ({ ...pr(i + 1), head })))) as typeof fetch;
+    const { pullRequests } = await client(fetcher).listPullRequests();
+    expect(pullRequests.map((p) => [p.head, p.fromFork])).toEqual([["a", false], ["b", true], ["c", true]]);
+  });
+
   it("never points past the last page the tool accepts", async () => {
     const full = (async () => json(Array.from({ length: 2 }, (_, i) => pr(i + 1)))) as typeof fetch;
     expect(await client(full).listPullRequests({ limit: 2, page: MAX_PR_PAGE })).toMatchObject({ page: MAX_PR_PAGE, nextPage: null });
