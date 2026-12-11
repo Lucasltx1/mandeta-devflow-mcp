@@ -1,7 +1,7 @@
 ---
 name: devflow-mcp-contracts
 description: "Review one DevFlow MCP integration for client compatibility, read-only access, and failure handling."
-version: 1.0.0
+version: 1.0.1
 author_agent: codex
 ---
 
