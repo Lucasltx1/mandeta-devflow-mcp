@@ -515,6 +515,23 @@ export async function getSkill(env: WorkflowEnv, input: { name: unknown }): Prom
   return { ...toActive(row), content: row.content };
 }
 
+/** The shared operating protocol every agent family should load before acting. */
+export const PROTOCOL_SKILL = "devflow-agent-protocol";
+
+export interface ActiveSkillSummary {
+  readonly name: string;
+  readonly version: string;
+  readonly description: string;
+}
+
+/** Up to `limit` ACTIVE skills without content: the shared protocol first, then by name. */
+export async function listActiveSkillSummaries(env: WorkflowEnv, limit: number): Promise<ActiveSkillSummary[]> {
+  const { results } = await env.DB.prepare(
+    "SELECT name, version, description FROM skills WHERE status = 'ACTIVE' ORDER BY (name = ?1) DESC, name LIMIT ?2",
+  ).bind(PROTOCOL_SKILL, limit).all<ActiveSkillSummary>();
+  return results;
+}
+
 // ------------------------------------------------------------------------------- activation
 
 type ActivationOutcome = "activated" | "absent" | "mismatch" | "failed";

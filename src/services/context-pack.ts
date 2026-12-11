@@ -1,6 +1,6 @@
 /**
  * get_context_pack (docs/SPEC.md "Requisitos funcionais" 2): a compact, agent-specific bundle
- * (task + spec sections + relevant ADRs/memories + semantic code snippets + active locks) that
+ * (task + ACTIVE skills + spec sections + relevant ADRs/memories + semantic code snippets + active locks) that
  * never exceeds `max_tokens` (also capped by the agent profile's max_context_tokens).
  *
  * Sections are filled in priority order; a section that does not fit is truncated, and once the
@@ -11,6 +11,7 @@ import { semanticSearch, type CodeHit } from "../indexing/search";
 import { logger } from "../logger";
 import { describeCheckpoint, latestCheckpoint, type StoredCheckpoint } from "./checkpoints";
 import { agentId, reqInt } from "./errors";
+import { listActiveSkillSummaries, type ActiveSkillSummary } from "./skills";
 import { queryMemory, type MemoryEnv } from "./memory";
 import { getAgentProfile } from "./rebalancer";
 import { getProject, getTask, listHandoffs, listTasks, unmetDependencies, type CoordinatorApi, type Task } from "./workflow";
@@ -22,6 +23,11 @@ export const MIN_MAX_TOKENS = 300;
 export const MAX_MAX_TOKENS = 32_000;
 const TRUNCATION_MARK = "\n…[truncated]";
 const FRAME_NONCE_BYTES = 8;
+/** The skills section lists at most this many skills; the rest stay reachable through list_skills. */
+export const MAX_PACK_SKILLS = 10;
+export const MAX_SKILL_DESCRIPTION_CHARS = 160;
+const MAX_SKILL_VERSION_CHARS = 32;
+export const SKILLS_SECTION_TITLE = "Skills ACTIVE (carregue cada uma com get_skill(name) antes de agir)";
 
 /**
  * Every section carries text written by agents, the repository or third parties (task reports,
@@ -43,7 +49,7 @@ export function frameSection(kind: ContextSectionKind, content: string, nonce: s
 
 export const estimateTokens = (text: string): number => Math.ceil(text.length / 4);
 
-export type ContextSectionKind = "task" | "spec" | "memories" | "code" | "locks";
+export type ContextSectionKind = "task" | "skills" | "spec" | "memories" | "code" | "locks";
 
 export interface ContextSection {
   readonly kind: ContextSectionKind;
@@ -146,6 +152,23 @@ function describeTask(
   return lines.filter((l) => l !== "").join("\n");
 }
 
+const oneLine = (text: string, max: number): string => {
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length <= max ? flat : `${flat.slice(0, max - 1)}…`;
+};
+
+/**
+ * One bounded line per skill (name, version, one-line description). `skills` may hold one more
+ * than MAX_PACK_SKILLS: that extra row only signals that list_skills has more.
+ */
+export function describeSkills(skills: readonly ActiveSkillSummary[]): string {
+  const lines = skills
+    .slice(0, MAX_PACK_SKILLS)
+    .map((s) => `- ${s.name} v${oneLine(s.version, MAX_SKILL_VERSION_CHARS)}: ${oneLine(s.description, MAX_SKILL_DESCRIPTION_CHARS)}`);
+  if (skills.length > MAX_PACK_SKILLS) lines.push("- … (mais skills ACTIVE: list_skills)");
+  return lines.join("\n");
+}
+
 function describeCode(hits: readonly CodeHit[]): string {
   return hits.map((h) => `### ${h.path}:${h.startLine}-${h.endLine} (score ${h.score.toFixed(3)}, blob ${h.blobSha.slice(0, 7)})\n${h.snippet}`).join("\n\n");
 }
@@ -186,16 +209,18 @@ export async function getContextPack(
         ? `${task.title}\n${task.description ?? ""}`.slice(0, 1_000)
         : project.summary ?? project.name;
 
-  const [memories, code, locks] = await Promise.all([
+  const [memories, code, locks, skills] = await Promise.all([
     input.include_retrieval === false ? { value: [], note: undefined } : tryRetrieve("memories", () => queryMemory(env, { query, project_slug: project.slug, limit: 5 }), []),
     input.include_retrieval === false ? { value: [], note: undefined } : tryRetrieve("code search", async () => (await semanticSearch(env, { query, scope: "repo-code", topK: 6, distinctPaths: true })) as CodeHit[], []),
     tryRetrieve("locks", () => coord.listFileLocks(), []),
+    tryRetrieve("skills", () => listActiveSkillSummaries(env, MAX_PACK_SKILLS + 1), []),
   ]);
 
   const spec = task === null ? project.summary ?? "" : selectSpecSections(project.spec_md ?? "", task.specSections) || (project.summary ?? "");
   const relevantLocks = locks.value.filter((l) => l.holderAgent !== agent);
   const candidates: { kind: ContextSectionKind; title: string; content: string }[] = [
     { kind: "task", title: task === null ? `Projeto ${project.slug}` : `Tarefa ${task.seq}`, content: task === null ? `${project.name}\n${project.summary ?? ""}` : describeTask(task, all, handoffs, checkpoint) },
+    { kind: "skills", title: SKILLS_SECTION_TITLE, content: describeSkills(skills.value) || (skills.note ?? "") },
     { kind: "locks", title: "Locks ativos de outros agentes", content: relevantLocks.map((l) => `- ${l.path} (${l.holderAgent}, task ${l.taskId ?? "-"}, expira ${new Date(l.expiresAt).toISOString()})`).join("\n") || (locks.note ?? "") },
     { kind: "spec", title: "Spec relevante", content: spec },
     { kind: "memories", title: "ADRs e memórias relevantes", content: memories.value.map((m) => `- [${m.category}] ${m.title}: ${m.content}`).join("\n") || (memories.note ?? "") },

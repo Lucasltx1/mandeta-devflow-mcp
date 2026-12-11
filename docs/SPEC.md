@@ -15,7 +15,7 @@ Construir um servidor MCP remoto hospedado na Cloudflare (`mandeta-devflow-mcp`)
 2. **Redistribuição por Capacidade e Cota**:
    - Perfis declarativos de agentes (`claude`, `antigravity`, `codex` e especializações de subagentes) com capacidades e status de cota (`available`, `throttled`, `exhausted`).
    - Ferramenta `set_agent_quota` e `rebalance_tasks` para reatribuir tarefas pendentes/bloqueadas para agentes disponíveis compatíveis.
-   - Ferramenta `get_context_pack` que monta um pacote compacto sob medida para o agente solicitante (seções da spec + ADRs relevantes + trechos semânticos + locks ativos) respeitando `max_tokens`.
+   - Ferramenta `get_context_pack` que monta um pacote compacto sob medida para o agente solicitante (seções da spec + ADRs relevantes + trechos semânticos + locks ativos + skills `ACTIVE`: até 10, com nome, versão, descrição de uma linha e como buscar com `get_skill`, `devflow-agent-protocol` primeiro, como dados não confiáveis) respeitando `max_tokens`.
 3. **Memória Compartilhada & ADRs**:
    - `save_memory` grava decisões arquiteturais (`adr`), armadilhas (`pitfall`), convenções (`convention`) e notas de handoff (`handoff`) no D1 e vetoriza no Vectorize (`agent-memory`).
    - `query_memory` realiza busca semântica + filtro por tipo/tags/projeto.
