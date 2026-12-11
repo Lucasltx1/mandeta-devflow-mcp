@@ -91,7 +91,16 @@ export const PR_HEAD_SHA = "d".repeat(40);
 export function fakeGitHub(options: { defaultBranch?: string; files?: Record<string, string> } = {}) {
   const files = options.files ?? {};
   const calls: { method: string; path: string }[] = [];
-  const pr = { headSha: PR_HEAD_SHA, baseSha: "b".repeat(40), headRef: "feature/x", state: "open", merged: false };
+  const pr = {
+    headSha: PR_HEAD_SHA,
+    baseSha: "b".repeat(40),
+    headRef: "feature/x",
+    headRepo: "acme/app" as string | null,
+    baseRef: null as string | null,
+    state: "open",
+    merged: false,
+    failWith: null as number | null,
+  };
   const prComments: { number: number; body: string }[] = [];
   const json = (body: unknown, status = 200): Response =>
     new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
@@ -106,12 +115,13 @@ export function fakeGitHub(options: { defaultBranch?: string; files?: Record<str
     }
     const pull = /^\/repos\/acme\/app\/pulls\/(\d+)$/.exec(url.pathname);
     if (pull !== null && request.method === "GET") {
+      if (pr.failWith !== null) return json({ message: "boom" }, pr.failWith);
       return json({
         number: Number(pull[1]),
         state: pr.state,
         merged: pr.merged,
-        head: { sha: pr.headSha, ref: pr.headRef },
-        base: { sha: pr.baseSha, ref: options.defaultBranch ?? "main" },
+        head: { sha: pr.headSha, ref: pr.headRef, repo: pr.headRepo === null ? null : { full_name: pr.headRepo } },
+        base: { sha: pr.baseSha, ref: pr.baseRef ?? options.defaultBranch ?? "main" },
       });
     }
     const comparison = /^\/repos\/acme\/app\/compare\/([0-9a-f]{40})\.\.\.([0-9a-f]{40})$/.exec(url.pathname);

@@ -11,9 +11,11 @@ Tudo o que está marcado como **operador** exige uma credencial de operador: o b
 | Runner do GitHub Actions | **Ativo.** Workflow manual `Hermes agent run`, só a partir da `main` | `.github/workflows/hermes-agent-run.yml` |
 | Cloudflare Worker + Container | **Não publicado.** Containers exige o plano Workers Paid | `cloud-agents/hermes/`, `.github/workflows/deploy-hermes.yml` |
 
-Cada execução faz um único turno do `hermes -z`, com um prompt fixo ([`buildPrompt`](../cloud-agents/hermes/src/policy.ts)). Esse turno assume uma tarefa (`claim_task` como `agent=hermes`), lê o contexto, comita numa branch `hermes/<projeto>-<seq>`, abre o PR e chama `complete_task` com `REVIEW` (ou `BLOCKED`). A config do Hermes só expõe ao modelo as tools de `ALLOWED_MCP_TOOLS` (`cloud-agents/hermes/hermes-config.yaml` e `src/policy.ts`): `claim_task`, `project_status`, `get_context_pack`, `get_tree`, `get_file`, `heartbeat_task`, `create_branch`, `commit_files`, `open_pull_request` e `complete_task`.
+Cada execução faz um único turno do `hermes -z`, com um prompt fixo ([`buildPrompt`](../cloud-agents/hermes/src/policy.ts)). Esse turno assume uma tarefa (`claim_task` como `agent=hermes`), lê o contexto, comita numa branch `hermes/<projeto>-<seq>`, abre o PR e chama `complete_task` com `REVIEW` (ou `BLOCKED`). A config do Hermes só expõe ao modelo as tools de `ALLOWED_MCP_TOOLS` (`cloud-agents/hermes/hermes-config.yaml` e `src/policy.ts`): `claim_task`, `project_status`, `get_context_pack`, `get_tree`, `get_file`, `list_pull_requests`, `heartbeat_task`, `create_branch`, `commit_files`, `open_pull_request` e `complete_task`.
 
-**Essa lista é uma trava do cliente, não do servidor.** O servidor aceita do token `hermes` qualquer tool que não seja de operador, desde que ele aja só como a própria família. Isso inclui escritas como `handoff_task`, `save_memory` e `comment_pr`, cada uma sujeita às próprias regras (`src/mcp/access.ts`). Quem tiver o token pode usá-las fora do Hermes. O servidor trava, para qualquer token de agente, as três tools de escrita Git (`create_branch`, `commit_files`, `open_pull_request`) fora da branch `<família>/<projeto>-<seq>` de uma tarefa que ele detém agora, e PR com base diferente da branch padrão; para todos, trava a branch padrão e `.github/`. Como o `hermes` está em `probation`, toda entrega dele vai para `REVIEW` de outra família, e o servidor só aceita esse `REVIEW` com o PR aberto da própria branch da tarefa. Essas travas não cobrem `comment_pr`, `save_memory` nem `handoff_task`.
+**Essa lista é uma trava do cliente, não do servidor.** O servidor aceita do token `hermes` qualquer tool que não seja de operador, desde que ele aja só como a própria família. Isso inclui escritas como `handoff_task`, `save_memory` e `comment_pr`, cada uma sujeita às próprias regras (`src/mcp/access.ts`). Quem tiver o token pode usá-las fora do Hermes. O servidor trava, para qualquer token de agente, as três tools de escrita Git (`create_branch`, `commit_files`, `open_pull_request`) fora da branch `<família>/<projeto>-<seq>` de uma tarefa que ele detém agora, e PR com base diferente da branch padrão; para todos, trava a branch padrão e `.github/`. Como o `hermes` está em `probation`, toda entrega dele vai para `REVIEW` de outra família, e o servidor só aceita esse `REVIEW` com o PR aberto da própria branch da tarefa, no mesmo repositório e contra a branch padrão. `complete_task` de agente exige lease válido. Essas travas não cobrem `comment_pr`, `save_memory` nem `handoff_task`.
+
+**Risco residual:** o lease é conferido imediatamente antes de cada tool. Se ele vencer enquanto `commit_files` ou `open_pull_request` ainda conversam com o GitHub, essa chamada termina. O efeito fica restrito à branch da própria tarefa, e o `complete_task` seguinte é recusado até um novo `claim_task`.
 
 Diferença de segurança entre os dois caminhos:
 - **Runner:** não tem proxy de saída. O token `hermes` e a chave NIM ficam dentro do container, e a lista de tools é aplicada apenas pela config do Hermes. Uma injeção de prompt ou um vazamento do token pode chegar às escritas de agente descritas acima.
@@ -49,6 +51,16 @@ Rode na ordem. Se algum passo falhar, pare e vá para a seção 4.
    - `GET /health` responde `{"ok":true}`.
    - Em `wrangler tail`, só aparecem `outbound.allowed` para o host do NIM e para o host do `DEVFLOW_MCP_URL`.
    - Qualquer `outbound.denied` é investigado e anotado no relatório.
+
+### 2.1 Migração para branches de tarefa
+
+Desde a trava de branches por tarefa, as tools Git do MCP só aceitam, para tokens de agente, a branch `<família>/<projeto>-<seq>` de uma tarefa que a família detém. Para entregas que já estavam em andamento:
+
+1. **Tarefa em `IN_PROGRESS` com branch em outro formato** (por exemplo `copilot/task-1-...` ou `feat/...`):
+   - **Agente `heavy` que faz push pelo próprio git** (codex): nada muda. A trava vale só para as tools Git do MCP.
+   - **Agente em `probation`** (copilot, hermes): o `REVIEW` exige o PR da branch nova. Crie `<família>/<projeto>-<seq>` a partir da branch antiga, abra o PR dela contra `main` e feche o PR antigo com um comentário apontando o novo. Depois chame `complete_task` com o PR novo.
+2. **Tarefa em `REVIEW` com PR de branch antiga:** a revisão segue no PR registrado. Se voltar com `CHANGES_REQUESTED`, a correção vai para a branch nova, como no passo 1.
+3. **Lease vencido:** chame `claim_task` de novo antes de escrever ou concluir. Se outro agente recebeu a tarefa, o handoff registra o último checkpoint.
 
 ## 3. Critérios: piloto e níveis do DevFlow
 

@@ -531,13 +531,26 @@ export class GitHubClient {
   }
 
   /** State and head/base branch names of one PR (agent guards bind a PR to its task branch). */
-  async getPullRequestRefs(rawNumber: number): Promise<{ number: number; state: string; merged: boolean; headRef: string; baseRef: string }> {
+  async getPullRequestRefs(
+    rawNumber: number,
+  ): Promise<{ number: number; state: string; merged: boolean; headRef: string; headRepo: string; baseRef: string }> {
     const number = validatePositiveInt(rawNumber, "number");
-    const pr = await this.request<{ number: number; state: string; merged?: boolean; head: { ref: string }; base: { ref: string } }>(
-      "GET",
-      this.repoPath(`/pulls/${number}`),
-    );
-    return { number: pr.number, state: pr.state, merged: pr.merged ?? false, headRef: pr.head?.ref ?? "", baseRef: pr.base?.ref ?? "" };
+    const pr = await this.request<{
+      number: number;
+      state: string;
+      merged?: boolean;
+      head: { ref: string; repo: { full_name: string } | null };
+      base: { ref: string };
+    }>("GET", this.repoPath(`/pulls/${number}`));
+    return {
+      number: pr.number,
+      state: pr.state,
+      merged: pr.merged ?? false,
+      headRef: pr.head?.ref ?? "",
+      // A deleted fork has repo null: it never counts as this repository.
+      headRepo: pr.head?.repo?.full_name ?? "",
+      baseRef: pr.base?.ref ?? "",
+    };
   }
 
   /**
