@@ -13,20 +13,20 @@ Containers needs the Workers Paid plan. Until the account has it, the pilot runs
    - `HERMES_DEVFLOW_TOKEN`: the `hermes` token of `MCP_AGENT_TOKENS`.
    - `HERMES_NVIDIA_API_KEY`: your NIM key.
 2. Run `gh workflow run hermes-agent-run.yml --ref main -f task=<seq>`. Leave out `-f task` to claim the next task assigned to `hermes`. Add `-f project=<slug>` to use another devflow-cloud project; the default is `cloud-agents-nemotron-pilot`.
-3. The run log shows Hermes' reply: `DELIVERED <seq> <pr_url>`, `BLOCKED <seq> <reason>` or `NO_TASK ...`. Confirm with `project_status`: a delivered task is in `REVIEW` with `implementedBy: hermes` and a PR from a `hermes/...` branch. Another family reviews it with `review_task`; merge stays with the operator.
+3. The run log shows Hermes' reply: `DELIVERED <seq> <pr_url>`, `BLOCKED <seq> <reason>` or `NO_TASK ...`. Confirm with `project_status`: a delivered task is in `REVIEW` with `implementedBy: hermes` and a PR from the task's `hermes/<project>-<seq>` branch. Another family reviews it with `review_task`; merge stays with the operator.
 
-Trade-off: there is no outbound proxy on the runner. The `hermes` token and the NIM key are inside the container, and only Hermes' config limits the tools. The token is still an agent token, so devflow-cloud refuses operator tools, git writes outside `hermes/...` branches, the default branch and `.github/`, and sends every delivery to review (`hermes` is in probation).
+Trade-off: there is no outbound proxy on the runner. The `hermes` token and the NIM key are inside the container, and only Hermes' config limits the tools. The token is still an agent token, so devflow-cloud refuses operator tools; git writes outside the `hermes/<project>-<seq>` branch of a task Hermes holds; PRs against anything but the default branch; the default branch and `.github/`. `hermes` is in probation, so every delivery goes to review, and REVIEW needs the open PR of the task's own branch.
 
 ## How it works
 
-- `POST /run` (with `Authorization: Bearer $RUN_TOKEN`, and a body of `{}` or `{"task": n}`) starts the container if needed and runs `hermes -z "<prompt>"`. The prompt is fixed in [src/policy.ts](src/policy.ts). It asks Hermes to claim one task (`claim_task`, with `agent = HERMES_AGENT_ID`), read the context, commit on `hermes/<project>-<seq>`, open a PR and call `complete_task` with `REVIEW` (or `BLOCKED`). Callers can choose only the task number.
+- `POST /run` (with `Authorization: Bearer $RUN_TOKEN`, and a body of `{}` or `{"task": n}`) starts the container if needed and runs `hermes -z "<prompt>"`. The prompt is fixed in [src/policy.ts](src/policy.ts). It asks Hermes to claim one task (`claim_task`, with `agent = HERMES_AGENT_ID`), read the context, commit on `hermes/<project>-<seq>`, open a PR and call `complete_task` with `REVIEW` (or `BLOCKED`). On a rework after review (the task already has a PR) it commits on the same branch and opens no new PR. It cannot run the task's `verify`, so its report says so. Callers can choose only the task number.
 - The container starts with `enableInternet: false`. Every HTTP/HTTPS request goes through the `Outbound` entrypoint, which allows only HTTPS to `integrate.api.nvidia.com` and to the host of `DEVFLOW_MCP_URL`. It also replaces `Authorization` with the matching secret. The container only sees placeholders, so a prompt injection cannot exfiltrate the keys.
 - The proxy injects the devflow bearer only on the exact `DEVFLOW_MCP_URL` origin and path, using `GET`, `POST` or `DELETE`. It injects the NIM key only under `/v1/`.
 - Every MCP `POST` body is inspected in the Worker before it leaves ([`checkMcpBody`](src/policy.ts)). The only messages that pass are:
   - the handshake (`initialize`, `notifications/*`), `ping` and `tools/list`;
   - `tools/call` for the tools in `ALLOWED_MCP_TOOLS` (`claim_task`, `project_status`, `get_context_pack`, `get_tree`, `get_file`, `heartbeat_task`, `create_branch`, `commit_files`, `open_pull_request`, `complete_task`), when `project_slug` and `agent` are the configured ones;
-  - only branches named `hermes/...` in `create_branch`, `commit_files`, `open_pull_request` and `complete_task.branch_name`;
-  - `complete_task` only with status `REVIEW` or `BLOCKED`.
+  - only branches named `hermes/<project>-<seq>` for the configured project in `create_branch`, `commit_files`, `open_pull_request` and `complete_task.branch_name`, and `open_pull_request` without `base`;
+  - `complete_task` only with status `REVIEW` (with a `pr_url`) or `BLOCKED`.
 
   The agent token can do more (for example `review_task`, `comment_pr` or `save_memory`), so the Worker enforces this allowlist rather than relying on Hermes. `hermes-config.yaml` sets the same list so Hermes does not offer the other tools to the model.
 - Intercepts are registered before `start()`, because the HTTPS intercept must exist for the Containers CA to be mounted. If an instance finds the container running without having confirmed the intercepts itself, it destroys and restarts it.
