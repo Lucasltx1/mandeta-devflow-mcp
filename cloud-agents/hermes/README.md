@@ -12,7 +12,7 @@ Containers needs the Workers Paid plan. Until the account has it, the pilot runs
    - `DEVFLOW_MCP_URL`: the devflow-cloud `/mcp` URL.
    - `HERMES_DEVFLOW_TOKEN`: the `hermes` token of `MCP_AGENT_TOKENS`.
    - `HERMES_NVIDIA_API_KEY`: your NIM key.
-2. Run `gh workflow run hermes-agent-run.yml --ref main -f task=<seq>`. Leave out `-f task` to claim the next task assigned to `hermes`.
+2. Run `gh workflow run hermes-agent-run.yml --ref main -f task=<seq>`. Leave out `-f task` to claim the next task assigned to `hermes`. Add `-f project=<slug>` to use another devflow-cloud project; the default is `cloud-agents-nemotron-pilot`.
 3. The run log shows Hermes' reply: `CLAIMED <seq> ...` or `NO_TASK ...`. Confirm the claim with `project_status` (`claimedBy: hermes`).
 
 Trade-off: there is no outbound proxy on the runner. The `hermes` token and the NIM key are inside the container, and only Hermes' config limits the tools. The token is still an agent token, so the operator tools are refused by devflow-cloud.
@@ -50,7 +50,7 @@ sh scripts/image-test.sh        # needs Docker and openssl: non-root, TLS and PA
 ## Provisioning (operator)
 
 1. In devflow-cloud, add the family `hermes` to the `MCP_AGENT_TOKENS` secret with a new token of at least 32 characters. Keep the existing families unchanged. That token is the agent's own credential: it can act only as `hermes` and gets `forbidden` on operator tools.
-2. Create or reassign a task in `cloud-agents-nemotron-pilot` with `assignee = hermes`. `claim_task` checks the assignee.
+2. Create or reassign a task in `cloud-agents-nemotron-pilot` (or another project, passed to the runner as `-f project=<slug>`) with `assignee = hermes`. `claim_task` checks the assignee.
 3. In this directory, set the secrets:
    ```sh
    npx wrangler secret put DEVFLOW_MCP_URL      # https://<devflow-cloud host>/mcp

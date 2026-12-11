@@ -39,7 +39,7 @@ Rode na ordem. Se algum passo falhar, pare e vá para a seção 4.
    - Um HTTP 200 sozinho **não** basta. O script exige `finish_reason == "tool_calls"`, exatamente um `tool_call` do tipo `function`, com `name == "get_weather"` e argumentos JSON iguais a `{"city": "Sao Paulo"}`.
    - Ele também exige o handshake MCP (`initialize`, `notifications/initialized` e `tools/list` contendo `project_status`).
    - O resultado esperado é `NVIDIA NIM: PASS` e `DevFlow Cloud MCP: PASS`, com exit 0.
-4. **Turno ponta a ponta:** atribua ao `hermes` uma tarefa light de teste e rode `gh workflow run hermes-agent-run.yml --ref main -f task=<seq>`.
+4. **Turno ponta a ponta:** atribua ao `hermes` uma tarefa light de teste e rode `gh workflow run hermes-agent-run.yml --ref main -f task=<seq>`. Para uma tarefa de outro projeto, acrescente `-f project=<slug>`; o slug é validado antes da execução.
    - O log do passo "Run one Hermes turn" precisa mostrar `CLAIMED <seq> ...`.
    - `project_status` precisa mostrar a tarefa `IN_PROGRESS` com `claimedBy: "hermes"`.
    - `NO_TASK ...` ou exit diferente de 0 contam como falha.

@@ -15,6 +15,10 @@ name: Hermes agent run
 on:
   workflow_dispatch:
     inputs:
+      project:
+        description: devflow-cloud project slug (validated as a lowercase slug before the run)
+        required: false
+        default: cloud-agents-nemotron-pilot
       task:
         description: Task number (seq) to claim; empty claims the next task assigned to hermes
         required: false
@@ -36,7 +40,7 @@ jobs:
       run:
         working-directory: cloud-agents/hermes
     env:
-      DEVFLOW_PROJECT: cloud-agents-nemotron-pilot
+      DEVFLOW_PROJECT: ${{ inputs.project }}
       HERMES_AGENT_ID: hermes
     steps:
       - uses: actions/checkout@v5
