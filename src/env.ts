@@ -26,7 +26,7 @@ type ConfigVarName =
  * Worker environment: generated bindings, with vars widened to `string` (the generated literal
  * types only reflect the empty defaults in wrangler.jsonc) and a typed Durable Object namespace.
  */
-export type AppEnv = Omit<Env, ConfigVarName | "COORDINATOR_DO"> &
+export type AppEnv = Omit<Env, ConfigVarName | "COORDINATOR_DO" | "ROUTER"> &
   Readonly<Record<ConfigVarName, string>> &
   AppSecrets & {
     readonly COORDINATOR_DO: DurableObjectNamespace<AgentCoordinatorDO>;

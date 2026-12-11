@@ -93,25 +93,45 @@ async function run(fn: () => Promise<unknown>): Promise<ToolResult> {
   }
 }
 
+// Edge bounds (CWE-20): oversized payloads are refused before any service work. Each limit is at
+// least the one the service layer enforces, so input the services accept keeps working.
+const SLUG_MAX = 100;
+const AGENT_MAX = 100;
+const NAME_MAX = 200;
+const TITLE_MAX = 300;
+const SHORT_TEXT_MAX = 1_000;
+const TEXT_MAX = 20_000;
+const QUERY_MAX = 2_000;
+const PATH_MAX = 1_024;
+const REF_MAX = 255;
+const SHA_MAX = 40;
+const TAG_MAX = 50;
+const GITHUB_TEXT_MAX = 65_536;
+const SKILL_CONTENT_MAX = 20 * 1024;
+const SPEC_MAX = 500_000;
+const COMMIT_FILE_MAX = 1024 * 1024;
+const text = (max: number) => z.string().max(max);
+const textList = (maxItems: number, maxLen: number) => z.array(text(maxLen)).max(maxItems);
+
 // Shared schema fragments
-const project = z.string().describe("Project slug");
+const project = text(SLUG_MAX).describe("Project slug");
 const task = z.number().int().positive().describe("Task number inside the project (seq)");
-const agent = z.string().describe("Agent id: claude, codex, antigravity or a subagent like claude:tests");
+const agent = text(AGENT_MAX).describe("Agent id: claude, codex, antigravity or a subagent like claude:tests");
 const leaseTtl = z.number().int().min(30).max(86_400).optional().describe("Lease TTL in seconds (default 900)");
 const category = z.enum(["adr", "pitfall", "convention", "handoff"]);
 const quota = z.enum(["available", "throttled", "exhausted"]);
 const weight = z.enum(["heavy", "light"]).describe("heavy: só agentes heavy; light: qualquer agente");
 const newTaskFields = {
-  title: z.string(),
-  description: z.string().optional(),
+  title: text(TITLE_MAX),
+  description: text(TEXT_MAX).optional(),
   kind: z.enum(["build", "ui", "test"]).optional(),
   weight: weight.optional(),
   assignee: agent.optional(),
-  files: z.array(z.string()).optional(),
-  acceptance: z.array(z.string()).optional(),
+  files: textList(100, PATH_MAX).optional(),
+  acceptance: textList(50, 2_000).optional(),
   website_security: z.boolean().optional().describe("Exige critérios e revisão de segurança em tarefas de sites"),
-  spec_sections: z.array(z.string()).optional(),
-  verify: z.string().optional(),
+  spec_sections: textList(50, NAME_MAX).optional(),
+  verify: text(SHORT_TEXT_MAX).optional(),
 };
 
 const indexTarget = z.enum(["active", "next"]).optional().describe("Índice: active (padrão) ou next (candidato blue/green)");
@@ -188,11 +208,11 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
       description: "Cria projeto com tarefas (depends_on usa o número da tarefa, 1-based).",
       inputSchema: {
         slug: project,
-        name: z.string(),
-        summary: z.string().optional(),
-        spec_md: z.string().optional(),
+        name: text(NAME_MAX),
+        summary: text(5_000).optional(),
+        spec_md: text(SPEC_MAX).optional(),
         website_security: z.boolean().optional().describe("Ativa os critérios de segurança em todas as tarefas de um projeto de site"),
-        tasks: z.array(z.object({ ...newTaskFields, depends_on: z.array(z.number().int().positive()).optional() })).optional(),
+        tasks: z.array(z.object({ ...newTaskFields, depends_on: z.array(z.number().int().positive()).max(200).optional() })).max(200).optional(),
       },
       annotations: WRITE,
     },
@@ -219,12 +239,12 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
         lease_ttl_sec: leaseTtl,
         checkpoint: z
           .object({
-            step: z.string().describe("O que acabou de ser feito"),
-            files_touched: z.array(z.string()).optional(),
-            decisions: z.array(z.string()).optional(),
-            next_steps: z.string().optional(),
-            branch: z.string().optional(),
-            head_sha: z.string().optional(),
+            step: text(2_000).describe("O que acabou de ser feito"),
+            files_touched: textList(200, PATH_MAX).optional(),
+            decisions: textList(50, 2_000).optional(),
+            next_steps: text(4_000).optional(),
+            branch: text(REF_MAX).optional(),
+            head_sha: text(SHA_MAX).optional(),
           })
           .strict()
           .optional()
@@ -243,9 +263,9 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
         task,
         from_agent: agent,
         to_agent: agent,
-        summary: z.string(),
-        files_touched: z.array(z.string()).optional(),
-        next_steps: z.string().optional(),
+        summary: text(TEXT_MAX),
+        files_touched: textList(200, PATH_MAX).optional(),
+        next_steps: text(TEXT_MAX).optional(),
       },
       annotations: WRITE,
     },
@@ -260,9 +280,9 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
         task,
         agent,
         status: z.enum(["COMPLETE", "REVIEW", "BLOCKED"]),
-        report: z.string(),
-        pr_url: z.string().optional(),
-        branch_name: z.string().optional(),
+        report: text(TEXT_MAX),
+        pr_url: text(500).optional(),
+        branch_name: text(REF_MAX).optional(),
       },
       annotations: WRITE,
     },
@@ -275,16 +295,16 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
       inputSchema: {
         project_slug: project,
         task,
-        title: z.string().optional(),
-        description: z.string().optional(),
+        title: text(TITLE_MAX).optional(),
+        description: text(TEXT_MAX).optional(),
         kind: z.enum(["build", "ui", "test"]).optional(),
         weight: weight.optional(),
         assignee: agent.nullable().optional(),
         reviewer: agent.nullable().optional().describe("Agente que deve revisar (review_task)"),
-        acceptance: z.array(z.string()).optional(),
-        files: z.array(z.string()).optional(),
-        verify: z.string().optional(),
-        depends_on: z.array(z.number().int().positive()).optional(),
+        acceptance: textList(50, 2_000).optional(),
+        files: textList(100, PATH_MAX).optional(),
+        verify: text(SHORT_TEXT_MAX).optional(),
+        depends_on: z.array(z.number().int().positive()).max(200).optional(),
         reset: z.boolean().optional(),
       },
       annotations: WRITE,
@@ -311,13 +331,13 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
         agent,
         verdict: z.enum(["APPROVED", "CHANGES_REQUESTED"]),
         head_sha: z.string().regex(/^[0-9a-f]{40}$/i).optional().describe("Obrigatório quando a tarefa tem PR. Use o headSha do diff que foi revisado."),
-        feedback: z.string().optional(),
+        feedback: text(TEXT_MAX).optional(),
         website_security_evidence: z.object({
-          input_output: z.string(),
-          access_control: z.string(),
-          privacy: z.string(),
-          browser: z.string(),
-          delivery: z.string(),
+          input_output: text(SHORT_TEXT_MAX),
+          access_control: text(SHORT_TEXT_MAX),
+          privacy: text(SHORT_TEXT_MAX),
+          browser: text(SHORT_TEXT_MAX),
+          delivery: text(SHORT_TEXT_MAX),
         }).optional().describe("Obrigatório para aprovar tarefas de sites. Por categoria, cite a verificação e seu resultado ou justifique a inaplicabilidade. Nunca inclua segredos."),
       },
       annotations: GITHUB_WRITE,
@@ -326,13 +346,13 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
   );
 
   // ------------------------------------------------------------------ skills (v2, task 19)
-  const skillName = z.string().describe("Nome da skill: [a-z0-9-], até 64 caracteres");
+  const skillName = text(64).describe("Nome da skill: [a-z0-9-], até 64 caracteres");
   tools.registerTool(
     "propose_skill",
     {
       description:
         "Propõe uma skill (skills/<nome>/SKILL.md, até 20 KB, frontmatter name/description/version/author_agent). Abre branch + PR; vira ACTIVE só com 2 aprovações heavy de famílias distintas e o merge do operador. Até 5 propostas por família por dia.",
-      inputSchema: { name: skillName, content: z.string(), agent, rationale: z.string().optional() },
+      inputSchema: { name: skillName, content: text(SKILL_CONTENT_MAX), agent, rationale: text(4_000).optional() },
       annotations: GITHUB_WRITE,
     },
     (a) => run(() => proposeSkill(env, github(), a)),
@@ -342,7 +362,7 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
     {
       description:
         "Revisa a proposta pendente de uma skill (agente heavy de família diferente do autor e dos revisores anteriores). CHANGES_REQUESTED/REJECTED (feedback obrigatório) → REJECTED. A 2ª aprovação → APPROVED e comentário devflow-review no PR.",
-      inputSchema: { name: skillName, agent, verdict: z.enum(["APPROVED", "CHANGES_REQUESTED", "REJECTED"]), feedback: z.string().optional() },
+      inputSchema: { name: skillName, agent, verdict: z.enum(["APPROVED", "CHANGES_REQUESTED", "REJECTED"]), feedback: text(8_000).optional() },
       annotations: GITHUB_WRITE,
     },
     // The 2nd approval may activate at once: under the skill's coordinator lock, like a push.
@@ -352,7 +372,7 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
     "revoke_skill",
     {
       description: "Qualquer agente: revoga a skill na hora (sai de list_skills). Se estava ACTIVE, abre um PR removendo o arquivo; falha nesse PR é reportada sem desfazer a revogação.",
-      inputSchema: { name: skillName, agent, reason: z.string() },
+      inputSchema: { name: skillName, agent, reason: text(8_000) },
       annotations: GITHUB_WRITE,
     },
     (a) => run(() => revokeSkill(env, github(), a)),
@@ -374,14 +394,14 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
     {
       description:
         "Trava um caminho (arquivo ou diretório) para a tarefa que o agente detém (claim_task antes); conflita com locks de outros agentes no mesmo path, ancestral ou descendente. O heartbeat da tarefa renova o lock.",
-      inputSchema: { path: z.string(), agent, project_slug: project, task, ttl_sec: z.number().int().min(30).max(86_400).optional() },
+      inputSchema: { path: text(PATH_MAX), agent, project_slug: project, task, ttl_sec: z.number().int().min(30).max(86_400).optional() },
       annotations: WRITE,
     },
     (a) => run(() => workflow.acquireTaskFileLock(env, coord, a)),
   );
   tools.registerTool(
     "release_file_lock",
-    { description: "Libera um lock que o agente detém.", inputSchema: { path: z.string(), agent }, annotations: WRITE },
+    { description: "Libera um lock que o agente detém.", inputSchema: { path: text(PATH_MAX), agent }, annotations: WRITE },
     (a) => run(() => coord.releaseFileLock(a)),
   );
   tools.registerTool(
@@ -422,7 +442,7 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
     {
       description: "Cadastra ou atualiza uma família de agentes. Perfis novos só recebem tarefas automaticamente com routing_enabled=true.",
       inputSchema: {
-        agent_id: agent, display_name: z.string(), capabilities: z.array(z.enum(AGENT_CAPABILITIES)),
+        agent_id: agent, display_name: text(100), capabilities: z.array(z.enum(AGENT_CAPABILITIES)).max(AGENT_CAPABILITIES.length),
         routing_enabled: z.boolean().optional(), max_context_tokens: z.number().int().optional(), priority_order: z.number().int().optional(),
       },
       annotations: WRITE,
@@ -451,7 +471,7 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
     "get_context_pack",
     {
       description: "Pacote compacto (tarefa, spec, ADRs, trechos de código, locks) dentro de max_tokens.",
-      inputSchema: { project_slug: project, agent, task: task.optional(), query: z.string().optional(), max_tokens: z.number().int().min(300).max(32_000).optional(), format: z.enum(["full", "markdown", "sections"]).optional(), include_retrieval: z.boolean().optional() },
+      inputSchema: { project_slug: project, agent, task: task.optional(), query: text(QUERY_MAX).optional(), max_tokens: z.number().int().min(300).max(32_000).optional(), format: z.enum(["full", "markdown", "sections"]).optional(), include_retrieval: z.boolean().optional() },
       annotations: READ,
     },
     (a) => run(async () => {
@@ -473,7 +493,7 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
     "save_memory",
     {
       description: "Salva ADR, armadilha, convenção ou nota de handoff (D1 + Vectorize).",
-      inputSchema: { project_slug: project, category, title: z.string(), content: z.string(), tags: z.array(z.string()).optional(), author_agent: agent },
+      inputSchema: { project_slug: project, category, title: text(TITLE_MAX), content: text(TEXT_MAX), tags: textList(20, TAG_MAX).optional(), author_agent: agent },
       annotations: WRITE,
     },
     (a) => run(() => saveMemory(env, a)),
@@ -483,7 +503,7 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
     {
       description:
         "Busca semântica em memórias/ADRs (sem query: mais recentes), com filtros. Com query e tags, ranqueia só as 49 memórias mais recentes que têm todas as tags.",
-      inputSchema: { query: z.string().optional(), project_slug: project.optional(), category: category.optional(), tags: z.array(z.string()).optional(), limit: z.number().int().min(1).max(50).optional() },
+      inputSchema: { query: text(QUERY_MAX).optional(), project_slug: project.optional(), category: category.optional(), tags: textList(20, TAG_MAX).optional(), limit: z.number().int().min(1).max(50).optional() },
       annotations: READ,
     },
     (a) => run(() => queryMemory(env, a)),
@@ -495,7 +515,7 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
     {
       description: "Busca semântica no repositório (repo-code) ou memórias (agent-memory): path, start_line, end_line, blob_sha, score.",
       inputSchema: {
-        query: z.string(),
+        query: text(QUERY_MAX),
         scope: z.enum(["repo-code", "agent-memory"]).optional(),
         top_k: z.number().int().min(1).max(20).optional(),
         distinct_paths: z.boolean().optional().describe("No máximo um trecho por arquivo em repo-code."),
@@ -515,14 +535,14 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
   );
   tools.registerTool(
     "get_tree",
-    { description: "Árvore de arquivos (filtro opcional por diretório).", inputSchema: { ref: z.string().optional(), path: z.string().optional() }, annotations: READ },
+    { description: "Árvore de arquivos (filtro opcional por diretório).", inputSchema: { ref: text(REF_MAX).optional(), path: text(PATH_MAX).optional() }, annotations: READ },
     (a) => run(() => github().getTree({ ...(a.ref === undefined ? {} : { ref: a.ref }), ...(a.path === undefined ? {} : { path: a.path }) })),
   );
   tools.registerTool(
     "get_file",
     {
       description: "Lê um arquivo exato, opcionalmente só o intervalo de linhas (1-based, inclusivo).",
-      inputSchema: { path: z.string(), ref: z.string().optional(), start_line: z.number().int().positive().optional(), end_line: z.number().int().positive().optional() },
+      inputSchema: { path: text(PATH_MAX), ref: text(REF_MAX).optional(), start_line: z.number().int().positive().optional(), end_line: z.number().int().positive().optional() },
       annotations: READ,
     },
     (a) =>
@@ -536,12 +556,12 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
   );
   tools.registerTool(
     "search_code",
-    { description: "Busca textual do GitHub restrita ao repositório configurado.", inputSchema: { query: z.string(), limit: z.number().int().min(1).max(50).optional() }, annotations: READ },
+    { description: "Busca textual do GitHub restrita ao repositório configurado.", inputSchema: { query: text(256), limit: z.number().int().min(1).max(50).optional() }, annotations: READ },
     (a) => run(() => github().searchCode(a.query, a.limit === undefined ? {} : { limit: a.limit })),
   );
   tools.registerTool(
     "recent_commits",
-    { description: "Commits recentes (opcional: ref, path).", inputSchema: { ref: z.string().optional(), path: z.string().optional(), limit: z.number().int().min(1).max(100).optional() }, annotations: READ },
+    { description: "Commits recentes (opcional: ref, path).", inputSchema: { ref: text(REF_MAX).optional(), path: text(PATH_MAX).optional(), limit: z.number().int().min(1).max(100).optional() }, annotations: READ },
     (a) =>
       run(() =>
         github().recentCommits({
@@ -599,7 +619,7 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
       description: `Compara índice ativo × candidato em consultas-ouro (recall@k e MRR). Sem queries, usa ${GOLDEN_QUERIES_PATH} da branch padrão.`,
       inputSchema: {
         k: z.number().int().min(1).max(20).optional(),
-        queries: z.array(z.object({ query: z.string(), expected_paths: z.array(z.string()) })).max(50).optional(),
+        queries: z.array(z.object({ query: text(QUERY_MAX), expected_paths: textList(20, PATH_MAX) })).max(50).optional(),
       },
       annotations: READ,
     },
@@ -609,7 +629,7 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
   // ------------------------------------------------------------------ GitHub (guarded writes)
   tools.registerTool(
     "create_branch",
-    { description: "Cria branch de trabalho (nunca a branch padrão).", inputSchema: { name: z.string(), from_ref: z.string().optional() }, annotations: GITHUB_WRITE },
+    { description: "Cria branch de trabalho (nunca a branch padrão).", inputSchema: { name: text(REF_MAX), from_ref: text(REF_MAX).optional() }, annotations: GITHUB_WRITE },
     (a) => run(() => github().createBranch(a.name, a.from_ref)),
   );
   tools.registerTool(
@@ -617,10 +637,10 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
     {
       description: "Commit em lote via Git Data API numa branch de trabalho (escrita na branch padrão é recusada).",
       inputSchema: {
-        branch: z.string(),
-        message: z.string(),
-        files: z.array(z.object({ path: z.string(), content: z.string().optional(), delete: z.literal(true).optional() })).min(1).max(100),
-        expected_head_sha: z.string().optional(),
+        branch: text(REF_MAX),
+        message: text(GITHUB_TEXT_MAX),
+        files: z.array(z.object({ path: text(PATH_MAX), content: text(COMMIT_FILE_MAX).optional(), delete: z.literal(true).optional() })).min(1).max(100),
+        expected_head_sha: text(SHA_MAX).optional(),
       },
       annotations: GITHUB_WRITE,
     },
@@ -643,7 +663,7 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
     "open_pull_request",
     {
       description: "Abre PR da branch de trabalho para a base (padrão: branch padrão).",
-      inputSchema: { head: z.string(), base: z.string().optional(), title: z.string(), body: z.string().optional(), draft: z.boolean().optional() },
+      inputSchema: { head: text(REF_MAX), base: text(REF_MAX).optional(), title: text(SHORT_TEXT_MAX), body: text(GITHUB_TEXT_MAX).optional(), draft: z.boolean().optional() },
       annotations: GITHUB_WRITE,
     },
     (a) =>
@@ -661,7 +681,7 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
     "comment_pr",
     {
       description: "Comenta num PR. Não publica vereditos devflow-review ou devflow-recovery.",
-      inputSchema: { number: z.number().int().positive(), body: z.string() },
+      inputSchema: { number: z.number().int().positive(), body: text(GITHUB_TEXT_MAX) },
       annotations: GITHUB_WRITE,
     },
     (a) =>
@@ -684,7 +704,7 @@ const userMessage = (text: string) => ({ messages: [{ role: "user" as const, con
 function registerPrompts(server: McpServer, { env }: McpDeps): void {
   server.registerPrompt(
     "resumo-projeto",
-    { description: "Resumo do estado do projeto e próximos passos.", argsSchema: { project_slug: z.string() } },
+    { description: "Resumo do estado do projeto e próximos passos.", argsSchema: { project_slug: text(SLUG_MAX) } },
     async ({ project_slug }) => {
       const status = await workflow.projectStatus(env, project_slug);
       return userMessage(
@@ -694,7 +714,7 @@ function registerPrompts(server: McpServer, { env }: McpDeps): void {
   );
   server.registerPrompt(
     "redistribuir-ia",
-    { description: "Redistribuir tarefas quando um agente fica sem cota.", argsSchema: { agent_id: z.string(), to_agent: z.string().optional() } },
+    { description: "Redistribuir tarefas quando um agente fica sem cota.", argsSchema: { agent_id: text(AGENT_MAX), to_agent: text(AGENT_MAX).optional() } },
     ({ agent_id, to_agent }) =>
       userMessage(
         `O agente '${agent_id}' ficou sem cota. 1) Chame set_agent_quota(agent_id='${agent_id}', quota_status='exhausted'). 2) Chame rebalance_tasks(from_agent='${agent_id}'${to_agent === undefined ? "" : `, to_agent='${to_agent}'`}, dry_run=true) e mostre o plano. 3) Só depois da minha confirmação, repita sem dry_run. Tarefas IN_PROGRESS não são movidas: avise quais aguardam o lease expirar ou um handoff.`,
@@ -705,10 +725,10 @@ function registerPrompts(server: McpServer, { env }: McpDeps): void {
     {
       description: "Transferir uma tarefa para um subagente com contexto compacto.",
       argsSchema: {
-        project_slug: z.string(),
-        task: z.string().regex(/^[1-9]\d*$/).refine((value) => Number.isSafeInteger(Number(value)), "task must be a positive safe integer"),
-        from_agent: z.string(),
-        to_agent: z.string(),
+        project_slug: text(SLUG_MAX),
+        task: z.string().max(16).regex(/^[1-9]\d*$/).refine((value) => Number.isSafeInteger(Number(value)), "task must be a positive safe integer"),
+        from_agent: text(AGENT_MAX),
+        to_agent: text(AGENT_MAX),
       },
     },
     ({ project_slug, task, from_agent, to_agent }) => {
@@ -720,7 +740,7 @@ function registerPrompts(server: McpServer, { env }: McpDeps): void {
   );
   server.registerPrompt(
     "buscar-contexto",
-    { description: "Buscar contexto relevante no código e nas memórias.", argsSchema: { query: z.string(), project_slug: z.string().optional() } },
+    { description: "Buscar contexto relevante no código e nas memórias.", argsSchema: { query: text(QUERY_MAX), project_slug: text(SLUG_MAX).optional() } },
     ({ query, project_slug }) =>
       userMessage(
         `Encontre o contexto para: "${query}". 1) semantic_search(query, scope='repo-code', top_k=8); 2) query_memory(query${project_slug === undefined ? "" : `, project_slug='${project_slug}'`}); 3) para os 2-3 trechos mais relevantes, get_file com start_line/end_line exatos para confirmar. Responda citando path:linhas.`,

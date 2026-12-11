@@ -102,6 +102,24 @@ describe("/mcp authentication", () => {
     const read = await request("tools/call", { name: "index_status", arguments: {} });
     expect((await read.json<{ result: { isError?: boolean } }>()).result.isError).toBeUndefined();
   });
+
+  it("answers 429 with Retry-After once the credential's budget is spent", async () => {
+    const keys: string[] = [];
+    const limited = harness({ rateLimiter: { limit: async ({ key }) => (keys.push(key), { success: false }) } });
+    const res = await send(mcpRequest({ jsonrpc: "2.0", id: 1, method: "tools/list" }), limited.env);
+    expect(res.status).toBe(429);
+    expect(res.headers.get("Retry-After")).toBe("60");
+    expect(await res.json()).toEqual({ success: false, data: null, error: "rate_limited" });
+    expect(keys).toEqual(["operator"]);
+  });
+
+  it("does not spend any budget on requests that fail authentication", async () => {
+    let calls = 0;
+    const limited = harness({ rateLimiter: { limit: async () => ((calls += 1), { success: false }) } });
+    const res = await send(mcpRequest({ jsonrpc: "2.0", id: 1, method: "tools/list" }, "wrong-token"), limited.env);
+    expect(res.status).toBe(401);
+    expect(calls).toBe(0);
+  });
 });
 
 describe("router without the web panel", () => {
@@ -127,6 +145,23 @@ describe("router without the web panel", () => {
 });
 
 describe("/mcp protocol surface", () => {
+  it("refuses oversized strings and arrays at the schema edge, before any service work", async () => {
+    const slug = uniqueSlug("bounds");
+    await ok("create_project", { slug, name: "Bounds", tasks: [{ title: "T", kind: "build", assignee: "claude" }] });
+    const memory = { project_slug: slug, category: "adr", title: "t", content: "c", author_agent: "claude" };
+    for (const oversized of [
+      { ...memory, content: "x".repeat(20_001) },
+      { ...memory, title: "x".repeat(301) },
+      { ...memory, tags: Array.from({ length: 21 }, (_, i) => `t${i}`) },
+      { ...memory, project_slug: "x".repeat(101) },
+    ]) {
+      const out = await tool("save_memory", oversized);
+      expect(out.isError).toBe(true);
+    }
+    expect(await ok<unknown[]>("query_memory", { project_slug: slug })).toEqual([]);
+    expect((await tool("save_memory", { ...memory, content: "x".repeat(20_000) })).isError).toBe(false);
+  });
+
   it("initializes and advertises tools and prompts", async () => {
     const init = await rpc<{ serverInfo: { name: string }; capabilities: Record<string, unknown> }>("initialize", {
       protocolVersion: "2025-06-18",

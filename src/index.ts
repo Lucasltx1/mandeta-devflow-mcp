@@ -3,6 +3,7 @@
  * 404. Also the INDEX_QUEUE consumer and the AgentCoordinatorDO export.
  */
 import { authenticate, authErrorResponse } from "./auth";
+import { boundRequestBody, MAX_MCP_BODY_BYTES } from "./body-limit";
 import { getCoordinator } from "./do/coordinator";
 import type { AppEnv } from "./env";
 import { GitHubClient } from "./github/client";
@@ -10,6 +11,7 @@ import { handleGithubWebhook } from "./github/webhook";
 import { enqueueReindex, handleIndexBatch } from "./indexing/queue-consumer";
 import { logger } from "./logger";
 import { handleMcpRequest } from "./mcp/server";
+import { enforceRateLimit } from "./rate-limit";
 import type { CoordinatorApi } from "./services/workflow";
 
 export { AgentCoordinatorDO } from "./do/coordinator";
@@ -38,7 +40,11 @@ async function route(request: Request, env: AppEnv, ctx: ExecutionContext): Prom
     const auth = await authenticate(request, env);
     if (!auth.ok) return authErrorResponse(auth);
     const { principal } = auth;
-    return handleMcpRequest(request, {
+    const limited = await enforceRateLimit(env.MCP_RATE_LIMITER, principal);
+    if (limited !== null) return limited;
+    const bounded = await boundRequestBody(request, MAX_MCP_BODY_BYTES);
+    if (bounded instanceof Response) return bounded;
+    return handleMcpRequest(bounded, {
       env,
       coord: coordinatorClient(env),
       readOnly: principal.kind === "read_only_bearer",
