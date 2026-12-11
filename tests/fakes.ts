@@ -100,6 +100,8 @@ export function fakeGitHub(options: { defaultBranch?: string; files?: Record<str
     state: "open",
     merged: false,
     failWith: null as number | null,
+    /** Runs while GitHub answers a pull request read, before the answer (e.g. to expire a lease). */
+    onGet: null as (() => Promise<void>) | null,
   };
   const prComments: { number: number; body: string }[] = [];
   const json = (body: unknown, status = 200): Response =>
@@ -115,6 +117,7 @@ export function fakeGitHub(options: { defaultBranch?: string; files?: Record<str
     }
     const pull = /^\/repos\/acme\/app\/pulls\/(\d+)$/.exec(url.pathname);
     if (pull !== null && request.method === "GET") {
+      if (pr.onGet !== null) await pr.onGet();
       if (pr.failWith !== null) return json({ message: "boom" }, pr.failWith);
       return json({
         number: Number(pull[1]),

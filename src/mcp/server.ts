@@ -273,7 +273,7 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
       },
       annotations: WRITE,
     },
-    (a) => run(() => workflow.completeTask(env, coord, a)),
+    (a) => run(() => workflow.completeTask(env, coord, a, { requireLiveLease: boundAgent !== undefined })),
   );
   tools.registerTool(
     "update_task",

@@ -602,6 +602,7 @@ export async function completeTask(
   env: WorkflowEnv,
   coord: CoordinatorApi,
   input: TaskRef & { agent: unknown; status: unknown; report: unknown; pr_url?: unknown; branch_name?: unknown },
+  options: { requireLiveLease?: boolean } = {},
 ): Promise<Task> {
   const agent = agentId(input.agent);
   const requested = oneOf(input.status, "status", COMPLETION_STATUSES);
@@ -616,26 +617,35 @@ export async function completeTask(
   const project = await getProject(env, input.project_slug);
   const task = await getTask(env, project.id, input.task);
   // Work with a pull request goes through review_task; it cannot be closed directly.
-  if (requested === "COMPLETE" && task.websiteSecurity === true) {
+  // The checks below use the status the task will get: work on probation already goes to REVIEW.
+  if (status === "COMPLETE" && task.websiteSecurity === true) {
     throw new ServiceError("conflict", `task ${task.seq} requires website security evidence: submit it with status REVIEW`);
   }
-  if (requested === "COMPLETE" && (prUrl ?? task.prUrl) !== null) {
+  if (status === "COMPLETE" && (prUrl ?? task.prUrl) !== null) {
     throw new ServiceError("conflict", `task ${task.seq} has a pull request: complete it with status REVIEW and let another agent run review_task`);
   }
 
   // The lease ends in the same write as the status change, so a failing coordinator cannot leave a
   // finished task with a holder; the parent of a last child resumes in the same transaction.
+  // An agent credential also needs a live lease at the moment of the write: a lease that ran out
+  // while its pull request was being checked does not finish the task.
   const now = Date.now();
+  const leaseClause = options.requireLiveLease === true ? " AND lease_expires_at IS NOT NULL AND lease_expires_at > ?5" : "";
   const [updated, resumed] = await env.DB.batch<{ id: number }>([
     env.DB.prepare(
       `UPDATE tasks SET status = ?1, report = ?2, pr_url = COALESCE(?3, pr_url), branch_name = COALESCE(?4, branch_name),
                         updated_at = ?5, implemented_by = ?7, claimed_by = NULL, lease_expires_at = NULL
-        WHERE id = ?6 AND status = 'IN_PROGRESS' AND claimed_by = ?7 RETURNING id`,
+        WHERE id = ?6 AND status = 'IN_PROGRESS' AND claimed_by = ?7${leaseClause} RETURNING id`,
     ).bind(status, report, prUrl, branch, now, task.id, agent),
     ...(status === "COMPLETE" && task.parentTaskId !== null ? [resumeParentStatement(env, task.parentTaskId, now)] : []),
   ]);
   if ((updated?.results.length ?? 0) === 0) {
-    throw new ServiceError("conflict", `task ${task.seq} is not IN_PROGRESS under '${agent}' (status ${task.status}, claimed_by ${task.claimedBy ?? "none"})`);
+    const current = await getTaskById(env, task.id);
+    const lease = current.leaseExpiresAt === null ? "none" : current.leaseExpiresAt > now ? "live" : "expired";
+    throw new ServiceError(
+      "conflict",
+      `task ${task.seq} is not IN_PROGRESS under '${agent}'${leaseClause === "" ? "" : " with a live lease"} (status ${current.status}, claimed_by ${current.claimedBy ?? "none"}, lease ${lease})`,
+    );
   }
   try {
     await coord.releaseTaskFileLocks({ taskId: task.id, agent });

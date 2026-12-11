@@ -740,7 +740,9 @@ describe("/mcp agent-bound credentials (MCP_AGENT_TOKENS)", () => {
     expect(gh.writes().length).toBeGreaterThanOrEqual(3);
 
     // A project slug up to the 100 characters projectSlug accepts, ending in digits.
-    const longSlug = `${"p".repeat(90)}-${Date.now() % 1_000_000}`.slice(0, 100);
+    const suffix = `-${Date.now() % 1_000_000}`;
+    const longSlug = `${"p".repeat(100 - suffix.length)}${suffix}`;
+    expect(longSlug).toHaveLength(100);
     await ok("create_project", { slug: longSlug, name: "Long", tasks: [{ title: "L", assignee: "claude" }] });
     await as(CLAUDE_TOKEN, "claim_task", { project_slug: longSlug, task: 1, agent: "claude" });
     expect((await as(CLAUDE_TOKEN, "create_branch", { name: `claude/${longSlug}-1`, from_ref: "c".repeat(40) })).text).not.toMatch(/^forbidden:/);
@@ -799,7 +801,22 @@ describe("/mcp agent-bound credentials (MCP_AGENT_TOKENS)", () => {
     const still = await ok<{ tasks: { status: string; claimedBy: string | null }[] }>("project_status", { project_slug: slug });
     expect(still.tasks[0]).toMatchObject({ status: "IN_PROGRESS", claimedBy: "copilot" });
 
-    const done = await as(COPILOT_FIXTURE, "complete_task", { ...task, status: "REVIEW", pr_url: pr, branch_name: own });
+    // A lease that runs out while GitHub is being asked does not finish the task.
+    const setLease = (at: number) => h.env.DB.prepare(
+      "UPDATE tasks SET lease_expires_at = ?1 WHERE seq_num = 1 AND project_id = (SELECT id FROM projects WHERE slug = ?2)",
+    ).bind(at, slug).run();
+    gh.pr.onGet = async () => { await setLease(Date.now() - 1); };
+    const late = await as(COPILOT_FIXTURE, "complete_task", { ...task, status: "REVIEW", pr_url: pr });
+    gh.pr.onGet = null;
+    expect(late.isError).toBe(true);
+    expect(late.text).toMatch(/^conflict:.*with a live lease.*lease expired/);
+    const held = await ok<{ tasks: { status: string; claimedBy: string | null }[] }>("project_status", { project_slug: slug });
+    expect(held.tasks[0]).toMatchObject({ status: "IN_PROGRESS", claimedBy: "copilot" });
+    await setLease(Date.now() + 600_000);
+
+    // COMPLETE from a probation agent becomes REVIEW, as for any of its work.
+    const done = await as(COPILOT_FIXTURE, "complete_task", { ...task, status: "COMPLETE", pr_url: pr, branch_name: own });
+    expect(done.isError, done.text).toBe(false);
     expect(done.data).toMatchObject({ status: "REVIEW", prUrl: pr, implementedBy: "copilot" });
   });
 

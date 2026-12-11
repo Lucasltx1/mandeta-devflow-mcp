@@ -494,7 +494,7 @@ export class GitHubClient {
         html_url: string;
         updated_at: string;
         user: { login: string } | null;
-        head: { ref: string };
+        head: { ref: string; repo?: { full_name: string } | null };
         base: { ref: string };
       }[]
     >("GET", this.repoPath("/pulls"), {
@@ -506,6 +506,8 @@ export class GitHubClient {
       state: pr.state,
       draft: pr.draft ?? false,
       head: pr.head.ref,
+      // A head in another repository (a fork, or a deleted one) is not a branch of this repository.
+      fromFork: (pr.head.repo?.full_name ?? "").toLowerCase() !== this.fullName.toLowerCase(),
       base: pr.base.ref,
       author: pr.user?.login ?? null,
       url: pr.html_url,

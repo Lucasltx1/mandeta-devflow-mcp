@@ -12,7 +12,8 @@ export const CREDENTIAL_PLACEHOLDER = "injected-by-worker";
 /** Upper bound on characters of stdout/stderr returned by POST /run. */
 export const MAX_OUTPUT_CHARS = 16_000;
 
-const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
+/** Same shape and length as devflow-cloud project slugs (projectSlug: up to 100 characters). */
+const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,99}$/;
 /** Same shape devflow-cloud accepts for agent ids (src/services/errors.ts validateAgentId). */
 const AGENT_RE = /^[A-Za-z0-9_.:-]{1,100}$/;
 
@@ -257,11 +258,15 @@ export function buildPrompt(config: AgentConfig, request: RunRequest): string {
     `(a rework after review, or an earlier run that stopped), keep it and read it with get_file using the branch as ref.`,
     `Then commit_files on that branch with the change that meets the acceptance criteria. Change only what the task asks;`,
     `never write under .github/.`,
-    `4. Call list_pull_requests with {"state": "open"} and look for a pull request whose head is "${branch}". If there is one,`,
-    `use its url and open no other. If the claimed task has a prUrl whose head is not "${branch}", call complete_task with`,
-    `status "BLOCKED" saying the task's pull request is on another branch, and stop. Otherwise call open_pull_request with`,
+    `4. Find the task's pull request: call list_pull_requests with {"state": "open", "limit": 100}, and while nextPage is not`,
+    `null call it again with "page": <nextPage>. A pull request is the task's only if its head is "${branch}" and fromFork is`,
+    `false. If there is one, use its url and open no other. If the claimed task has a prUrl that is not that pull request, or`,
+    `the only pull requests with head "${branch}" have fromFork true, call complete_task with status "BLOCKED" saying which`,
+    `pull request is in the way, and stop. Otherwise call open_pull_request with`,
     `{"head": "${branch}", "title": "<short summary>", "body": "<what changed and how it meets the acceptance>"}.`,
     `5. Call complete_task with {${ids}, "task": <seq>, "status": "REVIEW", "report": "<short report>", "pr_url": "<the task's pull request url>", "branch_name": "${branch}"}.`,
+    `If complete_task refuses the pull request (for example, it targets another base branch), call complete_task with status`,
+    `"BLOCKED" quoting the refusal, and stop.`,
     `You cannot run commands: in the report, quote the task's verify command, say that you did not run it, and say how the change should pass it.`,
     `If the work runs long, call heartbeat_task with {${ids}, "task": <seq>} between steps.`,
     `If you cannot finish (unclear task, or a tool error you cannot fix), call complete_task with status "BLOCKED" and a report`,
