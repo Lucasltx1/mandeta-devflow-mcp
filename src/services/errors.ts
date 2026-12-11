@@ -3,6 +3,7 @@
  * and the command interpreter. HTTP/MCP adapters map ServiceError.code to a status.
  */
 import { validateAgentId } from "../do/coordinator";
+import { containsCredential } from "../indexing/filter";
 
 export type ServiceErrorCode = "invalid_input" | "not_found" | "conflict" | "forbidden";
 
@@ -37,6 +38,17 @@ export function optString(value: unknown, field: string, max: number): string | 
   if (value === undefined || value === null) return null;
   if (typeof value !== "string") throw invalid(`${field} must be a string`);
   if (value.length > max) throw invalid(`${field} exceeds ${max} characters`);
+  return value;
+}
+
+/**
+ * Rejects agent-written text that carries a credential before it reaches D1 or Vectorize, where
+ * every agent can read it. The message never echoes the matched value.
+ */
+export function withoutCredential<T extends string | null>(value: T, field: string): T {
+  if (value !== null && containsCredential(value)) {
+    throw invalid(`${field} looks like it contains a credential; remove it and send again`);
+  }
   return value;
 }
 

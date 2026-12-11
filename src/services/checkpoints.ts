@@ -4,7 +4,7 @@
  * An agent sends a checkpoint with heartbeat_task at each relevant step. When its lease expires
  * (for example because it ran out of tokens), the reactive handoff is built from the last one.
  */
-import { invalid } from "./errors";
+import { invalid, withoutCredential } from "./errors";
 
 export const MAX_CHECKPOINT_BYTES = 8 * 1024;
 export const CHECKPOINTS_KEPT = 20;
@@ -68,7 +68,8 @@ export function validateCheckpoint(raw: unknown): Checkpoint {
     branch,
     head_sha: headSha,
   };
-  const bytes = new TextEncoder().encode(JSON.stringify(checkpoint)).length;
+  const serialized = withoutCredential(JSON.stringify(checkpoint), "checkpoint");
+  const bytes = new TextEncoder().encode(serialized).length;
   if (bytes > MAX_CHECKPOINT_BYTES) throw invalid(`checkpoint is ${bytes} bytes; the limit is ${MAX_CHECKPOINT_BYTES}`);
   return checkpoint;
 }

@@ -648,9 +648,12 @@ describe("/mcp agent-bound credentials (MCP_AGENT_TOKENS)", () => {
     const task = { project_slug: slug, task: 1 };
     const claim = await as(COPILOT_FIXTURE, "claim_task", { ...task, agent: "copilot" });
     expect(claim.data).toMatchObject({ task: { status: "IN_PROGRESS", claimedBy: "copilot" } });
-    const delivery = await as(COPILOT_FIXTURE, "complete_task", { ...task, agent: "copilot", status: "REVIEW", report: "Pilot verified" });
+    gh.pr.headRef = `copilot/${slug}-1`;
+    const delivery = await as(COPILOT_FIXTURE, "complete_task", {
+      ...task, agent: "copilot", status: "REVIEW", report: "Pilot verified", pr_url: "https://github.com/acme/app/pull/12",
+    });
     expect(delivery.data).toMatchObject({ status: "REVIEW", implementedBy: "copilot" });
-    const approved = await as(CODEX_TOKEN, "review_task", { ...task, agent: "codex", verdict: "APPROVED" });
+    const approved = await as(CODEX_TOKEN, "review_task", { ...task, agent: "codex", verdict: "APPROVED", head_sha: PR_HEAD_SHA });
     expect(approved.data).toMatchObject({ task: { status: "COMPLETE", reviewer: "codex" } });
   });
 
@@ -720,32 +723,99 @@ describe("/mcp agent-bound credentials (MCP_AGENT_TOKENS)", () => {
     expect(real.data).toMatchObject({ task: { status: "COMPLETE", reviewer: "codex" } });
   });
 
-  it("an agent credential writes git only on its family's branches; the operator keeps any work branch", async () => {
+  it("an agent credential writes git only on the branch of a task it holds; the operator keeps any work branch", async () => {
+    const slug = uniqueSlug("bound");
+    await ok("create_project", { slug, name: "Bound", tasks: [{ title: "A", assignee: "claude" }, { title: "B", assignee: "codex" }] });
     const files = [{ path: "a.ts", content: "1" }];
-    for (const [name, args] of [
-      ["create_branch", { name: "codex/task-1" }],
-      ["create_branch", { name: "feat/x" }],
-      ["create_branch", { name: "claude/" }],
-      ["create_branch", { name: "claudex/x" }],
-      ["commit_files", { branch: "codex/task-1", message: "x", files }],
-      ["commit_files", { branch: "feature/x", message: "x", files }],
-      ["open_pull_request", { head: "copilot/task-1", title: "x" }],
-    ] as const) {
-      const out = await as(CLAUDE_TOKEN, name, args);
+    const own = `claude/${slug}-1`;
+    const deny = async (token: string, name: string, args: Record<string, unknown>, reason: RegExp) => {
+      const out = await as(token, name, args);
       expect(out.isError, `${name} ${JSON.stringify(args)}`).toBe(true);
-      expect(out.text, name).toMatch(/^forbidden: .*'claude\/\.\.\.'/);
+      expect(out.text, `${name} ${JSON.stringify(args)}`).toMatch(reason);
+    };
+
+    // Before the claim, even its own task branch is refused.
+    await deny(CLAUDE_TOKEN, "create_branch", { name: own }, /^forbidden: 'claude' does not hold task/);
+    await as(CLAUDE_TOKEN, "claim_task", { project_slug: slug, task: 1, agent: "claude" });
+    await as(CODEX_TOKEN, "claim_task", { project_slug: slug, task: 2, agent: "codex" });
+
+    const shape = /^forbidden: agent credentials of 'claude' write only on 'claude\/<project>-<seq>' branches/;
+    for (const [name, args] of [
+      ["create_branch", { name: "feat/x" }],
+      ["create_branch", { name: `codex/${slug}-2` }],
+      ["create_branch", { name: `Claude/${slug}-1` }],
+      ["create_branch", { name: `refs/heads/${own}` }],
+      ["create_branch", { name: "claude/no-task-number" }],
+      ["commit_files", { branch: "feature/x", message: "x", files }],
+      ["open_pull_request", { head: `copilot/${slug}-1`, title: "x" }],
+    ] as const) {
+      await deny(CLAUDE_TOKEN, name, args, shape);
     }
+    // Right shape, but a task held by another family, a missing task or project.
+    await deny(CLAUDE_TOKEN, "commit_files", { branch: `claude/${slug}-2`, message: "x", files }, /does not hold task/);
+    await deny(CLAUDE_TOKEN, "create_branch", { name: `claude/${slug}-9` }, /names no task/);
+    await deny(CLAUDE_TOKEN, "create_branch", { name: "claude/no-such-project-1" }, /names no task/);
+    // A PR only against the default branch.
+    await deny(CLAUDE_TOKEN, "open_pull_request", { head: own, base: `codex/${slug}-2`, title: "x" }, /only against 'main'/);
     expect(gh.writes()).toEqual([]);
 
-    // Past the guard, the request reaches GitHub (the fake answers 404, which is not a forbidden).
-    for (const [token, branch] of [[CLAUDE_TOKEN, "claude/task-1"], [CLAUDE_TOKEN, "Claude/task-2"], [CODEX_TOKEN, "codex/task-1"]] as const) {
-      const out = await as(token, "create_branch", { name: branch, from_ref: "c".repeat(40) });
-      expect(out.text, branch).not.toMatch(/^forbidden:/);
+    // Past the guards the request reaches GitHub (the fake answers 404, which is not a forbidden).
+    const allowed: [string, string, Record<string, unknown>][] = [
+      [CLAUDE_TOKEN, "create_branch", { name: own, from_ref: "c".repeat(40) }],
+      [CLAUDE_TOKEN, "commit_files", { branch: own, message: "x", files }],
+      [CLAUDE_TOKEN, "open_pull_request", { head: own, title: "x" }],
+      [CLAUDE_TOKEN, "open_pull_request", { head: own, base: "MAIN", title: "x" }],
+      [CODEX_TOKEN, "create_branch", { name: `codex/${slug}-2`, from_ref: "c".repeat(40) }],
+    ];
+    for (const [token, name, args] of allowed) {
+      expect((await as(token, name, args)).text, `${name} ${JSON.stringify(args)}`).not.toMatch(/^forbidden:/);
     }
-    expect(gh.writes().map((w) => w.path)).toEqual(Array(3).fill("/repos/acme/app/git/refs"));
+    expect(gh.writes().length).toBeGreaterThanOrEqual(3);
+
+    // Once the task leaves IN_PROGRESS, its branch is closed to the agent again.
+    await as(CLAUDE_TOKEN, "complete_task", { project_slug: slug, task: 1, agent: "claude", status: "BLOCKED", report: "r" });
+    await deny(CLAUDE_TOKEN, "commit_files", { branch: own, message: "x", files }, /does not hold task/);
 
     const operator = await tool("create_branch", { name: "feat/x", from_ref: "c".repeat(40) });
     expect(operator.text).not.toMatch(/^forbidden:/);
+  });
+
+  it("an agent on probation sends work to REVIEW only with its task's open pull request", async () => {
+    const slug = uniqueSlug("probpr");
+    await ok("create_project", { slug, name: "Probation PR", tasks: [{ title: "A", assignee: "copilot", weight: "light" }] });
+    const task = { project_slug: slug, task: 1, agent: "copilot", report: "r" };
+    await as(COPILOT_FIXTURE, "claim_task", { project_slug: slug, task: 1, agent: "copilot" });
+    const own = `copilot/${slug}-1`;
+    const pr = "https://github.com/acme/app/pull/12";
+    const deny = async (args: Record<string, unknown>, reason: RegExp) => {
+      const out = await as(COPILOT_FIXTURE, "complete_task", { ...task, ...args });
+      expect(out.isError, JSON.stringify(args)).toBe(true);
+      expect(out.text, JSON.stringify(args)).toMatch(reason);
+    };
+
+    await deny({ status: "REVIEW" }, /on probation: REVIEW needs pr_url/);
+    await deny({ status: "COMPLETE" }, /on probation: REVIEW needs pr_url/);
+    await deny({ status: "REVIEW", pr_url: "https://github.com/other/app/pull/12" }, /on probation: REVIEW needs pr_url/);
+    gh.pr.headRef = "copilot/other-1";
+    await deny({ status: "REVIEW", pr_url: pr }, new RegExp(`must be open and come from '${own}'`));
+    gh.pr.headRef = own;
+    gh.pr.state = "closed";
+    await deny({ status: "REVIEW", pr_url: pr }, /must be open/);
+    gh.pr.state = "open";
+
+    const done = await as(COPILOT_FIXTURE, "complete_task", { ...task, status: "REVIEW", pr_url: pr, branch_name: own });
+    expect(done.data).toMatchObject({ status: "REVIEW", prUrl: pr, implementedBy: "copilot" });
+  });
+
+  it("an agent on probation may report BLOCKED without a pull request; heavy agents are unchanged", async () => {
+    const slug = uniqueSlug("probblk");
+    await ok("create_project", { slug, name: "Blocked", tasks: [{ title: "A", assignee: "copilot", weight: "light" }, { title: "B", assignee: "codex" }] });
+    await as(COPILOT_FIXTURE, "claim_task", { project_slug: slug, task: 1, agent: "copilot" });
+    const blocked = await as(COPILOT_FIXTURE, "complete_task", { project_slug: slug, task: 1, agent: "copilot", status: "BLOCKED", report: "unclear" });
+    expect(blocked.data).toMatchObject({ status: "BLOCKED" });
+    await as(CODEX_TOKEN, "claim_task", { project_slug: slug, task: 2, agent: "codex" });
+    const heavy = await as(CODEX_TOKEN, "complete_task", { project_slug: slug, task: 2, agent: "codex", status: "REVIEW", report: "r" });
+    expect(heavy.data).toMatchObject({ status: "REVIEW" });
   });
 
   it("blocks forged skill approvals from another family", async () => {

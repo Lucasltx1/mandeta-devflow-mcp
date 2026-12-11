@@ -8,7 +8,7 @@
  * reads: `devflow-review: <VERDICT> <head-sha> by <agent>`. Only heavy agents review (v2 tiers).
  */
 import { logger } from "../logger";
-import { ServiceError, agentId, invalid, oneOf, optString, reqString } from "./errors";
+import { ServiceError, agentId, invalid, oneOf, optString, reqString, withoutCredential } from "./errors";
 import { enforceDemotion } from "./stats";
 import { assertHeavy } from "./tiers";
 import { formatWebsiteSecurityEvidence } from "./website-security";
@@ -109,7 +109,10 @@ export async function reviewTask(
 ): Promise<ReviewResult> {
   const agent = agentId(input.agent);
   const verdict = oneOf(input.verdict, "verdict", REVIEW_VERDICTS);
-  const notes = verdict === "CHANGES_REQUESTED" ? reqString(input.feedback, "feedback", MAX_FEEDBACK) : optString(input.feedback, "feedback", MAX_FEEDBACK);
+  const notes = withoutCredential(
+    verdict === "CHANGES_REQUESTED" ? reqString(input.feedback, "feedback", MAX_FEEDBACK) : optString(input.feedback, "feedback", MAX_FEEDBACK),
+    "feedback",
+  );
   if (input.task === undefined || input.task === null) throw invalid("task is required");
   const project = await getProject(env, input.project_slug);
   const task = await getTask(env, project.id, input.task);

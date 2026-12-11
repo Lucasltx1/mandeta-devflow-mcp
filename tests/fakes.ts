@@ -94,7 +94,7 @@ export const PR_HEAD_SHA = "d".repeat(40);
 export function fakeGitHub(options: { defaultBranch?: string; files?: Record<string, string> } = {}) {
   const files = options.files ?? {};
   const calls: { method: string; path: string }[] = [];
-  const pr = { headSha: PR_HEAD_SHA, baseSha: "b".repeat(40) };
+  const pr = { headSha: PR_HEAD_SHA, baseSha: "b".repeat(40), headRef: "feature/x", state: "open", merged: false };
   const prComments: { number: number; body: string }[] = [];
   const json = (body: unknown, status = 200): Response =>
     new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
@@ -109,7 +109,13 @@ export function fakeGitHub(options: { defaultBranch?: string; files?: Record<str
     }
     const pull = /^\/repos\/acme\/app\/pulls\/(\d+)$/.exec(url.pathname);
     if (pull !== null && request.method === "GET") {
-      return json({ number: Number(pull[1]), state: "open", merged: false, head: { sha: pr.headSha }, base: { sha: pr.baseSha } });
+      return json({
+        number: Number(pull[1]),
+        state: pr.state,
+        merged: pr.merged,
+        head: { sha: pr.headSha, ref: pr.headRef },
+        base: { sha: pr.baseSha, ref: options.defaultBranch ?? "main" },
+      });
     }
     const comparison = /^\/repos\/acme\/app\/compare\/([0-9a-f]{40})\.\.\.([0-9a-f]{40})$/.exec(url.pathname);
     if (request.method === "GET" && comparison !== null && comparison[1] === pr.baseSha) {

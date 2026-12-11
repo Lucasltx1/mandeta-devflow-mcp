@@ -28,6 +28,7 @@ import {
   reqInt,
   reqString,
   stringArray,
+  withoutCredential,
 } from "./errors";
 import { latestCheckpoint, saveCheckpoint, validateCheckpoint, type StoredCheckpoint } from "./checkpoints";
 import { TASK_WEIGHTS, agentFamily, agentTier, assertCanTake, canTake, type TaskWeight } from "./tiers";
@@ -542,9 +543,9 @@ export async function handoffTask(
   const from = agentId(input.from_agent, "from_agent");
   const to = agentId(input.to_agent, "to_agent");
   if (from === to) throw invalid("from_agent and to_agent must differ");
-  const summary = reqString(input.summary, "summary", MAX_TEXT);
+  const summary = withoutCredential(reqString(input.summary, "summary", MAX_TEXT), "summary");
   const files = stringArray(input.files_touched, "files_touched", 200, 1024);
-  const nextSteps = optString(input.next_steps, "next_steps", MAX_TEXT);
+  const nextSteps = withoutCredential(optString(input.next_steps, "next_steps", MAX_TEXT), "next_steps");
   const project = await getProject(env, input.project_slug);
   const task = await getTask(env, project.id, input.task);
   if (!HANDOFF_STATUSES.has(task.status)) {
@@ -607,7 +608,7 @@ export async function completeTask(
   const requested = oneOf(input.status, "status", COMPLETION_STATUSES);
   // Work by an agent on probation is always reviewed, with or without a pull request.
   const status = requested === "COMPLETE" && (await agentTier(env, agent)) === "probation" ? "REVIEW" : requested;
-  const report = reqString(input.report, "report", MAX_TEXT);
+  const report = withoutCredential(reqString(input.report, "report", MAX_TEXT), "report");
   const prUrl = optString(input.pr_url, "pr_url", 500);
   if (prUrl !== null && !/^https:\/\/github\.com\/[^/\s]+\/[^/\s]+\/pull\/\d+$/.test(prUrl)) {
     throw invalid("pr_url must be a https://github.com/<owner>/<repo>/pull/<n> URL");
