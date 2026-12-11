@@ -65,6 +65,11 @@
   // router's ADMIN_TOKEN). Without that secret the suggestion reports not_configured.
   "services": [{ "binding": "ROUTER", "service": "extensao-mcp" }],
 
+  // Per-principal budget for /mcp (src/rate-limit.ts). period must stay equal to RATE_LIMIT_PERIOD_SEC.
+  "ratelimits": [
+    { "name": "MCP_RATE_LIMITER", "namespace_id": "1001", "simple": { "limit": 300, "period": 60 } }
+  ],
+
   // Non-secret config. Secrets (MCP_AUTH_TOKEN, GITHUB_TOKEN, GITHUB_WEBHOOK_SECRET) go through `wrangler secret put` and .dev.vars locally — never in this file.
   "vars": {
     "ALLOWED_USER_EMAIL": "mandetalucas@gmail.com",

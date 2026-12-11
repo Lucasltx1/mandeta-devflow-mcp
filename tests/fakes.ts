@@ -31,6 +31,8 @@ export interface HarnessOptions {
   readonly vectorizeDown?: boolean;
   /** Raw text the fake LLM returns for the command interpreter fallback. */
   readonly llm?: string;
+  /** Stand-in for MCP_RATE_LIMITER; defaults to one that always allows. */
+  readonly rateLimiter?: RateLimit;
 }
 
 export interface Harness {
@@ -54,6 +56,7 @@ export function harness(opts: HarnessOptions = {}): Harness {
   const testEnv = {
     ...env,
     COORDINATOR_DO: namespace,
+    MCP_RATE_LIMITER: opts.rateLimiter ?? { limit: async () => ({ success: true }) },
     AI: {
       run: async (model: string, input: { text?: string[] }) =>
         model.includes("bge") ? { data: (input.text ?? []).map(embed) } : { response: opts.llm ?? '{"action":"unknown"}' },

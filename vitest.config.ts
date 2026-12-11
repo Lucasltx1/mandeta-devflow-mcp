@@ -1,4 +1,4 @@
-import { cloudflareTest, readD1Migrations } from "@cloudflare/vitest-pool-workers";
+import { cloudflareTest, readD1Migrations } from "@cloudflare/vitest-plugin";
 import { defineConfig } from "vitest/config";
 
 /** Test-only values (not real credentials). Secrets must be >= 32 chars (requireSecret). */
@@ -14,8 +14,6 @@ export const TEST_BINDINGS = {
   GITHUB_TOKEN: "test-github-token-not-a-real-credential-0001",
 } as const;
 
-const TEST_COMPATIBILITY_DATE = "2026-08-22";
-
 export default defineConfig(async () => {
   const migrations = await readD1Migrations("./migrations");
   return {
@@ -25,9 +23,6 @@ export default defineConfig(async () => {
         // AI and Vectorize are remote-only; tests inject in-memory fakes instead.
         remoteBindings: false,
         miniflare: {
-          // @cloudflare/vitest-pool-workers 0.23.0 (latest) bundles workerd 2026-08-15, older than
-          // wrangler.jsonc's compatibility_date; tests run on the newest date that binary supports.
-          compatibilityDate: TEST_COMPATIBILITY_DATE,
           bindings: { ...TEST_BINDINGS, TEST_MIGRATIONS: migrations },
           // wrangler.jsonc binds ROUTER to the deployed extensao-mcp Worker, which does not exist
           // locally. Tests that need the router inject their own fake; this stub only lets the
