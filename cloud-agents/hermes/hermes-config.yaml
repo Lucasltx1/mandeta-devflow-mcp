@@ -11,5 +11,17 @@ mcp_servers:
     headers:
       Authorization: "Bearer ${DEVFLOW_MCP_TOKEN}"
     tools:
-      # Read context and claim a task; nothing that reviews, completes or administers.
-      include: [claim_task, project_status, get_context_pack]
+      # Read context, claim, write on its own branch, open a PR and send the task to REVIEW.
+      # Nothing that reviews, merges, comments, edits tasks or administers. Keep in sync with
+      # ALLOWED_MCP_TOOLS in src/policy.ts (the Worker enforces that list).
+      include:
+        - claim_task
+        - project_status
+        - get_context_pack
+        - get_tree
+        - get_file
+        - heartbeat_task
+        - create_branch
+        - commit_files
+        - open_pull_request
+        - complete_task

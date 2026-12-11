@@ -28,8 +28,9 @@ import {
 } from "./policy";
 
 const SANDBOX_NAME = "hermes";
-const INACTIVITY_TIMEOUT_MS = 10 * 60 * 1_000;
-const RUN_TIMEOUT_MS = 5 * 60 * 1_000;
+// A delivery turn reads the repo, commits and opens a PR, so it gets more than a claim did.
+const INACTIVITY_TIMEOUT_MS = 30 * 60 * 1_000;
+const RUN_TIMEOUT_MS = 20 * 60 * 1_000;
 const CA_PATH = "/etc/cloudflare/certs/cloudflare-containers-ca.crt";
 /**
  * certifi's roots + the Containers CA, rebuilt by run-hermes as root (see Dockerfile). Hermes runs

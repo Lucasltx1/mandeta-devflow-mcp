@@ -685,6 +685,34 @@ describe("/mcp agent-bound credentials (MCP_AGENT_TOKENS)", () => {
     expect(real.data).toMatchObject({ task: { status: "COMPLETE", reviewer: "codex" } });
   });
 
+  it("an agent credential writes git only on its family's branches; the operator keeps any work branch", async () => {
+    const files = [{ path: "a.ts", content: "1" }];
+    for (const [name, args] of [
+      ["create_branch", { name: "codex/task-1" }],
+      ["create_branch", { name: "feat/x" }],
+      ["create_branch", { name: "claude/" }],
+      ["create_branch", { name: "claudex/x" }],
+      ["commit_files", { branch: "codex/task-1", message: "x", files }],
+      ["commit_files", { branch: "feature/x", message: "x", files }],
+      ["open_pull_request", { head: "copilot/task-1", title: "x" }],
+    ] as const) {
+      const out = await as(CLAUDE_TOKEN, name, args);
+      expect(out.isError, `${name} ${JSON.stringify(args)}`).toBe(true);
+      expect(out.text, name).toMatch(/^forbidden: .*'claude\/\.\.\.'/);
+    }
+    expect(gh.writes()).toEqual([]);
+
+    // Past the guard, the request reaches GitHub (the fake answers 404, which is not a forbidden).
+    for (const [token, branch] of [[CLAUDE_TOKEN, "claude/task-1"], [CLAUDE_TOKEN, "Claude/task-2"], [CODEX_TOKEN, "codex/task-1"]] as const) {
+      const out = await as(token, "create_branch", { name: branch, from_ref: "c".repeat(40) });
+      expect(out.text, branch).not.toMatch(/^forbidden:/);
+    }
+    expect(gh.writes().map((w) => w.path)).toEqual(Array(3).fill("/repos/acme/app/git/refs"));
+
+    const operator = await tool("create_branch", { name: "feat/x", from_ref: "c".repeat(40) });
+    expect(operator.text).not.toMatch(/^forbidden:/);
+  });
+
   it("blocks forged skill approvals from another family", async () => {
     const out = await as(CLAUDE_TOKEN, "review_skill", { name: "some-skill", agent: "codex", verdict: "APPROVED" });
     expect(out.isError).toBe(true);

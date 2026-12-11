@@ -11,13 +11,13 @@ Tudo o que está marcado como **operador** exige uma credencial de operador: o b
 | Runner do GitHub Actions | **Ativo.** Workflow manual `Hermes agent run`, só a partir da `main` | `.github/workflows/hermes-agent-run.yml` |
 | Cloudflare Worker + Container | **Não publicado.** Containers exige o plano Workers Paid | `cloud-agents/hermes/`, `.github/workflows/deploy-hermes.yml` |
 
-Cada execução faz um único turno do `hermes -z`, com um prompt fixo ([`buildPrompt`](../cloud-agents/hermes/src/policy.ts)). Esse turno chama `claim_task` uma vez como `agent=hermes`. A config do Hermes só expõe `claim_task`, `project_status` e `get_context_pack` ao modelo (`cloud-agents/hermes/hermes-config.yaml`).
+Cada execução faz um único turno do `hermes -z`, com um prompt fixo ([`buildPrompt`](../cloud-agents/hermes/src/policy.ts)). Esse turno assume uma tarefa (`claim_task` como `agent=hermes`), lê o contexto, comita numa branch `hermes/<projeto>-<seq>`, abre o PR e chama `complete_task` com `REVIEW` (ou `BLOCKED`). A config do Hermes só expõe ao modelo as tools de `ALLOWED_MCP_TOOLS` (`cloud-agents/hermes/hermes-config.yaml` e `src/policy.ts`): `claim_task`, `project_status`, `get_context_pack`, `get_tree`, `get_file`, `heartbeat_task`, `create_branch`, `commit_files`, `open_pull_request` e `complete_task`.
 
-**Essa lista é uma trava do cliente, não do servidor.** O servidor aceita do token `hermes` qualquer tool que não seja de operador, desde que ele aja só como a própria família. Isso inclui escritas como `complete_task`, `handoff_task` e `save_memory`, cada uma sujeita às próprias regras (`src/mcp/access.ts`). Quem tiver o token pode usá-las fora do Hermes.
+**Essa lista é uma trava do cliente, não do servidor.** O servidor aceita do token `hermes` qualquer tool que não seja de operador, desde que ele aja só como a própria família. Isso inclui escritas como `handoff_task`, `save_memory` e `comment_pr`, cada uma sujeita às próprias regras (`src/mcp/access.ts`). Quem tiver o token pode usá-las fora do Hermes. O servidor trava, para qualquer token de agente, a escrita Git fora de branches `<família>/...`, e, para todos, a branch padrão e `.github/`. Como o `hermes` está em `probation`, toda entrega dele vai para `REVIEW` de outra família.
 
 Diferença de segurança entre os dois caminhos:
 - **Runner:** não tem proxy de saída. O token `hermes` e a chave NIM ficam dentro do container, e a lista de tools é aplicada apenas pela config do Hermes. Uma injeção de prompt ou um vazamento do token pode chegar às escritas de agente descritas acima.
-- **Worker:** o proxy inspeciona o corpo das chamadas MCP e só deixa passar as três tools, e o container só recebe placeholders. É o caminho preferido assim que o plano permitir.
+- **Worker:** o proxy inspeciona o corpo das chamadas MCP e só deixa passar as tools da lista, com branch `hermes/...` e `complete_task` só em `REVIEW` ou `BLOCKED`; o container só recebe placeholders. É o caminho preferido assim que o plano permitir.
 
 Credenciais:
 - **Runner:** secrets do repositório `DEVFLOW_MCP_URL`, `HERMES_DEVFLOW_TOKEN` e `HERMES_NVIDIA_API_KEY`.
@@ -40,10 +40,11 @@ Rode na ordem. Se algum passo falhar, pare e vá para a seção 4.
    - Ele também exige o handshake MCP (`initialize`, `notifications/initialized` e `tools/list` contendo `project_status`).
    - O resultado esperado é `NVIDIA NIM: PASS` e `DevFlow Cloud MCP: PASS`, com exit 0.
 4. **Turno ponta a ponta:** atribua ao `hermes` uma tarefa light de teste e rode `gh workflow run hermes-agent-run.yml --ref main -f task=<seq>`. Para uma tarefa de outro projeto, acrescente `-f project=<slug>`; o slug é validado antes da execução.
-   - O log do passo "Run one Hermes turn" precisa mostrar `CLAIMED <seq> ...`.
-   - `project_status` precisa mostrar a tarefa `IN_PROGRESS` com `claimedBy: "hermes"`.
-   - `NO_TASK ...` ou exit diferente de 0 contam como falha.
-   - Depois de conferir, limpe a tarefa de teste para não deixar o lease aberto até expirar: `update_task(project_slug=..., task=<seq>, assignee="claude", reset=true)`. O reset deixa a tarefa PENDING e sem claim. Para concluí-la com a evidência, faça primeiro `claim_task(project_slug=..., agent="claude", task=<seq>)` e só depois `complete_task` como `claude`; sem o claim, `complete_task` responde `conflict`. Também dá para deixá-la PENDING para o próximo healthcheck.
+   - O log do passo "Run one Hermes turn" precisa mostrar `DELIVERED <seq> <pr_url>`.
+   - `project_status` precisa mostrar a tarefa em `REVIEW` com `implementedBy: "hermes"`, e o PR precisa vir de uma branch `hermes/...` contra `main`.
+   - Outra família revisa com `review_task`; o merge continua com o operador.
+   - `BLOCKED ...`, `NO_TASK ...` ou exit diferente de 0 contam como falha do turno.
+   - Se o turno parar no meio (por exemplo, o prazo de 30 minutos do job), a tarefa fica `IN_PROGRESS` até o lease vencer. Limpe a tarefa de teste para não deixar o lease aberto até expirar: `update_task(project_slug=..., task=<seq>, assignee="claude", reset=true)`. O reset deixa a tarefa PENDING e sem claim. Para concluí-la com a evidência, faça primeiro `claim_task(project_slug=..., agent="claude", task=<seq>)` e só depois `complete_task` como `claude`; sem o claim, `complete_task` responde `conflict`. Também dá para deixá-la PENDING para o próximo healthcheck.
 5. **Só no caminho Worker:** confira estes três sinais.
    - `GET /health` responde `{"ok":true}`.
    - Em `wrangler tail`, só aparecem `outbound.allowed` para o host do NIM e para o host do `DEVFLOW_MCP_URL`.
@@ -56,10 +57,10 @@ São duas coisas distintas. Não confunda a aprovação do piloto com o nível d
 ### 3.1 Critérios do piloto (decisão do operador)
 
 Para liberar o roteamento automático (`routing_enabled=true`) do `hermes`, **todos** os critérios abaixo precisam valer:
-- pelo menos 10 turnos ponta a ponta (seção 2, passo 4) em dias diferentes, todos com `CLAIMED` e sem tarefa presa em lease expirado;
+- pelo menos 10 turnos ponta a ponta (seção 2, passo 4) em dias diferentes, todos com `DELIVERED`, PR aprovado por outra família e sem tarefa presa em lease expirado;
 - nenhum vazamento de segredo em logs, PRs ou relatórios;
 - nenhum `outbound.denied` sem explicação, no caminho Worker;
-- nenhuma escrita fora de `claim_task` por parte do `hermes`. **Não há prova completa disso** com as ferramentas atuais, porque o servidor aceita outras escritas do token `hermes` (seção 1).
+- nenhuma escrita do `hermes` fora do ciclo de entrega (`claim_task`, `heartbeat_task`, `create_branch`, `commit_files`, `open_pull_request` e `complete_task` com `REVIEW` ou `BLOCKED`). O servidor já recusa escrita Git fora de branches `hermes/...`, na branch padrão e em `.github/`, mas **não há prova completa** do resto, porque aceita outras escritas de agente do token `hermes` (por exemplo `save_memory` ou `comment_pr`).
   - Os indícios a conferir são: tarefas com `implementedBy`, `reviewer` ou handoff igual a `hermes` em todos os projetos (seção 4.3, passo 4); memórias novas em `query_memory`; e, no caminho Worker, `outbound.denied` ou corpo MCP recusado.
   - Ausência de indício não prova ausência de escrita. Até o Worker estar no ar, trate o token `hermes` como capaz de qualquer escrita de agente.
 
