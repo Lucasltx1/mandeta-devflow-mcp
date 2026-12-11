@@ -1,7 +1,7 @@
 ---
 name: devflow-index-verification
 description: "Verify DevFlow Vectorize freshness, ingestion, and retrieval on a named project or revision."
-version: 1.0.0
+version: 1.0.1
 author_agent: codex
 ---
 
