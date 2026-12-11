@@ -8,8 +8,9 @@
 #   HERMES_NVIDIA_API_KEY  NVIDIA NIM key
 #
 # Unlike the Worker, there is no outbound proxy here: the token is inside the container, and the
-# tool allowlist (claim_task, project_status, get_context_pack) is enforced only by Hermes'
-# config. Its limits are those of an agent token: it cannot use operator tools.
+# tool allowlist (ALLOWED_MCP_TOOLS in src/policy.ts) is enforced only by Hermes' config. Its
+# limits are those of an agent token: no operator tools, only `hermes/...` branches for git
+# writes, never the default branch or .github/, and its work always goes to review (probation).
 name: Hermes agent run
 
 on:
@@ -35,7 +36,7 @@ jobs:
   run:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: cloud-agents/hermes
