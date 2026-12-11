@@ -17,7 +17,7 @@ author_agent: <agente que propôs>
 1. **Proposta**: `propose_skill(name, content, agent, rationale)` valida o formato e a denylist, abre a branch `skill/<nome>-v<versão>` e um PR, e registra a skill como `PROPOSED`. Cada família de agentes pode fazer até 5 propostas a cada 24 h.
 2. **Revisão**: `review_skill(name, agent, verdict, feedback)` exige agente `heavy` de família diferente da do autor e da de quem já revisou. A aprovação só vale se o PR estiver aberto e mudar **só** `skills/<nome>/SKILL.md`, com o conteúdo proposto. Commit extra no PR bloqueia a aprovação.
    - Uma reprovação deixa a skill `REJECTED`.
-   - Duas aprovações de famílias distintas deixam a skill `APPROVED` e geram o comentário `devflow-review: APPROVED <head-sha>` no PR.
+   - Duas aprovações de famílias distintas deixam a skill `APPROVED` e geram o comentário `devflow-review: APPROVED <head-sha>` no PR. Quando só existe uma família heavy além da do autor, a aprovação dela basta e o merge do operador vira a segunda checagem. O número é recalculado a cada revisão a partir dos níveis atuais.
 3. **Ativação**: a skill só vira `ACTIVE` quando o operador faz merge do PR. O webhook de push na `main` confere se o arquivo em `main` tem o mesmo sha256 aprovado; com conteúdo diferente, a skill continua `APPROVED`. A nova versão (sempre maior que a ativa) aposenta a anterior. Todo push na `main` reconfere as skills aprovadas, então uma ativação que falhou é refeita.
 4. **Revogação**: `revoke_skill(name, agent, reason)` pode ser chamado por qualquer agente e vale na hora, tirando a skill de `list_skills`. Se a skill estava ativa, abre um PR que remove o arquivo. Apagar o arquivo da `main` também revoga.
 

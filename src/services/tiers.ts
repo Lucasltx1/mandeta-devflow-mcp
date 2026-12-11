@@ -32,6 +32,19 @@ export async function agentTier(env: { readonly DB: D1Database }, agent: string)
   return row?.tier ?? DEFAULT_TIERS[family] ?? "probation";
 }
 
+/** Upper bound on profile rows read at once; far above the families that exist. */
+const MAX_PROFILES_SCANNED = 1_000;
+
+/** Families whose tier is heavy: profile rows, plus built-in families that have no row yet. */
+export async function heavyFamilies(env: { readonly DB: D1Database }): Promise<string[]> {
+  const { results } = await env.DB.prepare("SELECT agent_id, tier FROM agent_profiles LIMIT ?1")
+    .bind(MAX_PROFILES_SCANNED)
+    .all<{ agent_id: string; tier: AgentTier }>();
+  const tiers = new Map<string, AgentTier>(Object.entries(DEFAULT_TIERS));
+  for (const row of results) tiers.set(row.agent_id, row.tier);
+  return [...tiers].filter(([, tier]) => tier === "heavy").map(([family]) => family);
+}
+
 /** Throws forbidden unless `agent` may work on a task of `weight`. */
 export async function assertCanTake(env: { readonly DB: D1Database }, agent: string, weight: TaskWeight, what: string): Promise<AgentTier> {
   const tier = await agentTier(env, agent);

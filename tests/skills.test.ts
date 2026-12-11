@@ -6,6 +6,7 @@ import { MAX_SKILL_BYTES, skillContentSha, validateSkillContent } from "../src/s
 import {
   MAX_PROPOSALS_PER_DAY,
   activateSkillsFromPush,
+  approvalsNeeded,
   compareVersions,
   getSkill,
   listSkills,
@@ -17,6 +18,7 @@ import {
 } from "../src/services/skills";
 import { coordinatorClient } from "../src/index";
 import { setAgentTier } from "../src/services/rebalancer";
+import { heavyFamilies } from "../src/services/tiers";
 import { uniqueSlug } from "./helpers";
 
 /** The real coordinator (AgentCoordinatorDO) serializes skill reconciliation, as in production. */
@@ -311,6 +313,8 @@ describe("propose_skill", () => {
 
 describe("review_skill", () => {
   it("refuses the author's family, a repeated family and a non-heavy reviewer", async () => {
+    // A third heavy family keeps the quorum at 2 for a claude-authored skill, so codex's approval leaves it PROPOSED.
+    await setAgentTier(env, { agent_id: `third${Date.now().toString(36)}`, tier: "heavy" });
     const { name, repo } = await proposed("claude:writer");
     await expect(reviewSkill(env, repo, { name, agent: "claude", verdict: "APPROVED" })).rejects.toEqual(withCode("forbidden"));
     await reviewSkill(env, repo, { name, agent: "codex", verdict: "APPROVED" });
@@ -510,6 +514,40 @@ describe("review_skill", () => {
     p.pushToPr(p.pr, [{ path: p.path, content: p.content + "tampered\n" }]);
     await expect(reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" })).rejects.toEqual(withCode("conflict"));
     expect(p.comments).toHaveLength(0);
+  });
+
+  it("needs two approvals from distinct non-author heavy families, or one when only one such family exists", () => {
+    expect(approvalsNeeded(["claude", "codex"], "grok")).toBe(2);
+    expect(approvalsNeeded(["claude", "codex", "qwen"], "claude")).toBe(2);
+    expect(approvalsNeeded(["claude", "codex"], "claude")).toBe(1);
+    expect(approvalsNeeded(["claude", "codex", "codex"], "claude")).toBe(1);
+    // Nobody else can review: the quorum is not lowered to zero.
+    expect(approvalsNeeded(["claude"], "claude")).toBe(2);
+    expect(approvalsNeeded([], "grok")).toBe(2);
+  });
+
+  it("approves with one review when the reviewer's family is the only heavy one besides the author's", async () => {
+    for (const family of await heavyFamilies(env)) {
+      if (family !== "claude" && family !== "codex") await setAgentTier(env, { agent_id: family, tier: "light" });
+    }
+    const p = await proposed("claude:writer");
+    expect(p.result.pullRequest).toBeDefined();
+    const only = await reviewSkill(env, p.repo, { name: p.name, agent: "codex", verdict: "APPROVED" });
+    expect(only.skill.status).toBe("APPROVED");
+    const head = (await p.repo.getPullRequestHead(p.pr)).headSha;
+    expect(p.comments).toHaveLength(1);
+    expect(p.comments[0]?.body.split("\n")[0]).toBe(`devflow-review: APPROVED ${head} by codex`);
+    // Still not active before the operator merges.
+    expect(await listSkills(env)).not.toContainEqual(expect.objectContaining({ name: p.name }));
+  });
+
+  it("a non-heavy family still cannot approve when the quorum is one", async () => {
+    for (const family of await heavyFamilies(env)) {
+      if (family !== "claude" && family !== "codex") await setAgentTier(env, { agent_id: family, tier: "light" });
+    }
+    const { name, repo } = await proposed("claude:writer");
+    await expect(reviewSkill(env, repo, { name, agent: "antigravity", verdict: "APPROVED" })).rejects.toEqual(withCode("forbidden"));
+    await expect(reviewSkill(env, repo, { name, agent: "claude:other", verdict: "APPROVED" })).rejects.toEqual(withCode("forbidden"));
   });
 
   it("a promoted family can review", async () => {

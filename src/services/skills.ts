@@ -1,7 +1,8 @@
 /**
  * Lifecycle of agent-proposed skills (docs/SPEC.md "Camadas de agentes, checkpoints e skills (v2)",
  * task 19): PROPOSED -> APPROVED (two heavy reviewers of distinct families, none from the author's
- * family) -> ACTIVE (operator merged the PR and main has the approved content) -> REVOKED.
+ * family; one when only one heavy family other than the author's exists, see requiredApprovals)
+ * -> ACTIVE (operator merged the PR and main has the approved content) -> REVOKED.
  * Any agent revokes immediately. The server never writes to the default branch: proposals and
  * removals go through a work branch and a pull request (GitHubClient refuses the default branch).
  */
@@ -11,13 +12,28 @@ import { agentId, oneOf, optString, reqString, ServiceError } from "./errors";
 import { prNumberInRepo } from "./review";
 import { parseVerdict, TRUSTED_ASSOCIATIONS } from "../../scripts/release-gate-core";
 import { skillContentSha, skillNameFromPath, skillPath, validateSkillContent, validateSkillName } from "./skill-format";
-import { agentFamily, assertHeavy } from "./tiers";
+import { agentFamily, assertHeavy, heavyFamilies } from "./tiers";
 import type { CoordinatorApi, WorkflowEnv } from "./workflow";
 
 const log = logger.child({ component: "skills" });
 
 export const MAX_PROPOSALS_PER_DAY = 5;
 export const REQUIRED_APPROVALS = 2;
+
+/**
+ * Approvals a proposal by `authorFamily` needs, given the heavy families: REQUIRED_APPROVALS from
+ * distinct non-author families, lowered to 1 when only one such family exists, so a proposal can
+ * still be approved; the operator's merge is then the second check. With none it stays at
+ * REQUIRED_APPROVALS: nobody can approve. Lowering a tier never undoes a recorded approval.
+ */
+export function approvalsNeeded(heavy: readonly string[], authorFamily: string): number {
+  const eligible = new Set(heavy.filter((family) => family !== authorFamily)).size;
+  return eligible === 0 ? REQUIRED_APPROVALS : Math.min(REQUIRED_APPROVALS, eligible);
+}
+
+export async function requiredApprovals(env: WorkflowEnv, authorAgent: string): Promise<number> {
+  return approvalsNeeded(await heavyFamilies(env), agentFamily(authorAgent));
+}
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MAX_RATIONALE = 4_000;
 const MAX_FEEDBACK = 8_000;
@@ -200,12 +216,13 @@ export async function proposeSkill(
   try {
     await repo.createBranch(branch);
     await repo.commitFiles({ branch, message: `feat(skills): propose ${name} v${meta.version}`, files: [{ path: skillPath(name), content }] });
+    const needed = await requiredApprovals(env, agent);
     const body = [
       `Skill proposta por \`${agent}\` pelo devflow (\`propose_skill\`).`,
       "",
       rationale ?? "",
       "",
-      `Precisa de ${REQUIRED_APPROVALS} aprovações (\`review_skill\`) de agentes heavy de famílias distintas da de \`${agentFamily(agent)}\`. O PR deve mudar só \`${skillPath(name)}\`, com o conteúdo proposto (sha256 \`${sha}\`); só vira ACTIVE após o merge do operador.`,
+      `Precisa de ${needed} ${needed === 1 ? "aprovação" : "aprovações"} (\`review_skill\`) de agentes heavy de famílias distintas da de \`${agentFamily(agent)}\` (o número segue as famílias heavy no momento de cada revisão). O PR deve mudar só \`${skillPath(name)}\`, com o conteúdo proposto (sha256 \`${sha}\`); só vira ACTIVE após o merge do operador.`,
     ].join("\n");
     pr = await repo.openPullRequest({ head: branch, title: `skill: ${name} v${meta.version}`, body });
     const updated = await env.DB.prepare(`UPDATE skills SET branch_name = ?1, pr_url = ?2, updated_at = ?3 WHERE id = ?4 RETURNING ${COLUMNS}`)
@@ -399,7 +416,8 @@ export async function reviewSkill(
 
   const next = [...reviews, { agent, family: agentFamily(agent), verdict, feedback, at: Date.now() }];
   const approvals = new Set(next.filter((r) => r.verdict === "APPROVED").map((r) => r.family)).size;
-  const status = verdict !== "APPROVED" ? "REJECTED" : approvals >= REQUIRED_APPROVALS ? "APPROVED" : "PROPOSED";
+  const needed = verdict === "APPROVED" ? await requiredApprovals(env, row.author_agent) : REQUIRED_APPROVALS;
+  const status = verdict !== "APPROVED" ? "REJECTED" : approvals >= needed ? "APPROVED" : "PROPOSED";
   // Optimistic: only applies if nobody reviewed in between (same reviews_json).
   const updated = await env.DB.prepare(
     `UPDATE skills SET status = ?1, reviews_json = ?2, updated_at = ?3
@@ -408,7 +426,7 @@ export async function reviewSkill(
     .bind(status, JSON.stringify(next), Date.now(), row.id, row.reviews_json)
     .first<SkillRow>();
   if (updated === null) throw new ServiceError("conflict", `skill '${name}' changed while it was being reviewed; retry`);
-  log.info("skills.reviewed", { name, version: row.version, agent, verdict, status });
+  log.info("skills.reviewed", { name, version: row.version, agent, verdict, status, approvals, needed });
   if (status === "PROPOSED" || number === null) return { skill: toSkill(updated), comment: null, commentError: null, activated: false };
 
   let comment: { url: string } | null = null;
