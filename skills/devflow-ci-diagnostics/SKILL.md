@@ -1,7 +1,7 @@
 ---
 name: devflow-ci-diagnostics
 description: "Diagnose a failed DevFlow CI check from run metadata, a log excerpt, or a changed workflow."
-version: 1.0.0
+version: 1.0.1
 author_agent: codex
 ---
 
