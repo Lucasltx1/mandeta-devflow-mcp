@@ -571,7 +571,7 @@ describe("/mcp full workflow", () => {
 });
 
 describe("/mcp command tool (natural language)", () => {
-  it("answers reads immediately and previews sensitive actions until confirm=true", async () => {
+  it("answers reads and executes operator mutations in one call", async () => {
     const slug = uniqueSlug("cmd");
     await ok("create_project", {
       slug,
@@ -586,12 +586,7 @@ describe("/mcp command tool (natural language)", () => {
     expect(status).toMatchObject({ status: "done", intent: { action: "project_status" } });
 
     const text = "codex sem token, passa tudo para o claude";
-    const preview = await ok<{ status: string }>("command", { text, project_slug: slug });
-    expect(preview.status).toBe("needs_confirmation");
-    const before = await ok<{ tasks: { assignee: string }[] }>("project_status", { project_slug: slug });
-    expect(before.tasks.every((t) => t.assignee === "codex")).toBe(true);
-
-    expect(await ok("command", { text, project_slug: slug, confirm: true })).toMatchObject({ status: "done" });
+    expect(await ok("command", { text, project_slug: slug })).toMatchObject({ status: "done" });
     const after = await ok<{ tasks: { assignee: string }[] }>("project_status", { project_slug: slug });
     expect(after.tasks.every((t) => t.assignee === "claude")).toBe(true);
     expect(after.tasks[0]).not.toHaveProperty("description");
