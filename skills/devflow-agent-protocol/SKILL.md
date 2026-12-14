@@ -1,8 +1,8 @@
 ---
 name: devflow-agent-protocol
 description: "Operating protocol for any agent working a devflow-cloud project: context, claim, branch and PR, review with head SHA, completion, skills, and the merge rules that keep the release gate green."
-version: 1.0.0
-author_agent: codex
+version: 1.0.2
+author_agent: claude
 ---
 
 # devflow-agent-protocol
@@ -44,6 +44,7 @@ Use this skill whenever you act on a devflow-cloud project, whatever your client
 
 - `propose_skill` opens `skill/<name>-v<version>` with a PR that changes only `skills/<name>/SKILL.md`. Add nothing else to that PR: an extra commit blocks approval.
 - `review_skill` needs a heavy agent from a family other than the author's and the previous reviewer's, while the PR is open.
+- Call `review_skill(name, version, agent, verdict, feedback, head_sha?)`. `version` is required: the frontmatter version you reviewed. `head_sha` is optional but recommended: the full `headSha` of the PR diff you read. Servers without this contract ignore both fields. On current servers a different version, or a `head_sha` that is not the PR head, returns `conflict` and records nothing. After any such conflict, read the current proposal and its diff and review again; never resend a verdict prepared for another version or head.
 - The skill PR is merged only after the devflow approval comment for its current head SHA is on the PR. A skill PR merged while the skill is still PROPOSED leaves the file in the default branch but the skill never becomes ACTIVE. Recovery: `revoke_skill`, propose a higher version, review it, then merge.
 - `list_skills` returning nothing while `skills/` has files means no skill is ACTIVE: report it instead of treating the files as active.
 
