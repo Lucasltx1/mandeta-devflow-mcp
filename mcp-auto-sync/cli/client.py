@@ -4,6 +4,8 @@ from typing import Any
 
 import httpx
 
+from .config import ALLOWED_AGENTS, validate_profile
+
 
 class CloudClient:
     def __init__(self, base_url: str, token: str, timeout: float = 15.0) -> None:
@@ -21,26 +23,30 @@ class CloudClient:
             return resp.json()
 
     def get_templates(self, profile: str = "default") -> dict[str, str]:
+        valid_profile = validate_profile(profile)
         with httpx.Client(base_url=self.base_url, timeout=self.timeout) as client:
-            resp = client.get(f"/v1/profiles/{profile}/templates", headers=self._headers())
+            resp = client.get(f"/v1/profiles/{valid_profile}/templates", headers=self._headers())
             resp.raise_for_status()
             payload = resp.json()
-            if isinstance(payload, dict) and "templates" in payload:
-                items = payload["templates"]
-                if isinstance(items, list):
-                    return {item["agent_family"]: item["content_md"] for item in items}
-                if isinstance(items, dict):
-                    return {str(k): str(v) for k, v in items.items()}
-            if isinstance(payload, list):
-                return {item["agent_family"]: item["content_md"] for item in payload}
-            if isinstance(payload, dict):
-                return {str(k): str(v) for k, v in payload.items()}
+        if not isinstance(payload, dict) or not isinstance(payload.get("templates"), dict):
             raise ValueError("Unexpected templates response format")
 
+        result: dict[str, str] = {}
+        for agent, entry in payload["templates"].items():
+            if agent not in ALLOWED_AGENTS:
+                continue
+            if not isinstance(entry, dict) or not isinstance(entry.get("content_md"), str):
+                raise ValueError(f"Invalid template entry for '{agent}'")
+            result[agent] = entry["content_md"]
+        return result
+
     def push_template(self, agent_family: str, content_md: str, profile: str = "default") -> dict[str, Any]:
+        if agent_family not in ALLOWED_AGENTS:
+            raise ValueError(f"Unsupported agent family: {agent_family}")
+        valid_profile = validate_profile(profile)
         with httpx.Client(base_url=self.base_url, timeout=self.timeout) as client:
             resp = client.put(
-                f"/v1/profiles/{profile}/templates/{agent_family}",
+                f"/v1/profiles/{valid_profile}/templates/{agent_family}",
                 headers=self._headers(),
                 json={"content_md": content_md},
             )
