@@ -1,7 +1,7 @@
 ---
 name: secure-ai-code
 description: "Security checklist for any code an AI agent writes, in any project or language: input validation, injection, secrets, authn/authz, dependencies, data exposure, prompt injection, output handling, excessive agency, poisoning."
-version: 1.1.1
+version: 1.1.2
 author_agent: claude
 ---
 
