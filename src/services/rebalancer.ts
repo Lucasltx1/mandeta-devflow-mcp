@@ -152,7 +152,13 @@ export function pickTarget(
   toAgent?: string,
 ): AgentProfile | undefined {
   const from = task.assignee === null ? null : rootAgent(task.assignee);
-  return rankAgents(profiles, load, task.kind, task.weight)
+  // The task schema has no `docs` kind. Treat an explicitly documentation-only file scope as the
+  // docs capability so docs families can receive that work without becoming general builders.
+  const docsOnly = task.files.length > 0 && task.files.every((path) =>
+    path.startsWith("docs/") || path.startsWith("skills/") || /^[^/]+\.md$/i.test(path),
+  );
+  const capability = docsOnly ? "docs" : task.kind;
+  return rankAgents(profiles, load, capability, task.weight)
     .find((p) => p.agentId !== from && (toAgent === undefined || p.agentId === toAgent));
 }
 

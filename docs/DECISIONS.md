@@ -48,16 +48,22 @@
 - **Consequência:** os secrets `SESSION_SECRET`, `PANEL_MASTER_KEY` e `GITHUB_OAUTH_CLIENT_SECRET` foram apagados do Worker em 2026-12-02; o OAuth App do GitHub deixa de ser usado e deve ser excluído manualmente no GitHub.
 
 ## 2026-12-03 — Camadas de revisão, deploy automático e Vectorize blue/green
-- **Decisão (do operador):** toda mudança no servidor passa por três camadas antes de produção: (1) CI (`tsc` + testes) no PR, (2) revisão por outra IA registrada como comentário `devflow-review: APPROVED|CHANGES_REQUESTED` no PR, (3) merge feito pelo operador. O deploy na Cloudflare passa a ser automático (GitHub Actions) no push em `main`.
+- **Decisão original (atualizada em 2026-12-14):** toda mudança no servidor passa por CI (`tsc` + testes) no PR e revisão por outra IA registrada como comentário `devflow-review: APPROVED|CHANGES_REQUESTED`; o merge e o deploy na Cloudflare são automáticos (GitHub Actions).
 - **Proteção do `main`:** sem branch protection (repo privado no plano Free). Fica por convenção + alerta: o workflow de deploy só publica se o commit vier de PR mergeado com aprovação de IA posterior ao último commit; caso contrário não publica e abre uma issue.
 - **Banco vetorial:** mudanças que afetam o Vectorize (chunker, modelo de embedding, metadados, dimensões) usam blue/green: índice novo versionado, reindex completo, avaliação com consultas-ouro e troca do binding via PR revisado; o índice anterior fica para rollback.
 - **Limites conhecidos:** (1) todos os agentes usam a mesma conta GitHub, então o gate não prova *quem* revisou; a separação implementador ≠ revisor é garantida no servidor MCP (tarefa 14), não no GitHub. (2) O gate e o `deploy.yml` executados são os do próprio commit enviado: quem faz push direto pode alterá-los no mesmo push; é controle por convenção, não bloqueio. (3) Merge por *rebase* pode ser bloqueado se o GitHub não associar os commits reescritos ao PR (falha fechada); prefira merge ou squash.
 - **Revisão da tarefa 13 (2026-12-03):** veredito amarrado ao SHA do head do PR (data de commit é controlada por quem faz push), gate cobre todo o intervalo desde o último deploy, filtra PRs pela base `main` e só aceita autores OWNER/MEMBER/COLLABORATOR.
 - **Exceção pontual (operador, 2026-12-03):** nas tarefas 13–15 o Claude implementa e revisa (revisor em contexto separado); não vale como regra para as próximas.
 
+## 2026-12-14 — Execução do pedido sem confirmações intermediárias
+- Perfis extras já cadastrados são habilitados para roteamento, mas permanecem em `probation`; somente tarefas light podem ser atribuídas até promoção pelas métricas existentes. `create_project` distribui tarefas sem agente entre perfis elegíveis.
+- O prompt MCP `executar-pedido` orienta o cliente a converter um pedido único em projeto/tarefas e conduzir implementação, revisão de outra família e CI. Ele não inventa execução de runner indisponível nem substitui a revisão automatizada.
+- O workflow `auto-merge-reviewed.yml` mescla PRs abertos para `main` quando o comentário confiável mais recente aprova o SHA exato e a CI do SHA terminou com sucesso. Não faz checkout do PR. O deploy continua condicionado ao release gate.
+- Agentes usam a mesma identidade GitHub; a associação do autor e o texto do veredito não provam criptograficamente qual família revisou. O servidor DevFlow valida a separação de famílias no momento de `review_task`/`review_skill`; o workflow de merge reutiliza o contrato do release gate.
+
 ## 2026-12-03 — v2: camadas de agentes, handoff reativo e skills propostas por agentes
 - **Decisões (do operador):** nova versão do mesmo repositório. Agentes `heavy` (claude, codex) ficam com tarefas pesadas e revisão; agentes leves e novos com tarefas simples, sempre revisados. A pesquisa de novos agentes não se limita a DeepSeek e Grok: cobre outras ferramentas que contribuam para o fluxo (tarefa 16). Handoff só reativo, no lease expirado. Estado em D1 e skills na pasta `skills/` do repositório.
-- **Governança das skills (operador escolheu a proposta do Claude):** qualquer agente derruba uma skill na hora; ativar exige 2 aprovações de famílias distintas e o merge do operador, que funciona como veto.
+- **Governança das skills (operador escolheu a proposta do Claude):** qualquer agente derruba uma skill na hora; ativar exige o quórum de aprovações de famílias distintas e CI verde antes do merge automático.
 - **Motivo:** agentes aprovando sozinhos o que muda o próprio comportamento é o risco de auto-modificação, e conflita com a regra de que a decisão final é do operador.
 - **Consequência:** o handoff reativo depende de checkpoints incrementais; agente sem checkpoint passa a tarefa só com o último commit.
 

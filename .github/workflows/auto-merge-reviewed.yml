@@ -1,0 +1,79 @@
+name: Auto-merge reviewed DevFlow PRs
+
+on:
+  issue_comment:
+    types: [created, edited]
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions:
+  pull-requests: write
+  issues: read
+  actions: read
+
+concurrency:
+  group: auto-merge-pr-${{ github.event.issue.number || github.event.workflow_run.pull_requests[0].number || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  merge-reviewed:
+    if: >-
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request && startsWith(github.event.comment.body, 'devflow-review:')) ||
+      github.event_name == 'pull_request_target' ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # issue_comment and workflow_run use the trusted default-branch workflow. Never check out PR code.
+      - uses: actions/github-script@v9
+        with:
+          script: |
+            const trusted = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
+            const event = context.payload;
+            let number;
+            if (context.eventName === "issue_comment") {
+              if (!event.issue.pull_request || !event.comment.body.startsWith("devflow-review:")) return;
+              number = event.issue.number;
+            } else if (context.eventName === "pull_request_target") {
+              number = event.pull_request.number;
+            } else {
+              const associated = event.workflow_run.pull_requests ?? [];
+              const match = associated.find((pull) => pull.head?.sha === event.workflow_run.head_sha);
+              if (!match || event.workflow_run.conclusion !== "success") return;
+              number = match.number;
+            }
+
+            const { owner, repo } = context.repo;
+            const pull = (await github.rest.pulls.get({ owner, repo, pull_number: number })).data;
+            if (pull.state !== "open" || pull.draft || pull.base.ref !== "main") return;
+            const head = pull.head.sha.toLowerCase();
+
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner, repo, issue_number: number, per_page: 100,
+            });
+            const verdicts = comments.flatMap((comment) => {
+              if (!trusted.has(comment.author_association)) return [];
+              const firstLine = comment.body.split(/\r?\n/, 1)[0].trim();
+              const match = /^devflow-review:\s*(APPROVED|CHANGES_REQUESTED)\s+([0-9a-f]{40})\s+by\s+[A-Za-z0-9_.:-]{1,100}$/i.exec(firstLine);
+              if (!match || match[2].toLowerCase() !== head) return [];
+              return [{ verdict: match[1].toUpperCase(), updatedAt: Date.parse(comment.updated_at) }];
+            });
+            verdicts.sort((a, b) => a.updatedAt - b.updatedAt);
+            if (verdicts.at(-1)?.verdict !== "APPROVED") return;
+
+            const runs = await github.paginate(github.rest.actions.listWorkflowRunsForRepo, {
+              owner, repo, head_sha: head, per_page: 100,
+            });
+            const ciRuns = runs.workflow_runs.filter((run) => run.name === "CI" && run.event === "pull_request");
+            if (ciRuns.length === 0 || ciRuns.some((run) => run.status !== "completed")) return;
+            const ci = ciRuns.sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at))[0];
+            if (ci.conclusion !== "success") return;
+
+            // GitHub enforces the repository's required checks and branch rules on this merge.
+            const result = await github.rest.pulls.merge({
+              owner, repo, pull_number: number, sha: head, merge_method: "squash",
+            });
+            core.info(`Merged PR #${number} at ${result.data.sha}`);

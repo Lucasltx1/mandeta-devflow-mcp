@@ -44,7 +44,7 @@ Rode na ordem. Se algum passo falhar, pare e vá para a seção 4.
 4. **Turno ponta a ponta:** atribua ao `hermes` uma tarefa light de teste e rode `gh workflow run hermes-agent-run.yml --ref main -f task=<seq>`. Para uma tarefa de outro projeto, acrescente `-f project=<slug>`; o slug é validado antes da execução.
    - O log do passo "Run one Hermes turn" precisa mostrar `DELIVERED <seq> <pr_url>`.
    - `project_status` precisa mostrar a tarefa em `REVIEW` com `implementedBy: "hermes"`, e o PR precisa vir da branch `hermes/<projeto>-<seq>` da tarefa contra `main`. O relatório cita o `verify` da tarefa e diz que o Hermes não o executou.
-   - Outra família revisa com `review_task`; o merge continua com o operador.
+   - Outra família revisa com `review_task`; com CI verde, o merge é automático para o SHA aprovado.
    - `BLOCKED ...`, `NO_TASK ...` ou exit diferente de 0 contam como falha do turno.
    - Se o turno parar no meio (por exemplo, o prazo de 30 minutos do job), a tarefa fica `IN_PROGRESS` até o lease vencer. Limpe a tarefa de teste para não deixar o lease aberto até expirar: `update_task(project_slug=..., task=<seq>, assignee="claude", reset=true)`. O reset deixa a tarefa PENDING e sem claim. Para concluí-la com a evidência, faça primeiro `claim_task(project_slug=..., agent="claude", task=<seq>)` e só depois `complete_task` como `claude`; sem o claim, `complete_task` responde `conflict`. Também dá para deixá-la PENDING para o próximo healthcheck.
 5. **Só no caminho Worker:** confira estes três sinais.
