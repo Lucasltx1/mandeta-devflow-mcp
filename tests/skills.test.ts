@@ -430,21 +430,38 @@ describe("review_skill", () => {
       expect(p.comments).toHaveLength(0);
     });
 
-    /** A repo whose PR receives a push right after the first head read: the push lands mid-review. */
-    const pushAfterFirstHeadRead = (p: Awaited<ReturnType<typeof proposed>>): SkillRepoPort & SkillFileReader => {
-      let pushed = false;
+    /** A repo whose PR receives a push right after head read number `after`: the push lands mid-review. */
+    const pushAfterHeadRead = (p: Awaited<ReturnType<typeof proposed>>, after: number): SkillRepoPort & SkillFileReader => {
+      let reads = 0;
       return {
         ...p.repo,
         getPullRequestHead: async (number) => {
           const head = await p.repo.getPullRequestHead(number);
-          if (!pushed) {
-            pushed = true;
-            p.pushToPr(p.pr, [{ path: p.path, content: p.content }]);
-          }
+          reads += 1;
+          if (reads === after) p.pushToPr(p.pr, [{ path: p.path, content: p.content }]);
           return head;
         },
       };
     };
+    const pushAfterFirstHeadRead = (p: Awaited<ReturnType<typeof proposed>>) => pushAfterHeadRead(p, 1);
+
+    // verifiedHead reads the head twice; a push after the 2nd read used to reach the UPDATE unseen.
+    it.each([
+      ["the first approval", false],
+      ["the approval that completes the quorum", true],
+    ])("refuses %s when the PR moves after the head was verified and changes nothing", async (_label, second) => {
+      const p = await proposed();
+      if (second) await reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "claude", verdict: "APPROVED" });
+      const reviewer = second ? "codex:security" : "claude";
+      const reviewed = (await p.repo.getPullRequestHead(p.pr)).headSha;
+      const before = await stateOf(p.name);
+      const comments = p.comments.length;
+      const racing = pushAfterHeadRead(p, 2);
+      await expect(reviewSkill(env, racing, { name: p.name, version: "1.0.0", agent: reviewer, verdict: "APPROVED" })).rejects.toEqual(withCode("conflict"));
+      expect((await p.repo.getPullRequestHead(p.pr)).headSha).not.toBe(reviewed);
+      expect(await stateOf(p.name)).toEqual(before);
+      expect(p.comments).toHaveLength(comments);
+    });
 
     it.each([
       ["CHANGES_REQUESTED", "falta exemplo"],
