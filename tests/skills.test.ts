@@ -430,6 +430,70 @@ describe("review_skill", () => {
       expect(p.comments).toHaveLength(0);
     });
 
+    /** A repo whose PR receives a push right after the first head read: the push lands mid-review. */
+    const pushAfterFirstHeadRead = (p: Awaited<ReturnType<typeof proposed>>): SkillRepoPort & SkillFileReader => {
+      let pushed = false;
+      return {
+        ...p.repo,
+        getPullRequestHead: async (number) => {
+          const head = await p.repo.getPullRequestHead(number);
+          if (!pushed) {
+            pushed = true;
+            p.pushToPr(p.pr, [{ path: p.path, content: p.content }]);
+          }
+          return head;
+        },
+      };
+    };
+
+    it.each([
+      ["CHANGES_REQUESTED", "falta exemplo"],
+      ["REJECTED", "fora de escopo"],
+    ])("refuses a %s when the PR moves after its head was checked and changes nothing", async (verdict, feedback) => {
+      const p = await proposed();
+      const reviewed = (await p.repo.getPullRequestHead(p.pr)).headSha;
+      const before = await stateOf(p.name);
+      const racing = pushAfterFirstHeadRead(p);
+      await expect(reviewSkill(env, racing, { name: p.name, version: "1.0.0", agent: "claude", verdict, feedback, head_sha: reviewed })).rejects.toEqual(withCode("conflict"));
+      expect((await p.repo.getPullRequestHead(p.pr)).headSha).not.toBe(reviewed);
+      expect(await stateOf(p.name)).toEqual(before);
+      expect(p.comments).toHaveLength(0);
+    });
+
+    it("undoes a negative verdict when the head cannot be read again after recording it", async () => {
+      const p = await proposed();
+      const reviewed = (await p.repo.getPullRequestHead(p.pr)).headSha;
+      const before = await stateOf(p.name);
+      let reads = 0;
+      const flaky: SkillRepoPort & SkillFileReader = {
+        ...p.repo,
+        getPullRequestHead: async (number) => {
+          reads += 1;
+          if (reads > 1) throw new Error("GitHub unavailable");
+          return p.repo.getPullRequestHead(number);
+        },
+      };
+      await expect(reviewSkill(env, flaky, { name: p.name, version: "1.0.0", agent: "claude", verdict: "REJECTED", feedback: "fora de escopo", head_sha: reviewed })).rejects.toEqual(withCode("conflict"));
+      expect(await stateOf(p.name)).toEqual(before);
+      expect(p.comments).toHaveLength(0);
+    });
+
+    it("a negative verdict bound to a head cites that head in its PR comment", async () => {
+      const p = await proposed();
+      const reviewed = (await p.repo.getPullRequestHead(p.pr)).headSha;
+      const res = await reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "claude", verdict: "CHANGES_REQUESTED", feedback: "falta exemplo", head_sha: reviewed });
+      expect(res.skill.status).toBe("REJECTED");
+      expect(p.comments).toHaveLength(1);
+      expect(p.comments[0]?.body.split("\n")[0]).toBe(`devflow-review: CHANGES_REQUESTED ${reviewed} by claude`);
+    });
+
+    it("a negative verdict without head_sha is still recorded when the PR moves", async () => {
+      const p = await proposed();
+      const racing = pushAfterFirstHeadRead(p);
+      const res = await reviewSkill(env, racing, { name: p.name, version: "1.0.0", agent: "claude", verdict: "REJECTED", feedback: "fora de escopo" });
+      expect(res.skill.status).toBe("REJECTED");
+    });
+
     it("refuses a resent approval for a head the reviewer did not see", async () => {
       const p = await approved();
       const comments = p.comments.length;

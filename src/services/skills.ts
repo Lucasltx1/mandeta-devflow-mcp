@@ -305,6 +305,29 @@ function assertReviewedHead(number: number, reviewed: string, current: string): 
   }
 }
 
+/**
+ * Re-reads the PR head after a negative verdict was recorded. If it is no longer the reviewed head,
+ * the verdict is undone (only if nothing changed the row since) and the review is refused.
+ */
+async function confirmHeadOrRevert(
+  env: WorkflowEnv, repo: SkillRepoPort, number: number, reviewed: string, before: SkillRow, after: SkillRow,
+): Promise<void> {
+  // A failed read cannot confirm the head: fail closed and undo the verdict as for a moved head.
+  const current = await repo.getPullRequestHead(number).then((h) => h.headSha, (error: unknown) => `unknown (${errorMessage(error)})`);
+  if (current.toLowerCase() === reviewed) return;
+  const reverted = await env.DB.prepare(
+    `UPDATE skills SET status = ?1, reviews_json = ?2, updated_at = ?3
+      WHERE id = ?4 AND status = ?5 AND reviews_json = ?6 RETURNING id`,
+  )
+    .bind(before.status, before.reviews_json, before.updated_at, before.id, after.status, after.reviews_json)
+    .first<{ id: number }>();
+  log.warn("skills.review_head_moved", { name: before.name, pr: number, reviewed, current, reverted: reverted !== null });
+  if (reverted === null) {
+    throw new ServiceError("conflict", `PR #${number} moved to ${current} after the review of ${reviewed}, and the verdict could not be undone; check skill '${before.name}'`);
+  }
+  throw new ServiceError("conflict", `PR #${number} head moved to ${current} while reviewing ${reviewed}; the verdict was not recorded, review the current head`);
+}
+
 type PrComment = Awaited<ReturnType<SkillRepoPort["listPrComments"]>>[number];
 
 /**
@@ -456,13 +479,15 @@ export async function reviewSkill(
     .bind(status, JSON.stringify(next), Date.now(), row.id, row.reviews_json)
     .first<SkillRow>();
   if (updated === null) throw new ServiceError("conflict", `skill '${name}' changed while it was being reviewed; retry`);
+  // A negative verdict reads the head once, so a push may land between that read and the UPDATE.
+  if (verdict !== "APPROVED" && headSha !== null && number !== null) await confirmHeadOrRevert(env, repo, number, headSha, row, updated);
   log.info("skills.reviewed", { name, version: row.version, agent, verdict, status, approvals, needed });
   if (status === "PROPOSED" || number === null) return { skill: toSkill(updated), comment: null, commentError: null, activated: false };
 
   let comment: { url: string } | null = null;
   let commentError: string | null = null;
   try {
-    const sha = approvedHead ?? (await repo.getPullRequestHead(number)).headSha;
+    const sha = approvedHead ?? headSha ?? (await repo.getPullRequestHead(number)).headSha;
     comment = await repo.commentPr(number, verdictCommentBody(row, status, sha, next, feedback));
   } catch (error) {
     log.warn("skills.review_comment_failed", { name, pr: number, error });
