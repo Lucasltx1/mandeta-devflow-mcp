@@ -64,7 +64,7 @@
 ## 2026-12-03 — v2: camadas de agentes, handoff reativo e skills propostas por agentes
 - **Decisões (do operador):** nova versão do mesmo repositório. Agentes `heavy` (claude, codex) ficam com tarefas pesadas e revisão; agentes leves e novos com tarefas simples, sempre revisados. A pesquisa de novos agentes não se limita a DeepSeek e Grok: cobre outras ferramentas que contribuam para o fluxo (tarefa 16). Handoff só reativo, no lease expirado. Estado em D1 e skills na pasta `skills/` do repositório.
 - **Governança das skills (operador escolheu a proposta do Claude):** qualquer agente derruba uma skill na hora; ativar exige o quórum de aprovações de famílias distintas e CI verde antes do merge automático.
-- **Motivo:** agentes aprovando sozinhos o que muda o próprio comportamento é o risco de auto-modificação, e conflita com a regra de que a decisão final é do operador.
+- **Motivo atualizado:** agentes não podem aprovar a própria mudança; quórum de famílias distintas e CI verde são os controles independentes antes do merge automático.
 - **Consequência:** o handoff reativo depende de checkpoints incrementais; agente sem checkpoint passa a tarefa só com o último commit.
 
 ## 2026-12-03 — Tarefa 16: agentes candidatos a clientes do `/mcp`
