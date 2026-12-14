@@ -5,10 +5,10 @@ from datetime import datetime
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Path, status
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from api.auth import require_token
@@ -45,6 +45,14 @@ class TemplateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     content_md: str = Field(min_length=1, max_length=MAX_CONTENT_LENGTH)
+
+    @field_validator("content_md")
+    @classmethod
+    def reject_nul(cls, value: str) -> str:
+        # PostgreSQL text columns cannot store NUL characters.
+        if "\x00" in value:
+            raise ValueError("content_md must not contain NUL characters.")
+        return value
 
 
 class TemplateWriteOut(BaseModel):
@@ -117,6 +125,15 @@ def publish_template(
             is_active=True,
         )
         session.add(template)
+        session.flush()
+        session.refresh(template, attribute_names=["updated_at"])
+        # Build the response before commit so no read happens after publishing.
+        result = TemplateWriteOut(
+            profile=name,
+            agent_family=agent_family,
+            version=template.version,
+            updated_at=template.updated_at,
+        )
         session.commit()
     except IntegrityError:
         session.rollback()
@@ -124,10 +141,12 @@ def publish_template(
         raise HTTPException(
             status.HTTP_409_CONFLICT, detail="Concurrent template update. Retry the request."
         ) from None
+    except SQLAlchemyError as error:
+        # Log only the error type: SQLAlchemy messages carry the bound parameters.
+        session.rollback()
+        logger.error("template_write_failed", extra={"error_type": type(error).__name__})
+        raise HTTPException(
+            status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Template could not be stored."
+        ) from None
 
-    return TemplateWriteOut(
-        profile=name,
-        agent_family=agent_family,
-        version=template.version,
-        updated_at=template.updated_at,
-    )
+    return result
