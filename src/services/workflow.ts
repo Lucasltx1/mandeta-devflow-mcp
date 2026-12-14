@@ -16,6 +16,7 @@ import type {
   ReleaseFileLockResult,
   ReleaseTaskResult,
 } from "../do/coordinator";
+import { CoordinatorInputError, normalizeLockPath } from "../do/coordinator";
 import { logger } from "../logger";
 import {
   ServiceError,
@@ -506,6 +507,7 @@ export async function acquireTaskFileLock(
   input: TaskRef & { agent: unknown; path: unknown; ttl_sec?: unknown },
 ): Promise<Awaited<ReturnType<CoordinatorApi["acquireFileLock"]>>> {
   const agent = agentId(input.agent);
+  const path = lockPath(input.path);
   const ttlSec = input.ttl_sec === undefined ? undefined : reqInt(input.ttl_sec, "ttl_sec", 30, 86_400);
   const project = await getProject(env, input.project_slug);
   const task = await getTask(env, project.id, input.task);
@@ -516,7 +518,30 @@ export async function acquireTaskFileLock(
     });
   }
   // The coordinator checks the lease again, atomically with the insert (the read above may be stale).
-  return coord.acquireFileLock({ path: input.path as string, agent, taskId: task.id, requireHolder: true, ...(ttlSec === undefined ? {} : { ttlSec }) });
+  return coord.acquireFileLock({ path, agent, taskId: task.id, requireHolder: true, ...(ttlSec === undefined ? {} : { ttlSec }) });
+}
+
+/** Agent-facing release: the path is validated here, so a bad path never becomes an error thrown inside the DO. */
+export async function releaseTaskFileLock(
+  coord: CoordinatorApi,
+  input: { agent: unknown; path: unknown },
+): Promise<Awaited<ReturnType<CoordinatorApi["releaseFileLock"]>>> {
+  const agent = agentId(input.agent);
+  return coord.releaseFileLock({ path: lockPath(input.path), agent });
+}
+
+/**
+ * Validates and normalizes a lock path at the service boundary with the coordinator's own rules.
+ * An error thrown by a DO RPC method is logged as uncaught on the DO side even when the caller
+ * handles it (seen in the workers test runtime), so invalid input is refused before the call.
+ */
+function lockPath(raw: unknown): string {
+  try {
+    return normalizeLockPath(raw);
+  } catch (error) {
+    if (error instanceof CoordinatorInputError) throw invalid(error.message);
+    throw error;
+  }
 }
 
 /** The agent must hold the lease (IN_PROGRESS) or be the assignee of an unclaimed task. */
