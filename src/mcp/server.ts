@@ -416,7 +416,7 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
   tools.registerTool(
     "release_file_lock",
     { description: "Libera um lock que o agente detém.", inputSchema: { path: text(PATH_MAX), agent }, annotations: WRITE },
-    (a) => run(() => coord.releaseFileLock(a)),
+    (a) => run(() => workflow.releaseTaskFileLock(coord, a)),
   );
   tools.registerTool(
     "set_agent_quota",

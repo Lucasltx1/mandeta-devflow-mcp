@@ -98,6 +98,47 @@ describe("file locks through the agent boundary", () => {
     expect(held).toMatchObject({ ok: true, lock: { path: "a.ts", holderAgent: "claude" } });
   });
 
+  /** A coordinator that records every lock call, so a test can prove the DO was never reached. */
+  const spyCoord = (h: ReturnType<typeof harness>) => {
+    const calls: string[] = [];
+    const coord: wf.CoordinatorApi = {
+      ...h.coord,
+      acquireFileLock: async (input) => {
+        calls.push(`acquire ${input.path}`);
+        return h.coord.acquireFileLock(input);
+      },
+      releaseFileLock: async (input) => {
+        calls.push(`release ${input.path}`);
+        return h.coord.releaseFileLock(input);
+      },
+    };
+    return { coord, calls };
+  };
+
+  it.each([["../etc/passwd"], ["src/../../x"], ["/"], ["a\u0000b"], [42]])(
+    "refuses the invalid path %j as invalid input before reaching the coordinator",
+    async (path) => {
+      const h = harness();
+      const { slug } = await project(h, [{ title: "A", assignee: "claude" }]);
+      await wf.claimTask(h.env, h.coord, { project_slug: slug, task: 1, agent: "claude" });
+      const { coord, calls } = spyCoord(h);
+      await expect(wf.acquireTaskFileLock(h.env, coord, { project_slug: slug, task: 1, agent: "claude", path })).rejects.toEqual(withCode("invalid_input"));
+      await expect(wf.releaseTaskFileLock(coord, { agent: "claude", path })).rejects.toEqual(withCode("invalid_input"));
+      expect(calls).toEqual([]);
+    },
+  );
+
+  it("sends the normalized path to the coordinator", async () => {
+    const h = harness();
+    const { slug } = await project(h, [{ title: "A", assignee: "claude" }]);
+    await wf.claimTask(h.env, h.coord, { project_slug: slug, task: 1, agent: "claude" });
+    const { coord, calls } = spyCoord(h);
+    const held = await wf.acquireTaskFileLock(h.env, coord, { project_slug: slug, task: 1, agent: "claude", path: " ./src//a.ts/ " });
+    expect(held).toMatchObject({ ok: true, lock: { path: "src/a.ts" } });
+    expect(await wf.releaseTaskFileLock(coord, { agent: "claude", path: "src\\a.ts" })).toMatchObject({ released: true });
+    expect(calls).toEqual(["acquire src/a.ts", "release src/a.ts"]);
+  });
+
   it("are renewed by the heartbeat up to the lease expiry", async () => {
     const h = harness();
     const { slug } = await project(h, [{ title: "A", assignee: "claude" }]);
