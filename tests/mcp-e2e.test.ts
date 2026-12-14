@@ -873,8 +873,14 @@ describe("/mcp agent-bound credentials (MCP_AGENT_TOKENS)", () => {
     expect(heavy.data).toMatchObject({ status: "REVIEW" });
   });
 
+  it("review_skill requires the reviewed version", async () => {
+    const out = await as(CODEX_TOKEN, "review_skill", { name: "some-skill", agent: "codex", verdict: "APPROVED" });
+    expect(out.isError).toBe(true);
+    expect(out.text).toMatch(/version/);
+  });
+
   it("blocks forged skill approvals from another family", async () => {
-    const out = await as(CLAUDE_TOKEN, "review_skill", { name: "some-skill", agent: "codex", verdict: "APPROVED" });
+    const out = await as(CLAUDE_TOKEN, "review_skill", { name: "some-skill", version: "1.0.0", agent: "codex", verdict: "APPROVED" });
     expect(out.isError).toBe(true);
     expect(out.text).toMatch(/^forbidden: /);
   });
