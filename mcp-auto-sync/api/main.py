@@ -12,8 +12,14 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from api.db import get_engine
 from api.routes import templates
 
-# 100 000 characters of Markdown fit with room for JSON escaping.
-MAX_BODY_BYTES = 1_048_576
+# Numeric codes: the named constants differ across the supported Starlette range.
+HTTP_413_TOO_LARGE = 413
+HTTP_422_INVALID = 422
+# A JSON client may escape every supplementary character as a 12-byte
+# surrogate pair (😀), so the limit covers that worst case.
+JSON_BYTES_PER_CHAR = 12
+BODY_OVERHEAD_BYTES = 4_096
+MAX_BODY_BYTES = templates.MAX_CONTENT_LENGTH * JSON_BYTES_PER_CHAR + BODY_OVERHEAD_BYTES
 _TOO_LARGE = "Request body too large."
 
 logger = logging.getLogger(__name__)
@@ -48,7 +54,7 @@ class BodySizeLimitMiddleware:
             if message["type"] == "http.request":
                 received += len(message.get("body", b""))
                 if received > self.max_bytes:
-                    raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, detail=_TOO_LARGE)
+                    raise HTTPException(HTTP_413_TOO_LARGE, detail=_TOO_LARGE)
             return message
 
         await self.app(scope, limited_receive, send)
@@ -56,13 +62,13 @@ class BodySizeLimitMiddleware:
 
 def _too_large() -> JSONResponse:
     logger.warning("request_body_too_large")
-    return JSONResponse({"detail": _TOO_LARGE}, status_code=status.HTTP_413_CONTENT_TOO_LARGE)
+    return JSONResponse({"detail": _TOO_LARGE}, status_code=HTTP_413_TOO_LARGE)
 
 
 async def validation_error_without_input(_: Request, error: RequestValidationError) -> JSONResponse:
     """Return field and reason of each validation error, never the rejected value."""
     detail = [{"loc": item["loc"], "msg": item["msg"], "type": item["type"]} for item in error.errors()]
-    return JSONResponse({"detail": detail}, status_code=status.HTTP_422_UNPROCESSABLE_CONTENT)
+    return JSONResponse({"detail": detail}, status_code=HTTP_422_INVALID)
 
 
 app = FastAPI(title="MCP Auto Sync API", version="0.1.0")

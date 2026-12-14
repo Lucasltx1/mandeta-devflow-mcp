@@ -8,6 +8,7 @@ from uuid import UUID
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from api.db import get_session
@@ -59,12 +60,20 @@ def require_token(
     if not _is_well_formed(token):
         raise _reject("malformed")
 
-    token_id = session.scalar(
-        select(ApiToken.id).where(
-            ApiToken.token_hash == hash_token(token),
-            ApiToken.revoked_at.is_(None),
+    try:
+        token_id = session.scalar(
+            select(ApiToken.id).where(
+                ApiToken.token_hash == hash_token(token),
+                ApiToken.revoked_at.is_(None),
+            )
         )
-    )
+    except SQLAlchemyError as error:
+        # Log only the type: SQLAlchemy messages carry the token hash as a parameter.
+        logger.error("auth_lookup_failed", extra={"error_type": type(error).__name__})
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Authentication is temporarily unavailable.",
+        ) from None
     if token_id is None:
         raise _reject("unknown_or_revoked")
     return token_id
