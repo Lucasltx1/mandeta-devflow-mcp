@@ -236,9 +236,9 @@ describe("/mcp protocol surface", () => {
     expect(await route("other_specialist", ["nano"])).toMatchObject({ route: "native" });
   });
 
-  it("serves the four prompts, with live project data in resumo-projeto", async () => {
+  it("serves the workflow prompts, with live project data in resumo-projeto", async () => {
     const { prompts } = await rpc<{ prompts: { name: string }[] }>("prompts/list");
-    expect(prompts.map((p) => p.name).sort()).toEqual(["buscar-contexto", "handoff-subagente", "redistribuir-ia", "resumo-projeto"]);
+    expect(prompts.map((p) => p.name).sort()).toEqual(["buscar-contexto", "executar-pedido", "handoff-subagente", "redistribuir-ia", "resumo-projeto"]);
     const slug = uniqueSlug("prompt");
     await ok("create_project", { slug, name: "Prompted", tasks: [{ title: "Only task", assignee: "claude" }] });
     const prompt = await rpc<{ messages: { content: { text: string } }[] }>("prompts/get", { name: "resumo-projeto", arguments: { project_slug: slug } });

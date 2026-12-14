@@ -230,7 +230,7 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
       let assignment: unknown = null;
       if (boundAgent === undefined) {
         try {
-          assignment = await rebalanceTasks(env, { project_slug: created.project.slug });
+          assignment = await rebalanceTasks(env, { project_slug: created.project.slug, unassigned_only: true });
         } catch (error) {
           log.error("project.auto_assignment_failed", { project: created.project.slug, error });
           assignment = { error: "automatic assignment failed; retry rebalance_tasks for this project" };
@@ -489,8 +489,8 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
   tools.registerTool(
     "rebalance_tasks",
     {
-      description: "Redistribui tarefas pendentes/bloqueadas para agentes disponíveis e capazes. Use dry_run=true para ver o plano.",
-      inputSchema: { project_slug: project.optional(), from_agent: agent.optional(), to_agent: agent.optional(), dry_run: z.boolean().optional() },
+      description: "Redistribui tarefas pendentes/bloqueadas para agentes disponíveis e capazes. Use unassigned_only=true para atribuir somente tarefas sem responsável, ou dry_run=true para ver o plano.",
+      inputSchema: { project_slug: project.optional(), from_agent: agent.optional(), to_agent: agent.optional(), dry_run: z.boolean().optional(), unassigned_only: z.boolean().optional() },
       annotations: WRITE,
     },
     (a) => run(() => rebalanceTasks(env, a)),
@@ -763,7 +763,7 @@ function registerPrompts(server: McpServer, { env }: McpDeps): void {
 4. Continue o ciclo de implementação, rework, review_task por outra família e CI até cada tarefa terminar ou ficar bloqueada por falta de agente/executor, falha de CI ou informação realmente necessária. Não substitua revisão por autoaprovação. Não espere aprovação humana para ações rotineiras.
 5. Se houver um runner configurado para um agente, acione-o pela ferramenta disponível e acompanhe project_status. Não declare execução de agente cujo runner não esteja configurado.
 6. Ao final, informe o que foi entregue, PRs, CI/revisão, bloqueios e tarefas ainda aguardando runner.`,
-    )),
+    ),
   );
   server.registerPrompt(
     "handoff-subagente",
