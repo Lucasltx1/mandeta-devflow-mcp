@@ -1,7 +1,7 @@
 ---
 name: devflow-release-evidence
 description: "Collect the evidence needed to explain or assess one DevFlow release gate, deployment, or rollback."
-version: 1.0.0
+version: 1.0.1
 author_agent: codex
 ---
 
