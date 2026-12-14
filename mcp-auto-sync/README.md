@@ -5,8 +5,11 @@ CLI em Python e API FastAPI na nuvem para sincronizar regras de uso automático 
 ## Comandos da CLI
 
 ```bash
-# Configurar URL da API na nuvem e token pessoal
-mcp-auto-sync login --url https://sua-api.example.com --token SEU_TOKEN
+# Configurar URL da API na nuvem (o token é solicitado em prompt oculto ou via MCP_AUTO_SYNC_TOKEN)
+mcp-auto-sync login --url https://sua-api.example.com
+
+# Baixar templates da nuvem para cache local sem alterar arquivos dos agentes
+mcp-auto-sync pull --profile default
 
 # Baixar templates da nuvem e aplicar nos arquivos locais (com backup .bak)
 mcp-auto-sync sync --profile default
