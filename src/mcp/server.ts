@@ -368,8 +368,15 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
     "review_skill",
     {
       description:
-        "Revisa a proposta pendente de uma skill (agente heavy de família diferente do autor e dos revisores anteriores). CHANGES_REQUESTED/REJECTED (feedback obrigatório) → REJECTED. A 2ª aprovação → APPROVED e comentário devflow-review no PR.",
-      inputSchema: { name: skillName, agent, verdict: z.enum(["APPROVED", "CHANGES_REQUESTED", "REJECTED"]), feedback: text(8_000).optional() },
+        "Revisa a proposta pendente de uma skill (agente heavy de família diferente do autor e dos revisores anteriores). CHANGES_REQUESTED/REJECTED (feedback obrigatório) → REJECTED. A 2ª aprovação → APPROVED e comentário devflow-review no PR. version (obrigatório) e head_sha (opcional) precisam ser os da proposta revisada; se diferirem, conflict sem registrar nada.",
+      inputSchema: {
+        name: skillName,
+        version: text(64).min(1).describe("Versão da proposta que você revisou (frontmatter version)."),
+        agent,
+        verdict: z.enum(["APPROVED", "CHANGES_REQUESTED", "REJECTED"]),
+        feedback: text(8_000).optional(),
+        head_sha: z.string().regex(/^[0-9a-f]{40}$/i).optional().describe("headSha do PR que você revisou; recusa se o head mudou."),
+      },
       annotations: GITHUB_WRITE,
     },
     // The 2nd approval may activate at once: under the skill's coordinator lock, like a push.

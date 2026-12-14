@@ -205,8 +205,8 @@ type Proposed = Awaited<ReturnType<typeof proposed>>;
 
 async function approved(author = freshAuthor()) {
   const p = await proposed(author);
-  await reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
-  const second = await reviewSkill(env, p.repo, { name: p.name, agent: "codex:security", verdict: "APPROVED" });
+  await reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "claude", verdict: "APPROVED" });
+  const second = await reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "codex:security", verdict: "APPROVED" });
   return { ...p, second };
 }
 
@@ -316,11 +316,11 @@ describe("review_skill", () => {
     // A third heavy family keeps the quorum at 2 for a claude-authored skill, so codex's approval leaves it PROPOSED.
     await setAgentTier(env, { agent_id: `third${Date.now().toString(36)}`, tier: "heavy" });
     const { name, repo } = await proposed("claude:writer");
-    await expect(reviewSkill(env, repo, { name, agent: "claude", verdict: "APPROVED" })).rejects.toEqual(withCode("forbidden"));
-    await reviewSkill(env, repo, { name, agent: "codex", verdict: "APPROVED" });
-    await expect(reviewSkill(env, repo, { name, agent: "codex:security", verdict: "APPROVED" })).rejects.toEqual(withCode("forbidden"));
-    await expect(reviewSkill(env, repo, { name, agent: "antigravity", verdict: "APPROVED" })).rejects.toEqual(withCode("forbidden"));
-    await expect(reviewSkill(env, repo, { name, agent: "deepseek", verdict: "APPROVED" })).rejects.toEqual(withCode("forbidden"));
+    await expect(reviewSkill(env, repo, { name, version: "1.0.0", agent: "claude", verdict: "APPROVED" })).rejects.toEqual(withCode("forbidden"));
+    await reviewSkill(env, repo, { name, version: "1.0.0", agent: "codex", verdict: "APPROVED" });
+    await expect(reviewSkill(env, repo, { name, version: "1.0.0", agent: "codex:security", verdict: "APPROVED" })).rejects.toEqual(withCode("forbidden"));
+    await expect(reviewSkill(env, repo, { name, version: "1.0.0", agent: "antigravity", verdict: "APPROVED" })).rejects.toEqual(withCode("forbidden"));
+    await expect(reviewSkill(env, repo, { name, version: "1.0.0", agent: "deepseek", verdict: "APPROVED" })).rejects.toEqual(withCode("forbidden"));
   });
 
   it("two heavy approvals of distinct families -> APPROVED and the release-gate comment on the verified head", async () => {
@@ -343,7 +343,7 @@ describe("review_skill", () => {
   ])("never approves %s and records nothing", async (_label, tamper) => {
     const p = await proposed();
     tamper(p);
-    await expect(reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" })).rejects.toEqual(withCode("conflict"));
+    await expect(reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "claude", verdict: "APPROVED" })).rejects.toEqual(withCode("conflict"));
     const row = await env.DB.prepare("SELECT status, reviews_json FROM skills WHERE name = ?1").bind(p.name).first();
     expect(row).toEqual({ status: "PROPOSED", reviews_json: "[]" });
     expect(p.comments).toHaveLength(0);
@@ -351,42 +351,128 @@ describe("review_skill", () => {
 
   it("a commit pushed after the 1st approval blocks the 2nd", async () => {
     const p = await proposed();
-    await reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
+    await reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "claude", verdict: "APPROVED" });
     p.pushToPr(p.pr, [{ path: ".github/workflows/deploy.yml", content: "x" }]);
-    await expect(reviewSkill(env, p.repo, { name: p.name, agent: "codex", verdict: "APPROVED" })).rejects.toEqual(withCode("conflict"));
+    await expect(reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "codex", verdict: "APPROVED" })).rejects.toEqual(withCode("conflict"));
     expect(p.comments).toHaveLength(0);
+  });
+
+  describe("binds the verdict to the reviewed proposal", () => {
+    const stateOf = (name: string) =>
+      env.DB.prepare("SELECT version, status, reviews_json FROM skills WHERE name = ?1 AND status IN ('PROPOSED', 'APPROVED')").bind(name).first();
+
+    it("applies a verdict whose version matches the proposal under review", async () => {
+      const p = await proposed();
+      const res = await reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "claude", verdict: "APPROVED" });
+      expect(res.skill).toMatchObject({ version: "1.0.0", status: "PROPOSED" });
+      expect(res.skill.reviews.map((r) => r.family)).toEqual(["claude"]);
+    });
+
+    it.each([
+      ["APPROVED", undefined],
+      ["CHANGES_REQUESTED", "falta exemplo"],
+      ["REJECTED", "fora de escopo"],
+    ])("refuses a %s for another version and changes nothing", async (verdict, feedback) => {
+      const p = await proposed();
+      const before = await stateOf(p.name);
+      await expect(reviewSkill(env, p.repo, { name: p.name, version: "0.9.0", agent: "claude", verdict, feedback })).rejects.toEqual(withCode("conflict"));
+      expect(await stateOf(p.name)).toEqual(before);
+      expect(p.comments).toHaveLength(0);
+    });
+
+    it("a review prepared for a merged version never lands on its successor", async () => {
+      const a = await activeSkill();
+      const v2 = skillMd(a.name, a.author, { version: "1.1.0", body: "Nova versão." });
+      await proposeSkill(env, a.repo, { name: a.name, content: v2, agent: a.author });
+      const comments = a.comments.length;
+      const before = await stateOf(a.name);
+      await expect(reviewSkill(env, a.repo, { name: a.name, version: "1.0.0", agent: "antigravity", verdict: "APPROVED" })).rejects.toEqual(withCode("conflict"));
+      expect(await stateOf(a.name)).toEqual(before);
+      expect(before).toMatchObject({ version: "1.1.0", status: "PROPOSED", reviews_json: "[]" });
+      expect(a.comments).toHaveLength(comments);
+    });
+
+    it("refuses a resent approval for another version", async () => {
+      const p = await approved();
+      const comments = p.comments.length;
+      await expect(reviewSkill(env, p.repo, { name: p.name, version: "2.0.0", agent: "claude", verdict: "APPROVED" })).rejects.toEqual(withCode("conflict"));
+      expect(p.comments).toHaveLength(comments);
+    });
+
+    it.each([
+      ["missing", undefined],
+      ["empty", "  "],
+      ["not a string", 1],
+    ])("refuses a %s version as invalid input", async (_label, version) => {
+      const p = await proposed();
+      await expect(reviewSkill(env, p.repo, { name: p.name, version, agent: "claude", verdict: "APPROVED" })).rejects.toEqual(withCode("invalid_input"));
+      expect(await stateOf(p.name)).toMatchObject({ status: "PROPOSED", reviews_json: "[]" });
+    });
+
+    it("accepts head_sha equal to the verified PR head, in any case", async () => {
+      const p = await proposed();
+      const { headSha } = await p.repo.getPullRequestHead(p.pr);
+      const res = await reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "claude", verdict: "APPROVED", head_sha: headSha.toUpperCase() });
+      expect(res.skill.reviews).toHaveLength(1);
+    });
+
+    it.each([
+      ["APPROVED", undefined],
+      ["CHANGES_REQUESTED", "falta exemplo"],
+    ])("refuses a %s for a head the reviewer did not see and changes nothing", async (verdict, feedback) => {
+      const p = await proposed();
+      const reviewed = (await p.repo.getPullRequestHead(p.pr)).headSha;
+      p.pushToPr(p.pr, [{ path: p.path, content: p.content }]);
+      expect((await p.repo.getPullRequestHead(p.pr)).headSha).not.toBe(reviewed);
+      const before = await stateOf(p.name);
+      await expect(reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "claude", verdict, feedback, head_sha: reviewed })).rejects.toEqual(withCode("conflict"));
+      expect(await stateOf(p.name)).toEqual(before);
+      expect(p.comments).toHaveLength(0);
+    });
+
+    it("refuses a resent approval for a head the reviewer did not see", async () => {
+      const p = await approved();
+      const comments = p.comments.length;
+      await expect(reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "claude", verdict: "APPROVED", head_sha: "f".repeat(40) })).rejects.toEqual(withCode("conflict"));
+      expect(p.comments).toHaveLength(comments);
+    });
+
+    it("refuses a malformed head_sha as invalid input", async () => {
+      const p = await proposed();
+      await expect(reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "claude", verdict: "APPROVED", head_sha: "abc123" })).rejects.toEqual(withCode("invalid_input"));
+    });
   });
 
   it("a negative review needs feedback and rejects the proposal", async () => {
     const { name, repo, comments } = await proposed();
-    await expect(reviewSkill(env, repo, { name, agent: "claude", verdict: "REJECTED" })).rejects.toEqual(withCode("invalid_input"));
-    const res = await reviewSkill(env, repo, { name, agent: "claude", verdict: "CHANGES_REQUESTED", feedback: "falta exemplo" });
+    await expect(reviewSkill(env, repo, { name, version: "1.0.0", agent: "claude", verdict: "REJECTED" })).rejects.toEqual(withCode("invalid_input"));
+    const res = await reviewSkill(env, repo, { name, version: "1.0.0", agent: "claude", verdict: "CHANGES_REQUESTED", feedback: "falta exemplo" });
     expect(res.skill.status).toBe("REJECTED");
     expect(comments[0]?.body).toMatch(/^devflow-review: CHANGES_REQUESTED [0-9a-f]{40} /);
-    await expect(reviewSkill(env, repo, { name, agent: "codex", verdict: "APPROVED" })).rejects.toEqual(withCode("not_found"));
+    await expect(reviewSkill(env, repo, { name, version: "1.0.0", agent: "codex", verdict: "APPROVED" })).rejects.toEqual(withCode("not_found"));
   });
 
   it("records the verdict even if the PR comment fails", async () => {
     const p = await proposed(freshAuthor(), fakeRepo({ failOn: "commentPr" }));
-    await reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
-    const res = await reviewSkill(env, p.repo, { name: p.name, agent: "codex", verdict: "APPROVED" });
+    await reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "claude", verdict: "APPROVED" });
+    const res = await reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "codex", verdict: "APPROVED" });
     expect(res).toMatchObject({ skill: { status: "APPROVED" }, comment: null, commentError: "commentPr failed" });
   });
 
   it("an approver resends a failed approval comment once, without recording another review", async () => {
     const opts: { failOn?: FailOn } = { failOn: "commentPr" };
     const p = await proposed(freshAuthor(), fakeRepo(opts));
-    await reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
-    await reviewSkill(env, p.repo, { name: p.name, agent: "codex", verdict: "APPROVED" });
+    await reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "claude", verdict: "APPROVED" });
+    await reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "codex", verdict: "APPROVED" });
     p.failOn(undefined);
 
-    const resent = await reviewSkill(env, p.repo, { name: p.name, agent: "codex:security", verdict: "APPROVED" });
+    const resent = await reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "codex:security", verdict: "APPROVED" });
     expect(resent).toMatchObject({ skill: { status: "APPROVED" }, commentError: null, comment: { url: expect.any(String) } });
     expect(p.comments).toHaveLength(1);
     expect(p.comments[0]?.body).toMatch(/^devflow-review: APPROVED [0-9a-f]{40} by claude, codex\n/);
 
     // Idempotent: the comment is already there, so a second resend posts nothing.
-    const again = await reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
+    const again = await reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "claude", verdict: "APPROVED" });
     expect(again.comment).toEqual(resent.comment);
     expect(p.comments).toHaveLength(1);
     const row = await env.DB.prepare("SELECT reviews_json FROM skills WHERE name = ?1 AND status = 'APPROVED'").bind(p.name).first<{ reviews_json: string }>();
@@ -395,35 +481,35 @@ describe("review_skill", () => {
 
   it("a resend never overrides a later trusted veto of the same head (the gate reads the latest verdict)", async () => {
     const p = await proposed(freshAuthor(), fakeRepo({ failOn: "commentPr" }));
-    await reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
-    await reviewSkill(env, p.repo, { name: p.name, agent: "codex", verdict: "APPROVED" });
+    await reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "claude", verdict: "APPROVED" });
+    await reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "codex", verdict: "APPROVED" });
     p.failOn(undefined);
     p.humanComment(p.pr, "devflow-review: CHANGES_REQUESTED\n\nnão mergear ainda");
     p.humanComment(p.pr, "devflow-review: APPROVED " + "0".repeat(40), "NONE"); // untrusted: ignored
-    const res = reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
+    const res = reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "claude", verdict: "APPROVED" });
     await expect(res).rejects.toEqual(withCode("conflict"));
     expect(p.comments.filter((c) => c.association === undefined)).toHaveLength(0);
   });
 
   it("a veto posted while the resend was in flight wins: the resent approval is deleted", async () => {
     const p = await proposed(freshAuthor(), fakeRepo({ failOn: "commentPr" }));
-    await reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
-    await reviewSkill(env, p.repo, { name: p.name, agent: "codex", verdict: "APPROVED" });
+    await reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "claude", verdict: "APPROVED" });
+    await reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "codex", verdict: "APPROVED" });
     p.failOn(undefined);
     // Lands after our listing but before our POST, so it is older than the resent approval.
     p.beforeComment(() => {
       p.beforeComment(undefined);
       p.humanComment(p.pr, "devflow-review: CHANGES_REQUESTED\n\nachei um problema");
     });
-    await expect(reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" })).rejects.toEqual(withCode("conflict"));
+    await expect(reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "claude", verdict: "APPROVED" })).rejects.toEqual(withCode("conflict"));
     const live = await p.repo.listPrComments(p.pr);
     expect(live.map((c) => c.body.split("\n")[0])).toEqual(["devflow-review: CHANGES_REQUESTED"]);
   });
 
   it("a listed comment edited into a veto while the resend was in flight also withdraws the resend", async () => {
     const p = await proposed(freshAuthor(), fakeRepo({ failOn: "commentPr" }));
-    await reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
-    await reviewSkill(env, p.repo, { name: p.name, agent: "codex", verdict: "APPROVED" });
+    await reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "claude", verdict: "APPROVED" });
+    await reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "codex", verdict: "APPROVED" });
     p.failOn(undefined);
     p.humanComment(p.pr, "looks fine so far");
     const [note] = await p.repo.listPrComments(p.pr);
@@ -431,14 +517,14 @@ describe("review_skill", () => {
       p.beforeComment(undefined);
       p.editComment(note?.url ?? "", "devflow-review: CHANGES_REQUESTED");
     });
-    await expect(reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" })).rejects.toEqual(withCode("conflict"));
+    await expect(reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "claude", verdict: "APPROVED" })).rejects.toEqual(withCode("conflict"));
     expect((await p.repo.listPrComments(p.pr)).map((c) => c.body)).toEqual(["devflow-review: CHANGES_REQUESTED"]);
   });
 
   it("an edit into a veto within the same second (same update time) still withdraws the resend", async () => {
     const p = await proposed(freshAuthor(), fakeRepo({ failOn: "commentPr" }));
-    await reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
-    await reviewSkill(env, p.repo, { name: p.name, agent: "codex", verdict: "APPROVED" });
+    await reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "claude", verdict: "APPROVED" });
+    await reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "codex", verdict: "APPROVED" });
     p.failOn(undefined);
     p.humanComment(p.pr, "looks fine so far");
     const [note] = await p.repo.listPrComments(p.pr);
@@ -446,32 +532,32 @@ describe("review_skill", () => {
       p.beforeComment(undefined);
       p.editComment(note?.url ?? "", "devflow-review: CHANGES_REQUESTED", { sameSecond: true });
     });
-    await expect(reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" })).rejects.toEqual(withCode("conflict"));
+    await expect(reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "claude", verdict: "APPROVED" })).rejects.toEqual(withCode("conflict"));
     expect((await p.repo.listPrComments(p.pr)).map((c) => c.body)).toEqual(["devflow-review: CHANGES_REQUESTED"]);
   });
 
   it("an older veto already superseded by a later approval does not withdraw the resend", async () => {
     const p = await proposed(freshAuthor(), fakeRepo({ failOn: "commentPr" }));
-    await reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
-    await reviewSkill(env, p.repo, { name: p.name, agent: "codex", verdict: "APPROVED" });
+    await reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "claude", verdict: "APPROVED" });
+    await reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "codex", verdict: "APPROVED" });
     p.failOn(undefined);
     p.humanComment(p.pr, "devflow-review: CHANGES_REQUESTED");
     p.humanComment(p.pr, "devflow-review: APPROVED"); // no SHA: the gate reads it, but it does not bind this head
-    const res = await reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
+    const res = await reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "claude", verdict: "APPROVED" });
     expect(res).toMatchObject({ commentError: null, comment: { url: `https://github.com/acme/app/pull/${p.pr}#c3` } });
     expect(await p.repo.listPrComments(p.pr)).toHaveLength(3);
   });
 
   it("when the comments cannot be re-read after the resend, the approval is withdrawn (fail closed)", async () => {
     const p = await proposed(freshAuthor(), fakeRepo({ failOn: "commentPr" }));
-    await reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
-    await reviewSkill(env, p.repo, { name: p.name, agent: "codex", verdict: "APPROVED" });
+    await reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "claude", verdict: "APPROVED" });
+    await reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "codex", verdict: "APPROVED" });
     p.failOn(undefined);
     p.beforeComment(() => {
       p.beforeComment(undefined);
       p.failOn("listPrComments");
     });
-    const res = reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
+    const res = reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "claude", verdict: "APPROVED" });
     await expect(res).rejects.toMatchObject({ code: "conflict", message: expect.stringContaining("could not confirm") });
     p.failOn(undefined);
     expect(await p.repo.listPrComments(p.pr)).toEqual([]);
@@ -479,40 +565,40 @@ describe("review_skill", () => {
 
   it("when the resent approval cannot be deleted after a racing veto, the conflict says so", async () => {
     const p = await proposed(freshAuthor(), fakeRepo({ failOn: "commentPr" }));
-    await reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
-    await reviewSkill(env, p.repo, { name: p.name, agent: "codex", verdict: "APPROVED" });
+    await reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "claude", verdict: "APPROVED" });
+    await reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "codex", verdict: "APPROVED" });
     p.failOn(undefined);
     p.beforeComment(() => {
       p.beforeComment(undefined);
       p.humanComment(p.pr, "devflow-review: CHANGES_REQUESTED");
       p.failOn("deletePrComment");
     });
-    const res = reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
+    const res = reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "claude", verdict: "APPROVED" });
     await expect(res).rejects.toMatchObject({ code: "conflict", message: expect.stringContaining("delete it by hand") });
   });
 
   it("a resend is a no-op when the latest trusted verdict already approves the head, even after an older veto", async () => {
     const p = await proposed(freshAuthor(), fakeRepo({ failOn: "commentPr" }));
-    await reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
-    await reviewSkill(env, p.repo, { name: p.name, agent: "codex", verdict: "APPROVED" });
+    await reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "claude", verdict: "APPROVED" });
+    await reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "codex", verdict: "APPROVED" });
     p.failOn(undefined);
     const { headSha } = await p.repo.getPullRequestHead(p.pr);
     p.humanComment(p.pr, "devflow-review: CHANGES_REQUESTED");
     p.humanComment(p.pr, `devflow-review: APPROVED ${headSha} by a maintainer`);
-    const res = await reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
+    const res = await reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "claude", verdict: "APPROVED" });
     expect(res).toMatchObject({ commentError: null, comment: { url: `https://github.com/acme/app/pull/${p.pr}#c2` } });
     expect(p.comments).toHaveLength(2); // nothing new posted
   });
 
   it("only an approving family may resend, and only while the PR still carries the approved content", async () => {
     const p = await proposed(freshAuthor(), fakeRepo({ failOn: "commentPr" }));
-    await reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
-    await reviewSkill(env, p.repo, { name: p.name, agent: "codex", verdict: "APPROVED" });
+    await reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "claude", verdict: "APPROVED" });
+    await reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "codex", verdict: "APPROVED" });
     p.failOn(undefined);
-    await expect(reviewSkill(env, p.repo, { name: p.name, agent: "antigravity", verdict: "APPROVED" })).rejects.toEqual(withCode("not_found"));
-    await expect(reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "CHANGES_REQUESTED", feedback: "x" })).rejects.toEqual(withCode("not_found"));
+    await expect(reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "antigravity", verdict: "APPROVED" })).rejects.toEqual(withCode("not_found"));
+    await expect(reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "claude", verdict: "CHANGES_REQUESTED", feedback: "x" })).rejects.toEqual(withCode("not_found"));
     p.pushToPr(p.pr, [{ path: p.path, content: p.content + "tampered\n" }]);
-    await expect(reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" })).rejects.toEqual(withCode("conflict"));
+    await expect(reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "claude", verdict: "APPROVED" })).rejects.toEqual(withCode("conflict"));
     expect(p.comments).toHaveLength(0);
   });
 
@@ -532,7 +618,7 @@ describe("review_skill", () => {
     }
     const p = await proposed("claude:writer");
     expect(p.result.pullRequest).toBeDefined();
-    const only = await reviewSkill(env, p.repo, { name: p.name, agent: "codex", verdict: "APPROVED" });
+    const only = await reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "codex", verdict: "APPROVED" });
     expect(only.skill.status).toBe("APPROVED");
     const head = (await p.repo.getPullRequestHead(p.pr)).headSha;
     expect(p.comments).toHaveLength(1);
@@ -546,15 +632,15 @@ describe("review_skill", () => {
       if (family !== "claude" && family !== "codex") await setAgentTier(env, { agent_id: family, tier: "light" });
     }
     const { name, repo } = await proposed("claude:writer");
-    await expect(reviewSkill(env, repo, { name, agent: "antigravity", verdict: "APPROVED" })).rejects.toEqual(withCode("forbidden"));
-    await expect(reviewSkill(env, repo, { name, agent: "claude:other", verdict: "APPROVED" })).rejects.toEqual(withCode("forbidden"));
+    await expect(reviewSkill(env, repo, { name, version: "1.0.0", agent: "antigravity", verdict: "APPROVED" })).rejects.toEqual(withCode("forbidden"));
+    await expect(reviewSkill(env, repo, { name, version: "1.0.0", agent: "claude:other", verdict: "APPROVED" })).rejects.toEqual(withCode("forbidden"));
   });
 
   it("a promoted family can review", async () => {
     const family = `qwen${Date.now().toString(36)}`;
     const { name, repo } = await proposed();
     await setAgentTier(env, { agent_id: family, tier: "heavy" });
-    await expect(reviewSkill(env, repo, { name, agent: family, verdict: "APPROVED" })).resolves.toMatchObject({ skill: { status: "PROPOSED" } });
+    await expect(reviewSkill(env, repo, { name, version: "1.0.0", agent: family, verdict: "APPROVED" })).resolves.toMatchObject({ skill: { status: "PROPOSED" } });
   });
 });
 
@@ -580,9 +666,9 @@ describe("activation by merge into main", () => {
 
   it("an APPROVED skill already in main is activated on its 2nd approval", async () => {
     const p = await proposed();
-    await reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
+    await reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "claude", verdict: "APPROVED" });
     p.main.set(p.path, p.content); // main already has the approved content
-    const res = await reviewSkill(env, p.repo, { name: p.name, agent: "codex", verdict: "APPROVED" });
+    const res = await reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "codex", verdict: "APPROVED" });
     expect(res).toMatchObject({ activated: true, skill: { status: "ACTIVE" } });
     expect((await getSkill(env, { name: p.name })).version).toBe("1.0.0");
   });
@@ -605,8 +691,8 @@ describe("activation by merge into main", () => {
     const a = await activeSkill();
     const v2 = skillMd(a.name, a.author, { version: "1.1.0", body: "Nova versão." });
     const prop = await proposeSkill(env, a.repo, { name: a.name, content: v2, agent: a.author });
-    await reviewSkill(env, a.repo, { name: a.name, agent: "claude", verdict: "APPROVED" });
-    await reviewSkill(env, a.repo, { name: a.name, agent: "codex", verdict: "APPROVED" });
+    await reviewSkill(env, a.repo, { name: a.name, version: "1.1.0", agent: "claude", verdict: "APPROVED" });
+    await reviewSkill(env, a.repo, { name: a.name, version: "1.1.0", agent: "codex", verdict: "APPROVED" });
     a.merge(prop.pullRequest.number);
     await activateSkillsFromPush(env, a.repo, "merge", { upserts: [a.path], deletes: [] });
     expect((await getSkill(env, { name: a.name })).version).toBe("1.1.0");
@@ -663,8 +749,8 @@ describe("activation by merge into main", () => {
     const a = await activeSkill();
     const v2 = skillMd(a.name, a.author, { version: "1.1.0", body: "Nova versão." });
     const prop = await proposeSkill(env, a.repo, { name: a.name, content: v2, agent: a.author });
-    await reviewSkill(env, a.repo, { name: a.name, agent: "claude", verdict: "APPROVED" });
-    await reviewSkill(env, a.repo, { name: a.name, agent: "codex", verdict: "APPROVED" });
+    await reviewSkill(env, a.repo, { name: a.name, version: "1.1.0", agent: "claude", verdict: "APPROVED" });
+    await reviewSkill(env, a.repo, { name: a.name, version: "1.1.0", agent: "codex", verdict: "APPROVED" });
     a.merge(prop.pullRequest.number);
     // A late removal of v1 (it read an old tree) holds the lock while a later push promotes v2.
     const removal = paused(a.repo, false);
@@ -802,14 +888,14 @@ describe("activation by merge into main", () => {
 
   it("a 2nd approval that can activate at once waits for the skill's lock before promoting", async () => {
     const p = await proposed();
-    await reviewSkill(env, p.repo, { name: p.name, agent: "claude", verdict: "APPROVED" });
+    await reviewSkill(env, p.repo, { name: p.name, version: "1.0.0", agent: "claude", verdict: "APPROVED" });
     p.main.set(p.path, p.content); // main already carries the approved content
     const lock = { path: `.devflow/skill-reconcile/${p.name}`, agent: "system:skills:other" };
     expect((await locks.acquireFileLock({ ...lock, ttlSec: 60 })).ok).toBe(true);
     const watcher = contended(p.repo, p.name);
     let review: ReturnType<typeof reviewSkill> | undefined;
     try {
-      review = reviewSkill(env, { ...p.repo, locks: watcher.files.locks }, { name: p.name, agent: "codex", verdict: "APPROVED" });
+      review = reviewSkill(env, { ...p.repo, locks: watcher.files.locks }, { name: p.name, version: "1.0.0", agent: "codex", verdict: "APPROVED" });
       // Reached the lock while another delivery holds it (bounded, so the lock is always released).
       await Promise.race([watcher.blocked, new Promise((_, reject) => setTimeout(() => reject(new Error("never waited for the lock")), 2_000))]);
       const row = await env.DB.prepare("SELECT status FROM skills WHERE name = ?1 ORDER BY id DESC LIMIT 1").bind(p.name).first<{ status: string }>();

@@ -288,6 +288,23 @@ async function verifiedHead(repo: SkillRepoPort, number: number, row: SkillRow):
   return head.headSha;
 }
 
+const MAX_VERSION = 64;
+const HEAD_SHA_LENGTH = 40;
+const HEAD_SHA = /^[0-9a-f]{40}$/i;
+
+function optHeadSha(value: unknown): string | null {
+  const sha = optString(value, "head_sha", HEAD_SHA_LENGTH);
+  if (sha !== null && !HEAD_SHA.test(sha)) throw new ServiceError("invalid_input", "head_sha must be a 40-character hex commit SHA");
+  return sha?.toLowerCase() ?? null;
+}
+
+/** The reviewer saw `reviewed`; the verdict only applies if the PR head is still that commit. */
+function assertReviewedHead(number: number, reviewed: string, current: string): void {
+  if (current.toLowerCase() !== reviewed) {
+    throw new ServiceError("conflict", `PR #${number} head is ${current}, not the reviewed ${reviewed}; review the current head`);
+  }
+}
+
 type PrComment = Awaited<ReturnType<SkillRepoPort["listPrComments"]>>[number];
 
 /**
@@ -320,11 +337,14 @@ function verdictCommentBody(row: SkillRow, status: "APPROVED" | "REJECTED", sha:
  * Fails closed when the comments cannot all be read. Two concurrent resends may both post: the
  * duplicate is the same approval, so the gate's decision does not change.
  */
-async function resendApproval(env: WorkflowEnv, repo: SkillRepoPort, row: SkillRow, agent: string): Promise<SkillReviewResult> {
+async function resendApproval(
+  env: WorkflowEnv, repo: SkillRepoPort, row: SkillRow, agent: string, headSha: string | null,
+): Promise<SkillReviewResult> {
   const reviews = JSON.parse(row.reviews_json) as SkillReview[];
   const number = prNumber(env, row.pr_url);
   if (number === null) throw new ServiceError("conflict", `skill '${row.name}' has no PR in this repository`);
   const head = await verifiedHead(repo, number, row);
+  if (headSha !== null) assertReviewedHead(number, headSha, head);
   const skill = toSkill(row);
   let comments: readonly PrComment[];
   try {
@@ -395,16 +415,22 @@ function isGateVeto(c: PrComment, head: string): boolean {
 export async function reviewSkill(
   env: WorkflowEnv,
   repo: SkillRepoPort & { readonly locks: SkillLocks },
-  input: { name: unknown; agent: unknown; verdict: unknown; feedback?: unknown },
+  input: { name: unknown; version: unknown; agent: unknown; verdict: unknown; feedback?: unknown; head_sha?: unknown },
 ): Promise<SkillReviewResult> {
   const agent = agentId(input.agent);
   const name = validateSkillName(input.name);
+  const version = reqString(input.version, "version", MAX_VERSION);
   const verdict = oneOf(input.verdict, "verdict", SKILL_VERDICTS);
   const feedback = verdict === "APPROVED" ? optString(input.feedback, "feedback", MAX_FEEDBACK) : reqString(input.feedback, "feedback", MAX_FEEDBACK);
+  const headSha = optHeadSha(input.head_sha);
   const row = await inFlight(env, name);
+  // The proposal is looked up by name: a verdict prepared for an older version must not land on a newer one.
+  if (row !== null && row.version !== version) {
+    throw new ServiceError("conflict", `skill '${name}' is under review at version ${row.version}, not ${version}; review that version`);
+  }
   const approvedBy = (r: SkillRow): boolean =>
     (JSON.parse(r.reviews_json) as SkillReview[]).some((v) => v.verdict === "APPROVED" && v.family === agentFamily(agent));
-  if (row !== null && row.status === "APPROVED" && verdict === "APPROVED" && approvedBy(row)) return resendApproval(env, repo, row, agent);
+  if (row !== null && row.status === "APPROVED" && verdict === "APPROVED" && approvedBy(row)) return resendApproval(env, repo, row, agent, headSha);
   if (row === null || row.status !== "PROPOSED") throw new ServiceError("not_found", `skill '${name}' has no proposal awaiting review`);
   const reviews = JSON.parse(row.reviews_json) as SkillReview[];
   assertReviewer(row, reviews, agent);
@@ -413,6 +439,10 @@ export async function reviewSkill(
   if (verdict === "APPROVED" && number === null) throw new ServiceError("conflict", `skill '${name}' has no PR in this repository to approve`);
   // Approvals are checked against the PR before anything is recorded.
   const approvedHead = verdict === "APPROVED" && number !== null ? await verifiedHead(repo, number, row) : null;
+  if (headSha !== null) {
+    if (number === null) throw new ServiceError("conflict", `skill '${name}' has no PR in this repository to match head_sha`);
+    assertReviewedHead(number, headSha, approvedHead ?? (await repo.getPullRequestHead(number)).headSha);
+  }
 
   const next = [...reviews, { agent, family: agentFamily(agent), verdict, feedback, at: Date.now() }];
   const approvals = new Set(next.filter((r) => r.verdict === "APPROVED").map((r) => r.family)).size;
