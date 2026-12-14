@@ -291,6 +291,7 @@ export function normalizeNewTask(raw: NewTaskInput, seq: number) {
 export async function createProject(
   env: WorkflowEnv,
   input: { slug: unknown; name: unknown; summary?: unknown; spec_md?: unknown; tasks?: unknown; website_security?: unknown },
+  assign?: (tasks: ReturnType<typeof normalizeNewTask>[]) => Promise<void>,
 ): Promise<{ project: ProjectRow; tasks: Task[] }> {
   const slug = projectSlug(input.slug);
   const name = reqString(input.name, "name", 200);
@@ -306,6 +307,8 @@ export async function createProject(
 
   const existing = await env.DB.prepare("SELECT id FROM projects WHERE slug = ?1").bind(slug).first();
   if (existing !== null) throw new ServiceError("conflict", `project '${slug}' already exists`);
+
+  if (tasks.some(t => t.assignee === null)) await assign?.(tasks);
 
   // One batch = one transaction: the project and all its tasks are created together or not at all.
   const statements = [

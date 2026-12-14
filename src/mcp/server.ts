@@ -23,7 +23,7 @@ import { ServiceError } from "../services/errors";
 import { accessDenial, isGuardedTool } from "./access";
 import { agentWriteDenial } from "./agent-guards";
 import { backfillMemoryVectors, queryMemory, saveMemory } from "../services/memory";
-import { AGENT_CAPABILITIES, configureAgentProfile, listAgentProfiles, recommendAgents, rebalanceTasks, setAgentQuota, setAgentTier } from "../services/rebalancer";
+import { assignNewTasks, AGENT_CAPABILITIES, configureAgentProfile, listAgentProfiles, recommendAgents, rebalanceTasks, setAgentQuota, setAgentTier } from "../services/rebalancer";
 import { reviewTask } from "../services/review";
 import { routeSpecialist, SPECIALIST_FAMILIES } from "../services/specialist-routing";
 import { agentStats } from "../services/stats";
@@ -123,7 +123,7 @@ const textList = (maxItems: number, maxLen: number) => z.array(text(maxLen)).max
 // Shared schema fragments
 const project = text(SLUG_MAX).describe("Project slug");
 const task = z.number().int().positive().describe("Task number inside the project (seq)");
-const agent = text(AGENT_MAX).describe("Agent id: claude, codex, antigravity or a subagent like claude:tests");
+const agent = text(AGENT_MAX).describe("Registered family or subagent, e.g. hermes or codex:tests");
 const leaseTtl = z.number().int().min(30).max(86_400).optional().describe("Lease TTL in seconds (default 900)");
 const category = z.enum(["adr", "pitfall", "convention", "handoff"]);
 const quota = z.enum(["available", "throttled", "exhausted"]);
@@ -223,21 +223,7 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
       },
       annotations: WRITE,
     },
-    (a) => run(async () => {
-      const created = await workflow.createProject(env, a);
-      // Creating a project is agent-callable; do not let that path bypass the operator-only
-      // rebalance guard when the request uses an agent-bound credential.
-      let assignment: unknown = null;
-      if (boundAgent === undefined) {
-        try {
-          assignment = await rebalanceTasks(env, { project_slug: created.project.slug, unassigned_only: true });
-        } catch (error) {
-          log.error("project.auto_assignment_failed", { project: created.project.slug, error });
-          assignment = { error: "automatic assignment failed; retry rebalance_tasks for this project" };
-        }
-      }
-      return { ...created, tasks: await workflow.listTasks(env, created.project.id), assignment };
-    }),
+    (a) => run(() => workflow.createProject(env, a, tasks => assignNewTasks(env, tasks))),
   );
   tools.registerTool(
     "claim_task",
@@ -758,8 +744,8 @@ function registerPrompts(server: McpServer, { env }: McpDeps): void {
       `Execute o pedido do usuário de ponta a ponta usando DevFlow, sem pedir confirmações intermediárias. Pedido: ${pedido}${project_slug === undefined ? "" : ` Projeto: ${project_slug}`}
 
 1. Consulte list_agent_profiles e project_status se o projeto já existir; consulte get_context_pack, semantic_search e query_memory para não duplicar trabalho.
-2. Se for um pedido novo, decomponha em tarefas pequenas e independentes com critérios de aceite e verify. Marque light para tarefas bem delimitadas; reserve heavy para arquitetura, segurança ou trabalho que exige agente heavy. Para documentação, use kind='build' e liste somente arquivos docs/**, skills/** ou Markdown em files para encaminhar às famílias docs. Deixe assignee omitido para o balanceador escolher uma família elegível. Crie o projeto uma única vez com create_project; ele atribui tarefas sem dono automaticamente.
-3. Para pedido em projeto existente, atualize/redistribua tarefas necessárias e execute rebalance_tasks diretamente, sem dry_run. Nunca mova trabalho em andamento.
+2. Se for um pedido novo, decomponha em tarefas pequenas e independentes com critérios de aceite e verify. Marque light para tarefas bem delimitadas; reserve heavy para arquitetura, segurança ou trabalho que exige agente heavy. Para documentação, use kind='build' e liste somente arquivos Markdown em docs/ ou na raiz em files para encaminhar às famílias docs. Deixe assignee omitido para o balanceador escolher uma família elegível. Crie o projeto uma única vez com create_project; ele atribui tarefas sem dono automaticamente.
+3. Para pedido em projeto existente, consulte project_status e respeite os responsáveis. Só como operador, chame rebalance_tasks com project_slug e unassigned_only=true para preencher lacunas. Nunca mova trabalho em andamento.
 4. Continue o ciclo de implementação, rework, review_task por outra família e CI até cada tarefa terminar ou ficar bloqueada por falta de agente/executor, falha de CI ou informação realmente necessária. Não substitua revisão por autoaprovação. Não espere aprovação humana para ações rotineiras.
 5. Se houver um runner configurado para um agente, acione-o pela ferramenta disponível e acompanhe project_status. Não declare execução de agente cujo runner não esteja configurado.
 6. Ao final, informe o que foi entregue, PRs, CI/revisão, bloqueios e tarefas ainda aguardando runner.`,

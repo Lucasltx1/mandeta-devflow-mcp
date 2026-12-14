@@ -146,7 +146,7 @@ function rankAgents(
 
 /** Best available agent for `task`: has the capability and the tier for its weight, is not the current owner, lowest load then priority. */
 export function pickTarget(
-  task: Task,
+  task: Pick<Task, "files" | "assignee" | "kind" | "weight">,
   profiles: readonly AgentProfile[],
   load: ReadonlyMap<string, number>,
   toAgent?: string,
@@ -154,12 +154,28 @@ export function pickTarget(
   const from = task.assignee === null ? null : rootAgent(task.assignee);
   // The task schema has no `docs` kind. Treat an explicitly documentation-only file scope as the
   // docs capability so docs families can receive that work without becoming general builders.
-  const docsOnly = task.files.length > 0 && task.files.every((path) =>
-    path.startsWith("docs/") || path.startsWith("skills/") || /^[^/]+\.md$/i.test(path),
+  const docsOnly = task.kind === "build" && task.weight === "light" && task.files.length > 0 && task.files.every((path) =>
+    !path.includes("..") && /^(?:docs\/.+|[^/\\]+)\.mdx?$/i.test(path),
   );
-  const capability = docsOnly ? "docs" : task.kind;
-  return rankAgents(profiles, load, capability, task.weight)
-    .find((p) => p.agentId !== from && (toAgent === undefined || p.agentId === toAgent));
+  const eligible = (p: AgentProfile) => p.agentId !== from && (toAgent === undefined || p.agentId === toAgent);
+  const docs = docsOnly ? rankAgents(profiles, load, "docs", task.weight).find(eligible) : undefined;
+  return docs ?? rankAgents(profiles, load, task.kind, task.weight).find(eligible);
+}
+
+// Plan before insertion. The caller can only fill gaps in the new batch.
+export async function assignNewTasks(env: WorkflowEnv, tasks: Array<Parameters<typeof pickTarget>[0] & { assignee: string | null }>) {
+  const profiles = await listAgentProfiles(env);
+  const load = agentLoad(await loadOpenTasks(env, null), profiles);
+  const count = (id: string) => load.set(id, (load.get(id) ?? 0) + 1);
+  for (const task of tasks) if (task.assignee) count(rootAgent(task.assignee));
+  for (const task of tasks) {
+    if (task.assignee !== null) continue;
+    const target = pickTarget(task, profiles, load);
+    if (target) {
+      task.assignee = target.agentId;
+      count(target.agentId);
+    }
+  }
 }
 
 export function planRebalance(

@@ -298,11 +298,11 @@ async function runIntent(env: CommandEnv, coord: CoordinatorApi, intent: Command
       return setAgentQuota(env, { agent_id: intent.agent, quota_status: intent.quota });
     case "reassign_agent": {
       const quota = intent.quota === null ? null : await setAgentQuota(env, { agent_id: intent.from, quota_status: intent.quota });
-      const moved = await rebalanceTasks(env, { from_agent: intent.from, ...(intent.to === null ? {} : { to_agent: intent.to }) });
+      const moved = await rebalanceTasks(env, { ...(slug === null ? {} : { project_slug: slug }), from_agent: intent.from, ...(intent.to === null ? {} : { to_agent: intent.to }) });
       return { quota: quota?.profile ?? null, rebalance: moved };
     }
     case "rebalance":
-      return rebalanceTasks(env, {});
+      return rebalanceTasks(env, slug === null ? {} : { project_slug: slug });
     case "semantic_search":
       return semanticSearch(env, { query: intent.query, scope: "repo-code", topK: 8 });
     case "query_memory":

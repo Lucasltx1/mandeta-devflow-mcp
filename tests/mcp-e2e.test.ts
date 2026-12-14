@@ -633,6 +633,32 @@ describe("/mcp agent-bound credentials (MCP_AGENT_TOKENS)", () => {
     return { isError: body.result.isError === true, text, data };
   }
 
+  it("routes a new agent project and returns rejected work to its owner before approval", async () => {
+    const slug = uniqueSlug("cycle");
+    const created = await as(CODEX_TOKEN, "create_project", {
+      slug, name: "Cycle", tasks: [
+        { title: "UI", kind: "ui", weight: "heavy" },
+        { title: "Pilot", assignee: "copilot", weight: "light", depends_on: [1] },
+      ],
+    });
+    expect(created.data).toMatchObject({ tasks: [{ assignee: "claude" }, { assignee: "copilot" }] });
+    const ref = { project_slug: slug, task: 1 };
+    const impl = { ...ref, agent: "claude" };
+    const review = { ...ref, agent: "codex" };
+    const deliver = async () => {
+      await ok("claim_task", impl);
+      await ok("complete_task", { ...impl, status: "REVIEW", report: "ready", pr_url: "https://github.com/acme/app/pull/9" });
+    };
+    await deliver();
+    await ok("review_task", { ...review, verdict: "CHANGES_REQUESTED", feedback: "fix UI", head_sha: PR_HEAD_SHA });
+    const status = () => ok<{ next: { seq: number }[] }>("project_status", { project_slug: slug });
+    expect((await status()).next).toMatchObject([{ seq: 1, assignee: "claude" }]);
+    gh.pr.headSha = "b".repeat(40);
+    await deliver();
+    await ok("review_task", { ...review, verdict: "APPROVED", head_sha: gh.pr.headSha });
+    expect((await status()).next).toMatchObject([{ seq: 2, assignee: "copilot" }]);
+  });
+
   it("returns the authenticated identity and sends Copilot work to independent review", async () => {
     expect(await ok("connection_identity", {})).toEqual({ mode: "operator" });
     expect((await as(COPILOT_FIXTURE, "connection_identity")).data).toEqual({ mode: "agent", agent: "copilot" });

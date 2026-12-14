@@ -28,7 +28,7 @@ Construir um servidor MCP remoto hospedado na Cloudflare (`mandeta-devflow-mcp`)
    - Guardrail obrigatório: recusar escrita direta na branch padrão (`GITHUB_DEFAULT_BRANCH`).
 6. **Comandos em Linguagem Padrão (Natural Language Command Layer)**:
    - Ferramenta MCP `command` (além de MCP Prompts pré-configurados) que aceita instruções em português/inglês simples (ex.: *"codex sem token, passa tudo para o claude"*, *"busca onde valida webhook"*, *"salva ADR: usar D1"*, *"o que falta fazer?"*) e roteia para a ação estruturada correspondente.
-   - Usa matcher determinístico rápido + fallback estruturado via Workers AI (`@cf/meta/llama-3.1-8b-instruct`). Ações de leitura executam imediatamente; ações mutáveis sensíveis (escrita no GitHub ou rebalance em lote) retornam preview para confirmação em 1 clique (`confirm=true`).
+   - Usa matcher determinístico rápido + fallback estruturado via Workers AI (`@cf/meta/llama-3.1-8b-instruct`). A redistribuição do operador executa na mesma chamada e respeita o projeto informado. A cota da família continua global. Para simular, use `rebalance_tasks(dry_run=true)`.
 
 ## Requisitos não funcionais
 - **Segurança & identidade única**:
@@ -66,7 +66,7 @@ Estado transacional no **Durable Object (`AgentCoordinatorDO`)**:
 ## Endpoints
 ### Endpoint MCP
 - `ALL /mcp` (autenticado via `Authorization: Bearer <MCP_AUTH_TOKEN>`): expõe as ferramentas MCP e Prompts:
-  - Linguagem Padrão: `command` (roteador em linguagem natural) + MCP Prompts (`resumo-projeto`, `redistribuir-ia`, `handoff-subagente`, `buscar-contexto`)
+  - Linguagem Padrão: `command` (roteador em linguagem natural) + MCP Prompts (`resumo-projeto`, `executar-pedido`, `redistribuir-ia`, `handoff-subagente`, `buscar-contexto`)
   - Fluxo: `create_project`, `project_status`, `claim_task`, `heartbeat_task`, `handoff_task`, `complete_task`, `update_task`, `review_task`, `split_task`
   - Coordenação & Contexto: `acquire_file_lock`, `release_file_lock`, `set_agent_quota`, `set_agent_tier`, `agent_stats`, `rebalance_tasks`, `get_context_pack`
   - Memória: `save_memory`, `query_memory`
@@ -86,7 +86,7 @@ Estado transacional no **Durable Object (`AgentCoordinatorDO`)**:
 - **Só conta o que veio antes do merge**: o release gate (inclusive a checagem do head no recovery) ignora vereditos `devflow-review:` publicados ou editados depois do `merged_at` do PR. Um veredito que corre com o merge, ou chega depois, não libera nem bloqueia; vale como registro pós-merge.
 - **Limites da revisão**: o identificador `agent` é autodeclarado por clientes com acesso administrativo. O Worker continua bloqueando marcadores de revisão em `comment_pr` e alterações em `.github/` via `commit_files`.
 - **Merge**: o workflow de automerge faz squash após CI verde e comentário `devflow-review: APPROVED` para o SHA atual do PR. Um `CHANGES_REQUESTED` mais recente bloqueia o merge.
-- **Deploy** (`.github/workflows/deploy.yml`): ao atualizar `main`, executa CI no SHA publicado e verifica que todos os commits desde `deployed/production` vieram de PRs incorporados em `main`. As verificações não exigem comentário de aprovação. Com ambas verdes, aplica as migrações D1, publica o Worker e atualiza a tag.
+- **Deploy** (`.github/workflows/deploy.yml`): após `push` em `main` ou `repository_dispatch` do tipo `devflow-merged` enviado pelo automerge, executa CI no SHA publicado e verifica que todos os commits desde `deployed/production` vieram de PRs incorporados em `main`. As verificações não exigem comentário de aprovação. Com ambas verdes, aplica as migrações D1, publica o Worker e atualiza a tag.
 - **Recuperação de deploy bloqueado** (`.github/workflows/recover-deploy.yml`): exceção manual e auditada, com requisitos próprios, para histórico sem a procedência exigida. Exige workflow dispatch em `main`, CI verde, que o head atual pertença a PR mergeado com aprovação de IA, uma issue aberta `Deploy bloqueado: <sha> em main` e comentário de `OWNER` cuja primeira linha seja `devflow-recovery: APPROVED <head-sha>` e cujo corpo explique o motivo; quem dispara deve ser o mesmo autor do comentário. O script valida que o SHA aprovado ainda é o head atual de `main`; só depois aplica migrações, publica e move `deployed/production`. Não usar `wrangler deploy` manual nem avançar a tag para contornar o gate.
 - O recovery verifica a issue criada pelo Actions e o run de deploy com release gate reprovado; revalida a autorização no job de deploy e não permite reexecutar jobs: falhas exigem novo dispatch. O operador não deve fazer merges durante o recovery, pois a revalidação não bloqueia pushes concorrentes. Antes do primeiro recovery, o Worker antigo ainda pode permitir o marcador no `comment_pr`; não compartilhar a credencial GitHub do operador com o Worker e conferir pessoalmente a autorização.
 - Secrets do repositório: `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`.
@@ -117,7 +117,7 @@ Decisões do operador em 2026-12-03 (ver `docs/DECISIONS.md`). Tarefas 16 a 21.
 
 ### Níveis e roteamento
 - `agent_profiles` ganha `tier` (`heavy|light|probation`). Padrões: `claude` e `codex` = `heavy`; `antigravity` = `light`; agentes novos (ex.: `deepseek`, `grok`) entram como `probation`. A família do agente é o prefixo antes de `:` ou `.` (regra já usada por `review_task`).
-- Perfis extras já registrados em `agent_profiles` são habilitados para roteamento por `migrations/0012_enable_registered_agents.sql`. Continuam em `probation`: só recebem tarefas `light` até promoção baseada em métricas. `create_project` distribui automaticamente tarefas sem `assignee` entre perfis elegíveis; tarefas `heavy` continuam restritas a famílias `heavy`. Como `docs` ainda não é um `kind`, tarefas com escopo exclusivamente em `docs/**`, `skills/**` ou arquivos Markdown na raiz usam a capacidade `docs`.
+- Perfis extras já registrados em `agent_profiles` são habilitados para roteamento por `migrations/0012_enable_registered_agents.sql`. Continuam em `probation`: só recebem tarefas `light` até promoção baseada em métricas. `create_project` distribui automaticamente tarefas sem `assignee` entre perfis elegíveis; tarefas `heavy` continuam restritas a famílias `heavy`. Como `docs` ainda não é um `kind`, tarefas `build` leves restritas a Markdown em `docs/` ou na raiz priorizam `docs` e recorrem a `build` se necessário. A criação por operador ou agente considera a carga global e grava as atribuições junto com o projeto.
 - `tasks` ganha `weight` (`heavy|light`, padrão `heavy`) e `parent_task_id`. `claim_task`, `rebalance_tasks` e o handoff automático só entregam tarefa `heavy` a agente `heavy`; `light` e `probation` recebem só tarefas `light`.
 - Revisão (`review_task`) só por agente `heavy` de família diferente da do implementador. Tarefa concluída por agente `probation` sempre vai para `REVIEW`, com ou sem PR.
 - O PR da tarefa precisa estar aberto ou mergeado; PR fechado sem merge é recusado com `conflict` e a tarefa fica em `REVIEW`. Em PR aberto o comentário é `devflow-review: <VEREDITO> <head-sha> by <agente>`, que o release gate lê. Em PR mergeado é só registro, `devflow-postmerge-review: <VEREDITO> <head-sha> by <agente>`, que o gate ignora: não libera nem bloqueia deploy. `comment_pr` recusa os dois formatos.
@@ -155,7 +155,7 @@ Não há painel web nem API REST (`/api/*`). Toda a interação do operador e da
 - Suporte dinâmico a múltiplos repositórios simultâneos (MVP opera com 1 repositório configurado por ambiente).
 - Execução remota de build/testes dentro da Cloudflare (testes rodam no cliente local ou GitHub Actions).
 - Servidor executar agentes ou chamar APIs de LLM externos (DeepSeek, Grok etc.): agentes são sempre clientes do `/mcp`.
-- Skills com scripts, binários ou mais de um arquivo; ativação de skill sem merge do operador.
+- Skills com scripts, binários ou mais de um arquivo; ativação de skill sem merge do PR aprovado.
 - Handoff preventivo por percentual de contexto (decisão do operador: só reativo).
 - Parser AST nativo multi-linguagem (MVP usa chunking estruturado por headers Markdown, blocos de código e janela com overlap + leitura exata de linhas via API).
 
