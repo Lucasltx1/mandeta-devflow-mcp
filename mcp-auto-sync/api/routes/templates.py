@@ -1,0 +1,133 @@
+"""Read the active templates of a profile and publish new template versions."""
+
+import logging
+from datetime import datetime
+from typing import Annotated, Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Path, status
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import func, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from api.auth import require_token
+from api.db import get_session
+from api.models import AgentTemplate, Profile
+
+PROFILE_NAME_PATTERN = r"^[a-z0-9][a-z0-9_-]*$"
+MAX_PROFILE_NAME_LENGTH = 64
+MAX_CONTENT_LENGTH = 100_000
+
+AgentFamily = Literal["antigravity", "claude", "codex"]
+ProfileName = Annotated[
+    str,
+    Path(min_length=1, max_length=MAX_PROFILE_NAME_LENGTH, pattern=PROFILE_NAME_PATTERN),
+]
+DbSession = Annotated[Session, Depends(get_session)]
+
+logger = logging.getLogger(__name__)
+router = APIRouter(prefix="/v1/profiles", tags=["templates"], dependencies=[Depends(require_token)])
+
+
+class TemplateOut(BaseModel):
+    version: int
+    content_md: str
+    updated_at: datetime
+
+
+class ProfileTemplatesOut(BaseModel):
+    profile: str
+    templates: dict[AgentFamily, TemplateOut]
+
+
+class TemplateIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    content_md: str = Field(min_length=1, max_length=MAX_CONTENT_LENGTH)
+
+
+class TemplateWriteOut(BaseModel):
+    profile: str
+    agent_family: AgentFamily
+    version: int
+    updated_at: datetime
+
+
+@router.get("/{name}/templates")
+def get_active_templates(name: ProfileName, session: DbSession) -> ProfileTemplatesOut:
+    profile_id = session.scalar(select(Profile.id).where(Profile.name == name))
+    if profile_id is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Profile not found.")
+
+    active = session.scalars(
+        select(AgentTemplate).where(
+            AgentTemplate.profile_id == profile_id,
+            AgentTemplate.is_active,
+        )
+    ).all()
+    return ProfileTemplatesOut(
+        profile=name,
+        templates={
+            row.agent_family: TemplateOut(
+                version=row.version, content_md=row.content_md, updated_at=row.updated_at
+            )
+            for row in active
+        },
+    )
+
+
+@router.put("/{name}/templates/{agent_family}")
+def publish_template(
+    name: ProfileName,
+    agent_family: AgentFamily,
+    body: TemplateIn,
+    session: DbSession,
+) -> TemplateWriteOut:
+    """Store a new active version; the profile is created on its first template.
+
+    Locking the profile row serializes writers of the same profile, so the
+    previous version is deactivated and the next one inserted atomically.
+    """
+    try:
+        session.execute(
+            pg_insert(Profile).values(name=name).on_conflict_do_nothing(index_elements=[Profile.name])
+        )
+        profile_id = session.scalar(select(Profile.id).where(Profile.name == name).with_for_update())
+        latest = session.scalar(
+            select(func.max(AgentTemplate.version)).where(
+                AgentTemplate.profile_id == profile_id,
+                AgentTemplate.agent_family == agent_family,
+            )
+        )
+        session.execute(
+            update(AgentTemplate)
+            .where(
+                AgentTemplate.profile_id == profile_id,
+                AgentTemplate.agent_family == agent_family,
+                AgentTemplate.is_active,
+            )
+            .values(is_active=False)
+        )
+        template = AgentTemplate(
+            profile_id=profile_id,
+            agent_family=agent_family,
+            version=(latest or 0) + 1,
+            content_md=body.content_md,
+            is_active=True,
+        )
+        session.add(template)
+        session.commit()
+    except IntegrityError:
+        session.rollback()
+        logger.warning("template_write_conflict", extra={"agent_family": agent_family})
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, detail="Concurrent template update. Retry the request."
+        ) from None
+
+    return TemplateWriteOut(
+        profile=name,
+        agent_family=agent_family,
+        version=template.version,
+        updated_at=template.updated_at,
+    )
