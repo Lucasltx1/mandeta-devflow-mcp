@@ -4,6 +4,9 @@
 name: Deploy
 
 on:
+  # A merge made with GITHUB_TOKEN does not trigger push workflows.
+  repository_dispatch:
+    types: [devflow-merged]
   push:
     branches: [main]
 
@@ -19,9 +22,11 @@ env:
 
 jobs:
   ci:
+    if: github.ref == 'refs/heads/main'
     uses: ./.github/workflows/ci.yml
 
   release-gate:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -41,6 +46,9 @@ jobs:
             echo "before=${out}" >> "$GITHUB_OUTPUT"
           elif printf '%s' "${out}" | grep -q 'HTTP 404'; then
             echo "::warning::tag ${DEPLOYED_TAG} not found; bootstrapping from the push's previous commit"
+            if [ -z "$EVENT_BEFORE" ]; then
+              EVENT_BEFORE=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}" --jq '.parents[0].sha')
+            fi
             echo "before=${EVENT_BEFORE}" >> "$GITHUB_OUTPUT"
           else
             echo "::error::could not read tag ${DEPLOYED_TAG}: ${out}"

@@ -146,20 +146,42 @@ function rankAgents(
 
 /** Best available agent for `task`: has the capability and the tier for its weight, is not the current owner, lowest load then priority. */
 export function pickTarget(
-  task: Task,
+  task: Pick<Task, "files" | "assignee" | "kind" | "weight">,
   profiles: readonly AgentProfile[],
   load: ReadonlyMap<string, number>,
   toAgent?: string,
 ): AgentProfile | undefined {
   const from = task.assignee === null ? null : rootAgent(task.assignee);
-  return rankAgents(profiles, load, task.kind, task.weight)
-    .find((p) => p.agentId !== from && (toAgent === undefined || p.agentId === toAgent));
+  // The task schema has no `docs` kind. Treat an explicitly documentation-only file scope as the
+  // docs capability so docs families can receive that work without becoming general builders.
+  const docsOnly = task.kind === "build" && task.weight === "light" && task.files.length > 0 && task.files.every((path) =>
+    !path.includes("..") && /^(?:docs\/.+|[^/\\]+)\.mdx?$/i.test(path),
+  );
+  const eligible = (p: AgentProfile) => p.agentId !== from && (toAgent === undefined || p.agentId === toAgent);
+  const docs = docsOnly ? rankAgents(profiles, load, "docs", task.weight).find(eligible) : undefined;
+  return docs ?? rankAgents(profiles, load, task.kind, task.weight).find(eligible);
+}
+
+// Plan before insertion. The caller can only fill gaps in the new batch.
+export async function assignNewTasks(env: WorkflowEnv, tasks: Array<Parameters<typeof pickTarget>[0] & { assignee: string | null }>) {
+  const profiles = await listAgentProfiles(env);
+  const load = agentLoad(await loadOpenTasks(env, null), profiles);
+  const count = (id: string) => load.set(id, (load.get(id) ?? 0) + 1);
+  for (const task of tasks) if (task.assignee) count(rootAgent(task.assignee));
+  for (const task of tasks) {
+    if (task.assignee !== null) continue;
+    const target = pickTarget(task, profiles, load);
+    if (target) {
+      task.assignee = target.agentId;
+      count(target.agentId);
+    }
+  }
 }
 
 export function planRebalance(
   tasks: readonly Task[],
   profiles: readonly AgentProfile[],
-  options: { fromAgent?: string; toAgent?: string } = {},
+  options: { fromAgent?: string; toAgent?: string; unassignedOnly?: boolean } = {},
 ): RebalancePlan {
   const byId = new Map(profiles.map((p) => [p.agentId, p]));
   const load = agentLoad(tasks, profiles);
@@ -168,6 +190,7 @@ export function planRebalance(
 
   const needsMove = (t: Task): boolean => {
     if ((t.status !== "PENDING" && t.status !== "BLOCKED") || t.claimedBy !== null) return false;
+    if (options.unassignedOnly === true && t.assignee !== null) return false;
     if (parentsWithOpenChildren.has(t.id)) return false;
     if (t.assignee === null) return options.fromAgent === undefined;
     const owner = rootAgent(t.assignee);
@@ -242,7 +265,7 @@ export interface RebalanceResult {
 
 export async function rebalanceTasks(
   env: WorkflowEnv,
-  input: { project_slug?: unknown; from_agent?: unknown; to_agent?: unknown; dry_run?: unknown } = {},
+  input: { project_slug?: unknown; from_agent?: unknown; to_agent?: unknown; dry_run?: unknown; unassigned_only?: unknown } = {},
 ): Promise<RebalanceResult> {
   const fromAgent = input.from_agent === undefined ? undefined : rootAgent(agentId(input.from_agent, "from_agent"));
   const toAgent = input.to_agent === undefined ? undefined : agentId(input.to_agent, "to_agent");
@@ -253,9 +276,11 @@ export async function rebalanceTasks(
     if (target === undefined) throw new ServiceError("not_found", `agent '${toAgent}' has no profile`);
     if (!routingAvailable(target)) throw new ServiceError("conflict", `agent '${toAgent}' is not available for routing`);
   }
+  if (input.unassigned_only !== undefined && typeof input.unassigned_only !== "boolean") throw invalid("unassigned_only must be a boolean");
   const plan = planRebalance(await loadOpenTasks(env, projectId), profiles, {
     ...(fromAgent === undefined ? {} : { fromAgent }),
     ...(toAgent === undefined ? {} : { toAgent }),
+    ...(input.unassigned_only === true ? { unassignedOnly: true } : {}),
   });
   if (input.dry_run === true) return { dryRun: true, moved: plan.moves, unassignable: plan.unassignable };
   const reason = fromAgent === undefined ? "Redistribuição automática por cota/capacidade" : `Redistribuição: tarefas de '${fromAgent}'`;

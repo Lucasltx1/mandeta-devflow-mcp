@@ -79,9 +79,13 @@ export function evaluatePull(pull: GatePull, branch: string, requireReview = tru
   if (pull.mergedAt === null || pull.baseRef !== branch) {
     return { ok: false, reason: `PR #${pull.number} is not merged into ${branch}` };
   }
-  const head = pull.headSha.toLowerCase();
   const mergedAt = Date.parse(pull.mergedAt);
   if (Number.isNaN(mergedAt)) return { ok: false, reason: `PR #${pull.number}: invalid merge date` };
+  return evaluateReview(pull, mergedAt, requireReview);
+}
+
+export function evaluateReview(pull: Pick<GatePull, "number" | "headSha" | "comments">, cutoff = Infinity, requireReview = true): PullResult {
+  const head = pull.headSha.toLowerCase();
   const verdicts: { parsed: ParsedVerdict; at: number }[] = [];
   for (const c of pull.comments) {
     if (!TRUSTED_ASSOCIATIONS.has(c.authorAssociation)) continue;
@@ -91,7 +95,7 @@ export function evaluatePull(pull: GatePull, branch: string, requireReview = tru
     if (Number.isNaN(at)) return { ok: false, reason: `PR #${pull.number}: invalid comment date` };
     // Only what was decided before the PR shipped counts: a verdict posted (or edited) after the
     // merge can neither clear an unreviewed PR nor veto one already approved (post-merge review).
-    if (at > mergedAt) continue;
+    if (at > cutoff) continue;
     verdicts.push({ parsed, at });
   }
   verdicts.sort((a, b) => a.at - b.at);

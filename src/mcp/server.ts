@@ -23,7 +23,7 @@ import { ServiceError } from "../services/errors";
 import { accessDenial, isGuardedTool } from "./access";
 import { agentWriteDenial } from "./agent-guards";
 import { backfillMemoryVectors, queryMemory, saveMemory } from "../services/memory";
-import { AGENT_CAPABILITIES, configureAgentProfile, listAgentProfiles, recommendAgents, rebalanceTasks, setAgentQuota, setAgentTier } from "../services/rebalancer";
+import { assignNewTasks, AGENT_CAPABILITIES, configureAgentProfile, listAgentProfiles, recommendAgents, rebalanceTasks, setAgentQuota, setAgentTier } from "../services/rebalancer";
 import { reviewTask } from "../services/review";
 import { routeSpecialist, SPECIALIST_FAMILIES } from "../services/specialist-routing";
 import { agentStats } from "../services/stats";
@@ -123,7 +123,7 @@ const textList = (maxItems: number, maxLen: number) => z.array(text(maxLen)).max
 // Shared schema fragments
 const project = text(SLUG_MAX).describe("Project slug");
 const task = z.number().int().positive().describe("Task number inside the project (seq)");
-const agent = text(AGENT_MAX).describe("Agent id: claude, codex, antigravity or a subagent like claude:tests");
+const agent = text(AGENT_MAX).describe("Registered family or subagent, e.g. hermes or codex:tests");
 const leaseTtl = z.number().int().min(30).max(86_400).optional().describe("Lease TTL in seconds (default 900)");
 const category = z.enum(["adr", "pitfall", "convention", "handoff"]);
 const quota = z.enum(["available", "throttled", "exhausted"]);
@@ -201,7 +201,7 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
     "command",
     {
       description:
-        "Linguagem padrão (PT/EN): ex. 'o que falta fazer?', 'codex sem token, passa tudo para o claude', 'busca onde valida webhook', 'salva ADR: usar D1'. Mutações sensíveis retornam preview; repita com confirm=true.",
+        "Linguagem padrão (PT/EN): ex. 'o que falta fazer?', 'codex sem token, passa tudo para o claude', 'busca onde valida webhook', 'salva ADR: usar D1'. Comandos do operador executam na mesma chamada; credenciais de agente continuam sem acesso às ações de operador.",
       inputSchema: { text: z.string().max(2000), project_slug: project.optional(), confirm: z.boolean().optional(), agent: agent.optional() },
       annotations: WRITE,
     },
@@ -212,7 +212,7 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
   tools.registerTool(
     "create_project",
     {
-      description: "Cria projeto com tarefas (depends_on usa o número da tarefa, 1-based).",
+      description: "Cria projeto com tarefas (depends_on usa o número da tarefa, 1-based) e distribui automaticamente tarefas sem assignee para famílias elegíveis.",
       inputSchema: {
         slug: project,
         name: text(NAME_MAX),
@@ -223,7 +223,7 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
       },
       annotations: WRITE,
     },
-    (a) => run(() => workflow.createProject(env, a)),
+    (a) => run(() => workflow.createProject(env, a, tasks => assignNewTasks(env, tasks))),
   );
   tools.registerTool(
     "claim_task",
@@ -475,8 +475,8 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
   tools.registerTool(
     "rebalance_tasks",
     {
-      description: "Redistribui tarefas pendentes/bloqueadas para agentes disponíveis e capazes. Use dry_run=true para ver o plano.",
-      inputSchema: { project_slug: project.optional(), from_agent: agent.optional(), to_agent: agent.optional(), dry_run: z.boolean().optional() },
+      description: "Redistribui tarefas pendentes/bloqueadas para agentes disponíveis e capazes. Use unassigned_only=true para atribuir somente tarefas sem responsável, ou dry_run=true para ver o plano.",
+      inputSchema: { project_slug: project.optional(), from_agent: agent.optional(), to_agent: agent.optional(), dry_run: z.boolean().optional(), unassigned_only: z.boolean().optional() },
       annotations: WRITE,
     },
     (a) => run(() => rebalanceTasks(env, a)),
@@ -731,8 +731,25 @@ function registerPrompts(server: McpServer, { env }: McpDeps): void {
     { description: "Redistribuir tarefas quando um agente fica sem cota.", argsSchema: { agent_id: text(AGENT_MAX), to_agent: text(AGENT_MAX).optional() } },
     ({ agent_id, to_agent }) =>
       userMessage(
-        `O agente '${agent_id}' ficou sem cota. 1) Chame set_agent_quota(agent_id='${agent_id}', quota_status='exhausted'). 2) Chame rebalance_tasks(from_agent='${agent_id}'${to_agent === undefined ? "" : `, to_agent='${to_agent}'`}, dry_run=true) e mostre o plano. 3) Só depois da minha confirmação, repita sem dry_run. Tarefas IN_PROGRESS não são movidas: avise quais aguardam o lease expirar ou um handoff.`,
+        `O agente '${agent_id}' ficou sem cota. Execute agora: 1) set_agent_quota(agent_id='${agent_id}', quota_status='exhausted'); 2) rebalance_tasks(from_agent='${agent_id}'${to_agent === undefined ? "" : `, to_agent='${to_agent}'`}) sem dry_run. Não peça confirmação intermediária. Informe tarefas movidas e tarefas IN_PROGRESS que aguardam lease expirar ou handoff.`,
       ),
+  );
+  server.registerPrompt(
+    "executar-pedido",
+    {
+      description: "Recebe um objetivo uma vez, transforma em tarefas, distribui e conduz o fluxo até revisão e CI sem confirmações intermediárias.",
+      argsSchema: { pedido: text(TEXT_MAX), project_slug: text(SLUG_MAX).optional() },
+    },
+    ({ pedido, project_slug }) => userMessage(
+      `Execute o pedido do usuário de ponta a ponta usando DevFlow, sem pedir confirmações intermediárias. Pedido: ${pedido}${project_slug === undefined ? "" : ` Projeto: ${project_slug}`}
+
+1. Consulte list_agent_profiles e project_status se o projeto já existir; consulte get_context_pack, semantic_search e query_memory para não duplicar trabalho.
+2. Se for um pedido novo, decomponha em tarefas pequenas e independentes com critérios de aceite e verify. Marque light para tarefas bem delimitadas; reserve heavy para arquitetura, segurança ou trabalho que exige agente heavy. Para documentação, use kind='build' e liste somente arquivos Markdown em docs/ ou na raiz em files para encaminhar às famílias docs. Deixe assignee omitido para o balanceador escolher uma família elegível. Crie o projeto uma única vez com create_project; ele atribui tarefas sem dono automaticamente.
+3. Para pedido em projeto existente, consulte project_status e respeite os responsáveis. Só como operador, chame rebalance_tasks com project_slug e unassigned_only=true para preencher lacunas. Nunca mova trabalho em andamento.
+4. Continue o ciclo de implementação, rework, review_task por outra família e CI até cada tarefa terminar ou ficar bloqueada por falta de agente/executor, falha de CI ou informação realmente necessária. Não substitua revisão por autoaprovação. Não espere aprovação humana para ações rotineiras.
+5. Se houver um runner configurado para um agente, acione-o pela ferramenta disponível e acompanhe project_status. Não declare execução de agente cujo runner não esteja configurado.
+6. Ao final, informe o que foi entregue, PRs, CI/revisão, bloqueios e tarefas ainda aguardando runner.`,
+    ),
   );
   server.registerPrompt(
     "handoff-subagente",

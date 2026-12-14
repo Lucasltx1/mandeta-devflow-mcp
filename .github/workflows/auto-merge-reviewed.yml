@@ -1,0 +1,41 @@
+name: Auto-merge reviewed DevFlow PRs
+
+on:
+  issue_comment:
+    types: [created, edited]
+  pull_request_target:
+    branches: [main]
+    types: [ready_for_review, reopened]
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions:
+  contents: write
+  pull-requests: read
+  issues: read
+  actions: read
+
+concurrency:
+  group: auto-merge-pr-${{ github.event.issue.number || github.event.pull_request.number || github.event.workflow_run.pull_requests[0].number || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  merge-reviewed:
+    if: >-
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request && startsWith(github.event.comment.body, 'devflow-review:')) ||
+      github.event_name == 'pull_request_target' ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # These events use the default or base branch SHA. Never load the PR head.
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts
+      - uses: actions/github-script@v9
+        with:
+          script: |
+            await require('./scripts/merge-reviewed.cjs')({ github, context, core })
