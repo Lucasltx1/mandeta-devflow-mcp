@@ -34,6 +34,8 @@ class Profile(Base):
     name: Mapped[str] = mapped_column(Text, unique=True)
     description: Mapped[str] = mapped_column(Text, server_default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    # Token allowed to publish to this profile; NULL (legacy rows) means nobody.
+    owner_token_id: Mapped[UUID | None] = mapped_column(ForeignKey(f"{SCHEMA}.api_tokens.id"))
 
 
 class AgentTemplate(Base):
