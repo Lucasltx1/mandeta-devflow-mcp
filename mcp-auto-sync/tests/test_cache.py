@@ -154,7 +154,7 @@ def test_relative_config_dir_is_resolved(tmp_path, monkeypatch):
 
     target = save_cached_templates({"claude": "x"}, config_dir=Path("relcfg"))
 
-    assert target.is_absolute()
+    assert target == cache_dir("default", Path("relcfg"))  # return value unchanged
     assert (tmp_path / "relcfg" / "cache" / "default" / "claude.md").read_bytes() == b"x"
 
 
@@ -175,6 +175,34 @@ def test_directory_swapped_before_replace_is_refused(tmp_path, monkeypatch):
 
     assert not _cache_file(tmp_path).exists()
     assert _leftovers(_cache_file(tmp_path).parent) == []
+
+
+def test_entry_swapped_for_another_regular_file_before_replace_is_refused(tmp_path, monkeypatch):
+    import cli.config as config
+
+    save_cached_templates({"claude": "antigo\n"}, config_dir=tmp_path)
+    entry_path = _cache_file(tmp_path)
+    real_regular_file = config._regular_file
+    calls = {"n": 0}
+
+    def swapping_regular_file(entry, fd):
+        calls["n"] += 1
+        if calls["n"] == 2:  # between the first check and os.replace
+            swapped = entry_path.with_name("swap.md")
+            swapped.write_bytes(b"trocado\n")
+            os.replace(swapped, entry_path)
+        return real_regular_file(entry, fd)
+
+    monkeypatch.setattr(config, "_regular_file", swapping_regular_file)
+    with pytest.raises(ValueError):
+        save_cached_templates({"claude": "novo\n"}, config_dir=tmp_path)
+
+    assert entry_path.read_bytes() == b"trocado\n"
+    assert _leftovers(entry_path.parent) == []
+
+
+def test_default_return_value_is_the_cache_dir(tmp_path):
+    assert save_cached_templates({"claude": "x"}, config_dir=tmp_path) == cache_dir("default", tmp_path)
 
 
 @pytest.mark.parametrize("command", ["pull", "sync"])

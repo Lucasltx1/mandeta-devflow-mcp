@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from .injector import _directory_chain, _is_link, _open_parent, _regular_file, _staged
+from .injector import _directory_chain, _is_link, _open_parent, _regular_file, _snapshot, _staged
 
 
 _CACHE_FILE_MODE = 0o600
@@ -105,11 +105,12 @@ def save_cached_templates(
         if not isinstance(content, str):
             raise ValueError(f"Template for {agent} must be text")
 
-    target_dir = Path(os.path.abspath(cache_dir(profile, config_dir)))
+    target_dir = cache_dir(profile, config_dir)
+    absolute_dir = Path(os.path.abspath(target_dir))
     try:
-        _write_cache(target_dir, templates)
+        _write_cache(absolute_dir, templates)
     except OSError as error:
-        raise ValueError(f"Could not write template cache in {target_dir}: {error}") from None
+        raise ValueError(f"Could not write template cache in {absolute_dir}: {error}") from None
     except RuntimeError as error:
         raise ValueError(str(error)) from None
     return target_dir
@@ -122,18 +123,19 @@ def _write_cache(target_dir: Path, templates: dict[str, str]) -> None:
         for agent, content in templates.items():
             leaf = f"{agent}.md"
             entry = leaf if fd is not None else str(target_dir / leaf)
-            _check_entry(target_dir, leaf, entry, fd)
+            seen = _snapshot(_check_entry(target_dir, leaf, entry, fd))
             with _staged(target_dir, fd, content.encode("utf-8"), _CACHE_FILE_MODE) as staged:
                 # Re-check right before the swap: the directory chain and the
-                # entry must be the ones validated above.
+                # entry must be exactly the ones validated above.
                 if _directory_chain(target_dir) != chain:
                     raise RuntimeError(f"Cache directory changed while writing: {target_dir}")
-                _check_entry(target_dir, leaf, entry, fd)
+                if _snapshot(_check_entry(target_dir, leaf, entry, fd)) != seen:
+                    raise RuntimeError(f"Cache file changed while writing: {target_dir / leaf}")
                 os.replace(staged, entry, src_dir_fd=fd, dst_dir_fd=fd)
 
 
-def _check_entry(target_dir: Path, leaf: str, entry: str, fd: int | None) -> None:
+def _check_entry(target_dir: Path, leaf: str, entry: str, fd: int | None) -> os.stat_result | None:
     try:
-        _regular_file(entry, fd)
+        return _regular_file(entry, fd)
     except ValueError:
         raise ValueError(f"Cache file must be a regular file without links: {target_dir / leaf}") from None
