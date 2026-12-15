@@ -3,7 +3,7 @@
 - **Data:** 2026-12-15
 - **Base validada:** `main` em `f634728` (inclui as tarefas #1 a #7)
 - **Validador:** claude (tarefa devflow-cloud #8)
-- **Resultado:** suíte verde, mas a validação **não fecha sem ressalvas**: RF03, RNF01 e RNF02 estão **parciais** e há dois riscos de segurança médios/altos (Bearer por HTTP remoto após o `login` e escrita global de templates por qualquer token). Detalhes nas seções 2 e 3.
+- **Resultado:** suíte verde, mas a validação **não fecha sem ressalvas**: RF01, RF03, RNF01 e RNF02 estão **parciais** e há dois riscos de segurança médios/altos (Bearer por HTTP remoto após o `login` e escrita global de templates por qualquer token). Detalhes nas seções 2 e 3.
 
 ## 1. Suíte de testes
 
@@ -29,7 +29,7 @@ Outras verificações:
 
 | Requisito | Situação | Evidência |
 |---|---|---|
-| **RF01** Perfis e templates na nuvem para antigravity, claude e codex, com diretiva de uso automático e criação de projeto inexistente | Atendido | `api/schema.sql` + `api/models.py` (profiles, agent_templates, api_tokens); `GET`/`PUT` em `api/routes/templates.py`; `templates/*.md` trazem a regra de uso automático com o `agent` da família e a regra de projeto inexistente. Testado em PostgreSQL 19; **Supabase hospedado não foi testado**. |
+| **RF01** Perfis e templates na nuvem para antigravity, claude e codex, com diretiva de uso automático e criação de projeto inexistente | **Parcial** | Armazenamento atendido: `api/schema.sql` + `api/models.py` (profiles, agent_templates, api_tokens); `GET`/`PUT` em `api/routes/templates.py`; os 3 `templates/*.md` trazem a diretiva de uso automático com o `agent` da família. **Mas** a SPEC pede criação **automática** de projeto inexistente, e só `templates/antigravity.md:5` manda chamar `create_project`. `templates/claude.md:5` permite "coordene a criação do projeto ou solicite o `create_project`" e `templates/codex.md:5` diz "garanta que o projeto seja criado", sem exigir que o próprio agente o crie. Testado em PostgreSQL 19; **Supabase hospedado não foi testado**. |
 | **RF02** Autenticação por Bearer Token pessoal | Atendido | `api/auth.py`: SHA-256 do token comparado pelo índice único, revogados recusados, 401 sem detalhes, 503 se o banco falhar. Testes: `test_api.py` (vetores SHA-256 fixos, token desconhecido e revogado em GET e PUT). |
 | **RF03** CLI `login`, `pull`, `sync`, `doctor` | **Parcial** | `login`, `pull` e `sync` funcionam (`test_cli.py`), com as ressalvas de RNF01/RNF02 e de transporte abaixo. O `doctor` valida conectividade (`/health`), token e presença dos arquivos de regras dos 3 agentes (inclusive lock e bloco ausente), mas **não verifica se o MCP `devflow-cloud` está configurado** em cada agente, como a SPEC pede. Além disso, sai com exit 0 mesmo com checagens em FAIL. |
 | **RF04** Criar/atualizar templates via `push` ou API | Atendido | `PUT /v1/profiles/{name}/templates/{agent_family}` cria o perfil na primeira escrita e grava nova versão ativa (uma única ativa, testado com 16 escritas concorrentes); `push` envia `{"content_md"}`. |
@@ -75,6 +75,7 @@ Em ordem de prioridade:
 3. **Autorização (segurança):** decidir o modelo de dono por perfil (ou papel de escrita separado do de leitura) e aplicar no `PUT`; até lá, emitir tokens só para administradores de templates.
 4. **RF03 / doctor:** verificar a presença do servidor MCP `devflow-cloud` na configuração de cada agente e sair com código diferente de 0 quando houver FAIL.
 5. **Testes de falha do backup:** forçar erro na gravação do `.bak` e no replace e provar que o arquivo original fica intacto.
-6. **CI:** adicionar um job que rode `pytest` em `mcp-auto-sync` (com e sem PostgreSQL descartável).
-7. **CLI:** remover ou desencorajar `--token` visível; corrigir a mensagem de erro do `sync` que pode citar o caminho do agente anterior; tratar `RuntimeError` de `read_block` no `doctor`.
-8. **Deploy:** validar o schema e a API num Supabase real; definir rate limiting.
+6. **RF01 / templates:** alinhar `templates/claude.md` e `templates/codex.md` ao `antigravity.md`, instruindo o agente a criar o projeto com `create_project` quando o repositório não existir no `devflow-cloud`.
+7. **CI:** adicionar um job que rode `pytest` em `mcp-auto-sync` (com e sem PostgreSQL descartável).
+8. **CLI:** remover ou desencorajar `--token` visível; corrigir a mensagem de erro do `sync` que pode citar o caminho do agente anterior; tratar `RuntimeError` de `read_block` no `doctor`.
+9. **Deploy:** validar o schema e a API num Supabase real; definir rate limiting.
