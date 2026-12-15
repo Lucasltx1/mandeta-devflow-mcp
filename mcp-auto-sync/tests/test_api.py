@@ -2,7 +2,9 @@
 
 Tests marked ``postgres`` need a PostgreSQL database in
 MCP_AUTO_SYNC_TEST_DATABASE_URL; they apply api/schema.sql when the schema is
-missing and truncate its tables. Use a disposable database: never production.
+missing and truncate its tables. The database name must end in ``_test`` so a
+shared database is never wiped by mistake. Offline tests never open a socket:
+the psycopg driver is replaced by one that always fails.
 """
 
 import json
@@ -13,16 +15,19 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from uuid import uuid4
 
+import psycopg
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import text
+from sqlalchemy.engine import make_url
 
 from api.auth import hash_token, require_token
 from api.db import get_engine
 from api.main import MAX_BODY_BYTES, app
 
 TEST_DATABASE_URL = os.environ.get("MCP_AUTO_SYNC_TEST_DATABASE_URL")
-UNREACHABLE_DATABASE_URL = "postgresql://test@127.0.0.1:1/unreachable"
+OFFLINE_DATABASE_URL = "postgresql://test@db.invalid/offline_test"
+DISPOSABLE_DATABASE_SUFFIX = "_test"
 SCHEMA_SQL = Path(__file__).resolve().parents[1] / "api" / "schema.sql"
 TEMPLATES_URL = "/v1/profiles/default/templates"
 
@@ -36,9 +41,23 @@ def _bearer(token: str) -> dict[str, str]:
 
 
 @pytest.fixture
-def offline_client(monkeypatch):
-    """Client whose database can never be reached."""
-    monkeypatch.setenv("DATABASE_URL", UNREACHABLE_DATABASE_URL)
+def driver_calls(monkeypatch):
+    """Replace the psycopg driver with one that fails without touching the network."""
+    calls: list[tuple] = []
+
+    def refuse(*args, **kwargs):
+        calls.append((args, kwargs))
+        raise psycopg.OperationalError("simulated: database unavailable")
+
+    monkeypatch.setattr(psycopg, "connect", refuse)
+    monkeypatch.setattr(psycopg.Connection, "connect", classmethod(lambda cls, *a, **k: refuse(*a, **k)))
+    return calls
+
+
+@pytest.fixture
+def offline_client(monkeypatch, driver_calls):
+    """Client whose database driver always fails."""
+    monkeypatch.setenv("DATABASE_URL", OFFLINE_DATABASE_URL)
     get_engine.cache_clear()
     yield TestClient(app)
     app.dependency_overrides.clear()
@@ -55,13 +74,16 @@ def authorized_offline_client(offline_client):
 # --- token hashing ---------------------------------------------------------
 
 
-def test_hash_token_is_a_sha256_hex_digest():
-    digest = hash_token("token-de-teste")
+def test_hash_token_matches_the_published_sha256_vector():
+    # FIPS 180-2 test vector for "abc".
+    assert hash_token("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
 
-    assert digest == hash_token("token-de-teste")
-    assert len(digest) == 64 and int(digest, 16) >= 0
-    assert "token-de-teste" not in digest
-    assert digest != hash_token("token-de-teste2")
+
+def test_hash_token_hashes_utf8_and_never_contains_the_token():
+    # SHA-256("é") over its UTF-8 bytes c3 a9.
+    assert hash_token("é") == "4a99557e4033c3539de2eb65472017cad5f9557f7a0625a09f1c3f6e2ba69c4c"
+    digest = hash_token("token-de-teste")
+    assert "token-de-teste" not in digest and digest != hash_token("token-de-teste2")
 
 
 # --- authentication without a database --------------------------------------
@@ -91,7 +113,7 @@ def test_put_without_credentials_is_rejected(offline_client):
     assert response.status_code == 401
 
 
-def test_token_lookup_failure_returns_503_and_keeps_token_out_of_logs(offline_client, caplog):
+def test_token_lookup_failure_returns_503_and_keeps_token_out_of_logs(offline_client, driver_calls, caplog):
     token = "test-" + secrets.token_urlsafe(32)
     caplog.set_level(logging.DEBUG)
 
@@ -99,6 +121,7 @@ def test_token_lookup_failure_returns_503_and_keeps_token_out_of_logs(offline_cl
 
     assert response.status_code == 503
     assert response.json() == {"detail": "Authentication is temporarily unavailable."}
+    assert driver_calls, "the request must reach the (simulated) driver"
     logged = " ".join(repr(record.__dict__) for record in caplog.records)
     assert "auth_lookup_failed" in logged
     assert token not in logged and hash_token(token) not in logged
@@ -107,9 +130,10 @@ def test_token_lookup_failure_returns_503_and_keeps_token_out_of_logs(offline_cl
 # --- health -----------------------------------------------------------------
 
 
-def test_health_reports_unavailable_database_without_details(offline_client):
+def test_health_reports_unavailable_database_without_details(offline_client, driver_calls):
     response = offline_client.get("/health")
 
+    assert driver_calls
     assert response.status_code == 503
     assert response.json() == {"status": "degraded", "database": "unavailable"}
 
@@ -161,7 +185,7 @@ def test_validation_errors_do_not_echo_rejected_values(authorized_offline_client
         assert all(set(item) == {"loc", "msg", "type"} for item in response.json()["detail"])
 
 
-def test_database_failure_on_publish_returns_generic_500(authorized_offline_client, caplog):
+def test_database_failure_on_publish_returns_generic_500(authorized_offline_client, driver_calls, caplog):
     caplog.set_level(logging.DEBUG)
 
     response = authorized_offline_client.put(
@@ -170,6 +194,7 @@ def test_database_failure_on_publish_returns_generic_500(authorized_offline_clie
 
     assert response.status_code == 500
     assert response.json() == {"detail": "Template could not be stored."}
+    assert driver_calls
     assert "CONTEUDO-PRIVADO" not in " ".join(repr(record.__dict__) for record in caplog.records)
 
 
@@ -222,8 +247,24 @@ def test_escaped_supplementary_characters_fit_the_body_limit():
 # --- PostgreSQL integration ------------------------------------------------------
 
 
+def _require_disposable(database_url: str) -> None:
+    name = make_url(database_url).database or ""
+    if not name.endswith(DISPOSABLE_DATABASE_SUFFIX):
+        pytest.fail(
+            "MCP_AUTO_SYNC_TEST_DATABASE_URL must name a disposable database ending in "
+            f"'{DISPOSABLE_DATABASE_SUFFIX}': these tests truncate its tables."
+        )
+
+
+def test_shared_database_names_are_refused():
+    with pytest.raises(pytest.fail.Exception):
+        _require_disposable("postgresql://u@h/production")
+    _require_disposable("postgresql://u@h/autosync_test")
+
+
 @pytest.fixture
 def database(monkeypatch):
+    _require_disposable(TEST_DATABASE_URL)
     monkeypatch.setenv("DATABASE_URL", TEST_DATABASE_URL)
     get_engine.cache_clear()
     engine = get_engine()
@@ -262,10 +303,14 @@ def test_health_ok_with_database(database):
 @pytest.mark.parametrize("kind", ["unknown", "revoked"])
 def test_unknown_and_revoked_tokens_are_rejected(database, kind):
     token = _issue_token(database, revoked=True) if kind == "revoked" else "test-" + secrets.token_urlsafe(32)
+    client = TestClient(app)
 
-    response = TestClient(app).get(TEMPLATES_URL, headers=_bearer(token))
+    read = client.get(TEMPLATES_URL, headers=_bearer(token))
+    write = client.put(f"{TEMPLATES_URL}/claude", json={"content_md": "x"}, headers=_bearer(token))
 
-    assert response.status_code == 401
+    assert read.status_code == 401 and write.status_code == 401
+    with database.connect() as connection:
+        assert connection.scalar(text("SELECT count(*) FROM mcp_auto_sync.agent_templates")) == 0
 
 
 @postgres

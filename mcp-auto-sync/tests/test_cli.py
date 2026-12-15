@@ -5,6 +5,8 @@ Agent paths are always overridden into tmp_path, so no test touches the real
 """
 
 import json
+import os
+import re
 from pathlib import Path
 
 import httpx
@@ -22,14 +24,21 @@ CLAUDE_TEMPLATE = f"{START_MARKER}\nREGRA CLAUDE\n{END_MARKER}\n"
 runner = CliRunner()
 
 
+LIST_ROUTE = re.compile(r"/v1/profiles/(?P<profile>[a-z0-9][a-z0-9_-]{0,63})/templates")
+PUT_ROUTE = re.compile(
+    r"/v1/profiles/(?P<profile>[a-z0-9][a-z0-9_-]{0,63})/templates/(?P<family>antigravity|claude|codex)"
+)
+
+
 class FakeApi:
-    """Records requests and answers like the API from task #3."""
+    """Answers only the routes of the API from task #3; anything else is 404/405."""
 
     def __init__(self) -> None:
         self.requests: list[httpx.Request] = []
         self.templates: dict[str, object] = {
             "claude": {"version": 2, "content_md": CLAUDE_TEMPLATE, "updated_at": "2026-12-15T00:00:00Z"},
             "codex": {"version": 1, "content_md": "REGRA CODEX\n", "updated_at": "2026-12-15T00:00:00Z"},
+            "antigravity": {"version": 1, "content_md": "REGRA GEMINI\n", "updated_at": "2026-12-15T00:00:00Z"},
         }
         self.down = False
 
@@ -37,16 +46,27 @@ class FakeApi:
         self.requests.append(request)
         if self.down:
             raise httpx.ConnectError("connection refused", request=request)
-        if request.url.path == "/health":
+        path, method = request.url.path, request.method
+        if path == "/health":
+            if method != "GET":
+                return httpx.Response(405)
             return httpx.Response(200, json={"status": "ok", "database": "ok"})
+        list_match, put_match = LIST_ROUTE.fullmatch(path), PUT_ROUTE.fullmatch(path)
+        if not (list_match or put_match):
+            return httpx.Response(404, json={"detail": "Not Found"})
+        if (list_match and method != "GET") or (put_match and method != "PUT"):
+            return httpx.Response(405, json={"detail": "Method Not Allowed"})
         if request.headers.get("authorization") != f"Bearer {TOKEN}":
             return httpx.Response(401, json={"detail": "Invalid or missing bearer token."})
-        if request.method == "PUT":
-            family = request.url.path.rsplit("/", 1)[-1]
+        if put_match:
+            body = json.loads(request.content)
+            if set(body) != {"content_md"}:
+                return httpx.Response(422, json={"detail": []})
             return httpx.Response(
-                200, json={"profile": "default", "agent_family": family, "version": 3, "updated_at": "x"}
+                200,
+                json={"profile": put_match["profile"], "agent_family": put_match["family"], "version": 3, "updated_at": "x"},
             )
-        return httpx.Response(200, json={"profile": "default", "templates": self.templates})
+        return httpx.Response(200, json={"profile": list_match["profile"], "templates": self.templates})
 
 
 @pytest.fixture
@@ -98,6 +118,13 @@ def test_login_prompts_for_hidden_token_and_saves_it(home, api):
     assert not list(_config_file(home).parent.glob("*.tmp"))
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits; Windows relies on the profile ACL")
+def test_login_saves_config_readable_only_by_the_owner(home, api):
+    runner.invoke(app, ["login", "--url", API_URL], input=f"{TOKEN}\n")
+
+    assert _config_file(home).stat().st_mode & 0o777 == 0o600
+
+
 def test_login_reads_token_from_environment(home, api, monkeypatch):
     monkeypatch.setenv("MCP_AUTO_SYNC_TOKEN", TOKEN)
 
@@ -141,7 +168,27 @@ def test_pull_caches_only_markdown_and_leaves_agent_files_alone(logged_in, api):
     assert (cache / "claude.md").read_text(encoding="utf-8") == CLAUDE_TEMPLATE
     assert (cache / "codex.md").read_text(encoding="utf-8") == "REGRA CODEX\n"
     assert not (logged_in / "agents" / ".claude" / "CLAUDE.md").exists()
-    assert api.requests[-1].headers["authorization"] == f"Bearer {TOKEN}"
+    request = api.requests[-1]
+    assert (request.method, request.url.path) == ("GET", "/v1/profiles/default/templates")
+    assert request.headers["authorization"] == f"Bearer {TOKEN}"
+
+
+def test_pull_uses_the_requested_profile(logged_in, api):
+    result = runner.invoke(app, ["pull", "--profile", "team-a"])
+
+    assert result.exit_code == 0
+    assert api.requests[-1].url.path == "/v1/profiles/team-a/templates"
+    assert (logged_in / ".mcp-auto-sync" / "cache" / "team-a" / "claude.md").exists()
+
+
+def test_pull_fails_when_the_api_answers_404(logged_in, api, monkeypatch):
+    monkeypatch.setattr(
+        FakeApi, "__call__", lambda self, request: httpx.Response(404, json={"detail": "Profile not found."})
+    )
+
+    result = runner.invoke(app, ["pull"])
+
+    assert result.exit_code == 1
 
 
 def test_pull_ignores_server_keys_outside_the_agent_families(logged_in, api):
@@ -181,6 +228,8 @@ def test_sync_injects_blocks_with_backup_and_skips_missing_agents(logged_in, api
     claude.write_bytes(b"# pessoal\r\n")
 
     result = runner.invoke(app, ["sync"])
+
+    assert "agente não instalado" in result.output  # antigravity has a template but no directory
 
     assert result.exit_code == 0, result.output
     data = claude.read_bytes()
