@@ -52,6 +52,19 @@ it("moves abandoned work once, even with concurrent polls, and preserves rework"
   expect(await owners()).toEqual(["codex"]);
 });
 
+it.each([true, false])("keeps expired rework with its branch owner (peer present: %s)", async (peer) => {
+  const { env, poll, owners, id } = await pool();
+  await poll("claude");
+  if (peer) await poll("codex", true);
+  await env.DB.prepare("UPDATE tasks SET pr_url = 'https://github.com/acme/app/pull/7', claimed_by = 'claude', status = 'IN_PROGRESS', lease_expires_at = 1 WHERE id = ?").bind(id).run();
+  const recovery = await recoverExpiredLease(env, { taskId: id, holder: "claude", leaseExpiresAt: 1 }, Date.now());
+  expect(recovery?.to).toBe("claude");
+  expect((await poll("codex")).ready).toEqual([]);
+  expect(await owners()).toEqual(["claude"]);
+  await setAgentQuota(env, { agent_id: "claude", quota_status: "available" });
+  expect((await poll("claude")).ready).toEqual([1]);
+});
+
 it("leaves an expired lease queued until another executor checks in", async () => {
   const { env, poll, owners, id } = await pool();
   await poll("claude");

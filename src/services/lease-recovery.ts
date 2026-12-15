@@ -116,7 +116,9 @@ export async function recoverExpiredLease(
     !task.autoRouted || (ctx.presence.get(task.projectId + ":" + p.agentId) ?? 0) > now);
   const open = ctx.openByProject.get(task.projectId) ?? [];
   const target = pickTarget({ ...task, assignee: family }, profiles, agentLoad(open, profiles));
-  const to = target?.agentId ?? null;
+  // An existing PR is bound to its author's family branch. Polling deliberately
+  // skips rework, so never orphan it or send it to an incompatible branch.
+  const to = task.autoRouted && task.prUrl ? family : target?.agentId ?? null;
 
   const summary =
     checkpoint === null
