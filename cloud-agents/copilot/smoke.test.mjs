@@ -2,6 +2,15 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { verifyCopilotConnection } from "./smoke.mjs";
+import { runnerEnvironment } from "../process-env.mjs";
+
+test("two process boundaries preserve Windows discovery and isolate family credentials", () => {
+  const expected = { Path: "bin", ComSpec: "cmd.exe", PATHEXT: ".EXE", USERPROFILE: "profile", DEVFLOW_COPILOT_TOKEN: "fixture" };
+  const pool = runnerEnvironment({ ...expected, DEVFLOW_COPILOT_EXECUTOR: "adapter", DEVFLOW_OTHER_TOKEN: "excluded",
+    GITHUB_TOKEN: "excluded", NODE_OPTIONS: "excluded" }, "DEVFLOW_COPILOT", true);
+  assert.deepEqual(pool, { ...expected, DEVFLOW_COPILOT_EXECUTOR: "adapter" });
+  assert.deepEqual(runnerEnvironment(pool, "DEVFLOW_COPILOT"), expected);
+});
 
 const { mcpServers } = JSON.parse(readFileSync(new URL("./mcp-config.json", import.meta.url), "utf8"));
 const config = mcpServers["devflow-cloud"];

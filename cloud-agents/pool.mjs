@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { runnerEnvironment } from "./process-env.mjs";
 import { fileURLToPath } from "node:url";
 
 const project = process.argv[2];
@@ -16,9 +17,7 @@ for (const family of families) {
     console.log(family + " offline");
     continue;
   }
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
-    /^(PATH|HOME|USERPROFILE|APPDATA|LOCALAPPDATA|SystemRoot|TEMP|TMP|LANG|XDG_CONFIG_HOME)$/i.test(key) ||
-    key === prefix + "_TOKEN" || key === prefix + "_EXECUTOR"));
+  const env = runnerEnvironment(process.env, prefix, true);
   const child = spawn(process.execPath, [fileURLToPath(new URL("./executor.mjs", import.meta.url)), family, project, "watch"],
     { env, stdio: "inherit", windowsHide: true });
   workers.add(child);
