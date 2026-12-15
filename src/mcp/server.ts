@@ -23,7 +23,7 @@ import { ServiceError } from "../services/errors";
 import { accessDenial, isGuardedTool } from "./access";
 import { agentWriteDenial } from "./agent-guards";
 import { backfillMemoryVectors, queryMemory, saveMemory } from "../services/memory";
-import { assignNewTasks, AGENT_CAPABILITIES, configureAgentProfile, listAgentProfiles, recommendAgents, rebalanceTasks, setAgentQuota, setAgentTier } from "../services/rebalancer";
+import { pollExecutor, AGENT_CAPABILITIES, configureAgentProfile, listAgentProfiles, recommendAgents, rebalanceTasks, setAgentQuota, setAgentTier } from "../services/rebalancer";
 import { reviewTask } from "../services/review";
 import { routeSpecialist, SPECIALIST_FAMILIES } from "../services/specialist-routing";
 import { agentStats } from "../services/stats";
@@ -212,7 +212,7 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
   tools.registerTool(
     "create_project",
     {
-      description: "Cria projeto com tarefas (depends_on usa o número da tarefa, 1-based) e distribui automaticamente tarefas sem assignee para famílias elegíveis.",
+      description: "Cria projeto com tarefas (depends_on usa o número da tarefa, 1-based) e encaminha tarefas sem assignee para a fila de executores ativos (executor_poll).",
       inputSchema: {
         slug: project,
         name: text(NAME_MAX),
@@ -223,8 +223,16 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
       },
       annotations: WRITE,
     },
-    (a) => run(() => workflow.createProject(env, a, tasks => assignNewTasks(env, tasks))),
+    (a) => run(() => workflow.createProject(env, a, true)),
   );
+  tools.registerTool("executor_poll", {
+    description: "Registra por 90s o executor autenticado no projeto e retorna números de tarefas prontas para claim_task.",
+    inputSchema: { project_slug: project, register_only: z.boolean().optional() },
+    annotations: WRITE,
+  }, (a) => run(async () => {
+    if (!boundAgent) throw new ServiceError("forbidden", "executor requires a family-bound credential");
+    return pollExecutor(env, a.project_slug, boundAgent, a.register_only);
+  }));
   tools.registerTool(
     "claim_task",
     {
@@ -744,8 +752,8 @@ function registerPrompts(server: McpServer, { env }: McpDeps): void {
       `Execute o pedido do usuário de ponta a ponta usando DevFlow, sem pedir confirmações intermediárias. Pedido: ${pedido}${project_slug === undefined ? "" : ` Projeto: ${project_slug}`}
 
 1. Consulte list_agent_profiles e project_status se o projeto já existir; consulte get_context_pack, semantic_search e query_memory para não duplicar trabalho.
-2. Se for um pedido novo, decomponha em tarefas pequenas e independentes com critérios de aceite e verify. Marque light para tarefas bem delimitadas; reserve heavy para arquitetura, segurança ou trabalho que exige agente heavy. Para documentação, use kind='build' e liste somente arquivos Markdown em docs/ ou na raiz em files para encaminhar às famílias docs. Deixe assignee omitido para o balanceador escolher uma família elegível. Crie o projeto uma única vez com create_project; ele atribui tarefas sem dono automaticamente.
-3. Para pedido em projeto existente, consulte project_status e respeite os responsáveis. Só como operador, chame rebalance_tasks com project_slug e unassigned_only=true para preencher lacunas. Nunca mova trabalho em andamento.
+2. Se for um pedido novo, decomponha em tarefas pequenas e independentes com critérios de aceite e verify. Marque light para tarefas bem delimitadas; reserve heavy para arquitetura, segurança ou trabalho que exige agente heavy. Para documentação, use kind='build' e liste somente arquivos Markdown em files para encaminhar às famílias docs. Deixe assignee omitido para o balanceador escolher uma família elegível. Crie o projeto uma única vez com create_project; inicie os executores com executor_poll no projeto. Eles renovam presença a cada 20s e recebem trabalho elegível.
+3. Para pedido em projeto existente, consulte project_status e respeite os responsáveis. Use executor_poll na fila automática. Para lacunas manuais, só o operador pode usar rebalance_tasks com project_slug e unassigned_only=true. Nunca mova trabalho em andamento.
 4. Continue o ciclo de implementação, rework, review_task por outra família e CI até cada tarefa terminar ou ficar bloqueada por falta de agente/executor, falha de CI ou informação realmente necessária. Não substitua revisão por autoaprovação. Não espere aprovação humana para ações rotineiras.
 5. Se houver um runner configurado para um agente, acione-o pela ferramenta disponível e acompanhe project_status. Não declare execução de agente cujo runner não esteja configurado.
 6. Ao final, informe o que foi entregue, PRs, CI/revisão, bloqueios e tarefas ainda aguardando runner.`,

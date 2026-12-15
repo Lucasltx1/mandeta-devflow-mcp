@@ -9,7 +9,7 @@
  */
 import { logger } from "../logger";
 import { describeCheckpoint, latestCheckpoints, type StoredCheckpoint } from "./checkpoints";
-import { agentLoad, listAgentProfiles, pickTarget, type AgentProfile } from "./rebalancer";
+import { agentLoad, rotationProfiles, pickTarget, type AgentProfile } from "./rebalancer";
 import { agentFamily } from "./tiers";
 import { toTask, type Task, type TaskRow, type WorkflowEnv } from "./workflow";
 
@@ -57,6 +57,7 @@ function withHolderThrottled(profiles: readonly AgentProfile[], family: string):
  */
 export interface RecoveryContext {
   readonly profiles: AgentProfile[];
+  readonly presence: Map<string, number>;
   readonly tasks: Map<number, Task>;
   readonly openByProject: Map<number, Task[]>;
   readonly checkpoints: Map<number, StoredCheckpoint>;
@@ -64,8 +65,8 @@ export interface RecoveryContext {
 
 export async function loadRecoveryContext(env: WorkflowEnv, leases: readonly ExpiredLease[]): Promise<RecoveryContext> {
   const ids = JSON.stringify(leases.map((l) => l.taskId));
-  const [profiles, open, checkpoints] = await Promise.all([
-    listAgentProfiles(env),
+  const [profiles, open, checkpoints, presence] = await Promise.all([
+    rotationProfiles(env),
     env.DB.prepare(
       `SELECT * FROM tasks WHERE status <> 'COMPLETE'
           AND project_id IN (SELECT project_id FROM tasks WHERE id IN (SELECT value FROM json_each(?1)))
@@ -74,11 +75,16 @@ export async function loadRecoveryContext(env: WorkflowEnv, leases: readonly Exp
       .bind(ids)
       .all<TaskRow>(),
     latestCheckpoints(env, leases.map((l) => l.taskId)),
+    env.DB.prepare(`SELECT project_id, agent_id, expires_at FROM executor_presence WHERE project_id IN
+      (SELECT project_id FROM tasks WHERE id IN (SELECT value FROM json_each(?1)))`).bind(ids)
+      .all<{ project_id: number; agent_id: string; expires_at: number }>(),
   ]);
   const openByProject = new Map<number, Task[]>();
   for (const task of open.results.map(toTask)) openByProject.set(task.projectId, [...(openByProject.get(task.projectId) ?? []), task]);
   const tasks = new Map([...openByProject.values()].flat().map((t) => [t.id, t]));
-  return { profiles, tasks, openByProject, checkpoints };
+  return { profiles, tasks, openByProject, checkpoints,
+    presence: new Map(presence.results.map(r => [r.project_id + ":" + r.agent_id, r.expires_at])),
+  };
 }
 
 /** The recovery as the next routing decision in the same batch must see it. */
@@ -106,7 +112,8 @@ export async function recoverExpiredLease(
   if (task === undefined) return null;
   const family = agentFamily(lease.holder);
   const checkpoint = ctx.checkpoints.get(task.id) ?? null;
-  const profiles = withHolderThrottled(ctx.profiles, family);
+  const profiles = withHolderThrottled(ctx.profiles, family).filter(p =>
+    !task.autoRouted || (ctx.presence.get(task.projectId + ":" + p.agentId) ?? 0) > now);
   const open = ctx.openByProject.get(task.projectId) ?? [];
   const target = pickTarget({ ...task, assignee: family }, profiles, agentLoad(open, profiles));
   const to = target?.agentId ?? null;

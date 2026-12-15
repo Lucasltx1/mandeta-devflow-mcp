@@ -11,6 +11,7 @@
         "project_status",
         "claim_task",
         "get_context_pack",
+        "get_file",
         "heartbeat_task",
         "acquire_file_lock",
         "release_file_lock",

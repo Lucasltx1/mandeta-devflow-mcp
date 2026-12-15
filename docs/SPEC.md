@@ -1,5 +1,13 @@
 # mandeta-devflow-mcp — Especificação Técnica
 
+## Executores e fila automática
+
+No MCP, uma tarefa criada sem responsável entra na fila com `tasks.auto_routed = 1`. Enquanto aguarda executor, a tarefa fica sem dono e recusa claim direto. Atribuições explícitas, transferências manuais e projetos anteriores continuam independentes da fila.
+
+Cada executor chama `executor_poll(project_slug)` a cada 20 segundos com credencial da própria família. A presença em `executor_presence` vale 90 segundos por projeto. O modo `register_only` registra presença antes da distribuição. O servidor verifica cota, capacidade, nível e dependências. Menor carga aberta no projeto vence, seguida pela família usada há mais tempo nas tarefas automáticas, prioridade e nome. O histórico considera a última atualização por responsável. A consulta com projeto em `recommend_agents` filtra por presença. Sem projeto, a lista é apenas informativa.
+
+Cada consulta pode mover até 25 tarefas prontas. A ausência ou 120 segundos sem claim permitem a troca para outra família ativa. A reserva de trabalho em andamento só muda com handoff ou expiração pelo coordenador. Revisões e retrabalho com PR mantêm o fluxo de revisão independente. Consulte [os executores](../cloud-agents/EXECUTORS.md).
+
 ## Objetivo
 Construir um servidor MCP remoto hospedado na Cloudflare (`mandeta-devflow-mcp`) que evolui o fluxo do `devflow` para orquestração multiagente na nuvem, conectado a 1 repositório GitHub (leitura e escrita protegida), com indexação semântica no Cloudflare Vectorize, memória compartilhada (ADRs/decisões), locks/handoffs atômicos entre subagentes e redistribuição dinâmica de contexto e tarefas conforme capacidade e cota de cada IA.
 
