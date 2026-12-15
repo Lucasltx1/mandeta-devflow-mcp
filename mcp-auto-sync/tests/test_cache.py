@@ -109,11 +109,91 @@ def test_failed_replace_keeps_old_content_and_leaves_no_temporary_file(tmp_path,
         raise OSError("simulated replace failure")
 
     monkeypatch.setattr(os, "replace", fail)
-    with pytest.raises(OSError):
+    with pytest.raises(ValueError, match="simulated replace failure"):
         save_cached_templates({"claude": "novo\n"}, config_dir=tmp_path)
 
     assert _cache_file(tmp_path).read_bytes() == b"antigo\n"
     assert _leftovers(_cache_file(tmp_path).parent) == []
+
+
+def test_linked_ancestor_is_refused_before_creating_anything(tmp_path):
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    config_dir = tmp_path / "cfg"
+    config_dir.mkdir()
+    if os.name == "nt":
+        _junction(config_dir / "cache", elsewhere)
+    else:
+        (config_dir / "cache").symlink_to(elsewhere, target_is_directory=True)
+
+    with pytest.raises(ValueError):
+        save_cached_templates({"claude": "TEMPLATE\n"}, config_dir=config_dir)
+
+    assert list(elsewhere.iterdir()) == []
+
+
+def test_broken_link_in_place_of_the_profile_directory_is_refused(tmp_path):
+    cache_root = tmp_path / "cache"
+    cache_root.mkdir()
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    if os.name == "nt":
+        _junction(cache_root / "default", gone)
+    else:
+        (cache_root / "default").symlink_to(gone, target_is_directory=True)
+    gone.rmdir()
+
+    with pytest.raises(ValueError):
+        save_cached_templates({"claude": "x"}, config_dir=tmp_path)
+
+    assert not gone.exists()
+
+
+def test_relative_config_dir_is_resolved(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+
+    target = save_cached_templates({"claude": "x"}, config_dir=Path("relcfg"))
+
+    assert target.is_absolute()
+    assert (tmp_path / "relcfg" / "cache" / "default" / "claude.md").read_bytes() == b"x"
+
+
+def test_directory_swapped_before_replace_is_refused(tmp_path, monkeypatch):
+    import cli.config as config
+
+    real_chain = config._directory_chain
+    calls = {"n": 0}
+
+    def changing_chain(path):
+        calls["n"] += 1
+        chain = real_chain(path)
+        return chain if calls["n"] == 1 else chain + ((0, 0),)
+
+    monkeypatch.setattr(config, "_directory_chain", changing_chain)
+    with pytest.raises(ValueError):
+        save_cached_templates({"claude": "x"}, config_dir=tmp_path)
+
+    assert not _cache_file(tmp_path).exists()
+    assert _leftovers(_cache_file(tmp_path).parent) == []
+
+
+@pytest.mark.parametrize("command", ["pull", "sync"])
+def test_cli_stops_cleanly_on_a_broken_link_profile_directory(logged_in, api, command):  # noqa: F811
+    cache_root = logged_in / ".mcp-auto-sync" / "cache"
+    cache_root.mkdir(parents=True)
+    gone = logged_in / "gone"
+    gone.mkdir()
+    if os.name == "nt":
+        _junction(cache_root / "default", gone)
+    else:
+        (cache_root / "default").symlink_to(gone, target_is_directory=True)
+    gone.rmdir()
+
+    result = runner.invoke(app, [command])
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert "failed" in result.output
 
 
 @pytest.mark.parametrize("command", ["pull", "sync"])
