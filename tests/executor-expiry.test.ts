@@ -8,7 +8,7 @@ describe("executor presence expiry", () => {
   it("is live one millisecond before expiresAt and gone exactly at expiresAt", async () => {
     const { env } = harness();
     const slug = uniqueSlug("expiry");
-    const project = await createProject(env, { slug, name: slug }, true);
+    const { project } = await createProject(env, { slug, name: slug }, true);
     const { expiresAt } = await pollExecutor(env, slug, "codex", true);
 
     const before = await liveProfiles(env, project.id, expiresAt - 1);
