@@ -11,7 +11,7 @@ import { logger } from "../logger";
 import { ServiceError, agentId, invalid, oneOf, parseJsonArray, reqInt, reqString, stringArray } from "./errors";
 import { suggestFromRouter, type RouterEnv, type RouterSuggestion } from "./router-client";
 import { AGENT_TIERS, DEFAULT_TIERS, agentFamily, canTake, type AgentTier } from "./tiers";
-import { getProject, getTaskById, toTask, type Task, type TaskKind, type TaskRow, type WorkflowEnv } from "./workflow";
+import { getProject, getTaskById, projectStatus, unmetDependencies, toTask, type Task, type TaskKind, type TaskRow, type WorkflowEnv } from "./workflow";
 
 const log = logger.child({ component: "rebalancer" });
 
@@ -21,6 +21,7 @@ export type QuotaStatus = (typeof QUOTA_STATUSES)[number];
 
 export interface AgentProfile {
   readonly agentId: string;
+  readonly lastUsed?: number;
   readonly displayName: string;
   readonly capabilities: string[];
   readonly quotaStatus: QuotaStatus;
@@ -103,6 +104,7 @@ export async function getAgentProfile(env: Pick<WorkflowEnv, "DB">, id: string):
 
 export interface TaskMove {
   readonly taskId: number;
+  readonly expectedUpdate?: number;
   readonly projectId: number;
   readonly seq: number;
   readonly title: string;
@@ -141,7 +143,7 @@ function rankAgents(
 ): AgentProfile[] {
   return profiles
     .filter((p) => routingAvailable(p) && p.capabilities.includes(capability) && canTake(p.tier, weight))
-    .sort((a, b) => (load.get(a.agentId) ?? 0) - (load.get(b.agentId) ?? 0) || a.priorityOrder - b.priorityOrder || a.agentId.localeCompare(b.agentId));
+    .sort((a, b) => (load.get(a.agentId) ?? 0) - (load.get(b.agentId) ?? 0) || (a.lastUsed ?? 0) - (b.lastUsed ?? 0) || a.priorityOrder - b.priorityOrder || a.agentId.localeCompare(b.agentId));
 }
 
 /** Best available agent for `task`: has the capability and the tier for its weight, is not the current owner, lowest load then priority. */
@@ -155,27 +157,73 @@ export function pickTarget(
   // The task schema has no `docs` kind. Treat an explicitly documentation-only file scope as the
   // docs capability so docs families can receive that work without becoming general builders.
   const docsOnly = task.kind === "build" && task.weight === "light" && task.files.length > 0 && task.files.every((path) =>
-    !path.includes("..") && /^(?:docs\/.+|[^/\\]+)\.mdx?$/i.test(path),
+    !path.includes("..") && /^(?!\/)(?:[^/\\]+\/)*[^/\\]+\.mdx?$/i.test(path),
   );
   const eligible = (p: AgentProfile) => p.agentId !== from && (toAgent === undefined || p.agentId === toAgent);
   const docs = docsOnly ? rankAgents(profiles, load, "docs", task.weight).find(eligible) : undefined;
   return docs ?? rankAgents(profiles, load, task.kind, task.weight).find(eligible);
 }
 
-// Plan before insertion. The caller can only fill gaps in the new batch.
-export async function assignNewTasks(env: WorkflowEnv, tasks: Array<Parameters<typeof pickTarget>[0] & { assignee: string | null }>) {
-  const profiles = await listAgentProfiles(env);
-  const load = agentLoad(await loadOpenTasks(env, null), profiles);
-  const count = (id: string) => load.set(id, (load.get(id) ?? 0) + 1);
-  for (const task of tasks) if (task.assignee) count(rootAgent(task.assignee));
-  for (const task of tasks) {
-    if (task.assignee !== null) continue;
-    const target = pickTarget(task, profiles, load);
-    if (target) {
-      task.assignee = target.agentId;
-      count(target.agentId);
-    }
+export const PRESENCE_MS = 90_000;
+export const PICKUP_MS = 120_000;
+
+export async function rotationProfiles(env: Pick<WorkflowEnv, "DB">): Promise<AgentProfile[]> {
+  const [profiles, history] = await Promise.all([
+    listAgentProfiles(env),
+    env.DB.prepare("SELECT assignee, MAX(updated_at) AS last_used FROM tasks WHERE auto_routed = 1 AND assignee IS NOT NULL GROUP BY assignee")
+      .all<{ assignee: string; last_used: number }>(),
+  ]);
+  const last = new Map(history.results.map(row => [row.assignee, row.last_used]));
+  return profiles.map(p => ({ ...p, lastUsed: last.get(p.agentId) ?? 0 }));
+}
+
+export async function liveProfiles(env: WorkflowEnv, projectId: number, now = Date.now()) {
+  const [profiles, presence] = await Promise.all([
+    rotationProfiles(env),
+    env.DB.prepare("SELECT agent_id FROM executor_presence WHERE project_id = ?1 AND expires_at > ?2")
+      .bind(projectId, now).all<{ agent_id: string }>(),
+  ]);
+  const live = new Set(presence.results.map(p => p.agent_id));
+  return profiles.filter(p => live.has(p.agentId) && routingAvailable(p));
+}
+
+// The caller's family comes from the authenticated transport, never from the task or prompt.
+export async function pollExecutor(env: WorkflowEnv, slug: string, family: string, registerOnly = false) {
+  const project = await getProject(env, slug);
+  const profile = await getAgentProfile(env, family);
+  if (!profile?.routingEnabled) throw new ServiceError("forbidden", "executor is not enabled");
+  const now = Date.now();
+  const expiresAt = now + PRESENCE_MS;
+  await env.DB.prepare(`INSERT INTO executor_presence (project_id, agent_id, expires_at) VALUES (?1, ?2, ?3)
+    ON CONFLICT(project_id, agent_id) DO UPDATE SET expires_at = MAX(expires_at, excluded.expires_at)`)
+    .bind(project.id, family, expiresAt).run();
+  if (registerOnly) return { family, expiresAt, ready: [] };
+
+  const [profiles, rows] = await Promise.all([
+    liveProfiles(env, project.id, now),
+    env.DB.prepare("SELECT * FROM tasks WHERE project_id = ?1 ORDER BY seq_num").bind(project.id).all<TaskRow>(),
+  ]);
+  const tasks = rows.results.map(toTask);
+  const load = agentLoad(tasks, profiles);
+  const live = new Set(profiles.map(p => p.agentId));
+  const moves: TaskMove[] = [];
+  for (const t of tasks) {
+    if (!t.autoRouted || t.status !== "PENDING" || t.claimedBy || t.prUrl || t.parentTaskId !== null ||
+        unmetDependencies(t, tasks).length || tasks.some(c => c.parentTaskId === t.id && c.status !== "COMPLETE")) continue;
+    if (t.assignee && live.has(t.assignee) && t.updatedAt + PICKUP_MS > now) continue;
+    const target = pickTarget(t, profiles, load);
+    if (!target) continue;
+    moves.push({ taskId: t.id, projectId: project.id, seq: t.seq, title: t.title, kind: t.kind,
+      from: t.assignee, to: target.agentId, expectedUpdate: t.updatedAt });
+    load.set(target.agentId, (load.get(target.agentId) ?? 0) + 1);
+    if (t.assignee) load.set(t.assignee, Math.max(0, (load.get(t.assignee) ?? 0) - 1));
+    if (moves.length === 25) break;
   }
+  await applyMoves(env, moves, "Live executor dispatch or pickup timeout");
+  const status = await projectStatus(env, slug);
+  const managed = new Set(tasks.filter(t => t.autoRouted).map(t => t.seq));
+  const ready = live.has(family) ? status.next.filter(t => t.assignee === family && managed.has(t.seq)).map(t => t.seq) : [];
+  return { family, expiresAt, ready };
 }
 
 export function planRebalance(
@@ -189,6 +237,7 @@ export function planRebalance(
   const parentsWithOpenChildren = new Set(tasks.filter((t) => t.status !== "COMPLETE" && t.parentTaskId !== null).map((t) => t.parentTaskId));
 
   const needsMove = (t: Task): boolean => {
+    if (t.autoRouted && !options.toAgent) return false; // executor_poll owns the live queue
     if ((t.status !== "PENDING" && t.status !== "BLOCKED") || t.claimedBy !== null) return false;
     if (options.unassignedOnly === true && t.assignee !== null) return false;
     if (parentsWithOpenChildren.has(t.id)) return false;
@@ -239,10 +288,11 @@ async function applyMoves(env: WorkflowEnv, moves: readonly TaskMove[], reason: 
     const now = Date.now();
     const [updated] = await env.DB.batch<{ id: number }>([
       env.DB.prepare(
-        `UPDATE tasks SET assignee = ?1, updated_at = ?2
+        `UPDATE tasks SET assignee = ?1, updated_at = ?2, auto_routed = CASE WHEN ?5 IS NULL THEN 0 ELSE auto_routed END
           WHERE id = ?3 AND claimed_by IS NULL AND status IN ('PENDING', 'BLOCKED') AND assignee IS ?4
+            AND (?5 IS NULL OR (auto_routed = 1 AND status = 'PENDING' AND updated_at = ?5 AND pr_url IS NULL))
             AND NOT EXISTS (SELECT 1 FROM tasks c WHERE c.parent_task_id = ?3 AND c.status <> 'COMPLETE') RETURNING id`,
-      ).bind(move.to, now, move.taskId, move.from),
+      ).bind(move.to, now, move.taskId, move.from, move.expectedUpdate ?? null),
       env.DB.prepare(
         `INSERT INTO task_handoffs (task_id, from_agent, to_agent, summary, files_touched_json, kind)
          SELECT ?1, ?2, ?3, ?4, '[]', 'rebalance' WHERE changes() > 0`,
@@ -296,7 +346,7 @@ export async function rebalanceTask(env: WorkflowEnv, input: { task_id: unknown;
     throw new ServiceError("conflict", `task ${task.seq} is ${task.status}${task.claimedBy === null ? "" : ` (claimed by ${task.claimedBy})`}`);
   }
   const toAgent = input.to_agent === undefined ? undefined : agentId(input.to_agent, "to_agent");
-  const profiles = await listAgentProfiles(env);
+  const profiles = task.autoRouted && !toAgent ? await liveProfiles(env, task.projectId) : await listAgentProfiles(env);
   const target = pickTarget(task, profiles, agentLoad(await loadOpenTasks(env, task.projectId), profiles), toAgent);
   if (target === undefined) {
     throw new ServiceError(
@@ -404,7 +454,7 @@ export async function recommendAgents(
   const weight = capability === "review" ? "heavy" : requestedWeight;
   const limit = input.limit === undefined ? 3 : reqInt(input.limit, "limit", 1, 10);
   const projectId = input.project_slug === undefined ? null : (await getProject(env, input.project_slug)).id;
-  const profiles = await listAgentProfiles(env);
+  const profiles = projectId === null ? await rotationProfiles(env) : await liveProfiles(env, projectId);
   const load = agentLoad(await loadOpenTasks(env, projectId), profiles);
   const candidates = rankAgents(profiles, load, capability, weight).slice(0, limit).map((profile) => ({
     agentId: profile.agentId, tier: profile.tier, openTasks: load.get(profile.agentId) ?? 0, maxContextTokens: profile.maxContextTokens,

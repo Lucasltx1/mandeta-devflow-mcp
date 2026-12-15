@@ -81,6 +81,7 @@ export interface ProjectRow {
 
 export interface TaskRow {
   id: number;
+  auto_routed?: number;
   project_id: number;
   seq_num: number;
   title: string;
@@ -110,6 +111,7 @@ export interface TaskRow {
 }
 
 export interface Task {
+  readonly autoRouted?: true;
   readonly id: number;
   readonly projectId: number;
   readonly seq: number;
@@ -150,6 +152,7 @@ export function toTask(row: TaskRow): Task {
     description: row.description,
     kind: row.kind,
     status: row.status,
+    ...(row.auto_routed === 1 ? { autoRouted: true as const } : {}),
     assignee: row.assignee,
     claimedBy: row.claimed_by,
     leaseExpiresAt: row.lease_expires_at,
@@ -291,7 +294,7 @@ export function normalizeNewTask(raw: NewTaskInput, seq: number) {
 export async function createProject(
   env: WorkflowEnv,
   input: { slug: unknown; name: unknown; summary?: unknown; spec_md?: unknown; tasks?: unknown; website_security?: unknown },
-  assign?: (tasks: ReturnType<typeof normalizeNewTask>[]) => Promise<void>,
+  autoRoute = false,
 ): Promise<{ project: ProjectRow; tasks: Task[] }> {
   const slug = projectSlug(input.slug);
   const name = reqString(input.name, "name", 200);
@@ -308,8 +311,6 @@ export async function createProject(
   const existing = await env.DB.prepare("SELECT id FROM projects WHERE slug = ?1").bind(slug).first();
   if (existing !== null) throw new ServiceError("conflict", `project '${slug}' already exists`);
 
-  if (tasks.some(t => t.assignee === null)) await assign?.(tasks);
-
   // One batch = one transaction: the project and all its tasks are created together or not at all.
   const statements = [
     env.DB.prepare(
@@ -319,11 +320,11 @@ export async function createProject(
     ...tasks.map((t) =>
       env.DB.prepare(
         `INSERT INTO tasks (project_id, seq_num, title, description, kind, assignee, files_json, acceptance_json,
-                            spec_sections_json, verify_cmd, depends_on_json, weight, website_security)
-         VALUES ((SELECT id FROM projects WHERE slug = ?1), ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)`,
+                            spec_sections_json, verify_cmd, depends_on_json, weight, website_security, auto_routed)
+         VALUES ((SELECT id FROM projects WHERE slug = ?1), ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)`,
       ).bind(
         slug, t.seq, t.title, t.description, t.kind, t.assignee, JSON.stringify(t.files), JSON.stringify(t.acceptance),
-        JSON.stringify(t.specSections), t.verify, JSON.stringify(t.dependsOn), t.weight, Number(websiteSecurity || t.websiteSecurity),
+        JSON.stringify(t.specSections), t.verify, JSON.stringify(t.dependsOn), t.weight, Number(websiteSecurity || t.websiteSecurity), Number(autoRoute && t.assignee === null),
       ),
     ),
   ];
@@ -438,6 +439,7 @@ export async function claimTask(
   } else {
     task = await getTask(env, project.id, input.task);
   }
+  if (task.autoRouted && task.assignee === null) throw new ServiceError("conflict", "waiting for executor_poll");
   if (!agentMatchesAssignee(agent, task.assignee)) {
     throw new ServiceError("forbidden", `task ${task.seq} is assigned to '${task.assignee}'`, { assignee: task.assignee });
   }
@@ -592,7 +594,7 @@ export async function handoffTask(
        SELECT id, ?7, ?8, ?9, ?10, ?11 FROM tasks WHERE ${expected} RETURNING id`,
     ).bind(...snapshot, from, to, summary, JSON.stringify(files), nextSteps),
     env.DB.prepare(
-      `UPDATE tasks SET assignee = ?7, status = 'PENDING', claimed_by = NULL, lease_expires_at = NULL, updated_at = ?5
+      `UPDATE tasks SET auto_routed = 0, assignee = ?7, status = 'PENDING', claimed_by = NULL, lease_expires_at = NULL, updated_at = ?5
         WHERE ${expected}`,
     ).bind(...snapshot, to),
   ]);
@@ -730,6 +732,7 @@ export async function updateTask(
       throw new ServiceError("conflict", `task ${task.seq} is claimed by ${task.claimedBy}; use handoff_task or reset to reassign it`);
     }
     set("assignee", assignee);
+    set("auto_routed", 0);
   }
   if (input.reviewer !== undefined) {
     const reviewer = input.reviewer === null ? null : agentId(input.reviewer, "reviewer");

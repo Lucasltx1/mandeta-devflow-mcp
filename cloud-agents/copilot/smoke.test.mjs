@@ -28,7 +28,7 @@ test("the CLI configuration references the credential without embedding it and s
   assert.equal(endpoint.pathname, "/mcp");
   assert.deepEqual(config.headers, { Authorization: "Bearer ${DEVFLOW_COPILOT_TOKEN}" });
   assert.deepEqual(config.tools, [
-    "connection_identity", "project_status", "claim_task", "get_context_pack", "heartbeat_task",
+    "connection_identity", "project_status", "claim_task", "get_context_pack", "get_file", "heartbeat_task",
     "acquire_file_lock", "release_file_lock", "create_branch", "commit_files", "open_pull_request", "complete_task",
   ]);
 });

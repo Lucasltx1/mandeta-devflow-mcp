@@ -641,7 +641,10 @@ describe("/mcp agent-bound credentials (MCP_AGENT_TOKENS)", () => {
         { title: "Pilot", assignee: "copilot", weight: "light", depends_on: [1] },
       ],
     });
-    expect(created.data).toMatchObject({ tasks: [{ assignee: "claude" }, { assignee: "copilot" }] });
+    expect(created.data).toMatchObject({ tasks: [{ assignee: null }, { assignee: "copilot" }] });
+    expect((await as(CODEX_TOKEN, "claim_task", { project_slug: slug, task: 1, agent: "codex" })).isError).toBe(true);
+    expect((await as(CODEX_TOKEN, "executor_poll", { project_slug: slug })).data).toMatchObject({ ready: [] });
+    expect((await as(CLAUDE_TOKEN, "executor_poll", { project_slug: slug })).data).toMatchObject({ ready: [1] });
     const ref = { project_slug: slug, task: 1 };
     const impl = { ...ref, agent: "claude" };
     const review = { ...ref, agent: "codex" };
