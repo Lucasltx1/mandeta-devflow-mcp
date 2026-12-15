@@ -7,7 +7,10 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from .injector import _directory_chain, _open_parent, _regular_file, _staged
 
+
+_CACHE_FILE_MODE = 0o600
 DEFAULT_CONFIG_DIR = Path.home() / ".mcp-auto-sync"
 CONFIG_FILENAME = "config.json"
 ALLOWED_AGENTS = ("antigravity", "claude", "codex")
@@ -69,10 +72,33 @@ def save_cached_templates(
     profile: str = "default",
     config_dir: Path | None = None,
 ) -> Path:
-    target_dir = cache_dir(profile, config_dir)
-    target_dir.mkdir(parents=True, exist_ok=True)
+    """Write each template atomically into the profile cache.
+
+    Links are never followed: a cache directory or entry that is a symlink,
+    junction or hardlink raises ValueError, so a planted link cannot redirect
+    the write into an agent's rules file.
+    """
     for agent, content in templates.items():
         if agent not in ALLOWED_AGENTS:
             raise ValueError(f"Unsupported agent family: {agent}")
-        (target_dir / f"{agent}.md").write_text(content, encoding="utf-8")
+        if not isinstance(content, str):
+            raise ValueError(f"Template for {agent} must be text")
+
+    target_dir = cache_dir(profile, config_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        _directory_chain(target_dir)
+    except ValueError:
+        raise ValueError(f"Cache directory must not be or contain a link: {target_dir}") from None
+
+    with _open_parent(target_dir) as fd:
+        for agent, content in templates.items():
+            leaf = f"{agent}.md"
+            entry = leaf if fd is not None else str(target_dir / leaf)
+            try:
+                _regular_file(entry, fd)
+            except ValueError:
+                raise ValueError(f"Cache file must be a regular file without links: {target_dir / leaf}") from None
+            with _staged(target_dir, fd, content.encode("utf-8"), _CACHE_FILE_MODE) as staged:
+                os.replace(staged, entry, src_dir_fd=fd, dst_dir_fd=fd)
     return target_dir
