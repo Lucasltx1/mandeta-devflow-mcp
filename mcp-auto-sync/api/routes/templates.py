@@ -3,6 +3,7 @@
 import logging
 from datetime import datetime
 from typing import Annotated, Literal
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Path, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -25,6 +26,8 @@ ProfileName = Annotated[
     Path(min_length=1, max_length=MAX_PROFILE_NAME_LENGTH, pattern=PROFILE_NAME_PATTERN),
 ]
 DbSession = Annotated[Session, Depends(get_session)]
+# FastAPI caches dependencies per request, so this reuses the router-level lookup.
+CallerToken = Annotated[UUID, Depends(require_token)]
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/v1/profiles", tags=["templates"], dependencies=[Depends(require_token)])
@@ -91,17 +94,30 @@ def publish_template(
     agent_family: AgentFamily,
     body: TemplateIn,
     session: DbSession,
+    token_id: CallerToken,
 ) -> TemplateWriteOut:
     """Store a new active version; the profile is created on its first template.
 
-    Locking the profile row serializes writers of the same profile, so the
-    previous version is deactivated and the next one inserted atomically.
+    The token that creates a profile becomes its owner, and only the owner may
+    publish to it afterwards (403 otherwise). Locking the profile row
+    serializes writers of the same profile, so the ownership check, the
+    deactivation of the previous version and the insert happen atomically.
     """
     try:
         session.execute(
-            pg_insert(Profile).values(name=name).on_conflict_do_nothing(index_elements=[Profile.name])
+            pg_insert(Profile)
+            .values(name=name, owner_token_id=token_id)
+            .on_conflict_do_nothing(index_elements=[Profile.name])
         )
-        profile_id = session.scalar(select(Profile.id).where(Profile.name == name).with_for_update())
+        profile_id, owner_token_id = session.execute(
+            select(Profile.id, Profile.owner_token_id).where(Profile.name == name).with_for_update()
+        ).one()
+        if owner_token_id != token_id:
+            session.rollback()
+            logger.warning("template_write_forbidden", extra={"agent_family": agent_family})
+            raise HTTPException(
+                status.HTTP_403_FORBIDDEN, detail="This token cannot publish templates to this profile."
+            )
         latest = session.scalar(
             select(func.max(AgentTemplate.version)).where(
                 AgentTemplate.profile_id == profile_id,
