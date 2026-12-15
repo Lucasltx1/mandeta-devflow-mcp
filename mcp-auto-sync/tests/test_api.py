@@ -247,28 +247,56 @@ def test_escaped_supplementary_characters_fit_the_body_limit():
 # --- PostgreSQL integration ------------------------------------------------------
 
 
-def _require_disposable(database_url: str) -> None:
-    name = make_url(database_url).database or ""
+def _require_disposable(connection) -> None:
+    """Fail unless the server says this connection is on a disposable database.
+
+    The URL is not trusted: query parameters such as ``?dbname=`` can point the
+    driver at another database than the one in the path.
+    """
+    name = connection.scalar(text("SELECT current_database()")) or ""
     if not name.endswith(DISPOSABLE_DATABASE_SUFFIX):
         pytest.fail(
-            "MCP_AUTO_SYNC_TEST_DATABASE_URL must name a disposable database ending in "
-            f"'{DISPOSABLE_DATABASE_SUFFIX}': these tests truncate its tables."
+            "MCP_AUTO_SYNC_TEST_DATABASE_URL must reach a disposable database ending in "
+            f"'{DISPOSABLE_DATABASE_SUFFIX}' (connected to {name!r}): these tests truncate its tables."
         )
 
 
-def test_shared_database_names_are_refused():
+class _ConnectedTo:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def scalar(self, statement):
+        assert str(statement) == "SELECT current_database()"
+        return self.name
+
+
+@pytest.mark.parametrize("name", ["shared", "production", "test_prod", ""])
+def test_non_disposable_databases_are_refused(name):
     with pytest.raises(pytest.fail.Exception):
-        _require_disposable("postgresql://u@h/production")
-    _require_disposable("postgresql://u@h/autosync_test")
+        _require_disposable(_ConnectedTo(name))
+
+
+def test_disposable_database_is_accepted():
+    _require_disposable(_ConnectedTo("autosync_test"))
+
+
+def test_url_path_does_not_decide_which_database_is_checked():
+    # The path names a *_test database, but ?dbname= sends the driver elsewhere.
+    url = make_url("postgresql://u@h/autosync_test?dbname=shared")
+
+    assert url.database == "autosync_test"
+    assert url.query["dbname"] == "shared"
+    with pytest.raises(pytest.fail.Exception):
+        _require_disposable(_ConnectedTo(url.query["dbname"]))
 
 
 @pytest.fixture
 def database(monkeypatch):
-    _require_disposable(TEST_DATABASE_URL)
     monkeypatch.setenv("DATABASE_URL", TEST_DATABASE_URL)
     get_engine.cache_clear()
     engine = get_engine()
     with engine.begin() as connection:
+        _require_disposable(connection)
         if connection.scalar(text("SELECT to_regclass('mcp_auto_sync.profiles')")) is None:
             connection.exec_driver_sql(SCHEMA_SQL.read_text(encoding="utf-8").replace("BEGIN;", "").replace("COMMIT;", ""))
         connection.execute(
