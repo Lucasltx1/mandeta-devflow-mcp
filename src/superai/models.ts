@@ -33,7 +33,8 @@ const UNSAFE_URL_CHARS_RE = /[\s\u0000-\u001f\u007f]/;
 export const SOURCE_KINDS = ["rss", "github_release", "docs"] as const;
 export const CYCLE_MODES = ["task", "idle_learning", "noop"] as const;
 export const REVIEW_TARGET_TYPES = ["skill", "memory"] as const;
-export const REVIEW_STATUSES = ["pending", "approved", "escalated"] as const;
+/** `rejected` is set only by the operator on an escalated loop (migration 0016). */
+export const REVIEW_STATUSES = ["pending", "approved", "escalated", "rejected"] as const;
 
 export type SourceKind = (typeof SOURCE_KINDS)[number];
 export type CycleMode = (typeof CYCLE_MODES)[number];
