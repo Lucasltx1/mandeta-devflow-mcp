@@ -24,9 +24,14 @@ class _Invalid(ValueError):
     """The configuration exists but cannot be used."""
 
 
-def _broken_link_on(path: Path) -> bool:
-    """True when the path or an ancestor is a link whose target is gone."""
-    return any(os.path.lexists(part) and not os.path.exists(part) for part in (path, *path.parents))
+def _unusable_path(path: Path) -> bool:
+    """True when the path or an ancestor is a broken link, or an ancestor is not a folder."""
+    for part in (path, *path.parents):
+        if os.path.lexists(part) and not os.path.exists(part):
+            return True
+        if part != path and os.path.exists(part) and not os.path.isdir(part):
+            return True
+    return False
 
 
 def _read_config(path: Path) -> str | None:
@@ -34,7 +39,7 @@ def _read_config(path: Path) -> str | None:
     try:
         fd = os.open(path, _READ_FLAGS)
     except FileNotFoundError:
-        if _broken_link_on(path):
+        if _unusable_path(path):
             raise _Invalid from None
         return None
     except OSError:
@@ -87,41 +92,44 @@ def _local_scope(settings: Mapping, cwd: Path) -> bool:
     return False
 
 
-def _claude_scope(user_text: str | None, cwd: Path) -> str | None:
-    """Return the highest-precedence scope that defines the server, if any."""
+def _claude_scope(user_text: str | None, cwd: Path) -> tuple[str | None, bool]:
+    """Return (scope, any config file found), checking scopes in precedence order.
+
+    Precedence is local, then project, then user, so a scope that already
+    defines the server wins even if a lower one is unreadable.
+    """
     settings = _parse(user_text, toml=False) if user_text is not None else {}
-    project_text = _read_config(cwd / ".mcp.json")
-    project = _parse(project_text, toml=False) if project_text is not None else {}
     if _local_scope(settings, cwd):
-        return "local"
-    if _has_server(project, "mcpServers"):
-        return "project"
+        return "local", True
+    project_text = _read_config(cwd / ".mcp.json")
+    if project_text is not None and _has_server(_parse(project_text, toml=False), "mcpServers"):
+        return "project", True
     if _has_server(settings, "mcpServers"):
-        return "user"
-    return None
+        return "user", True
+    return None, user_text is not None or project_text is not None
+
+
+def _agent_scope(agent: str, text: str | None) -> tuple[str | None, bool]:
+    """Return (scope label or "", any config file found) for one agent."""
+    if agent == "claude":
+        return _claude_scope(text, Path.cwd())
+    if text is None:
+        return None, False
+    if agent == "codex":
+        found = _has_server(_parse(text, toml=True), "mcp_servers")
+    else:
+        found = _has_server(_parse(text, toml=False), "mcpServers")
+    return ("" if found else None), True
 
 
 def check_mcp(agent: str, cfg: Mapping, installed: bool) -> tuple[str, str]:
     """Return (status, details) for the devflow-cloud server of one agent."""
     try:
-        text = _read_config(resolve_agent_mcp_path(agent, cfg))
-        if agent == "claude":
-            scope = _claude_scope(text, Path.cwd())
-            if scope is not None:
-                return "OK", f"{SERVER_NAME} is configured ({scope} scope)"
-            found_file = text is not None
-        elif text is None:
-            found_file = False
-        else:
-            if agent == "codex":
-                found = _has_server(_parse(text, toml=True), "mcp_servers")
-            else:
-                found = _has_server(_parse(text, toml=False), "mcpServers")
-            if found:
-                return "OK", f"{SERVER_NAME} is configured"
-            found_file = True
+        scope, found_file = _agent_scope(agent, _read_config(resolve_agent_mcp_path(agent, cfg)))
     except (OSError, ValueError, RecursionError):
         return "ERROR", "MCP configuration is invalid or unreadable"
+    if scope is not None:
+        return "OK", f"{SERVER_NAME} is configured" + (f" ({scope} scope)" if scope else "")
     if found_file:
         return "MISSING", f"{SERVER_NAME} is not configured"
     if not installed:

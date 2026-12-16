@@ -425,3 +425,90 @@ def test_doctor_reports_malformed_project_mcp_json_as_error(installed, api):
     assert result.exit_code == 1
     _assert_status(result, "MCP: claude", "ERROR")
     _assert_safe(result)
+
+
+def test_doctor_reports_a_file_in_place_of_a_config_folder_as_error(installed, api):
+    shutil.rmtree(installed / ".gemini" / "config")
+    _write(installed / ".gemini" / "config", "not a folder")
+
+    result = runner.invoke(main.app, ["doctor"])
+
+    assert result.exit_code == 1
+    _assert_status(result, "MCP: antigravity", "ERROR")
+    _assert_safe(result)
+
+
+def test_local_scope_wins_over_a_malformed_project_mcp_json(installed, api):
+    _write(installed / MCP_FILES["claude"], json.dumps({
+        "projects": {Path.cwd().as_posix(): {"mcpServers": _claude_server()}},
+    }))
+    _write(Path.cwd() / ".mcp.json", '{"mcpServers": ')
+
+    result = runner.invoke(main.app, ["doctor"])
+
+    assert result.exit_code == 0
+    assert _claude_status(result) == ("OK", "devflow-cloud is configured (local scope)")
+
+
+@pytest.mark.parametrize(("local", "project", "user", "expected"), [
+    (True, True, True, "local"),
+    (False, True, True, "project"),
+    (False, False, True, "user"),
+])
+def test_doctor_reports_the_highest_precedence_scope(installed, api, local, project, user, expected):
+    servers = _claude_server()
+    _write(installed / MCP_FILES["claude"], json.dumps({
+        "mcpServers": servers if user else {},
+        "projects": {Path.cwd().as_posix(): {"mcpServers": servers if local else {}}},
+    }))
+    _write(Path.cwd() / ".mcp.json", json.dumps({"mcpServers": servers if project else {}}))
+
+    result = runner.invoke(main.app, ["doctor"])
+
+    assert _claude_status(result) == ("OK", f"devflow-cloud is configured ({expected} scope)")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="case and separator folding apply to Windows paths")
+@pytest.mark.parametrize("variant", ["upper", "backslash", "trailing"])
+def test_doctor_matches_windows_spellings_of_the_project_path(installed, api, variant):
+    key = {
+        "upper": Path.cwd().as_posix().upper(),
+        "backslash": str(Path.cwd()),
+        "trailing": str(Path.cwd()) + "\\",
+    }[variant]
+    _write(installed / MCP_FILES["claude"], json.dumps({"projects": {key: {"mcpServers": _claude_server()}}}))
+
+    result = runner.invoke(main.app, ["doctor"])
+
+    assert _claude_status(result) == ("OK", "devflow-cloud is configured (local scope)")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX paths are case-sensitive")
+def test_doctor_keeps_posix_project_paths_case_sensitive(installed, api):
+    key = Path.cwd().as_posix().upper()
+    _write(installed / MCP_FILES["claude"], json.dumps({"projects": {key: {"mcpServers": _claude_server()}}}))
+
+    result = runner.invoke(main.app, ["doctor"])
+
+    assert _claude_status(result) == ("MISSING", "devflow-cloud is not configured")
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFOs exist only on POSIX")
+def test_doctor_reports_a_fifo_config_without_blocking(installed, api):
+    config = installed / MCP_FILES["claude"]
+    config.unlink()
+    os.mkfifo(config)
+
+    result = runner.invoke(main.app, ["doctor"])
+
+    assert result.exit_code == 1
+    _assert_status(result, "MCP: claude", "ERROR")
+
+
+def test_doctor_reports_a_project_mcp_json_without_the_server_as_missing(doctor_home, api):
+    _write(Path.cwd() / ".mcp.json", json.dumps({"mcpServers": {"other": {}}}))
+
+    result = runner.invoke(main.app, ["doctor"])
+
+    assert result.exit_code == 1
+    assert _claude_status(result) == ("MISSING", "devflow-cloud is not configured")
