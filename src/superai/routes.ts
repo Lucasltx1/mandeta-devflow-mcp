@@ -1,0 +1,373 @@
+/**
+ * Authenticated HTTP routes and lightweight web panel for super-ai under `/superai`.
+ * Every route (including the HTML/JS/CSS panel) enforces `authenticate()` from `src/auth.ts`.
+ * Write routes reject `read_only_bearer`, and reviewer/operator identity always comes from the
+ * authenticated principal, never from the request body.
+ */
+import type { Principal } from "../auth";
+import type { AppEnv } from "../env";
+import { listEscalated } from "./review-loop";
+
+const JSON_HEADERS = {
+  "Content-Type": "application/json",
+  "Cache-Control": "no-store",
+} as const;
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), { status, headers: JSON_HEADERS });
+}
+
+function principalLabel(principal: Principal): string {
+  switch (principal.kind) {
+    case "agent_bearer":
+      return principal.agent;
+    case "access_user":
+      return principal.email;
+    case "access_service_token":
+      return `service:${principal.clientId}`;
+    case "bearer":
+      return "operator";
+    case "read_only_bearer":
+      return "read_only";
+  }
+}
+
+export const PANEL_HTML = `<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Super AI Model — Painel 24/7</title>
+  <link rel="stylesheet" href="/superai/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <h1>Super AI Model</h1>
+      <p class="subtitle">Monitoramento 24/7, orçamentos de tokens e aprovações</p>
+    </div>
+    <button id="refresh-btn" class="btn">Atualizar</button>
+  </header>
+
+  <main class="container">
+    <div id="status-banner" class="banner hidden"></div>
+
+    <section class="card">
+      <h2>Agentes &amp; Orçamento Diário</h2>
+      <div id="agents-grid" class="grid">
+        <div class="skeleton">Carregando agentes...</div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Escalonamentos Pendentes (max_rounds = 3)</h2>
+      <div id="escalations-list" class="list">
+        <div class="skeleton">Carregando escalonamentos...</div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Feed de Aprendizado 24h</h2>
+      <div id="cycles-list" class="list">
+        <div class="skeleton">Carregando histórico...</div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/superai/app.js"></script>
+</body>
+</html>
+`;
+
+export const PANEL_CSS = `:root {
+  color-scheme: dark;
+  --bg: #0b0f17;
+  --card: #131a26;
+  --border: #243044;
+  --text: #e6edf3;
+  --muted: #8b949e;
+  --accent: #3b82f6;
+  --ok: #22c55e;
+  --warn: #f59e0b;
+  --err: #ef4444;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  font-family: system-ui, -apple-system, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+}
+.topbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 16px 24px;
+  border-bottom: 1px solid var(--border);
+  background: var(--card);
+}
+h1 { margin: 0; font-size: 1.25rem; }
+.subtitle { margin: 4px 0 0; color: var(--muted); font-size: 0.875rem; }
+.container { max-width: 1040px; margin: 24px auto; padding: 0 16px; display: grid; gap: 20px; }
+.card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+.card h2 { margin: 0 0 12px; font-size: 1rem; }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; }
+.agent-card { border: 1px solid var(--border); border-radius: 8px; padding: 12px; background: #0f1520; }
+.badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.75rem; font-weight: 600; }
+.badge.ok { background: rgba(34,197,94,0.15); color: var(--ok); }
+.badge.paused { background: rgba(239,68,68,0.15); color: var(--err); }
+.progress { height: 6px; background: var(--border); border-radius: 999px; overflow: hidden; margin-top: 8px; }
+.progress > div { height: 100%; background: var(--accent); }
+.list { display: grid; gap: 10px; }
+.item { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; background: #0f1520; }
+.muted { color: var(--muted); font-size: 0.85rem; }
+.btn { background: var(--accent); color: #fff; border: 0; border-radius: 6px; padding: 8px 14px; cursor: pointer; font-weight: 600; }
+.btn.ok { background: var(--ok); color: #052e16; }
+.btn.err { background: var(--err); }
+.banner { padding: 12px 16px; border-radius: 8px; background: rgba(239,68,68,0.15); border: 1px solid var(--err); color: var(--text); }
+.hidden { display: none; }
+.skeleton, .empty { color: var(--muted); padding: 12px 0; font-size: 0.9rem; }
+`;
+
+export const PANEL_JS = `async function fetchJson(url, options) {
+  const res = await fetch(url, options);
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok || body.success === false) {
+    throw new Error(body.error || "HTTP " + res.status);
+  }
+  return body.data;
+}
+
+function showError(msg) {
+  const banner = document.getElementById("status-banner");
+  if (!msg) {
+    banner.classList.add("hidden");
+    banner.textContent = "";
+    return;
+  }
+  banner.textContent = "Erro: " + msg;
+  banner.classList.remove("hidden");
+}
+
+function renderAgents(agents) {
+  const el = document.getElementById("agents-grid");
+  if (!agents || agents.length === 0) {
+    el.innerHTML = '<div class="empty">Nenhum agente configurado.</div>';
+    return;
+  }
+  el.innerHTML = agents.map((a) => {
+    const pct = a.dailyTokenLimit > 0 ? Math.min(100, Math.round((a.tokensUsedToday / a.dailyTokenLimit) * 100)) : 0;
+    const statusClass = a.paused ? "paused" : "ok";
+    const statusLabel = a.paused ? "pausado" : "ativo";
+    return '<div class="agent-card">' +
+      '<div style="display:flex;justify-content:space-between;align-items:center">' +
+      '<strong>' + a.agentId + '</strong>' +
+      '<span class="badge ' + statusClass + '">' + statusLabel + '</span>' +
+      '</div>' +
+      '<div class="muted" style="margin-top:6px">' + a.tokensUsedToday + ' / ' + a.dailyTokenLimit + ' tokens</div>' +
+      '<div class="progress"><div style="width:' + pct + '%"></div></div>' +
+      '</div>';
+  }).join("");
+}
+
+function renderEscalations(escalations) {
+  const el = document.getElementById("escalations-list");
+  if (!escalations || escalations.length === 0) {
+    el.innerHTML = '<div class="empty">Nenhum escalonamento pendente.</div>';
+    return;
+  }
+  el.innerHTML = escalations.map((e) => {
+    return '<div class="item">' +
+      '<div><strong>' + e.targetType + ' #' + e.targetId + '</strong>' +
+      '<div class="muted">Rodadas: ' + e.round + '/' + e.maxRounds + ' | Autor: ' + (e.authorAgent || "desconhecido") + '</div></div>' +
+      '<div style="display:flex;gap:8px">' +
+      '<button class="btn ok" onclick="decide(' + e.id + ', \\'approved\\')">Aprovar</button>' +
+      '<button class="btn err" onclick="decide(' + e.id + ', \\'rejected\\')">Rejeitar</button>' +
+      '</div></div>';
+  }).join("");
+}
+
+function renderCycles(cycles) {
+  const el = document.getElementById("cycles-list");
+  if (!cycles || cycles.length === 0) {
+    el.innerHTML = '<div class="empty">Nenhum ciclo registrado ainda.</div>';
+    return;
+  }
+  el.innerHTML = cycles.map((c) => {
+    return '<div class="item">' +
+      '<div><strong>' + c.mode + '</strong> — ' + (c.agent_id || "sistema") +
+      '<div class="muted">' + (c.result_summary || "") + '</div></div>' +
+      '<div class="muted">' + (c.tokens_used || 0) + ' tokens</div>' +
+      '</div>';
+  }).join("");
+}
+
+async function decide(id, decision) {
+  try {
+    await fetchJson("/superai/api/learning/review/" + id, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ decision }),
+    });
+    await loadAll();
+  } catch (err) {
+    showError(err.message);
+  }
+}
+
+async function loadAll() {
+  showError(null);
+  try {
+    const [status, history] = await Promise.all([
+      fetchJson("/superai/api/agents/status"),
+      fetchJson("/superai/api/learning/history"),
+    ]);
+    renderAgents(status.agents);
+    renderEscalations(history.escalations);
+    renderCycles(history.cycles);
+  } catch (err) {
+    showError(err.message);
+  }
+}
+
+document.getElementById("refresh-btn").addEventListener("click", loadAll);
+loadAll();
+`;
+
+export async function handleSuperAiRoute(
+  request: Request,
+  env: AppEnv,
+  principal: Principal,
+): Promise<Response> {
+  const { pathname } = new URL(request.url);
+  const method = request.method.toUpperCase();
+
+  // Static panel assets (authenticated)
+  if (method === "GET" && (pathname === "/superai" || pathname === "/superai/")) {
+    return new Response(PANEL_HTML, {
+      status: 200,
+      headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
+    });
+  }
+  if (method === "GET" && pathname === "/superai/styles.css") {
+    return new Response(PANEL_CSS, {
+      status: 200,
+      headers: { "Content-Type": "text/css; charset=utf-8", "Cache-Control": "no-store" },
+    });
+  }
+  if (method === "GET" && pathname === "/superai/app.js") {
+    return new Response(PANEL_JS, {
+      status: 200,
+      headers: { "Content-Type": "application/javascript; charset=utf-8", "Cache-Control": "no-store" },
+    });
+  }
+
+  // API: health
+  if (method === "GET" && pathname === "/superai/api/health") {
+    return jsonResponse({
+      success: true,
+      data: {
+        status: "ok",
+        principal: principalLabel(principal),
+        vectorize: Boolean(env.VECTORIZE),
+        ai: Boolean(env.AI),
+      },
+      error: null,
+    });
+  }
+
+  // API: agents status & budgets
+  if (method === "GET" && pathname === "/superai/api/agents/status") {
+    const { results } = await env.DB.prepare(
+      "SELECT agent_id, daily_token_limit, tokens_used_today, reset_at, paused FROM agent_budgets ORDER BY agent_id",
+    ).all();
+    const agents = results.map((row) => {
+      const r = row as Record<string, unknown>;
+      return {
+        agentId: String(r.agent_id),
+        dailyTokenLimit: Number(r.daily_token_limit ?? 0),
+        tokensUsedToday: Number(r.tokens_used_today ?? 0),
+        resetAt: Number(r.reset_at ?? 0),
+        paused: Boolean(r.paused),
+      };
+    });
+    return jsonResponse({ success: true, data: { agents }, error: null });
+  }
+
+  // API: learning history & escalated review loops
+  if (method === "GET" && pathname === "/superai/api/learning/history") {
+    const { results: cycles } = await env.DB.prepare(
+      "SELECT id, started_at, finished_at, mode, agent_id, provider, tokens_used, result_summary FROM learning_cycles ORDER BY started_at DESC, id DESC LIMIT 50",
+    ).all();
+    const escalations = await listEscalated(env.DB, 50);
+    return jsonResponse({ success: true, data: { cycles, escalations }, error: null });
+  }
+
+  // API: operator approval/rejection of escalated review loop
+  const reviewMatch = /^\/superai\/api\/learning\/review\/(\d+)$/.exec(pathname);
+  if (method === "POST" && reviewMatch !== null) {
+    if (principal.kind === "read_only_bearer") {
+      return jsonResponse({ success: false, data: null, error: "forbidden_read_only" }, 403);
+    }
+    const loopId = Number(reviewMatch[1]);
+    let body: unknown;
+    try {
+      body = await request.json();
+    } catch {
+      return jsonResponse({ success: false, data: null, error: "invalid_json" }, 400);
+    }
+    const decision = (body as { decision?: unknown } | null)?.decision;
+    if (decision !== "approved" && decision !== "rejected") {
+      return jsonResponse({ success: false, data: null, error: "invalid_decision" }, 400);
+    }
+    const actor = principalLabel(principal);
+    const updated = await env.DB.prepare(
+      `UPDATE review_loops
+       SET status = ?2, updated_at = CAST(unixepoch('subsec') * 1000 AS INTEGER)
+       WHERE id = ?1 AND status = 'escalated'
+       RETURNING id, target_type, target_id, round, max_rounds, status, author_agent`,
+    )
+      .bind(loopId, decision)
+      .first();
+    if (updated === null) {
+      return jsonResponse({ success: false, data: null, error: "not_found_or_not_escalated" }, 404);
+    }
+    return jsonResponse({
+      success: true,
+      data: { loop: updated, decidedBy: actor, decision },
+      error: null,
+    });
+  }
+
+  // API: external sources
+  if (method === "GET" && pathname === "/superai/api/sources") {
+    const { results } = await env.DB.prepare(
+      "SELECT id, name, url, kind, last_checked_at, enabled FROM external_sources ORDER BY id DESC LIMIT 100",
+    ).all();
+    return jsonResponse({ success: true, data: { sources: results }, error: null });
+  }
+
+  if (method === "POST" && pathname === "/superai/api/sources") {
+    if (principal.kind === "read_only_bearer") {
+      return jsonResponse({ success: false, data: null, error: "forbidden_read_only" }, 403);
+    }
+    let body: unknown;
+    try {
+      body = await request.json();
+    } catch {
+      return jsonResponse({ success: false, data: null, error: "invalid_json" }, 400);
+    }
+    const { name, url, kind } = (body as Record<string, unknown>) ?? {};
+    if (typeof name !== "string" || typeof url !== "string" || (kind !== "rss" && kind !== "github_release" && kind !== "docs")) {
+      return jsonResponse({ success: false, data: null, error: "invalid_source" }, 400);
+    }
+    const created = await env.DB.prepare(
+      "INSERT INTO external_sources (name, url, kind, enabled) VALUES (?1, ?2, ?3, 1) RETURNING id, name, url, kind, enabled",
+    )
+      .bind(name.trim(), url.trim(), kind)
+      .first();
+    return jsonResponse({ success: true, data: { source: created }, error: null }, 201);
+  }
+
+  return jsonResponse({ success: false, data: null, error: "not_found" }, 404);
+}
