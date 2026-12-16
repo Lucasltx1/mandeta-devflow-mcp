@@ -2,8 +2,10 @@
 import { env as workerEnv } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { saveMemory } from "../src/services/memory";
+import { MAX_SOURCES_PER_CYCLE } from "../src/superai/precheck";
 import {
   DEFAULT_LEARNER,
+  MAX_MATERIAL_ITEMS,
   buildPrompt,
   parseMaterial,
   parseReply,
@@ -237,9 +239,16 @@ describe("prompt and parsing", () => {
     expect(buildPrompt([], "", undefined).messages[0]?.content).toMatch(/<data-[0-9a-f]{16}>/);
   });
 
+  it("accepts one material item per source the cycle can check", () => {
+    // Regression: 11 relevant sources used to exceed a cap of 10 and fail every cycle.
+    expect(MAX_MATERIAL_ITEMS).toBeGreaterThanOrEqual(MAX_SOURCES_PER_CYCLE);
+    expect(MAX_MATERIAL_ITEMS).toBe(20);
+  });
+
   it("validates material", () => {
     expect(parseMaterial(undefined)).toEqual([]);
-    expect(() => parseMaterial(Array.from({ length: 11 }, () => MATERIAL[0]))).toThrow(/material/);
+    expect(() => parseMaterial(Array.from({ length: MAX_MATERIAL_ITEMS + 1 }, () => MATERIAL[0]))).toThrow(/material/);
+    expect(parseMaterial(Array.from({ length: MAX_MATERIAL_ITEMS }, () => MATERIAL[0]))).toHaveLength(MAX_MATERIAL_ITEMS);
     expect(() => parseMaterial([{ title: "", content: "x" }])).toThrow(/title/);
     expect(() => parseMaterial([{ title: "t", content: "x".repeat(4001) }])).toThrow(/content/);
     expect(() => parseMaterial([{ title: "t", content: "x", sourceUrl: 3 }])).toThrow(/sourceUrl/);
