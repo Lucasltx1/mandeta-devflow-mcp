@@ -1,103 +1,125 @@
-import { describe, expect, it } from "vitest";
+import { env } from "cloudflare:workers";
+import { beforeAll, describe, expect, it } from "vitest";
 import type { Principal } from "../src/auth";
 import type { AppEnv } from "../src/env";
-import { handleSuperAiRoute } from "../src/superai/routes";
-
-function makeMockEnv(): AppEnv {
-  const db = {
-    prepare(sql: string) {
-      return {
-        bind(..._args: unknown[]) {
-          return {
-            async first() {
-              if (sql.includes("UPDATE review_loops")) {
-                return { id: 1, target_type: "skill", target_id: "10", round: 3, max_rounds: 3, status: "approved", author_agent: "hermes" };
-              }
-              if (sql.includes("INSERT INTO external_sources")) {
-                return { id: 1, name: "Docs", url: "https://example.com", kind: "docs", enabled: 1 };
-              }
-              return null;
-            },
-            async all() {
-              return { results: [] };
-            },
-          };
-        },
-        async all() {
-          if (sql.includes("agent_budgets")) {
-            return {
-              results: [
-                { agent_id: "hermes", daily_token_limit: 10000, tokens_used_today: 250, reset_at: 0, paused: 0 },
-              ],
-            };
-          }
-          if (sql.includes("learning_cycles")) {
-            return {
-              results: [
-                { id: 1, started_at: 1000, finished_at: 1005, mode: "idle_learning", agent_id: "hermes", provider: "workers_ai", tokens_used: 120, result_summary: "ok" },
-              ],
-            };
-          }
-          return { results: [] };
-        },
-      };
-    },
-  } as unknown as D1Database;
-
-  return {
-    DB: db,
-    VECTORIZE: {} as VectorizeIndex,
-    AI: {} as Ai,
-  } as unknown as AppEnv;
-}
+import { handleSuperAiRoute, PANEL_JS } from "../src/superai/routes";
 
 const OPERATOR: Principal = { kind: "bearer" };
 const READ_ONLY: Principal = { kind: "read_only_bearer" };
+const HERMES: Principal = { kind: "agent_bearer", agent: "hermes" };
 
-describe("superai routes", () => {
-  it("serves the authenticated HTML panel", async () => {
-    const res = await handleSuperAiRoute(new Request("https://example.com/superai"), makeMockEnv(), OPERATOR);
+async function seedEscalatedLoop(db: D1Database, targetId: string): Promise<number> {
+  const row = await db
+    .prepare(
+      `INSERT INTO review_loops (target_type, target_id, round, max_rounds, status, author_agent, reviewers_json)
+       VALUES ('skill', ?1, 3, 3, 'escalated', 'hermes', '["claude"]')
+       RETURNING id`,
+    )
+    .bind(targetId)
+    .first<{ id: number }>();
+  if (row === null) throw new Error("failed to seed review_loops");
+  return row.id;
+}
+
+describe("superai routes (real D1)", () => {
+  beforeAll(async () => {
+    await env.DB.prepare("DELETE FROM review_loops").run();
+    await env.DB.prepare("DELETE FROM external_sources").run();
+  });
+
+  it("serves the authenticated HTML panel with CSP and nosniff", async () => {
+    const res = await handleSuperAiRoute(new Request("https://example.com/superai"), env as AppEnv, OPERATOR);
     expect(res.status).toBe(200);
     expect(res.headers.get("Content-Type")).toContain("text/html");
-    const html = await res.text();
-    expect(html).toContain("Super AI Model");
+    expect(res.headers.get("Content-Security-Policy")).toContain("script-src 'self'");
+    expect(res.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    expect(PANEL_JS).toContain("escapeHtml");
   });
 
-  it("returns agents status and budgets", async () => {
-    const res = await handleSuperAiRoute(new Request("https://example.com/superai/api/agents/status"), makeMockEnv(), READ_ONLY);
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as { success: boolean; data: { agents: Array<{ agentId: string }> } };
-    expect(body.success).toBe(true);
-    expect(body.data.agents[0]?.agentId).toBe("hermes");
+  it("refuses agent_bearer and read_only_bearer on operator review decision", async () => {
+    const loopId = await seedEscalatedLoop(env.DB, "skill-auth-check");
+    for (const principal of [READ_ONLY, HERMES]) {
+      const res = await handleSuperAiRoute(
+        new Request(`https://example.com/superai/api/learning/review/${loopId}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ decision: "approved" }),
+        }),
+        env as AppEnv,
+        principal,
+      );
+      expect(res.status).toBe(403);
+    }
   });
 
-  it("rejects write routes for read_only_bearer", async () => {
+  it("persists operator decision and returns 404 on non-escalated loop", async () => {
+    const loopId = await seedEscalatedLoop(env.DB, "skill-operator-ok");
     const res = await handleSuperAiRoute(
-      new Request("https://example.com/superai/api/learning/review/1", {
+      new Request(`https://example.com/superai/api/learning/review/${loopId}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ decision: "approved" }),
       }),
-      makeMockEnv(),
-      READ_ONLY,
-    );
-    expect(res.status).toBe(403);
-  });
-
-  it("allows operator to approve escalated review loop", async () => {
-    const res = await handleSuperAiRoute(
-      new Request("https://example.com/superai/api/learning/review/1", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ decision: "approved" }),
-      }),
-      makeMockEnv(),
+      env as AppEnv,
       OPERATOR,
     );
     expect(res.status).toBe(200);
-    const body = (await res.json()) as { success: boolean; data: { decidedBy: string; decision: string } };
-    expect(body.success).toBe(true);
-    expect(body.data.decidedBy).toBe("operator");
-    expect(body.data.decision).toBe("approved");
+    const row = await env.DB.prepare("SELECT status, reviewers_json FROM review_loops WHERE id = ?1")
+      .bind(loopId)
+      .first<{ status: string; reviewers_json: string }>();
+    expect(row?.status).toBe("approved");
+    expect(row?.reviewers_json).toContain("operator");
+
+    // Second attempt on already-approved loop -> 404
+    const res2 = await handleSuperAiRoute(
+      new Request(`https://example.com/superai/api/learning/review/${loopId}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ decision: "rejected" }),
+      }),
+      env as AppEnv,
+      OPERATOR,
+    );
+    expect(res2.status).toBe(404);
+  });
+
+  it("validates external sources via Scout and returns 409 on duplicate", async () => {
+    const bad = await handleSuperAiRoute(
+      new Request("https://example.com/superai/api/sources", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "Local", url: "http://127.0.0.1/feed", kind: "rss" }),
+      }),
+      env as AppEnv,
+      OPERATOR,
+    );
+    expect(bad.status).toBe(400);
+
+    const ok = await handleSuperAiRoute(
+      new Request("https://example.com/superai/api/sources", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "CF Blog", url: "https://blog.cloudflare.com/rss/", kind: "rss" }),
+      }),
+      env as AppEnv,
+      OPERATOR,
+    );
+    expect(ok.status).toBe(201);
+
+    const dup = await handleSuperAiRoute(
+      new Request("https://example.com/superai/api/sources", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "CF Blog", url: "https://blog.cloudflare.com/rss/", kind: "rss" }),
+      }),
+      env as AppEnv,
+      OPERATOR,
+    );
+    expect(dup.status).toBe(409);
+  });
+
+  it("returns 404 for unknown /superai paths", async () => {
+    const res = await handleSuperAiRoute(new Request("https://example.com/superai/unknown"), env as AppEnv, OPERATOR);
+    expect(res.status).toBe(404);
   });
 });

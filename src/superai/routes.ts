@@ -1,20 +1,32 @@
 /**
  * Authenticated HTTP routes and lightweight web panel for super-ai under `/superai`.
  * Every route (including the HTML/JS/CSS panel) enforces `authenticate()` from `src/auth.ts`.
- * Write routes reject `read_only_bearer`, and reviewer/operator identity always comes from the
- * authenticated principal, never from the request body.
+ * Write routes allow only operator principals (`bearer`, `access_user`, `access_service_token`),
+ * rejecting `read_only_bearer` and `agent_bearer` with 403.
  */
 import type { Principal } from "../auth";
 import type { AppEnv } from "../env";
+import { logger } from "../logger";
+import { ServiceError } from "../services/errors";
 import { listEscalated } from "./review-loop";
+import { addExternalSource } from "./scout";
+
+const log = logger.child({ component: "superai-routes" });
 
 const JSON_HEADERS = {
   "Content-Type": "application/json",
   "Cache-Control": "no-store",
+  "X-Content-Type-Options": "nosniff",
 } as const;
+
+const PANEL_CSP = "default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: JSON_HEADERS });
+}
+
+function isOperator(principal: Principal): boolean {
+  return principal.kind === "bearer" || principal.kind === "access_user" || principal.kind === "access_service_token";
 }
 
 function principalLabel(principal: Principal): string {
@@ -29,6 +41,22 @@ function principalLabel(principal: Principal): string {
       return "operator";
     case "read_only_bearer":
       return "read_only";
+  }
+}
+
+async function parseJsonBody(request: Request): Promise<Record<string, unknown> | Response> {
+  const ct = request.headers.get("Content-Type") ?? "";
+  if (!/^application\/json\b/i.test(ct)) {
+    return jsonResponse({ success: false, data: null, error: "unsupported_media_type" }, 415);
+  }
+  try {
+    const parsed: unknown = await request.json();
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return jsonResponse({ success: false, data: null, error: "invalid_json" }, 400);
+    }
+    return parsed as Record<string, unknown>;
+  } catch {
+    return jsonResponse({ success: false, data: null, error: "invalid_json" }, 400);
   }
 }
 
@@ -113,6 +141,8 @@ h1 { margin: 0; font-size: 1.25rem; }
 .card h2 { margin: 0 0 12px; font-size: 1rem; }
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; }
 .agent-card { border: 1px solid var(--border); border-radius: 8px; padding: 12px; background: #0f1520; }
+.agent-head { display: flex; justify-content: space-between; align-items: center; }
+.agent-meta { margin-top: 6px; }
 .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.75rem; font-weight: 600; }
 .badge.ok { background: rgba(34,197,94,0.15); color: var(--ok); }
 .badge.paused { background: rgba(239,68,68,0.15); color: var(--err); }
@@ -120,6 +150,7 @@ h1 { margin: 0; font-size: 1.25rem; }
 .progress > div { height: 100%; background: var(--accent); }
 .list { display: grid; gap: 10px; }
 .item { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; background: #0f1520; }
+.actions { display: flex; gap: 8px; }
 .muted { color: var(--muted); font-size: 0.85rem; }
 .btn { background: var(--accent); color: #fff; border: 0; border-radius: 6px; padding: 8px 14px; cursor: pointer; font-weight: 600; }
 .btn.ok { background: var(--ok); color: #052e16; }
@@ -129,7 +160,16 @@ h1 { margin: 0; font-size: 1.25rem; }
 .skeleton, .empty { color: var(--muted); padding: 12px 0; font-size: 0.9rem; }
 `;
 
-export const PANEL_JS = `async function fetchJson(url, options) {
+export const PANEL_JS = `function escapeHtml(value) {
+  return String(value == null ? "" : value)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+async function fetchJson(url, options) {
   const res = await fetch(url, options);
   const body = await res.json().catch(() => ({}));
   if (!res.ok || body.success === false) {
@@ -160,11 +200,11 @@ function renderAgents(agents) {
     const statusClass = a.paused ? "paused" : "ok";
     const statusLabel = a.paused ? "pausado" : "ativo";
     return '<div class="agent-card">' +
-      '<div style="display:flex;justify-content:space-between;align-items:center">' +
-      '<strong>' + a.agentId + '</strong>' +
+      '<div class="agent-head">' +
+      '<strong>' + escapeHtml(a.agentId) + '</strong>' +
       '<span class="badge ' + statusClass + '">' + statusLabel + '</span>' +
       '</div>' +
-      '<div class="muted" style="margin-top:6px">' + a.tokensUsedToday + ' / ' + a.dailyTokenLimit + ' tokens</div>' +
+      '<div class="muted agent-meta">' + escapeHtml(a.tokensUsedToday) + ' / ' + escapeHtml(a.dailyTokenLimit) + ' tokens</div>' +
       '<div class="progress"><div style="width:' + pct + '%"></div></div>' +
       '</div>';
   }).join("");
@@ -178,11 +218,11 @@ function renderEscalations(escalations) {
   }
   el.innerHTML = escalations.map((e) => {
     return '<div class="item">' +
-      '<div><strong>' + e.targetType + ' #' + e.targetId + '</strong>' +
-      '<div class="muted">Rodadas: ' + e.round + '/' + e.maxRounds + ' | Autor: ' + (e.authorAgent || "desconhecido") + '</div></div>' +
-      '<div style="display:flex;gap:8px">' +
-      '<button class="btn ok" onclick="decide(' + e.id + ', \\'approved\\')">Aprovar</button>' +
-      '<button class="btn err" onclick="decide(' + e.id + ', \\'rejected\\')">Rejeitar</button>' +
+      '<div><strong>' + escapeHtml(e.targetType) + ' #' + escapeHtml(e.targetId) + '</strong>' +
+      '<div class="muted">Rodadas: ' + escapeHtml(e.round) + '/' + escapeHtml(e.maxRounds) + ' | Autor: ' + escapeHtml(e.authorAgent || "desconhecido") + '</div></div>' +
+      '<div class="actions">' +
+      '<button class="btn ok" data-action="decide" data-id="' + escapeHtml(e.id) + '" data-decision="approved">Aprovar</button>' +
+      '<button class="btn err" data-action="decide" data-id="' + escapeHtml(e.id) + '" data-decision="rejected">Rejeitar</button>' +
       '</div></div>';
   }).join("");
 }
@@ -195,16 +235,16 @@ function renderCycles(cycles) {
   }
   el.innerHTML = cycles.map((c) => {
     return '<div class="item">' +
-      '<div><strong>' + c.mode + '</strong> — ' + (c.agent_id || "sistema") +
-      '<div class="muted">' + (c.result_summary || "") + '</div></div>' +
-      '<div class="muted">' + (c.tokens_used || 0) + ' tokens</div>' +
+      '<div><strong>' + escapeHtml(c.mode) + '</strong> — ' + escapeHtml(c.agent_id || "sistema") +
+      '<div class="muted">' + escapeHtml(c.result_summary || "") + '</div></div>' +
+      '<div class="muted">' + escapeHtml(c.tokens_used || 0) + ' tokens</div>' +
       '</div>';
   }).join("");
 }
 
 async function decide(id, decision) {
   try {
-    await fetchJson("/superai/api/learning/review/" + id, {
+    await fetchJson("/superai/api/learning/review/" + encodeURIComponent(id), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ decision }),
@@ -230,6 +270,11 @@ async function loadAll() {
   }
 }
 
+document.getElementById("escalations-list").addEventListener("click", (ev) => {
+  const btn = ev.target && ev.target.closest ? ev.target.closest('button[data-action="decide"]') : null;
+  if (!btn) return;
+  decide(btn.getAttribute("data-id"), btn.getAttribute("data-decision"));
+});
 document.getElementById("refresh-btn").addEventListener("click", loadAll);
 loadAll();
 `;
@@ -246,19 +291,32 @@ export async function handleSuperAiRoute(
   if (method === "GET" && (pathname === "/superai" || pathname === "/superai/")) {
     return new Response(PANEL_HTML, {
       status: 200,
-      headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
+      headers: {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+        "Content-Security-Policy": PANEL_CSP,
+        "X-Content-Type-Options": "nosniff",
+      },
     });
   }
   if (method === "GET" && pathname === "/superai/styles.css") {
     return new Response(PANEL_CSS, {
       status: 200,
-      headers: { "Content-Type": "text/css; charset=utf-8", "Cache-Control": "no-store" },
+      headers: {
+        "Content-Type": "text/css; charset=utf-8",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+      },
     });
   }
   if (method === "GET" && pathname === "/superai/app.js") {
     return new Response(PANEL_JS, {
       status: 200,
-      headers: { "Content-Type": "application/javascript; charset=utf-8", "Cache-Control": "no-store" },
+      headers: {
+        "Content-Type": "application/javascript; charset=utf-8",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+      },
     });
   }
 
@@ -306,32 +364,35 @@ export async function handleSuperAiRoute(
   // API: operator approval/rejection of escalated review loop
   const reviewMatch = /^\/superai\/api\/learning\/review\/(\d+)$/.exec(pathname);
   if (method === "POST" && reviewMatch !== null) {
-    if (principal.kind === "read_only_bearer") {
-      return jsonResponse({ success: false, data: null, error: "forbidden_read_only" }, 403);
+    if (!isOperator(principal)) {
+      return jsonResponse({ success: false, data: null, error: "forbidden_operator_only" }, 403);
     }
-    const loopId = Number(reviewMatch[1]);
-    let body: unknown;
-    try {
-      body = await request.json();
-    } catch {
-      return jsonResponse({ success: false, data: null, error: "invalid_json" }, 400);
-    }
-    const decision = (body as { decision?: unknown } | null)?.decision;
+    const body = await parseJsonBody(request);
+    if (body instanceof Response) return body;
+    const decision = body.decision;
     if (decision !== "approved" && decision !== "rejected") {
       return jsonResponse({ success: false, data: null, error: "invalid_decision" }, 400);
     }
+    const loopId = Number(reviewMatch[1]);
     const actor = principalLabel(principal);
     const updated = await env.DB.prepare(
       `UPDATE review_loops
-       SET status = ?2, updated_at = CAST(unixepoch('subsec') * 1000 AS INTEGER)
+       SET status = ?2,
+           reviewers_json = json_insert(reviewers_json, '$[#]', ?3),
+           updated_at = CAST(unixepoch('subsec') * 1000 AS INTEGER)
        WHERE id = ?1 AND status = 'escalated'
-       RETURNING id, target_type, target_id, round, max_rounds, status, author_agent`,
+       RETURNING id, target_type, target_id, round, max_rounds, status, author_agent, reviewers_json`,
     )
-      .bind(loopId, decision)
+      .bind(loopId, decision, actor)
       .first();
     if (updated === null) {
       return jsonResponse({ success: false, data: null, error: "not_found_or_not_escalated" }, 404);
     }
+    log.info("superai.review.operator_decision", {
+      loopId,
+      decision,
+      actorKind: principal.kind,
+    });
     return jsonResponse({
       success: true,
       data: { loop: updated, decidedBy: actor, decision },
@@ -348,25 +409,21 @@ export async function handleSuperAiRoute(
   }
 
   if (method === "POST" && pathname === "/superai/api/sources") {
-    if (principal.kind === "read_only_bearer") {
-      return jsonResponse({ success: false, data: null, error: "forbidden_read_only" }, 403);
+    if (!isOperator(principal)) {
+      return jsonResponse({ success: false, data: null, error: "forbidden_operator_only" }, 403);
     }
-    let body: unknown;
+    const body = await parseJsonBody(request);
+    if (body instanceof Response) return body;
     try {
-      body = await request.json();
-    } catch {
-      return jsonResponse({ success: false, data: null, error: "invalid_json" }, 400);
+      const source = await addExternalSource(env.DB, body);
+      return jsonResponse({ success: true, data: { source }, error: null }, 201);
+    } catch (error) {
+      if (error instanceof ServiceError) {
+        const status = error.code === "conflict" ? 409 : 400;
+        return jsonResponse({ success: false, data: null, error: error.message }, status);
+      }
+      throw error;
     }
-    const { name, url, kind } = (body as Record<string, unknown>) ?? {};
-    if (typeof name !== "string" || typeof url !== "string" || (kind !== "rss" && kind !== "github_release" && kind !== "docs")) {
-      return jsonResponse({ success: false, data: null, error: "invalid_source" }, 400);
-    }
-    const created = await env.DB.prepare(
-      "INSERT INTO external_sources (name, url, kind, enabled) VALUES (?1, ?2, ?3, 1) RETURNING id, name, url, kind, enabled",
-    )
-      .bind(name.trim(), url.trim(), kind)
-      .first();
-    return jsonResponse({ success: true, data: { source: created }, error: null }, 201);
   }
 
   return jsonResponse({ success: false, data: null, error: "not_found" }, 404);

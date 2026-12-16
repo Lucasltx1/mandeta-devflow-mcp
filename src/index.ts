@@ -71,7 +71,11 @@ async function route(request: Request, env: AppEnv, ctx: ExecutionContext): Prom
   if (pathname === "/superai" || pathname.startsWith("/superai/")) {
     const auth = await authenticate(request, env);
     if (!auth.ok) return authErrorResponse(auth);
-    return handleSuperAiRoute(request, env, auth.principal);
+    const limited = await enforceRateLimit(env.MCP_RATE_LIMITER, auth.principal);
+    if (limited !== null) return limited;
+    const bounded = await boundRequestBody(request, MAX_MCP_BODY_BYTES);
+    if (bounded instanceof Response) return bounded;
+    return handleSuperAiRoute(bounded, env, auth.principal);
   }
   return new Response(JSON.stringify({ success: false, data: null, error: "not_found" }), {
     status: 404,
