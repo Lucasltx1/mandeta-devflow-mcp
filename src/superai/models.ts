@@ -78,6 +78,8 @@ export interface ReviewLoop {
   readonly maxRounds: number;
   readonly status: ReviewStatus;
   readonly reviewers: readonly string[];
+  /** Agent whose work is under review (migration 0015); null only on rows created before it. */
+  readonly authorAgent: string | null;
 }
 
 type Input = Readonly<Record<string, unknown>>;
@@ -196,6 +198,7 @@ export function parseReviewLoop(value: unknown): ReviewLoop {
     maxRounds,
     status: oneOf(input.status ?? "pending", "status", REVIEW_STATUSES),
     reviewers: Object.freeze(reviewers),
+    authorAgent: input.authorAgent === undefined || input.authorAgent === null ? null : agentId(input.authorAgent, "authorAgent"),
   });
 }
 
@@ -249,4 +252,5 @@ export const reviewLoopFromRow = (row: Row): ReviewLoop =>
     maxRounds: row.max_rounds,
     status: row.status,
     reviewers: parseJsonArray(row.reviewers_json),
+    authorAgent: row.author_agent,
   });
