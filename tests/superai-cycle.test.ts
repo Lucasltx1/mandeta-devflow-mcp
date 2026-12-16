@@ -21,18 +21,19 @@ const HERMES_REPLY = JSON.stringify({
   skill: null,
 });
 
-/** Fake provider: answers as Scout or Hermes depending on the system prompt; counts calls. */
-function fakeProvider(options: { fail?: boolean } = {}) {
+/** Fake provider: answers as Scout, Argus or Hermes depending on the system prompt; counts calls. */
+function fakeProvider(options: { fail?: boolean; verdict?: string } = {}) {
   const calls: string[] = [];
   const provider: LlmProvider = {
     name: "workers-ai",
     model: "fake",
     complete: async (request) => {
       const system = request.messages[0]?.content ?? "";
-      const who = system.startsWith("You are Scout") ? "scout" : "hermes";
+      const who = system.startsWith("You are Scout") ? "scout" : system.startsWith("You are Argus") ? "argus" : "hermes";
       calls.push(who);
       if (options.fail === true) throw new ProviderError("workers-ai", false, 400, "bad request");
-      return { text: who === "scout" ? SCOUT_REPLY : HERMES_REPLY, totalTokens: 100 };
+      const verdict = JSON.stringify({ verdict: options.verdict ?? "approved", reason: "ok" });
+      return { text: who === "scout" ? SCOUT_REPLY : who === "argus" ? verdict : HERMES_REPLY, totalTokens: 100 };
     },
   };
   return { provider, calls };
@@ -65,6 +66,8 @@ const cycles = (agent: string) =>
 
 beforeEach(async () => {
   await db.prepare("UPDATE external_sources SET enabled = 0").run();
+  // Drafts are global: one left pending by an earlier test would be reviewed by argus here.
+  await db.prepare("UPDATE learning_drafts SET status = 'discarded' WHERE status IN ('pending', 'promoting')").run();
 });
 
 describe("runSuperAiCycle", () => {
@@ -106,7 +109,7 @@ describe("runSuperAiCycle", () => {
     await seedProject([{ assignee: agent }]);
     const llm = fakeProvider();
     const result = await runSuperAiCycle({ env, providers: [llm.provider], now: () => NOW }, agent);
-    expect(result).toEqual({ action: "task", cycleId: expect.any(Number), readyTasks: 1 });
+    expect(result).toEqual({ action: "task", cycleId: expect.any(Number), readyTasks: 1, review: expect.objectContaining({ reviewed: 0, tokensUsed: 0 }) });
     expect(llm.calls).toHaveLength(0);
     expect((await cycles(agent)).results).toMatchObject([{ mode: "task", tokens_used: 0 }]);
   });
@@ -132,10 +135,49 @@ describe("runSuperAiCycle", () => {
     const budget = await db.prepare("SELECT tokens_used_today FROM agent_budgets WHERE agent_id = ?1").bind(agent).first<{ tokens_used_today: number }>();
     expect(budget?.tokens_used_today).toBe(200);
 
-    // Same content on the next run: noop, no new model call.
+    // Next run, same content: no Scout or Hermes call; argus reviews the held draft and its
+    // approval promotes it to a memory (D1 + Vectorize).
     const again = await runSuperAiCycle({ env, providers: [llm.provider], fetcher: web.fetcher, now: () => NOW + 1 }, agent);
-    expect(again.action).toBe("noop");
-    expect(llm.calls).toHaveLength(2);
+    expect(again).toMatchObject({ action: "noop", review: { reviewed: 1, approved: 1, promoted: 1 } });
+    expect(llm.calls).toEqual(["scout", "hermes", "argus"]);
+    const promoted = await db.prepare("SELECT id FROM memories WHERE author_agent = ?1").bind(agent).first<{ id: number }>();
+    expect(h.vectors.has(`m:${promoted?.id}`)).toBe(true);
+    const argusBudget = await db.prepare("SELECT tokens_used_today FROM agent_budgets WHERE agent_id = 'argus'").first<{ tokens_used_today: number }>();
+    expect(argusBudget?.tokens_used_today).toBeGreaterThanOrEqual(100);
+  });
+
+  it("the reviewer requesting changes keeps the draft unpromoted for the next round", async () => {
+    const { env, agent, slug } = await setup();
+    const held = await holdForReview(db, {
+      kind: "memory",
+      projectSlug: slug,
+      authorAgent: agent,
+      title: `Doubtful lesson ${uniqueSlug("t")}`,
+      payload: { category: "pitfall", content: "Always retry forever.", tags: ["idle-learning"] },
+    });
+    const llm = fakeProvider({ verdict: "changes_requested" });
+    const result = await runSuperAiCycle({ env, providers: [llm.provider], now: () => NOW }, agent);
+    expect(result).toMatchObject({ action: "noop", review: { reviewed: 1, changesRequested: 1, promoted: 0 } });
+    expect(await db.prepare("SELECT round, status, reviewers_json FROM review_loops WHERE id = ?1").bind(held.loopId).first()).toEqual({
+      round: 1,
+      status: "pending",
+      reviewers_json: '["argus"]',
+    });
+    expect(await db.prepare("SELECT status FROM learning_drafts WHERE id = ?1").bind(held.draftId).first()).toEqual({ status: "pending" });
+  });
+
+  it("a reviewer failure does not stop Hermes' part of the cycle", async () => {
+    const { env, agent, slug } = await setup();
+    await holdForReview(db, {
+      kind: "memory",
+      projectSlug: slug,
+      authorAgent: agent,
+      title: `Lesson ${uniqueSlug("t")}`,
+      payload: { category: "pitfall", content: "c", tags: [] },
+    });
+    const llm = fakeProvider({ fail: true });
+    const result = await runSuperAiCycle({ env, providers: [llm.provider], now: () => NOW }, agent);
+    expect(result).toMatchObject({ action: "noop", review: { reviewed: 0, stopped: "no_provider" }, learning: { mode: "noop" } });
   });
 
   it("stops at an exhausted budget: no provider call, source kept for the next cycle", async () => {
