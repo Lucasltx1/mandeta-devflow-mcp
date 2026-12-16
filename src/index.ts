@@ -1,6 +1,7 @@
 /**
- * Worker entry (docs/SPEC.md "Arquitetura"): routes /mcp and /webhooks/github; anything else is
- * 404. Also the INDEX_QUEUE consumer, the super-ai Cron Trigger and the AgentCoordinatorDO export.
+ * Worker entry (docs/SPEC.md "Arquitetura"): routes /mcp, /webhooks/github, and /superai/*;
+ * anything else is 404. Also the INDEX_QUEUE consumer, the super-ai Cron Trigger and the
+ * AgentCoordinatorDO export.
  */
 import { authenticate, authErrorResponse } from "./auth";
 import { boundRequestBody, MAX_MCP_BODY_BYTES } from "./body-limit";
@@ -14,6 +15,7 @@ import { handleMcpRequest } from "./mcp/server";
 import { enforceRateLimit } from "./rate-limit";
 import type { CoordinatorApi } from "./services/workflow";
 import { handleScheduled } from "./superai/cycle";
+import { handleSuperAiRoute } from "./superai/routes";
 
 export { AgentCoordinatorDO } from "./do/coordinator";
 
@@ -65,6 +67,15 @@ async function route(request: Request, env: AppEnv, ctx: ExecutionContext): Prom
       (work) => ctx.waitUntil(work),
       () => enqueueReindex(env, "incremental"),
     );
+  }
+  if (pathname === "/superai" || pathname.startsWith("/superai/")) {
+    const auth = await authenticate(request, env);
+    if (!auth.ok) return authErrorResponse(auth);
+    const limited = await enforceRateLimit(env.MCP_RATE_LIMITER, auth.principal);
+    if (limited !== null) return limited;
+    const bounded = await boundRequestBody(request, MAX_MCP_BODY_BYTES);
+    if (bounded instanceof Response) return bounded;
+    return handleSuperAiRoute(bounded, env, auth.principal);
   }
   return new Response(JSON.stringify({ success: false, data: null, error: "not_found" }), {
     status: 404,
