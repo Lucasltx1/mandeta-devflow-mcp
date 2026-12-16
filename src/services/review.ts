@@ -57,8 +57,11 @@ export function formatVerdictComment(
   task: Task,
   feedback: string | null,
   postMerge = false,
+  operatorReason: string | null = null,
 ): string {
   const lines = [`${postMerge ? "devflow-postmerge-review" : "devflow-review"}: ${verdict} ${headSha} by ${agent}`, "", `Tarefa ${task.seq}: ${task.title}`];
+  // The release gate reads only the first line; the operator note (already one line) goes below it.
+  if (operatorReason !== null) lines.push("", `Registrado pelo operador em nome de ${agent}: ${operatorReason}`);
   if (feedback !== null && feedback.trim() !== "") lines.push("", feedback.trim());
   return lines.join("\n");
 }
@@ -105,8 +108,10 @@ async function recordVerdict(env: WorkflowEnv, task: Task, agent: string, verdic
 export async function reviewTask(
   env: WorkflowEnv,
   pulls: PullRequestPort,
-  input: { project_slug: unknown; task?: unknown; agent: unknown; verdict: unknown; head_sha?: unknown; feedback?: unknown; website_security_evidence?: unknown },
+  input: { project_slug: unknown; task?: unknown; agent: unknown; verdict: unknown; head_sha?: unknown; feedback?: unknown; website_security_evidence?: unknown; operator_reason?: unknown },
 ): Promise<ReviewResult> {
+  // Set only by the MCP operator registrar after on_behalf was checked and recorded (src/mcp/server.ts).
+  const operatorReason = typeof input.operator_reason === "string" && input.operator_reason !== "" ? input.operator_reason : null;
   const agent = agentId(input.agent);
   const verdict = oneOf(input.verdict, "verdict", REVIEW_VERDICTS);
   const notes = withoutCredential(
@@ -161,14 +166,14 @@ export async function reviewTask(
 
   try {
     // Keep detailed website evidence in the task record, out of the GitHub comment.
-    const comment = await pulls.commentPr(prNumber, formatVerdictComment(verdict, headSha, agent, task, notes, postMerge));
+    const comment = await pulls.commentPr(prNumber, formatVerdictComment(verdict, headSha, agent, task, notes, postMerge, operatorReason));
     return { task: reviewed, comment: { url: comment.url }, commentError: null };
   } catch (error) {
     // The verdict stands; without the comment the release gate keeps blocking the deploy (fail closed).
     log.warn("task.review_comment_failed", { taskId: task.id, pr: prNumber, error });
     const reason = error instanceof Error ? error.message : "unknown error";
     // comment_pr refuses verdicts, so only the operator can post this line by hand.
-    const verdictLine = formatVerdictComment(verdict, headSha, agent, task, feedback, postMerge).split("\n", 1)[0] ?? "";
+    const verdictLine = formatVerdictComment(verdict, headSha, agent, task, feedback, postMerge, operatorReason).split("\n", 1)[0] ?? "";
     return {
       task: reviewed,
       comment: null,

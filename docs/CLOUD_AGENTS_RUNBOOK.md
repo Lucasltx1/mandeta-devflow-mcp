@@ -189,3 +189,37 @@ Se houver suspeita de vazamento, faça também a revogação da chave NIM no pai
 - Nunca registre tokens, `NVIDIA_API_KEY`, `RUN_TOKEN` ou bearers do MCP em logs, PRs, relatórios ou memória do devflow.
 - O token `hermes` é um token de agente. Nunca use o token de operador no runner ou no Worker.
 - Mudanças de nível, de perfil e de secrets são do operador. Merges também são feitos pelo operador.
+
+## 6. Credencial do operador agindo em nome de uma família (`on_behalf`)
+
+Decisão do operador em 2026-12-16 (ADRs #46 e #47 do projeto `devflow-agent-identity`).
+
+### 6.1 Regra
+
+- As credenciais de operador (`MCP_AUTH_TOKEN` e Cloudflare Access) mantêm todas as tools.
+- Quando a chamada nomeia um agente (`agent`, `from_agent` ou `author_agent`), ela só passa com `on_behalf: true` e `on_behalf_reason` não vazio (até 500 caracteres, sem credenciais). Isso vale em `claim_task`, `heartbeat_task`, `handoff_task`, `complete_task`, `split_task`, `review_task`, `acquire_file_lock`, `release_file_lock`, `save_memory`, `command` com `agent` e nas tools de skills. A lista fica em `ACTING_AGENT_ARGS`, em `src/mcp/access.ts`.
+- Sem esses campos, a chamada recebe `forbidden` e nada muda.
+- Com eles, o servidor grava a chamada em `operator_actions` (`migrations/0014_operator_actions.sql`) **antes** de executá-la. Se essa gravação falhar, a chamada é recusada. No fim, marca se a chamada deu certo.
+- O registro aparece em `project_status` (`operatorActions`). No `review_task`, o comentário de veredito do PR ganha a linha `Registrado pelo operador em nome de <família>: <motivo>`, abaixo da primeira linha que o release gate lê.
+- Tokens de agente (`MCP_AGENT_TOKENS`) não podem usar `on_behalf`. Eles continuam agindo só como a própria família.
+
+### 6.2 Token próprio para o Claude Code
+
+Sem token próprio, todo `claim_task` e `complete_task` do Claude Code precisaria de `on_behalf`. O trabalho normal dele passaria a ser registrado como exceção. Por isso, o Claude Code usa uma credencial da família `claude`. O operador faz estes passos. Nenhum agente lê ou grava tokens.
+
+1. Gere um token aleatório com pelo menos 32 caracteres, diferente de `MCP_AUTH_TOKEN`, de `MCP_READ_ONLY_TOKEN` e dos outros tokens de agente.
+2. Acrescente a entrada `"claude": "<token>"` ao JSON de `MCP_AGENT_TOKENS`, preservando as famílias que já existem. Grave com `wrangler secret put MCP_AGENT_TOKENS` no Worker raiz, colando o JSON no prompt. Não passe o valor por pipe.
+   - Um JSON inválido, um token curto ou um token repetido faz **toda** autenticação por bearer responder 500 `auth_not_configured`, inclusive a do operador (seção 1). Se isso acontecer, siga o passo 1 da seção 2.
+3. Na configuração MCP do Claude Code, troque o header `Authorization` do servidor `devflow-cloud` para `Bearer <token claude>`.
+4. Confira com `connection_identity`. A resposta deve ser `{"mode": "agent", "agent": "claude"}`.
+5. Para as tools de operador (`update_task`, `set_agent_tier`, `rebalance_tasks` e outras), que um token de agente não chama, mantenha um segundo servidor MCP no cliente com o token de operador, por exemplo `devflow-cloud-operator`. Use-o só para administrar e para exceções com `on_behalf`.
+
+Com o token de agente, o Claude Code passa a seguir as mesmas regras do codex:
+- só grava Git na branch da tarefa que detém (`claude/<projeto>-<seq>`);
+- `complete_task` exige lease válido.
+
+### 6.3 Ordem segura de implantação
+
+O merge em `main` dispara o deploy, e o PR com `devflow-review: APPROVED` é mesclado sozinho quando o CI fica verde. Por isso, conclua a seção 6.2 **antes** de aprovar o PR que ativa a recusa. Na ordem inversa, o Claude Code perde `claim_task` e `complete_task` até receber o token próprio.
+
+Para reverter, reverta o PR. A tabela `operator_actions` pode ficar no banco: a migração é aditiva e nada mais depende dela.

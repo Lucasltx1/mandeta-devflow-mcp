@@ -20,9 +20,10 @@ import { logger } from "../logger";
 import { executeCommand } from "../services/command-interpreter";
 import { getContextPack } from "../services/context-pack";
 import { ServiceError } from "../services/errors";
-import { accessDenial, isGuardedTool } from "./access";
+import { ACTING_AGENT_ARGS, ON_BEHALF_ARGS, accessDenial, actingAgent, isGuardedTool, operatorDenial } from "./access";
 import { agentWriteDenial } from "./agent-guards";
 import { backfillMemoryVectors, queryMemory, saveMemory } from "../services/memory";
+import { ON_BEHALF_REASON_MAX, markOperatorAction, normalizeReason, recordOperatorAction } from "../services/operator-actions";
 import { pollExecutor, AGENT_CAPABILITIES, configureAgentProfile, listAgentProfiles, recommendAgents, rebalanceTasks, setAgentQuota, setAgentTier } from "../services/rebalancer";
 import { reviewTask } from "../services/review";
 import { routeSpecialist, SPECIALIST_FAMILIES } from "../services/specialist-routing";
@@ -62,6 +63,69 @@ export function toolError(error: unknown): ToolResult {
 }
 
 type ToolCallback = (...args: unknown[]) => unknown;
+type ToolConfig = { inputSchema?: Record<string, unknown> } & Record<string, unknown>;
+
+/** Tools that name an acting agent accept the operator's on_behalf fields (refused to agent credentials). */
+function withOnBehalfSchema(name: string, config: unknown): unknown {
+  if (ACTING_AGENT_ARGS[name] === undefined) return config;
+  const typed = config as ToolConfig;
+  return {
+    ...typed,
+    inputSchema: {
+      ...(typed.inputSchema ?? {}),
+      on_behalf: z.boolean().optional().describe("Só credencial de operador: true para agir em nome da família indicada (fica registrado)"),
+      on_behalf_reason: z.string().max(ON_BEHALF_REASON_MAX).optional().describe("Motivo, obrigatório com on_behalf; aparece em project_status e no veredito do PR"),
+    },
+  };
+}
+
+/** Removes the on_behalf fields and any internal operator note before the service sees the input. */
+function withoutOnBehalf(input: Record<string, unknown>): Record<string, unknown> {
+  const rest = { ...input };
+  for (const field of [...ON_BEHALF_ARGS, "operator_reason"]) delete rest[field];
+  return rest;
+}
+
+/**
+ * Registrar for operator credentials: a call that names an agent needs on_behalf + reason
+ * (src/mcp/access.ts) and is recorded before it runs; a failed record refuses the call.
+ * review_task also gets the reason, for the PR verdict comment.
+ */
+function operatorRegistrar(server: McpServer, env: AppEnv): Pick<McpServer, "registerTool"> {
+  const wrap = (name: string, cb: ToolCallback): ToolCallback => {
+    if (ACTING_AGENT_ARGS[name] === undefined) return cb;
+    return async (args: unknown, ...rest: unknown[]) => {
+      const input = (args ?? {}) as Record<string, unknown>;
+      const agentName = actingAgent(name, input);
+      let actionId: number | null = null;
+      let reason = "";
+      try {
+        const denial = operatorDenial(name, input);
+        if (denial !== null) return toolError(denial);
+        if (agentName !== null) {
+          reason = normalizeReason(input.on_behalf_reason);
+          actionId = await recordOperatorAction(env, { projectSlug: input.project_slug, task: input.task, tool: name, actingAgent: agentName, reason });
+        }
+      } catch (error) {
+        return toolError(error);
+      }
+      const scoped = withoutOnBehalf(input);
+      if (actionId !== null && name === "review_task") scoped.operator_reason = reason;
+      const result = (await cb(scoped, ...rest)) as ToolResult;
+      if (actionId !== null) {
+        try {
+          await markOperatorAction(env, actionId, result.isError !== true);
+        } catch (error) {
+          log.error("mcp.operator_action_outcome_failed", { tool: name, error });
+        }
+      }
+      return result;
+    };
+  };
+  const registerTool = (name: string, config: unknown, cb: ToolCallback) =>
+    server.registerTool(name, withOnBehalfSchema(name, config) as never, wrap(name, cb) as never);
+  return { registerTool: registerTool as unknown as McpServer["registerTool"] };
+}
 
 /**
  * Registrar for an agent-bound credential: guarded tools first check src/mcp/access.ts; `command`
@@ -80,12 +144,13 @@ function agentRegistrar(server: McpServer, family: string, env: AppEnv): Pick<Mc
       } catch (error) {
         return toolError(error);
       }
-      const scoped = name === "command" && input.agent === undefined ? { ...input, agent: family } : input;
+      const own = withoutOnBehalf(input);
+      const scoped = name === "command" && own.agent === undefined ? { ...own, agent: family } : own;
       return cb(scoped, ...rest);
     };
   };
   const registerTool = (name: string, config: unknown, cb: ToolCallback) =>
-    server.registerTool(name, config as never, wrap(name, cb) as never);
+    server.registerTool(name, withOnBehalfSchema(name, config) as never, wrap(name, cb) as never);
   return { registerTool: registerTool as unknown as McpServer["registerTool"] };
 }
 
@@ -192,7 +257,7 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
   }, () => run(async () => boundAgent === undefined
     ? { mode: "operator" }
     : { mode: "agent", agent: boundAgent }));
-  const tools = boundAgent === undefined ? server : agentRegistrar(server, boundAgent, env);
+  const tools = boundAgent === undefined ? operatorRegistrar(server, env) : agentRegistrar(server, boundAgent, env);
 
   const github = (): GitHubClient => new GitHubClient(env);
 
