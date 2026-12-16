@@ -200,7 +200,8 @@ Decisão do operador em 2026-12-16 (ADRs #46 e #47 do projeto `devflow-agent-ide
 - Quando a chamada nomeia um agente (`agent`, `from_agent` ou `author_agent`), ela só passa com `on_behalf: true` e `on_behalf_reason` não vazio (até 500 caracteres, sem credenciais). Isso vale em `claim_task`, `heartbeat_task`, `handoff_task`, `complete_task`, `split_task`, `review_task`, `acquire_file_lock`, `release_file_lock`, `save_memory`, `command` com `agent` e nas tools de skills. A lista fica em `ACTING_AGENT_ARGS`, em `src/mcp/access.ts`.
 - Sem esses campos, a chamada recebe `forbidden` e nada muda.
 - Com eles, o servidor grava a chamada em `operator_actions` (`migrations/0014_operator_actions.sql`) **antes** de executá-la. Se essa gravação falhar, a chamada é recusada. No fim, marca se a chamada deu certo; `succeeded` nulo significa desfecho desconhecido (por exemplo, o Worker parou no meio). Cada registro também gera o log `mcp.operator_action`, sem o motivo.
-- O registro aparece em `project_status` (`operatorActions`) e em `list_operator_actions`, uma tool só de operador que lista as últimas 50 de um projeto ou de todos, inclusive as chamadas sem projeto (skills, locks, `command` sem projeto). No `review_task`, o comentário de veredito do PR ganha a linha `Registrado pelo operador em nome de <família>: <motivo>`, com o motivo em code span, abaixo da primeira linha que o release gate lê.
+- O projeto é resolvido como na execução: o slug sem espaços nas pontas, e o `command` sem projeto usa o único projeto existente.
+- O registro aparece em `project_status` (`operatorActions`) e em `list_operator_actions`, uma tool só de operador que lista as últimas 50 de um projeto ou de todos, inclusive as chamadas sem projeto (skills, locks, `command` sem projeto). No `review_task`, o comentário de veredito do PR ganha a linha `Registrado pelo operador em nome de <família>: <motivo>`, com o motivo em code span, abaixo da primeira linha que o release gate lê. Sem `on_behalf`, essa mesma posição diz `Registrado por <família> com a credencial de agente.`, e o feedback do revisor vem depois, citado (`> `), para não se passar pela nota do operador. Se o comentário falhar, o erro traz o comentário inteiro para o operador publicar.
 - Tokens de agente (`MCP_AGENT_TOKENS`) não podem usar `on_behalf`. Eles continuam agindo só como a própria família.
 
 ### 6.2 Token próprio para o Claude Code
@@ -212,7 +213,9 @@ Sem token próprio, todo `claim_task` e `complete_task` do Claude Code precisari
    - Um JSON inválido, um token curto ou um token repetido faz **toda** autenticação por bearer responder 500 `auth_not_configured`, inclusive a do operador (seção 1). Se isso acontecer, siga o passo 1 da seção 2.
 3. Na configuração MCP do Claude Code, troque o header `Authorization` do servidor `devflow-cloud` para `Bearer <token claude>`.
 4. Confira com `connection_identity`. A resposta deve ser `{"mode": "agent", "agent": "claude"}`.
-5. Para as tools de operador (`update_task`, `set_agent_tier`, `rebalance_tasks` e outras), que um token de agente não chama, mantenha um segundo servidor MCP no cliente com o token de operador, por exemplo `devflow-cloud-operator`. Use-o só para administrar e para exceções com `on_behalf`.
+5. Para as tools de operador (`update_task`, `set_agent_tier`, `rebalance_tasks` e outras), que um token de agente não chama, use o token de operador **fora da sessão de trabalho do agente**: num perfil ou numa sessão administrativa separada, que você mesmo conduz.
+   - Não deixe os dois servidores ativos na mesma sessão. Com o token de operador disponível, o agente poderia chamar as tools privilegiadas por ele, e a separação por família perderia o efeito.
+   - No Claude Code, por exemplo, configure o servidor de operador num escopo que a sessão do agente não carrega (outro projeto ou outro perfil de usuário) e abra essa sessão só para administrar e para exceções com `on_behalf`.
 
 Com o token de agente, o Claude Code passa a seguir as mesmas regras do codex:
 - só grava Git na branch da tarefa que detém (`claude/<projeto>-<seq>`);

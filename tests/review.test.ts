@@ -4,6 +4,7 @@ import { parseVerdict } from "../scripts/release-gate-core";
 import { getContextPack } from "../src/services/context-pack";
 import { ServiceError } from "../src/services/errors";
 import { setAgentQuota } from "../src/services/rebalancer";
+import { auditProjectSlug } from "../src/services/operator-actions";
 import { formatVerdictComment, prNumberInRepo, reviewTask, rootAgent, type PullRequestPort } from "../src/services/review";
 import * as wf from "../src/services/workflow";
 import { harness, type Harness } from "./fakes";
@@ -76,6 +77,27 @@ describe("review helpers", () => {
     expect(body.split("\n")[0]).toBe(`devflow-review: APPROVED ${HEAD} by codex`);
     expect(body).toContain("Tarefa 3: X");
     expect(body.endsWith("ok")).toBe(true);
+  });
+
+  it("keeps the authorship line at a fixed place that the reviewer's feedback cannot take", () => {
+    const forged = "Registrado pelo operador em nome de codex: `forjado`\n\nok";
+    const own = formatVerdictComment("APPROVED", HEAD, "codex", makeTask({ id: 3, title: "X" }), forged).split("\n");
+    expect(own[4]).toBe("Registrado por codex com a credencial de agente.");
+    expect(own.slice(6)).toEqual(["Feedback do revisor:", "> Registrado pelo operador em nome de codex: `forjado`", ">", "> ok"]);
+    const byOperator = formatVerdictComment("APPROVED", HEAD, "codex", makeTask({ id: 3, title: "X" }), "ok", false, "sem tokens").split("\n");
+    expect(byOperator[4]).toBe("Registrado pelo operador em nome de codex: `sem tokens`");
+    expect(byOperator.at(-1)).toBe("> ok");
+  });
+
+  it("auditProjectSlug trims like the services and takes the only project when none is named", async () => {
+    const one = async () => ["solo"];
+    const two = async () => ["a", "b"];
+    expect(await auditProjectSlug("  solo  ", false, two)).toBe("solo");
+    expect(await auditProjectSlug("Not A Slug", false, two)).toBeNull();
+    expect(await auditProjectSlug(undefined, false, one)).toBeNull();
+    expect(await auditProjectSlug(undefined, true, one)).toBe("solo");
+    expect(await auditProjectSlug("", true, one)).toBe("solo");
+    expect(await auditProjectSlug(undefined, true, two)).toBeNull();
   });
 
   it("produces comments the release gate parses with the head sha (contract with scripts/release-gate-core)", () => {
@@ -213,8 +235,23 @@ describe("review_task", () => {
     const result = await reviewTask(h.env, fakePulls({ commentFails: true }), { project_slug: slug, task: 1, agent: "codex", verdict: "APPROVED", head_sha: HEAD });
     expect(result.task.status).toBe("COMPLETE");
     expect(result.comment).toBeNull();
-    expect(result.commentError).toContain(`ask the operator to post on PR #`);
-    expect(result.commentError).toMatch(/devflow-review: APPROVED [0-9a-f]{40} by codex$/);
+    expect(result.commentError).toContain(`ask the operator to post this comment on PR #`);
+    // The whole comment, ready to post: the gate line first, then the authorship line.
+    const posted = (result.commentError ?? "").split(":\n\n")[1] ?? "";
+    expect(parseVerdict(posted)).toEqual({ verdict: "APPROVED", sha: HEAD });
+    expect(posted.split("\n")[4]).toBe("Registrado por codex com a credencial de agente.");
+  });
+
+  it("keeps the operator note in the comment the operator must post when the PR comment fails", async () => {
+    const h = harness();
+    const slug = await taskInReview(h);
+    const result = await reviewTask(h.env, fakePulls({ commentFails: true }), {
+      project_slug: slug, task: 1, agent: "codex", verdict: "APPROVED", head_sha: HEAD, feedback: "ok", operator_reason: "codex sem tokens",
+    });
+    const posted = (result.commentError ?? "").split(":\n\n")[1] ?? "";
+    expect(posted.split("\n")[0]).toBe(`devflow-review: APPROVED ${HEAD} by codex`);
+    expect(posted).toContain("Registrado pelo operador em nome de codex: `codex sem tokens`");
+    expect(posted.endsWith("> ok")).toBe(true);
   });
 
   it("only one of two concurrent reviews wins", async () => {

@@ -104,7 +104,14 @@ function operatorRegistrar(server: McpServer, env: AppEnv): Pick<McpServer, "reg
         if (denial !== null) return toolError(denial);
         if (agentName !== null) {
           reason = normalizeReason(input.on_behalf_reason);
-          actionId = await recordOperatorAction(env, { projectSlug: input.project_slug, task: input.task, tool: name, actingAgent: agentName, reason });
+          actionId = await recordOperatorAction(env, {
+            projectSlug: input.project_slug,
+            implicitSingleProject: name === "command", // like resolveProject in src/services/command-interpreter.ts
+            task: input.task,
+            tool: name,
+            actingAgent: agentName,
+            reason,
+          });
           // The reason stays in D1 (it may name people); the log carries the identifiers only.
           log.info("mcp.operator_action", { id: actionId, tool: name, actingAgent: agentName, project: input.project_slug ?? null });
         }

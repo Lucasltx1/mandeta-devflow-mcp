@@ -3,7 +3,7 @@
  * (src/mcp/server.ts) records the call before it runs and marks the outcome afterwards, so a
  * failed insert refuses the action instead of letting it go unrecorded.
  */
-import { withoutCredential } from "./errors";
+import { projectSlug, withoutCredential } from "./errors";
 
 export const ON_BEHALF_REASON_MAX = 500;
 const LIST_LIMIT = 50;
@@ -33,13 +33,37 @@ export function normalizeReason(value: unknown): string {
   return withoutCredential(Array.from(reason).slice(0, ON_BEHALF_REASON_MAX).join(""), "on_behalf_reason");
 }
 
+/**
+ * The project a call will act on, resolved like the services do: the slug is trimmed
+ * (projectSlug), and `command` without one takes the only existing project. null when no
+ * project applies or the slug is invalid (the call then fails on its own and is kept unscoped).
+ */
+export async function auditProjectSlug(
+  value: unknown,
+  implicitSingleProject: boolean,
+  listSlugs: () => Promise<readonly string[]>,
+): Promise<string | null> {
+  if (typeof value === "string" && value.trim() !== "") {
+    try {
+      return projectSlug(value);
+    } catch {
+      return null;
+    }
+  }
+  if (!implicitSingleProject) return null;
+  const slugs = await listSlugs();
+  return slugs.length === 1 ? (slugs[0] ?? null) : null;
+}
+
 export async function recordOperatorAction(
   env: Env,
-  action: { projectSlug: unknown; task: unknown; tool: string; actingAgent: string; reason: string },
+  action: { projectSlug: unknown; implicitSingleProject: boolean; task: unknown; tool: string; actingAgent: string; reason: string },
 ): Promise<number> {
-  const project = typeof action.projectSlug === "string"
-    ? await env.DB.prepare("SELECT id FROM projects WHERE slug = ?").bind(action.projectSlug).first<{ id: number }>()
-    : null;
+  const slug = await auditProjectSlug(action.projectSlug, action.implicitSingleProject, async () => {
+    const { results } = await env.DB.prepare("SELECT slug FROM projects LIMIT 2").all<{ slug: string }>();
+    return results.map((r) => r.slug);
+  });
+  const project = slug === null ? null : await env.DB.prepare("SELECT id FROM projects WHERE slug = ?").bind(slug).first<{ id: number }>();
   const task = typeof action.task === "number" && Number.isSafeInteger(action.task) && action.task > 0 ? action.task : null;
   const row = await env.DB.prepare(
     `INSERT INTO operator_actions (project_id, task_seq, tool, acting_agent, reason, created_at)

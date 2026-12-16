@@ -658,6 +658,15 @@ describe("/mcp operator acting for an agent family (on_behalf)", () => {
     expect((await ok<{ actions: unknown[] }>("list_operator_actions", {})).actions).toHaveLength(before);
   });
 
+  it("records the action under the project when the slug has surrounding spaces", async () => {
+    const slug = uniqueSlug("spaced");
+    await ok("create_project", { slug, name: "Spaced", tasks: [{ title: "A", assignee: "claude" }] });
+    const out = await rawTool("claim_task", { project_slug: `  ${slug}  `, task: 1, agent: "claude", on_behalf: true, on_behalf_reason: "espacos" });
+    expect(out.isError).toBe(false);
+    const status = await ok<{ operatorActions: { tool: string; project: string | null }[] }>("project_status", { project_slug: slug });
+    expect(status.operatorActions).toEqual([expect.objectContaining({ tool: "claim_task", project: slug })]);
+  });
+
   it("refuses on_behalf on a call that names no agent", async () => {
     const out = await rawTool("command", { text: "o que falta fazer?", on_behalf: true, on_behalf_reason: "x" });
     expect(out.isError).toBe(true);
@@ -1074,7 +1083,9 @@ describe("/mcp agent-bound credentials (MCP_AGENT_TOKENS)", () => {
       project_slug: slug, task: 1, agent: "codex", verdict: "APPROVED", head_sha: PR_HEAD_SHA, operator_reason: "forjado",
     });
     expect(out.isError).toBe(false);
-    expect(gh.prComments.at(-1)?.body).not.toContain("Registrado pelo operador");
+    const body = gh.prComments.at(-1)?.body ?? "";
+    expect(body).not.toContain("Registrado pelo operador");
+    expect(body.split("\n")[4]).toBe("Registrado por codex com a credencial de agente.");
   });
 
   it("review_skill requires the reviewed version", async () => {
