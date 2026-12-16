@@ -1,7 +1,5 @@
 """Typer CLI entrypoint for mcp-auto-sync."""
 
-import json
-import tomllib
 from pathlib import Path
 
 import httpx
@@ -11,8 +9,9 @@ from rich.table import Table
 
 from .client import CloudClient, validate_api_url
 from .config import ALLOWED_AGENTS, load_config, save_cached_templates, save_config, validate_profile
-from .injector import _open_parent, _read, _regular_file, inject_block, read_block
-from .paths import resolve_agent_mcp_path, resolve_agent_path
+from .injector import inject_block, read_block
+from .mcp_check import check_mcp
+from .paths import resolve_agent_path
 
 app = typer.Typer(help="Sync devflow-cloud MCP instructions across Antigravity, Claude Code, and Codex.")
 console = Console()
@@ -132,39 +131,6 @@ def push(
     console.print(f"[green]Pushed '{agent}' template to '{valid_profile}': {result}[/green]")
 
 
-def _check_mcp(agent: str, cfg: dict, installed: bool) -> tuple[str, str]:
-    try:
-        path = resolve_agent_mcp_path(agent, cfg)
-        with _open_parent(path.parent) as parent_fd:
-            name = path.name if parent_fd is not None else str(path)
-            info = _regular_file(name, parent_fd)
-            if info is None:
-                raise FileNotFoundError
-            text = _read(name, parent_fd, info).decode("utf-8-sig")
-        if agent == "codex":
-            settings = tomllib.loads(text)
-            key = "mcp_servers"
-        else:
-            settings = json.loads(text)
-            key = "mcpServers"
-        if not isinstance(settings, dict):
-            raise ValueError
-        servers = settings.get(key, {})
-        if not isinstance(servers, dict):
-            raise ValueError
-        if "devflow-cloud" in servers:
-            if not isinstance(servers["devflow-cloud"], dict):
-                raise ValueError
-            return "OK", "devflow-cloud is configured"
-    except FileNotFoundError:
-        if not installed:
-            return "NOT INSTALLED", "Agent files were not found"
-        return "MISSING", "MCP configuration file was not found"
-    except (OSError, ValueError, RuntimeError):
-        return "ERROR", "MCP configuration is invalid or unreadable"
-    return "MISSING", "devflow-cloud is not configured"
-
-
 @app.command()
 def doctor(
     profile: str = typer.Option("default", "--profile", help="Profile name to check."),
@@ -251,7 +217,7 @@ def doctor(
             except (OSError, ValueError, RuntimeError):
                 add_check(check, "ERROR", "Agent rules file is invalid or unreadable")
 
-        status, details = _check_mcp(agent, cfg, installed)
+        status, details = check_mcp(agent, cfg, installed)
         add_check(f"MCP: {agent}", status, details)
 
     console.print(table)

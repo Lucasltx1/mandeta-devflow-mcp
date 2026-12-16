@@ -1,6 +1,9 @@
 """Exercise doctor with a fake cloud API and an isolated home directory."""
 
 import json
+import os
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -46,6 +49,9 @@ def _mcp_config(agent):
 @pytest.fixture
 def doctor_home(home, monkeypatch):
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    workdir = home / "work" / "project"
+    workdir.mkdir(parents=True)
+    monkeypatch.chdir(workdir)  # the Claude Code project scope is read from the current directory
     _write(_config_file(home), json.dumps({"api_url": API_URL, "token": TOKEN}))
     return home
 
@@ -219,4 +225,203 @@ def test_doctor_fails_when_only_the_token_is_rejected(installed, api):
     for agent in RULES:
         _assert_status(result, f"Agent: {agent}", "OK")
         _assert_status(result, f"MCP: {agent}", "OK")
+    _assert_safe(result)
+
+
+# --- links and Claude Code scopes (hardening-2 #1) ------------------------------
+
+
+def _junction(link, target):
+    if os.name != "nt":
+        pytest.skip("directory junctions exist only on Windows")
+    result = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, check=False)
+    if result.returncode != 0:
+        pytest.skip("could not create a directory junction")
+
+
+def _symlink(link, target):
+    try:
+        os.symlink(target, link)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks need privileges on this system")
+
+
+def test_doctor_reads_a_hardlinked_mcp_config(installed, api):
+    config = installed / MCP_FILES["claude"]
+    os.link(config, installed / "dotfiles-claude.json")
+
+    result = runner.invoke(main.app, ["doctor"])
+
+    assert result.exit_code == 0
+    _assert_status(result, "MCP: claude", "OK")
+    _assert_safe(result)
+
+
+def test_doctor_reads_a_symlinked_mcp_config(installed, api):
+    config = installed / MCP_FILES["claude"]
+    real = installed / "dotfiles" / "claude.json"
+    real.parent.mkdir()
+    config.replace(real)
+    _symlink(config, real)
+
+    result = runner.invoke(main.app, ["doctor"])
+
+    assert result.exit_code == 0
+    _assert_status(result, "MCP: claude", "OK")
+    _assert_safe(result)
+
+
+def test_doctor_reads_mcp_config_through_a_junction(installed, api):
+    # Only the MCP folder is linked: rule files keep the injector's no-link rule.
+    real = installed / "dotfiles" / "gemini-config"
+    real.parent.mkdir()
+    shutil.move(str(installed / ".gemini" / "config"), str(real))
+    _junction(installed / ".gemini" / "config", real)
+
+    result = runner.invoke(main.app, ["doctor"])
+
+    assert result.exit_code == 0
+    _assert_status(result, "MCP: antigravity", "OK")
+    _assert_safe(result)
+
+
+def test_doctor_reports_a_broken_symlink_as_error(installed, api):
+    config = installed / MCP_FILES["claude"]
+    config.unlink()
+    _symlink(config, installed / "gone.json")
+
+    result = runner.invoke(main.app, ["doctor"])
+
+    assert result.exit_code == 1
+    _assert_status(result, "MCP: claude", "ERROR")
+    _assert_safe(result)
+
+
+def test_doctor_reports_a_broken_junction_as_error(installed, api):
+    real = installed / "dotfiles" / "gemini-config"
+    real.parent.mkdir()
+    shutil.move(str(installed / ".gemini" / "config"), str(real))
+    _junction(installed / ".gemini" / "config", real)
+    shutil.rmtree(real)
+
+    result = runner.invoke(main.app, ["doctor"])
+
+    assert result.exit_code == 1
+    _assert_status(result, "MCP: antigravity", "ERROR")
+    _assert_safe(result)
+
+
+def test_doctor_reports_a_non_regular_mcp_config_as_error(installed, api):
+    config = installed / MCP_FILES["claude"]
+    config.unlink()
+    config.mkdir()
+
+    result = runner.invoke(main.app, ["doctor"])
+
+    assert result.exit_code == 1
+    _assert_status(result, "MCP: claude", "ERROR")
+    _assert_safe(result)
+
+
+def test_doctor_rejects_an_oversized_mcp_config(installed, api):
+    config = installed / MCP_FILES["claude"]
+    padding = " " * (4 * 1024 * 1024)
+    _write(config, '{"mcpServers":{"devflow-cloud":{}}}' + padding)
+
+    result = runner.invoke(main.app, ["doctor"])
+
+    assert result.exit_code == 1
+    _assert_status(result, "MCP: claude", "ERROR")
+    _assert_safe(result)
+
+
+def _claude_server():
+    return {"devflow-cloud": {"url": MCP_URL, "headers": {"Authorization": f"Bearer {MCP_SECRET}"}}}
+
+
+def _claude_status(result):
+    row = next(line for line in result.output.splitlines() if "│ MCP: claude " in line)
+    return row.split("│")[2].strip(), row.split("│")[3].strip()
+
+
+def test_doctor_reports_the_user_scope(installed, api):
+    result = runner.invoke(main.app, ["doctor"])
+
+    assert _claude_status(result) == ("OK", "devflow-cloud is configured (user scope)")
+    _assert_safe(result)
+
+
+def test_doctor_accepts_the_local_scope_of_the_current_project(installed, api):
+    _write(installed / MCP_FILES["claude"], json.dumps({
+        "mcpServers": {"other": {}},
+        "projects": {
+            Path.cwd().as_posix(): {"mcpServers": _claude_server()},
+            "/somewhere/else": {"mcpServers": {}},
+        },
+    }))
+
+    result = runner.invoke(main.app, ["doctor"])
+
+    assert result.exit_code == 0
+    assert _claude_status(result) == ("OK", "devflow-cloud is configured (local scope)")
+    _assert_safe(result)
+
+
+def test_doctor_accepts_the_project_scope_mcp_json(installed, api):
+    _write(installed / MCP_FILES["claude"], json.dumps({"mcpServers": {}}))
+    _write(Path.cwd() / ".mcp.json", json.dumps({"mcpServers": _claude_server()}))
+
+    result = runner.invoke(main.app, ["doctor"])
+
+    assert result.exit_code == 0
+    assert _claude_status(result) == ("OK", "devflow-cloud is configured (project scope)")
+    _assert_safe(result)
+
+
+def test_doctor_accepts_the_project_scope_without_a_user_config(installed, api):
+    (installed / MCP_FILES["claude"]).unlink()
+    _write(Path.cwd() / ".mcp.json", json.dumps({"mcpServers": _claude_server()}))
+
+    result = runner.invoke(main.app, ["doctor"])
+
+    assert result.exit_code == 0
+    assert _claude_status(result) == ("OK", "devflow-cloud is configured (project scope)")
+
+
+def test_doctor_ignores_the_server_in_another_project(installed, api):
+    other = installed / "work" / "other"
+    _write(installed / MCP_FILES["claude"], json.dumps({
+        "projects": {other.as_posix(): {"mcpServers": _claude_server()}},
+    }))
+    _write(other / ".mcp.json", json.dumps({"mcpServers": _claude_server()}))
+
+    result = runner.invoke(main.app, ["doctor"])
+
+    assert result.exit_code == 1
+    assert _claude_status(result) == ("MISSING", "devflow-cloud is not configured")
+    _assert_safe(result)
+
+
+@pytest.mark.parametrize("content", [
+    '{"projects": []}',
+    '{"projects": {"CWD": "' + MCP_SECRET + '"}}',
+    '{"projects": {"CWD": {"mcpServers": ["' + MCP_SECRET + '"]}}}',
+])
+def test_doctor_reports_malformed_local_scope_as_error(installed, api, content):
+    _write(installed / MCP_FILES["claude"], content.replace("CWD", Path.cwd().as_posix()))
+
+    result = runner.invoke(main.app, ["doctor"])
+
+    assert result.exit_code == 1
+    _assert_status(result, "MCP: claude", "ERROR")
+    _assert_safe(result)
+
+
+def test_doctor_reports_malformed_project_mcp_json_as_error(installed, api):
+    _write(Path.cwd() / ".mcp.json", '{"mcpServers": {"devflow-cloud": "' + MCP_SECRET + '"}')
+
+    result = runner.invoke(main.app, ["doctor"])
+
+    assert result.exit_code == 1
+    _assert_status(result, "MCP: claude", "ERROR")
     _assert_safe(result)
