@@ -1,7 +1,22 @@
 # Avaliação de Hospedagem Cloud — DevFlow V3
 
-| Camada | Opção Avaliada | Prós | Contras | Decisão | Fonte Oficial |
+Data da pesquisa: 2026-12-16
+
+## 1. Control Plane
+| Opção | Custo | Escala | Limitações | Decisão | Fonte Oficial |
 |---|---|---|---|---|---|
-| **Control Plane** | Cloudflare Workers + DO + D1 + Vectorize + R2 | Já operacional, escala zero, edge global | Sem processos Linux persistentes | **Manter** | [Cloudflare Workers](https://developers.cloudflare.com/workers/) |
-| **Orchestrator (LangGraph) & Gateways** | VPS Linux (Docker Compose + OpenTofu) | Custo fixo previsível, suporte a PostgreSQL e containers | Requer gerenciamento de backups e firewall | **Adotar para fase inicial** | [OpenTofu](https://opentofu.org/) / [Docker Compose](https://docs.docker.com/compose/) |
-| **Inferência 24/7** | Endpoints OpenAI-compatible + GPU sob demanda + Workers AI | Sem custo ocioso de GPU 24/7; fallback por orçamento | Latência variável em cold start sob demanda | **Híbrido sob demanda** | [Workers AI](https://developers.cloudflare.com/workers-ai/) |
+| **Cloudflare Workers + DO + D1 + Vectorize + R2** | Pay-per-use / Free tier | Automática (Edge) | Sem processos Linux persistentes | **Manter** — já em produção | [Cloudflare Workers](https://developers.cloudflare.com/workers/) |
+| **ECS / Kubernetes gerenciado** | Alto (fixo + control plane) | Complexa | Overengineering para o porte atual | **Descartado** | — |
+
+## 2. Orchestrator (LangGraph) & Execution Gateways
+| Opção | Custo Previsível | Isolamento / Docker | Manutenção | Decisão | Fonte Oficial |
+|---|---|---|---|---|---|
+| **VPS Linux (Docker Compose + OpenTofu)** | Sim (fixo mensal) | Completo (containers não-root) | Média (backups + firewall via IaC) | **Adotar na fase inicial** | [OpenTofu](https://opentofu.org/) / [Docker Compose](https://docs.docker.com/compose/) |
+| **PaaS Gerenciado (Fly.io / Railway)** | Variável por uso | Bom, mas menos controle de sandbox | Baixa | **Alternativa secundária** | [Fly.io](https://fly.io/docs/) |
+| **Cloudflare Containers** | Pay-per-use | Integrado ao Worker | Baixa | **Avaliar após GA** | [Cloudflare Containers](https://developers.cloudflare.com/containers/) |
+
+## 3. Inferência 24/7 (vLLM / Ollama / APIs)
+| Opção | Latência | Custo | Quando Usar | Fonte Oficial |
+|---|---|---|---|---|
+| **vLLM em GPU sob demanda + Workers AI** | Baixa–Média | Pago por uso (sem GPU ociosa 24/7) | Produção 24/7 com Budget Controller | [vLLM Docs](https://docs.vllm.ai/) / [Workers AI](https://developers.cloudflare.com/workers-ai/) |
+| **Ollama local** | Muito baixa | Zero (hardware próprio) | Apenas opcional para dev/ponte local | [Ollama](https://ollama.com/) |
