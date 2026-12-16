@@ -205,9 +205,13 @@ function renderAgents(agents) {
       '<span class="badge ' + statusClass + '">' + statusLabel + '</span>' +
       '</div>' +
       '<div class="muted agent-meta">' + escapeHtml(a.tokensUsedToday) + ' / ' + escapeHtml(a.dailyTokenLimit) + ' tokens</div>' +
-      '<div class="progress"><div style="width:' + pct + '%"></div></div>' +
+      '<div class="progress"><div data-pct="' + pct + '"></div></div>' +
       '</div>';
   }).join("");
+  // The CSP blocks inline style attributes; setting the width through the CSSOM is allowed.
+  el.querySelectorAll("[data-pct]").forEach((bar) => {
+    bar.style.width = bar.getAttribute("data-pct") + "%";
+  });
 }
 
 function renderEscalations(escalations) {

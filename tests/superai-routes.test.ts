@@ -34,6 +34,8 @@ describe("superai routes (real D1)", () => {
     expect(res.headers.get("Content-Security-Policy")).toContain("script-src 'self'");
     expect(res.headers.get("X-Content-Type-Options")).toBe("nosniff");
     expect(PANEL_JS).toContain("escapeHtml");
+    // CSP forbids inline handlers and inline style attributes in generated markup.
+    expect(PANEL_JS).not.toMatch(/onclick=|style="/);
   });
 
   it("refuses agent_bearer and read_only_bearer on operator review decision", async () => {

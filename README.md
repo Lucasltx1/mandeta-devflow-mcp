@@ -11,6 +11,8 @@ Não há site nem painel web: tudo é feito pelas ferramentas MCP, direto do cli
 - **Endpoint MCP:** `https://mandeta-devflow-mcp.mandetalucas.workers.dev/mcp`
 - **Webhook do GitHub:** `https://mandeta-devflow-mcp.mandetalucas.workers.dev/webhooks/github`
 
+- **Painel e API do super-ai:** `/superai` (painel) e `/superai/api/*`, com a mesma autenticação do `/mcp`; aprovar ou rejeitar escalonamentos e cadastrar fontes exige credencial de operador.
+
 Qualquer outro caminho responde `404`. Tudo roda na Cloudflare; não é preciso rodar nada localmente.
 
 ### Conectar uma IA ao MCP (uma vez por computador)
@@ -145,7 +147,7 @@ qwen mcp add --transport http devflow-cloud https://mandeta-devflow-mcp.mandetal
 
 ## Arquitetura
 
-- **Worker (`src/index.ts`)**: roteia `/mcp` (Streamable HTTP stateless) e `/webhooks/github`; qualquer outro caminho devolve `404`.
+- **Worker (`src/index.ts`)**: roteia `/mcp` (Streamable HTTP stateless), `/webhooks/github` e `/superai` (painel e API do super-ai, `src/superai/routes.ts`); qualquer outro caminho devolve `404`. Também executa o ciclo 24/7 do super-ai pelo Cron Trigger (`src/superai/cycle.ts`).
 - **Durable Object (`AgentCoordinatorDO`)**: serializa `claim_task`, `heartbeat_task`, a expiração automática de leases e os locks lógicos de arquivos (`acquire_file_lock` / `release_file_lock`).
 - **Cloudflare D1 (`DB`)**: projetos, tarefas, histórico de handoffs, perfis/cotas de agentes, memórias/ADRs, arquivos indexados (`blob_sha`) e `sync_runs`.
 - **Cloudflare Vectorize (`VECTORIZE`) + Workers AI (`AI`)**: embeddings `@cf/baai/bge-m3` (1024 dimensões, métrica `cosine`) segmentados pelo metadado `scope` (`repo-code` e `agent-memory`). O comando em linguagem padrão usa `@cf/meta/llama-3.1-8b-instruct` como fallback.
