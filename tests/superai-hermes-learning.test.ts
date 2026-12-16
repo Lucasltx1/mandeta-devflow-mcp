@@ -10,8 +10,6 @@ import {
   runIdleLearning,
   type ChatRequest,
   type Completer,
-  type SkillProposal,
-  type SkillProposer,
 } from "../src/superai/hermes";
 import { harness } from "./fakes";
 import { seedProject, uniqueSlug } from "./helpers";
@@ -46,13 +44,16 @@ function fakeComplete(reply: unknown, tokensUsed = 321) {
   return { complete, calls };
 }
 
-function fakeProposer() {
-  const proposals: { agent: string; proposal: SkillProposal }[] = [];
-  const proposeSkill: SkillProposer = async (agent, proposal) => {
-    proposals.push({ agent, proposal });
-    return { prUrl: "https://github.com/acme/app/pull/1" };
-  };
-  return { proposeSkill, proposals };
+async function draftOf(loopId: number | undefined) {
+  return workerEnv.DB.prepare("SELECT * FROM learning_drafts WHERE review_loop_id = ?1").bind(loopId ?? -1).first<Record<string, unknown>>();
+}
+
+async function loopRow(loopId: number | undefined) {
+  return workerEnv.DB.prepare("SELECT * FROM review_loops WHERE id = ?1").bind(loopId ?? -1).first<Record<string, unknown>>();
+}
+
+async function memoriesBy(agent: string) {
+  return (await workerEnv.DB.prepare("SELECT count(*) AS n FROM memories WHERE author_agent = ?1").bind(agent).first<{ n: number }>())?.n;
 }
 
 async function cycleRow(id: number) {
@@ -71,23 +72,27 @@ describe("runIdleLearning", () => {
     const { h, slug, agent } = await setup();
     const llm = fakeComplete({ learnings: [] });
     const result = await runIdleLearning({ env: h.env, complete: llm.complete, now: () => NOW }, { projectSlug: slug, agentId: agent, material: [] });
-    expect(result).toMatchObject({ mode: "noop", tokensUsed: 0, savedMemories: [] });
+    expect(result).toMatchObject({ mode: "noop", tokensUsed: 0, heldForReview: [] });
     expect(llm.calls).toHaveLength(0);
     expect(await cycleRow(result.cycleId)).toMatchObject({ mode: "noop", tokens_used: 0, agent_id: agent, finished_at: NOW });
   });
 
-  it("saves new learnings to D1 and Vectorize and records the cycle", async () => {
+  it("holds new learnings for cross-review instead of saving them, and records the cycle", async () => {
     const { h, slug, agent } = await setup();
     const llm = fakeComplete({ learnings: [learning("Workers AI usage field", "Read usage.total_tokens to charge budgets.")] });
+    const vectorsBefore = h.vectors.size;
     const result = await runIdleLearning({ env: h.env, complete: llm.complete, now: () => NOW }, { projectSlug: slug, agentId: agent, material: MATERIAL });
 
     expect(result).toMatchObject({ mode: "idle_learning", skippedDuplicates: 0, rejectedLearnings: 0, tokensUsed: 321, provider: "workers-ai" });
-    expect(result.savedMemories).toHaveLength(1);
-    const memory = await workerEnv.DB.prepare("SELECT * FROM memories WHERE id = ?1").bind(result.savedMemories[0]).first<Record<string, unknown>>();
-    expect(memory).toMatchObject({ category: "pitfall", author_agent: agent, vector_id: `m:${result.savedMemories[0]}` });
-    expect(JSON.parse(String(memory?.tags_json))).toEqual(["idle-learning", "workers-ai"]);
-    expect(h.vectors.has(`m:${result.savedMemories[0]}`)).toBe(true);
+    expect(result.heldForReview).toHaveLength(1);
+    expect(await memoriesBy(agent)).toBe(0);
+    expect(h.vectors.size).toBe(vectorsBefore);
+    const draft = await draftOf(result.heldForReview[0]);
+    expect(draft).toMatchObject({ kind: "memory", project_slug: slug, author_agent: agent, title: "Workers AI usage field", status: "pending", cycle_id: result.cycleId });
+    expect(JSON.parse(String(draft?.payload_json))).toEqual({ category: "pitfall", content: "Read usage.total_tokens to charge budgets.", tags: ["idle-learning", "workers-ai"] });
+    expect(await loopRow(result.heldForReview[0])).toMatchObject({ target_type: "memory", target_id: `draft:${draft?.id}`, status: "pending", round: 0, author_agent: agent });
     expect(await cycleRow(result.cycleId)).toMatchObject({ mode: "idle_learning", tokens_used: 321, provider: "workers-ai" });
+    expect(String((await cycleRow(result.cycleId))?.result_summary)).toContain("held for review 1");
     expect(llm.calls[0]?.agent).toBe(agent);
   });
 
@@ -99,15 +104,18 @@ describe("runIdleLearning", () => {
     expect(llm.calls[0]?.request.messages[1]?.content).toContain("Workers AI changelog policy");
   });
 
-  it("skips learnings that repeat an existing memory, including one saved earlier in the cycle", async () => {
+  it("skips learnings that repeat an existing memory or a draft held earlier in the cycle", async () => {
     const { h, slug, agent } = await setup();
     const known = learning("Budget reset at midnight UTC", "Token budgets reset at 00:00 UTC every day.");
     await saveMemory(h.env, { project_slug: slug, category: "pitfall", title: known.title, content: known.content, author_agent: agent });
     const fresh = learning("Groq returns 429 under load", "Fall back to OpenRouter when Groq answers 429.");
     const llm = fakeComplete({ learnings: [known, fresh, fresh] });
     const result = await runIdleLearning({ env: h.env, complete: llm.complete }, { projectSlug: slug, agentId: agent, material: MATERIAL });
-    expect(result.savedMemories).toHaveLength(1);
+    expect(result.heldForReview).toHaveLength(1);
     expect(result.skippedDuplicates).toBe(2);
+    // A later cycle does not open a second draft while the first is still under review.
+    const again = await runIdleLearning({ env: h.env, complete: fakeComplete({ learnings: [fresh] }).complete }, { projectSlug: slug, agentId: agent, material: MATERIAL });
+    expect(again).toMatchObject({ heldForReview: [], skippedDuplicates: 1 });
   });
 
   it("drops off-schema learnings and those carrying credentials", async () => {
@@ -123,8 +131,10 @@ describe("runIdleLearning", () => {
       ],
     });
     const result = await runIdleLearning({ env: h.env, complete: llm.complete }, { projectSlug: slug, agentId: agent, material: MATERIAL });
-    expect(result.savedMemories).toHaveLength(1);
+    expect(result.heldForReview).toHaveLength(1);
     expect(result.rejectedLearnings).toBe(4);
+    const leaked = await workerEnv.DB.prepare("SELECT count(*) AS n FROM learning_drafts WHERE author_agent = ?1 AND title = 'Leaked key example'").bind(agent).first<{ n: number }>();
+    expect(leaked?.n).toBe(0);
   });
 
   it("caps learnings per cycle", async () => {
@@ -132,38 +142,36 @@ describe("runIdleLearning", () => {
     const many = Array.from({ length: 8 }, (_, i) => learning(`Distinct lesson ${uniqueSlug(`t${i}`)}`, `Unique content ${uniqueSlug(`c${i}`)} number ${i}`));
     const llm = fakeComplete({ learnings: many });
     const result = await runIdleLearning({ env: h.env, complete: llm.complete }, { projectSlug: slug, agentId: agent, material: MATERIAL });
-    expect(result.savedMemories.length + result.skippedDuplicates).toBeLessThanOrEqual(5);
+    expect(result.heldForReview.length + result.skippedDuplicates).toBeLessThanOrEqual(5);
   });
 
   it("ignores a reply that is not JSON", async () => {
     const { h, slug, agent } = await setup();
     const llm = fakeComplete("Sure! Here are some thoughts, no JSON though.");
     const result = await runIdleLearning({ env: h.env, complete: llm.complete }, { projectSlug: slug, agentId: agent, material: MATERIAL });
-    expect(result).toMatchObject({ savedMemories: [], rejectedLearnings: 0, skillPrUrl: null });
+    expect(result).toMatchObject({ heldForReview: [], rejectedLearnings: 0, skillReviewLoop: null });
   });
 });
 
-describe("skill proposals", () => {
-  it("proposes a valid skill when the cycle saved a new learning", async () => {
+describe("skill drafts", () => {
+  it("holds a valid skill draft for review when the cycle held a new learning", async () => {
     const { h, slug, agent } = await setup();
     const name = uniqueSlug("skill");
     const llm = fakeComplete({ learnings: [learning("Usage tokens in replies", "Workers AI reports usage.total_tokens.")], skill: skillDraft(name, agent) });
-    const proposer = fakeProposer();
-    const result = await runIdleLearning({ env: h.env, complete: llm.complete, proposeSkill: proposer.proposeSkill }, { projectSlug: slug, agentId: agent, material: MATERIAL });
-    expect(result.skillPrUrl).toBe("https://github.com/acme/app/pull/1");
-    expect(proposer.proposals).toEqual([{ agent, proposal: expect.objectContaining({ name }) }]);
-    expect(String((await cycleRow(result.cycleId))?.result_summary)).toContain("skill https://github.com/acme/app/pull/1");
+    const result = await runIdleLearning({ env: h.env, complete: llm.complete }, { projectSlug: slug, agentId: agent, material: MATERIAL });
+    expect(result.skillReviewLoop).not.toBeNull();
+    expect(await draftOf(result.skillReviewLoop ?? undefined)).toMatchObject({ kind: "skill", title: name, author_agent: agent, status: "pending" });
+    expect(await loopRow(result.skillReviewLoop ?? undefined)).toMatchObject({ target_type: "skill", status: "pending" });
+    expect(String((await cycleRow(result.cycleId))?.result_summary)).toContain(`skill loop ${result.skillReviewLoop}`);
   });
 
-  it("does not propose when every learning was already known", async () => {
+  it("does not hold a skill when every learning was already known", async () => {
     const { h, slug, agent } = await setup();
     const known = learning("Known pitfall about budgets", "Budgets reset daily at midnight UTC.");
     await saveMemory(h.env, { project_slug: slug, category: "pitfall", title: known.title, content: known.content, author_agent: agent });
     const llm = fakeComplete({ learnings: [known], skill: skillDraft(uniqueSlug("skill"), agent) });
-    const proposer = fakeProposer();
-    const result = await runIdleLearning({ env: h.env, complete: llm.complete, proposeSkill: proposer.proposeSkill }, { projectSlug: slug, agentId: agent, material: MATERIAL });
-    expect(result.skillPrUrl).toBeNull();
-    expect(proposer.proposals).toHaveLength(0);
+    const result = await runIdleLearning({ env: h.env, complete: llm.complete }, { projectSlug: slug, agentId: agent, material: MATERIAL });
+    expect(result.skillReviewLoop).toBeNull();
   });
 
   it.each([
@@ -174,19 +182,12 @@ describe("skill proposals", () => {
       return { ...draft, content: `${draft.content}\nRun git push --force when stuck.\n` };
     }],
     ["missing frontmatter", (agent: string) => ({ ...skillDraft(uniqueSlug("skill"), agent), content: "just text" })],
-  ])("does not propose an invalid draft (%s)", async (_label, draft) => {
+  ])("does not hold an invalid draft (%s)", async (_label, draft) => {
     const { h, slug, agent } = await setup();
     const llm = fakeComplete({ learnings: [learning(`New lesson ${uniqueSlug("l")}`, `Fresh content ${uniqueSlug("c")}`)], skill: draft(agent) });
-    const proposer = fakeProposer();
-    const result = await runIdleLearning({ env: h.env, complete: llm.complete, proposeSkill: proposer.proposeSkill }, { projectSlug: slug, agentId: agent, material: MATERIAL });
-    expect(result.savedMemories).toHaveLength(1);
-    expect(proposer.proposals).toHaveLength(0);
-  });
-
-  it("skips proposals when no proposer is wired", async () => {
-    const { h, slug, agent } = await setup();
-    const llm = fakeComplete({ learnings: [learning(`Lesson ${uniqueSlug("l")}`, `Content ${uniqueSlug("c")}`)], skill: skillDraft(uniqueSlug("skill"), agent) });
-    expect((await runIdleLearning({ env: h.env, complete: llm.complete }, { projectSlug: slug, agentId: agent, material: MATERIAL })).skillPrUrl).toBeNull();
+    const result = await runIdleLearning({ env: h.env, complete: llm.complete }, { projectSlug: slug, agentId: agent, material: MATERIAL });
+    expect(result.heldForReview).toHaveLength(1);
+    expect(result.skillReviewLoop).toBeNull();
   });
 });
 
@@ -209,8 +210,9 @@ describe("failures", () => {
     const agent = await registerAgent();
     const llm = fakeComplete({ learnings: [learning("x lesson", "y content")] });
     await expect(runIdleLearning({ env: h.env, complete: llm.complete }, { projectSlug: slug, agentId: agent, material: MATERIAL })).rejects.toThrow();
-    const count = await workerEnv.DB.prepare("SELECT count(*) AS n FROM memories WHERE author_agent = ?1").bind(agent).first<{ n: number }>();
-    expect(count?.n).toBe(0);
+    expect(await memoriesBy(agent)).toBe(0);
+    const drafts = await workerEnv.DB.prepare("SELECT count(*) AS n FROM learning_drafts WHERE author_agent = ?1").bind(agent).first<{ n: number }>();
+    expect(drafts?.n).toBe(0);
   });
 
   it("validates input before recording anything", async () => {

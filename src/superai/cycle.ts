@@ -8,13 +8,20 @@
  * Every model call goes through the LLM gateway (task 2), so the agent's daily budget and the
  * provider fallback apply. Provider keys are read only from Worker secrets (`wrangler secret put
  * GROQ_API_KEY` / `OPENROUTER_API_KEY`); a malformed key stops the cycle before any work.
+ * Before the precheck, the cycle settles learning drafts whose review loop is already closed
+ * (operator decisions, promotions that failed earlier): approved ones are promoted, rejected ones
+ * discarded (learning-drafts.ts, FR 6). This never calls an LLM. Then the reviewer `argus`
+ * (reviewer.ts) votes on up to 3 drafts still waiting; with no draft it makes no LLM call. A
+ * reviewer failure is logged and never stops Hermes' part of the cycle.
  * Overlapping runs are skipped: a cycle of the same agent still open for less than
  * IN_FLIGHT_WINDOW_MS means the previous run has not finished.
  */
 import { logger as rootLogger, type Logger } from "../logger";
 import type { MemoryEnv } from "../services/memory";
 import { loadSuperAiConfig } from "./config";
-import { DEFAULT_LEARNER, runIdleLearning, type Completer, type IdleLearningResult } from "./hermes";
+import { DEFAULT_LEARNER, runIdleLearning, type Completer, type IdleLearningResult, type SkillProposer } from "./hermes";
+import { settleDrafts } from "./learning-drafts";
+import { runLearningReview, type ReviewerResult } from "./reviewer";
 import { buildProviders, completeChat, type GatewayEnv, type LlmProvider } from "./llm-gateway";
 import { markSourceSeen, precheck, type Fetcher } from "./precheck";
 import { summarizeChanges, type ScoutResult } from "./scout";
@@ -33,15 +40,19 @@ export interface CycleDeps {
   readonly fetcher?: Fetcher;
   /** Overrides the providers built from env (tests). */
   readonly providers?: readonly LlmProvider[];
+  /** Promotes approved skill drafts as PRs; without it they wait for a context that has one. */
+  readonly proposeSkill?: SkillProposer;
   readonly logger?: Logger;
   readonly now?: () => number;
 }
 
 export type CycleResult =
   | { readonly action: "skipped"; readonly reason: "in_flight" }
-  | { readonly action: "task"; readonly cycleId: number; readonly readyTasks: number }
+  | { readonly action: "task"; readonly cycleId: number; readonly readyTasks: number; readonly review: ReviewerResult | null }
   | {
       readonly action: "learn" | "noop";
+      /** The reviewer's run in this cycle; null when it failed (logged). */
+      readonly review: ReviewerResult | null;
       readonly scout: ScoutResult | null;
       readonly learning: IdleLearningResult;
       readonly sourceFailures: number;
@@ -67,11 +78,11 @@ async function recordTaskCycle(db: D1Database, agent: string, readyTasks: number
   return row.id;
 }
 
-/** The gateway as Hermes and the Scout see it. */
-function gatewayCompleter(deps: CycleDeps, providers: readonly LlmProvider[], dailyTokenLimit: number, log: Logger): Completer {
+/** The gateway as Hermes, the Scout and the reviewer see it. Providers are built on first use. */
+function gatewayCompleter(deps: CycleDeps, providers: () => readonly LlmProvider[], dailyTokenLimit: number, log: Logger): Completer {
   return async (agent, request) => {
     const result = await completeChat(
-      { db: deps.env.DB, providers, dailyTokenLimit, logger: log, ...(deps.now === undefined ? {} : { now: deps.now }) },
+      { db: deps.env.DB, providers: providers(), dailyTokenLimit, logger: log, ...(deps.now === undefined ? {} : { now: deps.now }) },
       agent,
       request,
     );
@@ -91,23 +102,47 @@ export async function runSuperAiCycle(deps: CycleDeps, agent = DEFAULT_LEARNER):
     return { action: "skipped", reason: "in_flight" };
   }
 
+  const settled = await settleDrafts({
+    env: deps.env,
+    logger: log,
+    now,
+    ...(deps.proposeSkill === undefined ? {} : { proposeSkill: deps.proposeSkill }),
+  });
+  if (settled.promoted + settled.discarded + settled.failed > 0) log.info("superai.cycle.drafts_settled", { agent, ...settled });
+
+  let built: readonly LlmProvider[] | null = null;
+  const providers = (): readonly LlmProvider[] => (built ??= deps.providers ?? buildProviders(deps.env, deps.fetcher));
+  // The reviewer prefers the provider Hermes tries last, so the two rarely share a model.
+  const reviewerComplete = gatewayCompleter(deps, () => [...providers()].reverse(), config.dailyTokenLimit, log);
+  let review: ReviewerResult | null = null;
+  try {
+    review = await runLearningReview({
+      env: deps.env,
+      complete: reviewerComplete,
+      logger: log,
+      now,
+      ...(deps.proposeSkill === undefined ? {} : { proposeSkill: deps.proposeSkill }),
+    });
+  } catch (error) {
+    log.error("superai.cycle.reviewer_failed", { agent, kind: error instanceof Error ? error.name : "Error" });
+  }
+
   const pre = await precheck({ db, ...(deps.fetcher === undefined ? {} : { fetcher: deps.fetcher }), now }, agent);
   if (pre.failures.length > 0) log.warn("superai.cycle.source_failures", { agent, failures: pre.failures });
 
   if (pre.action === "task") {
     const cycleId = await recordTaskCycle(db, agent, pre.readyTasks.length, now());
     log.info("superai.cycle.done", { agent, action: "task", cycleId, readyTasks: pre.readyTasks.length });
-    return { action: "task", cycleId, readyTasks: pre.readyTasks.length };
+    return { action: "task", cycleId, readyTasks: pre.readyTasks.length, review };
   }
 
-  const providers = deps.providers ?? buildProviders(deps.env, deps.fetcher);
   const complete = gatewayCompleter(deps, providers, config.dailyTokenLimit, log);
   const scout =
     pre.action === "learn" ? await summarizeChanges({ db, complete, logger: log, now, deferMarkSeen: true }, agent, pre.changes) : null;
   // Sources are marked seen only after Hermes consumed their material: if learning fails, the next
   // cycle sees the same change again instead of losing it.
   const learning = await runIdleLearning(
-    { env: deps.env, complete, logger: log, now },
+    { env: deps.env, complete, logger: log, now, maxReviewRounds: config.reviewMaxRounds },
     {
       projectSlug: deps.env.SUPER_AI_PROJECT_SLUG?.trim() || DEFAULT_LEARNING_PROJECT,
       agentId: agent,
@@ -120,10 +155,10 @@ export async function runSuperAiCycle(deps: CycleDeps, agent = DEFAULT_LEARNER):
     action: pre.action,
     cycleId: learning.cycleId,
     summarized: scout?.summarized ?? 0,
-    saved: learning.savedMemories.length,
+    heldForReview: learning.heldForReview.length,
     tokens: (scout?.tokensUsed ?? 0) + learning.tokensUsed,
   });
-  return { action: pre.action, scout, learning, sourceFailures: pre.failures.length };
+  return { action: pre.action, scout, learning, review, sourceFailures: pre.failures.length };
 }
 
 /** Entry for the scheduled handler: runs only on the super-ai cron, logs and re-throws failures. */

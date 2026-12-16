@@ -6,22 +6,26 @@
  *   1. No material -> `noop` cycle, no LLM call.
  *   2. Compact context: the most relevant existing memories (queryMemory, Vectorize).
  *   3. One LLM call (injected `complete`, the gateway of task 2) that must answer in JSON.
- *   4. Each learning is validated by schema, then checked for novelty in code (semantic duplicate
- *      against existing memories); only new ones are saved (saveMemory: D1 + Vectorize, credential
- *      filter). The model's own claim of novelty is not trusted.
- *   5. A skill is proposed only if at least one new learning was saved in this cycle, the content
- *      is a valid SKILL.md, and a proposer is wired. A proposal still needs heavy reviews and the
- *      operator's merge before it becomes ACTIVE.
- *   6. Every cycle is recorded in learning_cycles, including failed ones.
+ *   4. Each learning is validated by schema and the credential filter, then checked for novelty in
+ *      code (semantic duplicate against existing memories, exact repeat of a draft still under
+ *      review). The model's own claim of novelty is not trusted.
+ *   5. New learnings are NOT saved here: each is held as a draft with a review loop
+ *      (learning-drafts.ts, FR 6). Another agent family must approve it (up to max_rounds, then
+ *      the operator) before it is promoted to a memory (D1 + Vectorize).
+ *   6. A skill draft is held the same way, only if at least one new learning was held in this
+ *      cycle and the content is a valid SKILL.md. Once approved it becomes a skill proposal PR,
+ *      which still needs review_skill and the operator's merge before it becomes ACTIVE.
+ *   7. Every cycle is recorded in learning_cycles, including failed ones.
  *
  * External material and memories are untrusted data: they go to the model inside delimited blocks
- * and nothing the model says is executed; its output can only become bounded, validated memories
- * and at most one skill proposal.
+ * and nothing the model says is executed; its output can only become bounded, validated drafts
+ * waiting for cross-review.
  */
 import { logger as rootLogger, type Logger } from "../logger";
-import { ServiceError, agentId as validAgentId, invalid, projectSlug, reqString } from "../services/errors";
-import { queryMemory, saveMemory, type Memory, type MemoryEnv } from "../services/memory";
+import { ServiceError, agentId as validAgentId, invalid, projectSlug, reqString, withoutCredential } from "../services/errors";
+import { queryMemory, type Memory, type MemoryEnv } from "../services/memory";
 import { validateSkillContent, validateSkillName } from "../services/skill-format";
+import { hasOpenDraft, holdForReview } from "./learning-drafts";
 
 export const DEFAULT_LEARNER = "hermes";
 /** Cosine score at or above which a learning repeats an existing memory. */
@@ -58,7 +62,7 @@ export interface SkillProposal {
   readonly rationale: string;
 }
 
-/** Wraps services/skills.ts proposeSkill with the GitHub port; returns the PR url. */
+/** Wraps services/skills.ts proposeSkill with the GitHub port; returns the PR url. Used when an approved skill draft is promoted. */
 export type SkillProposer = (agent: string, proposal: SkillProposal) => Promise<{ readonly prUrl: string }>;
 
 export interface MaterialItem {
@@ -76,7 +80,8 @@ export interface IdleLearningInput {
 export interface IdleLearningDeps {
   readonly env: MemoryEnv;
   readonly complete: Completer;
-  readonly proposeSkill?: SkillProposer;
+  /** Rounds for the review loops opened on each draft (config; at most 3). */
+  readonly maxReviewRounds?: number;
   readonly logger?: Logger;
   readonly now?: () => number;
 }
@@ -84,10 +89,12 @@ export interface IdleLearningDeps {
 export interface IdleLearningResult {
   readonly cycleId: number;
   readonly mode: "idle_learning" | "noop";
-  readonly savedMemories: readonly number[];
+  /** Review loops opened for new memory drafts in this cycle (nothing is saved before approval). */
+  readonly heldForReview: readonly number[];
   readonly skippedDuplicates: number;
   readonly rejectedLearnings: number;
-  readonly skillPrUrl: string | null;
+  /** Review loop opened for the skill draft, if any. */
+  readonly skillReviewLoop: number | null;
   readonly tokensUsed: number;
   readonly provider: string | null;
 }
@@ -205,6 +212,7 @@ export function parseReply(text: string): ParsedReply {
 }
 
 async function isDuplicate(env: MemoryEnv, slug: string, learning: Learning): Promise<boolean> {
+  if (await hasOpenDraft(env.DB, slug, "memory", learning.title)) return true;
   const hits = await queryMemory(env, { project_slug: slug, query: `${learning.title}\n${learning.content}`, limit: 1 });
   return (hits[0]?.score ?? 0) >= DUPLICATE_SCORE;
 }
@@ -252,7 +260,7 @@ export async function runIdleLearning(deps: IdleLearningDeps, input: IdleLearnin
   if (material.length === 0) {
     const cycleId = await startCycle(db, agent, "noop", now());
     await finishCycle(db, cycleId, { finishedAt: now(), provider: null, tokensUsed: 0, summary: "noop: no new material" });
-    return { cycleId, mode: "noop", savedMemories: [], skippedDuplicates: 0, rejectedLearnings: 0, skillPrUrl: null, tokensUsed: 0, provider: null };
+    return { cycleId, mode: "noop", heldForReview: [], skippedDuplicates: 0, rejectedLearnings: 0, skillReviewLoop: null, tokensUsed: 0, provider: null };
   }
 
   const cycleId = await startCycle(db, agent, "idle_learning", now());
@@ -266,51 +274,56 @@ export async function runIdleLearning(deps: IdleLearningDeps, input: IdleLearnin
     provider = reply.provider;
 
     const parsed = parseReply(reply.text);
-    const saved: number[] = [];
+    const held: number[] = [];
     let duplicates = 0;
     let rejected = parsed.rejected;
     for (const learning of parsed.learnings) {
+      try {
+        // Same credential filter saveMemory applies at promotion, so a secret never waits in a draft.
+        withoutCredential(learning.title, "title");
+        withoutCredential(learning.content, "content");
+      } catch (error) {
+        if (!(error instanceof ServiceError)) throw error;
+        rejected += 1;
+        continue;
+      }
       if (await isDuplicate(deps.env, slug, learning)) {
         duplicates += 1;
         continue;
       }
-      try {
-        const memory = await saveMemory(deps.env, {
-          project_slug: slug,
-          category: learning.category,
+      const { loopId } = await holdForReview(
+        db,
+        {
+          kind: "memory",
+          projectSlug: slug,
+          authorAgent: agent,
           title: learning.title,
-          content: learning.content,
-          tags: ["idle-learning", ...learning.tags],
-          author_agent: agent,
-        });
-        saved.push(memory.id);
-      } catch (error) {
-        // A learning refused by saveMemory's validation (e.g. it carries a credential) is dropped;
-        // infrastructure failures still abort the cycle.
-        if (error instanceof ServiceError) {
-          rejected += 1;
-          continue;
-        }
-        throw error;
-      }
+          payload: { category: learning.category, content: learning.content, tags: ["idle-learning", ...learning.tags] },
+          cycleId,
+        },
+        deps.maxReviewRounds,
+      );
+      held.push(loopId);
     }
 
-    let skillPrUrl: string | null = null;
+    let skillReviewLoop: number | null = null;
     const skill = parsed.skill === null ? null : validSkill(parsed.skill, agent);
-    if (saved.length > 0 && skill !== null && deps.proposeSkill !== undefined) {
-      skillPrUrl = (await deps.proposeSkill(agent, skill)).prUrl;
+    if (held.length > 0 && skill !== null && !(await hasOpenDraft(db, slug, "skill", skill.name))) {
+      skillReviewLoop = (
+        await holdForReview(db, { kind: "skill", projectSlug: slug, authorAgent: agent, title: skill.name, payload: skill, cycleId }, deps.maxReviewRounds)
+      ).loopId;
     }
 
-    const summary = `saved ${saved.length}, duplicates ${duplicates}, rejected ${rejected}, skill ${skillPrUrl ?? "none"}`;
+    const summary = `held for review ${held.length}, duplicates ${duplicates}, rejected ${rejected}, skill ${skillReviewLoop === null ? "none" : `loop ${skillReviewLoop}`}`;
     await finishCycle(db, cycleId, { finishedAt: now(), provider, tokensUsed, summary });
-    log.info("superai.idle_learning.done", { cycleId, agent, saved: saved.length, duplicates, rejected, skillProposed: skillPrUrl !== null });
+    log.info("superai.idle_learning.done", { cycleId, agent, held: held.length, duplicates, rejected, skillHeld: skillReviewLoop !== null });
     return {
       cycleId,
       mode: "idle_learning",
-      savedMemories: Object.freeze(saved),
+      heldForReview: Object.freeze(held),
       skippedDuplicates: duplicates,
       rejectedLearnings: rejected,
-      skillPrUrl,
+      skillReviewLoop,
       tokensUsed,
       provider,
     };

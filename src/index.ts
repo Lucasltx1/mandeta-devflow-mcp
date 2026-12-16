@@ -15,6 +15,7 @@ import { handleMcpRequest } from "./mcp/server";
 import { enforceRateLimit } from "./rate-limit";
 import type { CoordinatorApi } from "./services/workflow";
 import { handleScheduled } from "./superai/cycle";
+import { githubSkillProposer } from "./superai/learning-drafts";
 import { handleSuperAiRoute } from "./superai/routes";
 
 export { AgentCoordinatorDO } from "./do/coordinator";
@@ -102,6 +103,6 @@ export default {
 
   /** Cron Trigger (wrangler.jsonc `triggers.crons`): the 24/7 super-ai cycle. */
   async scheduled(controller, env, ctx): Promise<void> {
-    ctx.waitUntil(handleScheduled(controller.cron, { env }).then(() => undefined));
+    ctx.waitUntil(handleScheduled(controller.cron, { env, proposeSkill: githubSkillProposer(env) }).then(() => undefined));
   },
 } satisfies ExportedHandler<AppEnv>;

@@ -30,6 +30,7 @@ import { agentStats } from "../services/stats";
 import { PROTOCOL_SKILL, getSkill, listSkills, proposeSkill, reviewSkill, revokeSkill } from "../services/skills";
 import { MAX_SUBTASKS, splitTask } from "../services/split";
 import * as workflow from "../services/workflow";
+import { githubSkillProposer, listPendingReviews, reviewLearning } from "../superai/learning-drafts";
 
 const log = logger.child({ component: "mcp" });
 
@@ -408,6 +409,46 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
     "get_skill",
     { description: "Conteúdo de uma skill ACTIVE, com content_sha.", inputSchema: { name: skillName }, annotations: READ },
     (a) => run(() => getSkill(env, a)),
+  );
+
+  // ------------------------------------------------------------------ super-ai learning review (FR 6)
+  // Verdicts need an agent-bound credential: the reviewer is the credential's family (or one of its
+  // subagents, checked by access.ts), never an identity taken from the arguments alone.
+  const requireBoundAgent = (requested: string | undefined): string => {
+    if (boundAgent === undefined) {
+      throw new ServiceError("forbidden", "review_learning needs an agent-bound credential (MCP_AGENT_TOKENS); the operator decides escalations in the /superai panel");
+    }
+    return requested ?? boundAgent;
+  };
+  tools.registerTool(
+    "list_learning_reviews",
+    {
+      description:
+        "Lista memórias e skills aprendidas pelo Hermes que aguardam revisão cruzada (rascunhos ainda não promovidos). Com credencial de agente, omite as da própria família.",
+      inputSchema: { limit: z.number().int().min(1).max(100).optional() },
+      annotations: READ,
+    },
+    (a) => run(() => listPendingReviews(env.DB, { ...(boundAgent === undefined ? {} : { reviewer: boundAgent }), limit: a.limit })),
+  );
+  tools.registerTool(
+    "review_learning",
+    {
+      description:
+        "Veredito sobre um rascunho de aprendizado (loop_id de list_learning_reviews). Exige credencial de agente de família diferente do autor. approved → promove (memória no D1 + Vectorize; skill vira PR de propose_skill); changes_requested consome uma rodada e, na última (max 3), escala ao operador.",
+      inputSchema: {
+        loop_id: z.number().int().positive(),
+        verdict: z.enum(["approved", "changes_requested"]),
+        agent: agent.optional().describe("Subagente da família da credencial; padrão: a família da credencial"),
+      },
+      annotations: WRITE,
+    },
+    (a) =>
+      run(async () =>
+        reviewLearning(
+          { env, proposeSkill: githubSkillProposer(env), logger: log },
+          { loopId: a.loop_id, reviewer: requireBoundAgent(a.agent), verdict: a.verdict },
+        ),
+      ),
   );
 
   // ------------------------------------------------------------------ coordination & context

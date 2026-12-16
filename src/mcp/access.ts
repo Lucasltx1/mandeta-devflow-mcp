@@ -33,6 +33,7 @@ export const ACTING_AGENT_ARGS: Readonly<Record<string, readonly string[]>> = {
   review_task: ["agent"],
   propose_skill: ["agent"],
   review_skill: ["agent"],
+  review_learning: ["agent"],
   revoke_skill: ["agent"],
   acquire_file_lock: ["agent"],
   release_file_lock: ["agent"],
