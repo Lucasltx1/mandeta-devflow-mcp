@@ -1,6 +1,6 @@
 /**
  * Worker entry (docs/SPEC.md "Arquitetura"): routes /mcp and /webhooks/github; anything else is
- * 404. Also the INDEX_QUEUE consumer and the AgentCoordinatorDO export.
+ * 404. Also the INDEX_QUEUE consumer, the super-ai Cron Trigger and the AgentCoordinatorDO export.
  */
 import { authenticate, authErrorResponse } from "./auth";
 import { boundRequestBody, MAX_MCP_BODY_BYTES } from "./body-limit";
@@ -13,6 +13,7 @@ import { logger } from "./logger";
 import { handleMcpRequest } from "./mcp/server";
 import { enforceRateLimit } from "./rate-limit";
 import type { CoordinatorApi } from "./services/workflow";
+import { handleScheduled } from "./superai/cycle";
 
 export { AgentCoordinatorDO } from "./do/coordinator";
 
@@ -86,5 +87,10 @@ export default {
 
   async queue(batch, env): Promise<void> {
     await handleIndexBatch(batch, env);
+  },
+
+  /** Cron Trigger (wrangler.jsonc `triggers.crons`): the 24/7 super-ai cycle. */
+  async scheduled(controller, env, ctx): Promise<void> {
+    ctx.waitUntil(handleScheduled(controller.cron, { env }).then(() => undefined));
   },
 } satisfies ExportedHandler<AppEnv>;

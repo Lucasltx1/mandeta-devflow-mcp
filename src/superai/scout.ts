@@ -96,6 +96,11 @@ export interface ScoutDeps {
   readonly complete: Completer;
   readonly logger?: Logger;
   readonly now?: () => number;
+  /**
+   * When true, sources are not marked seen here: the caller marks `result.seen` after the material
+   * was consumed (the cycle does it once Hermes succeeded, so a failed learning step is retried).
+   */
+  readonly deferMarkSeen?: boolean;
 }
 
 export interface ScoutResult {
@@ -105,6 +110,8 @@ export interface ScoutResult {
   readonly failed: readonly { readonly sourceId: number; readonly reason: string }[];
   readonly tokensUsed: number;
   readonly provider: string | null;
+  /** Changes whose reply was usable (relevant or not): the ones to mark seen. */
+  readonly seen: readonly SourceChange[];
 }
 
 /**
@@ -119,6 +126,7 @@ export async function summarizeChanges(deps: ScoutDeps, agent: string, changes: 
   let tokensUsed = 0;
   let provider: string | null = null;
   let irrelevant = 0;
+  const seen: SourceChange[] = [];
   for (const change of changes) {
     let reply;
     try {
@@ -136,7 +144,8 @@ export async function summarizeChanges(deps: ScoutDeps, agent: string, changes: 
       failed.push({ sourceId: change.source.id, reason: "unusable reply" });
       continue;
     }
-    await markSourceSeen(deps.db, change, now());
+    seen.push(change);
+    if (deps.deferMarkSeen !== true) await markSourceSeen(deps.db, change, now());
     if (!summary.relevant) {
       irrelevant += 1;
       continue;
@@ -150,5 +159,6 @@ export async function summarizeChanges(deps: ScoutDeps, agent: string, changes: 
     failed: Object.freeze(failed),
     tokensUsed,
     provider,
+    seen: Object.freeze(seen),
   });
 }
