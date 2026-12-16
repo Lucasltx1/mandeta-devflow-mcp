@@ -9,7 +9,8 @@ import worker from "../src/index";
 import { ACTING_AGENT_ARGS } from "../src/mcp/access";
 import { setAgentQuota } from "../src/services/rebalancer";
 import { fakeGitHub, harness, PR_HEAD_SHA, type Harness } from "./fakes";
-import { testSecrets, uniqueSlug } from "./helpers";
+import { holdForReview } from "../src/superai/learning-drafts";
+import { seedProject, testSecrets, uniqueSlug } from "./helpers";
 
 const ORIGIN = "https://devflow.test";
 let h: Harness;
@@ -1112,6 +1113,40 @@ describe("/mcp agent-bound credentials (MCP_AGENT_TOKENS)", () => {
     expect((await as(CLAUDE_TOKEN, "command", { text: "o que falta fazer?", project_slug: slug })).isError).toBe(false);
     const status = await ok<{ tasks: { assignee: string }[] }>("project_status", { project_slug: slug });
     expect(status.tasks[0]?.assignee).toBe("codex");
+  });
+
+  it("review_learning takes the reviewer from the agent credential and promotes on approval", async () => {
+    const { slug } = await seedProject([]);
+    const title = `Learned ${uniqueSlug("t")}`;
+    const held = await holdForReview(env.DB, {
+      kind: "memory",
+      projectSlug: slug,
+      authorAgent: "claude",
+      title,
+      payload: { category: "pitfall", content: "Cross-review every learned memory.", tags: ["idle-learning"] },
+    });
+
+    // The author's family sees nothing to review and cannot approve its own draft.
+    const ownList = await as(CLAUDE_TOKEN, "list_learning_reviews", { limit: 100 });
+    expect((ownList.data as { loopId: number }[]).some((p) => p.loopId === held.loopId)).toBe(false);
+    const own = await as(CLAUDE_TOKEN, "review_learning", { loop_id: held.loopId, verdict: "approved" });
+    expect(own.isError).toBe(true);
+    expect(own.text).toMatch(/^forbidden/);
+    // A codex credential cannot pose as claude through the arguments.
+    const spoofed = await as(CODEX_TOKEN, "review_learning", { loop_id: held.loopId, verdict: "approved", agent: "claude" });
+    expect(spoofed.text).toMatch(/^forbidden/);
+    // The operator token decides escalations in the panel, not here.
+    const operator = await tool("review_learning", { loop_id: held.loopId, verdict: "approved" });
+    expect(operator.isError).toBe(true);
+    expect(operator.text).toMatch(/agent-bound credential/);
+
+    const listed = await as(CODEX_TOKEN, "list_learning_reviews", { limit: 100 });
+    expect((listed.data as { loopId: number; draft: { title: string } }[]).find((p) => p.loopId === held.loopId)?.draft.title).toBe(title);
+    const approved = await as(CODEX_TOKEN, "review_learning", { loop_id: held.loopId, verdict: "approved" });
+    expect(approved.isError).toBe(false);
+    expect(approved.data).toMatchObject({ loop: { status: "approved", reviewers: ["codex"] }, settle: { outcome: "promoted" } });
+    const memory = await env.DB.prepare("SELECT author_agent FROM memories WHERE title = ?1").bind(title).first();
+    expect(memory).toEqual({ author_agent: "claude" });
   });
 
   it("the operator token keeps operator tools", async () => {

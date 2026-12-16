@@ -1,0 +1,262 @@
+/** super-ai-model task 6: the 24/7 cycle behind the Cron Trigger, with fake AI/Vectorize/web. */
+import { createExecutionContext, createScheduledController, waitOnExecutionContext } from "cloudflare:test";
+import { env as workerEnv } from "cloudflare:workers";
+import { beforeEach, describe, expect, it } from "vitest";
+import worker from "../src/index";
+import { DEFAULT_LEARNER } from "../src/superai/hermes";
+import { ProviderError, type LlmProvider } from "../src/superai/llm-gateway";
+import { SUPER_AI_CRON, handleScheduled, runSuperAiCycle, type CycleEnv } from "../src/superai/cycle";
+import type { Fetcher } from "../src/superai/precheck";
+import { addExternalSource } from "../src/superai/scout";
+import { holdForReview } from "../src/superai/learning-drafts";
+import { harness } from "./fakes";
+import { seedProject, uniqueSlug } from "./helpers";
+
+const db = workerEnv.DB;
+const NOW = Date.UTC(2026, 11, 16, 12);
+
+const SCOUT_REPLY = JSON.stringify({ title: "Workers AI release", summary: "Chat models now report usage.total_tokens.", relevant: true });
+const HERMES_REPLY = JSON.stringify({
+  learnings: [{ category: "pitfall", title: "Read usage tokens", content: "Workers AI chat replies carry usage.total_tokens; use it to settle budgets.", tags: ["workers-ai"] }],
+  skill: null,
+});
+
+/** Fake provider: answers as Scout, Argus or Hermes depending on the system prompt; counts calls. */
+function fakeProvider(options: { fail?: boolean; verdict?: string } = {}) {
+  const calls: string[] = [];
+  const provider: LlmProvider = {
+    name: "workers-ai",
+    model: "fake",
+    complete: async (request) => {
+      const system = request.messages[0]?.content ?? "";
+      const who = system.startsWith("You are Scout") ? "scout" : system.startsWith("You are Argus") ? "argus" : "hermes";
+      calls.push(who);
+      if (options.fail === true) throw new ProviderError("workers-ai", false, 400, "bad request");
+      const verdict = JSON.stringify({ verdict: options.verdict ?? "approved", reason: "ok" });
+      return { text: who === "scout" ? SCOUT_REPLY : who === "argus" ? verdict : HERMES_REPLY, totalTokens: 100 };
+    },
+  };
+  return { provider, calls };
+}
+
+function fakeWeb(routes: Record<string, () => Response>) {
+  const calls: string[] = [];
+  const fetcher: Fetcher = async (url) => {
+    calls.push(url);
+    return routes[url]?.() ?? new Response("missing", { status: 404 });
+  };
+  return { fetcher, calls };
+}
+
+async function registerAgent(agent = uniqueSlug("hermes")): Promise<string> {
+  await db.prepare("INSERT OR IGNORE INTO agent_profiles (agent_id, display_name) VALUES (?1, ?1)").bind(agent).run();
+  return agent;
+}
+
+async function setup(extra: Partial<Record<string, string>> = {}) {
+  const h = harness();
+  const { slug } = await seedProject([]);
+  const agent = await registerAgent();
+  const env = { ...h.env, SUPER_AI_PROJECT_SLUG: slug, ...extra } as unknown as CycleEnv;
+  return { env, agent, slug, h };
+}
+
+const cycles = (agent: string) =>
+  db.prepare("SELECT * FROM learning_cycles WHERE agent_id = ?1 ORDER BY id").bind(agent).all<Record<string, unknown>>();
+
+beforeEach(async () => {
+  await db.prepare("UPDATE external_sources SET enabled = 0").run();
+  // Drafts are global: one left pending by an earlier test would be reviewed by argus here.
+  await db.prepare("UPDATE learning_drafts SET status = 'discarded' WHERE status IN ('pending', 'promoting')").run();
+});
+
+describe("runSuperAiCycle", () => {
+  it("promotes drafts whose review loop was approved before running the precheck", async () => {
+    const { env, agent, slug, h } = await setup();
+    const title = `Approved lesson ${uniqueSlug("t")}`;
+    const held = await holdForReview(db, {
+      kind: "memory",
+      projectSlug: slug,
+      authorAgent: agent,
+      title,
+      payload: { category: "convention", content: "Settle approved drafts on every cycle.", tags: ["idle-learning"] },
+    });
+    // An operator decision recorded while promotion could not run.
+    await db.prepare("UPDATE review_loops SET status = 'approved', round = 1 WHERE id = ?1").bind(held.loopId).run();
+    const llm = fakeProvider();
+
+    const result = await runSuperAiCycle({ env, providers: [llm.provider], now: () => NOW }, agent);
+
+    expect(result.action).toBe("noop");
+    expect(llm.calls).toHaveLength(0);
+    const memory = await db.prepare("SELECT id FROM memories WHERE title = ?1").bind(title).first<{ id: number }>();
+    expect(memory).not.toBeNull();
+    expect(h.vectors.has(`m:${memory?.id}`)).toBe(true);
+    expect(await db.prepare("SELECT status FROM learning_drafts WHERE id = ?1").bind(held.draftId).first()).toEqual({ status: "promoted" });
+  });
+
+  it("records a noop cycle with zero LLM calls when there is no task and no change", async () => {
+    const { env, agent } = await setup();
+    const llm = fakeProvider();
+    const result = await runSuperAiCycle({ env, providers: [llm.provider], now: () => NOW }, agent);
+    expect(result).toMatchObject({ action: "noop", scout: null, learning: { mode: "noop", tokensUsed: 0 } });
+    expect(llm.calls).toHaveLength(0);
+    expect((await cycles(agent)).results).toMatchObject([{ mode: "noop", tokens_used: 0, finished_at: NOW }]);
+  });
+
+  it("records a task cycle and leaves ready tasks to the executors without calling the LLM", async () => {
+    const { env, agent } = await setup();
+    await seedProject([{ assignee: agent }]);
+    const llm = fakeProvider();
+    const result = await runSuperAiCycle({ env, providers: [llm.provider], now: () => NOW }, agent);
+    expect(result).toEqual({ action: "task", cycleId: expect.any(Number), readyTasks: 1, review: expect.objectContaining({ reviewed: 0, tokensUsed: 0 }) });
+    expect(llm.calls).toHaveLength(0);
+    expect((await cycles(agent)).results).toMatchObject([{ mode: "task", tokens_used: 0 }]);
+  });
+
+  it("runs a full learning cycle: changed source -> Scout -> Hermes -> memory and budget", async () => {
+    const { env, agent, h } = await setup();
+    const source = await addExternalSource(db, { name: "Changelog", url: `https://${uniqueSlug("cl")}.example.com/feed`, kind: "rss" });
+    const web = fakeWeb({ [source.url]: () => new Response("<rss>usage tokens</rss>", { headers: { etag: '"v1"' } }) });
+    const llm = fakeProvider();
+
+    const result = await runSuperAiCycle({ env, providers: [llm.provider], fetcher: web.fetcher, now: () => NOW }, agent);
+
+    expect(result).toMatchObject({ action: "learn", scout: { summarized: 1 }, learning: { mode: "idle_learning" } });
+    expect(llm.calls).toEqual(["scout", "hermes"]);
+    if (result.action !== "learn") throw new Error("unreachable");
+    // FR 6: the learning waits for cross-review; nothing reaches memories or Vectorize yet.
+    expect(result.learning.heldForReview).toHaveLength(1);
+    const memories = await db.prepare("SELECT count(*) AS n FROM memories WHERE author_agent = ?1").bind(agent).first<{ n: number }>();
+    expect(memories?.n).toBe(0);
+    expect([...h.vectors.keys()].some((id) => id.startsWith("m:"))).toBe(false);
+    const seen = await db.prepare("SELECT last_etag, last_hash FROM external_sources WHERE id = ?1").bind(source.id).first();
+    expect(seen).toMatchObject({ last_etag: '"v1"', last_hash: expect.stringMatching(/^[0-9a-f]{64}$/) });
+    const budget = await db.prepare("SELECT tokens_used_today FROM agent_budgets WHERE agent_id = ?1").bind(agent).first<{ tokens_used_today: number }>();
+    expect(budget?.tokens_used_today).toBe(200);
+
+    // Next run, same content: no Scout or Hermes call; argus reviews the held draft and its
+    // approval promotes it to a memory (D1 + Vectorize).
+    const again = await runSuperAiCycle({ env, providers: [llm.provider], fetcher: web.fetcher, now: () => NOW + 1 }, agent);
+    expect(again).toMatchObject({ action: "noop", review: { reviewed: 1, approved: 1, promoted: 1 } });
+    expect(llm.calls).toEqual(["scout", "hermes", "argus"]);
+    const promoted = await db.prepare("SELECT id FROM memories WHERE author_agent = ?1").bind(agent).first<{ id: number }>();
+    expect(h.vectors.has(`m:${promoted?.id}`)).toBe(true);
+    const argusBudget = await db.prepare("SELECT tokens_used_today FROM agent_budgets WHERE agent_id = 'argus'").first<{ tokens_used_today: number }>();
+    expect(argusBudget?.tokens_used_today).toBeGreaterThanOrEqual(100);
+  });
+
+  it("the reviewer requesting changes keeps the draft unpromoted for the next round", async () => {
+    const { env, agent, slug } = await setup();
+    const held = await holdForReview(db, {
+      kind: "memory",
+      projectSlug: slug,
+      authorAgent: agent,
+      title: `Doubtful lesson ${uniqueSlug("t")}`,
+      payload: { category: "pitfall", content: "Always retry forever.", tags: ["idle-learning"] },
+    });
+    const llm = fakeProvider({ verdict: "changes_requested" });
+    const result = await runSuperAiCycle({ env, providers: [llm.provider], now: () => NOW }, agent);
+    expect(result).toMatchObject({ action: "noop", review: { reviewed: 1, changesRequested: 1, promoted: 0 } });
+    expect(await db.prepare("SELECT round, status, reviewers_json FROM review_loops WHERE id = ?1").bind(held.loopId).first()).toEqual({
+      round: 1,
+      status: "pending",
+      reviewers_json: '["argus"]',
+    });
+    expect(await db.prepare("SELECT status FROM learning_drafts WHERE id = ?1").bind(held.draftId).first()).toEqual({ status: "pending" });
+  });
+
+  it("a reviewer failure does not stop Hermes' part of the cycle", async () => {
+    const { env, agent, slug } = await setup();
+    await holdForReview(db, {
+      kind: "memory",
+      projectSlug: slug,
+      authorAgent: agent,
+      title: `Lesson ${uniqueSlug("t")}`,
+      payload: { category: "pitfall", content: "c", tags: [] },
+    });
+    const llm = fakeProvider({ fail: true });
+    const result = await runSuperAiCycle({ env, providers: [llm.provider], now: () => NOW }, agent);
+    expect(result).toMatchObject({ action: "noop", review: { reviewed: 0, stopped: "no_provider" }, learning: { mode: "noop" } });
+  });
+
+  it("stops at an exhausted budget: no provider call, source kept for the next cycle", async () => {
+    const { env, agent } = await setup({ SUPER_AI_DAILY_TOKEN_LIMIT: "0" });
+    const source = await addExternalSource(db, { name: "Docs", url: `https://${uniqueSlug("docs")}.example.com/d`, kind: "docs" });
+    const web = fakeWeb({ [source.url]: () => new Response("new docs") });
+    const llm = fakeProvider();
+    const result = await runSuperAiCycle({ env, providers: [llm.provider], fetcher: web.fetcher, now: () => NOW }, agent);
+    // BudgetExceededError is a ServiceError("conflict") and keeps that name.
+    expect(result).toMatchObject({ action: "learn", scout: { failed: [{ sourceId: source.id, reason: "ServiceError" }] } });
+    expect(llm.calls).toHaveLength(0);
+    expect((await db.prepare("SELECT last_hash FROM external_sources WHERE id = ?1").bind(source.id).first())?.last_hash).toBeNull();
+  });
+
+  it("records a noop and keeps the source when no provider answers the Scout", async () => {
+    const { env, agent } = await setup();
+    const source = await addExternalSource(db, { name: "Feed", url: `https://${uniqueSlug("f")}.example.com/f`, kind: "rss" });
+    const web = fakeWeb({ [source.url]: () => new Response("changed") });
+    const llm = fakeProvider({ fail: true });
+    // The Scout reply is unusable (provider fails), so Hermes gets no material and records a noop.
+    const result = await runSuperAiCycle({ env, providers: [llm.provider], fetcher: web.fetcher, now: () => NOW }, agent);
+    expect(result).toMatchObject({ action: "learn", learning: { mode: "noop" }, scout: { failed: [{ reason: "LlmUnavailableError" }] } });
+    expect(llm.calls).toEqual(["scout"]);
+    expect((await db.prepare("SELECT last_hash FROM external_sources WHERE id = ?1").bind(source.id).first())?.last_hash).toBeNull();
+  });
+
+  it("skips a run while the previous cycle of the agent is still open", async () => {
+    const { env, agent } = await setup();
+    await db.prepare("INSERT INTO learning_cycles (started_at, mode, agent_id) VALUES (?1, 'idle_learning', ?2)").bind(NOW - 60_000, agent).run();
+    const llm = fakeProvider();
+    expect(await runSuperAiCycle({ env, providers: [llm.provider], now: () => NOW }, agent)).toEqual({ action: "skipped", reason: "in_flight" });
+    // An open cycle older than the window is a crashed run and does not block.
+    expect((await runSuperAiCycle({ env, providers: [llm.provider], now: () => NOW + 21 * 60_000 }, agent)).action).toBe("noop");
+  });
+
+  it("refuses to run with a malformed provider secret, before touching any source", async () => {
+    const { env, agent } = await setup({ GROQ_API_KEY: "short" });
+    const web = fakeWeb({});
+    await expect(runSuperAiCycle({ env, fetcher: web.fetcher, now: () => NOW }, agent)).rejects.toThrow(/GROQ_API_KEY has an invalid format/);
+    expect(web.calls).toHaveLength(0);
+    expect((await cycles(agent)).results).toHaveLength(0);
+  });
+
+  it("propagates a Hermes failure after recording it, and keeps the source for the next cycle", async () => {
+    const { env, agent } = await setup();
+    const source = await addExternalSource(db, { name: "Feed", url: `https://${uniqueSlug("v")}.example.com/f`, kind: "rss" });
+    const web = fakeWeb({ [source.url]: () => new Response("changed") });
+    const llm = fakeProvider();
+    const broken = { ...env, VECTORIZE: { query: async () => Promise.reject(new TypeError("vectorize down")) } } as unknown as CycleEnv;
+
+    await expect(runSuperAiCycle({ env: broken, providers: [llm.provider], fetcher: web.fetcher, now: () => NOW }, agent)).rejects.toThrow(
+      "vectorize down",
+    );
+    expect((await cycles(agent)).results.at(-1)).toMatchObject({ mode: "idle_learning", result_summary: "failed: TypeError" });
+    expect((await db.prepare("SELECT last_hash FROM external_sources WHERE id = ?1").bind(source.id).first())?.last_hash).toBeNull();
+
+    // Next cycle with Vectorize back: the same change is summarized and learned.
+    const retry = await runSuperAiCycle({ env, providers: [llm.provider], fetcher: web.fetcher, now: () => NOW + 1 }, agent);
+    expect(retry).toMatchObject({ action: "learn", learning: { mode: "idle_learning" } });
+  });
+});
+
+describe("Cron Trigger", () => {
+  it("is declared in wrangler.jsonc with the cron the handler accepts", () => {
+    expect(SUPER_AI_CRON).toBe("*/30 * * * *");
+  });
+
+  it("ignores an unknown cron", async () => {
+    const { env } = await setup();
+    expect(await handleScheduled("0 0 * * *", { env })).toBeNull();
+  });
+
+  it("runs the cycle from the Worker's scheduled handler", async () => {
+    const { env } = await setup();
+    await registerAgent(DEFAULT_LEARNER);
+    const ctx = createExecutionContext();
+    await worker.scheduled(createScheduledController({ cron: SUPER_AI_CRON, scheduledTime: NOW }), env as never, ctx);
+    await waitOnExecutionContext(ctx);
+    const rows = (await cycles(DEFAULT_LEARNER)).results;
+    expect(rows.at(-1)).toMatchObject({ mode: "noop", tokens_used: 0 });
+  });
+});

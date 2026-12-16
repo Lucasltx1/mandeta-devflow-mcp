@@ -1,6 +1,7 @@
 /**
- * Worker entry (docs/SPEC.md "Arquitetura"): routes /mcp and /webhooks/github; anything else is
- * 404. Also the INDEX_QUEUE consumer and the AgentCoordinatorDO export.
+ * Worker entry (docs/SPEC.md "Arquitetura"): routes /mcp, /webhooks/github, and /superai/*;
+ * anything else is 404. Also the INDEX_QUEUE consumer, the super-ai Cron Trigger and the
+ * AgentCoordinatorDO export.
  */
 import { authenticate, authErrorResponse } from "./auth";
 import { boundRequestBody, MAX_MCP_BODY_BYTES } from "./body-limit";
@@ -13,6 +14,9 @@ import { logger } from "./logger";
 import { handleMcpRequest } from "./mcp/server";
 import { enforceRateLimit } from "./rate-limit";
 import type { CoordinatorApi } from "./services/workflow";
+import { handleScheduled } from "./superai/cycle";
+import { githubSkillProposer } from "./superai/learning-drafts";
+import { handleSuperAiRoute } from "./superai/routes";
 
 export { AgentCoordinatorDO } from "./do/coordinator";
 
@@ -65,6 +69,15 @@ async function route(request: Request, env: AppEnv, ctx: ExecutionContext): Prom
       () => enqueueReindex(env, "incremental"),
     );
   }
+  if (pathname === "/superai" || pathname.startsWith("/superai/")) {
+    const auth = await authenticate(request, env);
+    if (!auth.ok) return authErrorResponse(auth);
+    const limited = await enforceRateLimit(env.MCP_RATE_LIMITER, auth.principal);
+    if (limited !== null) return limited;
+    const bounded = await boundRequestBody(request, MAX_MCP_BODY_BYTES);
+    if (bounded instanceof Response) return bounded;
+    return handleSuperAiRoute(bounded, env, auth.principal);
+  }
   return new Response(JSON.stringify({ success: false, data: null, error: "not_found" }), {
     status: 404,
     headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
@@ -86,5 +99,10 @@ export default {
 
   async queue(batch, env): Promise<void> {
     await handleIndexBatch(batch, env);
+  },
+
+  /** Cron Trigger (wrangler.jsonc `triggers.crons`): the 24/7 super-ai cycle. */
+  async scheduled(controller, env, ctx): Promise<void> {
+    ctx.waitUntil(handleScheduled(controller.cron, { env, proposeSkill: githubSkillProposer(env) }).then(() => undefined));
   },
 } satisfies ExportedHandler<AppEnv>;

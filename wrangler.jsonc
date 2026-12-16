@@ -34,6 +34,10 @@
 
   "ai": { "binding": "AI" },
 
+  // super-ai 24/7 cycle (src/superai/cycle.ts SUPER_AI_CRON must match). Optional fallback provider
+  // keys go through `wrangler secret put GROQ_API_KEY` / `OPENROUTER_API_KEY`, never this file.
+  "triggers": { "crons": ["*/30 * * * *"] },
+
   // Create once: npx wrangler queues create mandeta-devflow-index-queue
   "queues": {
     "producers": [
