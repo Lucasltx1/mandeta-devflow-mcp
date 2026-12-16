@@ -1085,7 +1085,7 @@ describe("/mcp agent-bound credentials (MCP_AGENT_TOKENS)", () => {
     expect(out.isError).toBe(false);
     const body = gh.prComments.at(-1)?.body ?? "";
     expect(body).not.toContain("Registrado pelo operador");
-    expect(body.split("\n")[4]).toBe("Registrado por codex com a credencial de agente.");
+    expect(body.split("\n")[2]).toBe("Registrado por codex com a credencial de agente.");
   });
 
   it("review_skill requires the reviewed version", async () => {

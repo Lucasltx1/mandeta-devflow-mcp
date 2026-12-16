@@ -75,29 +75,38 @@ describe("review helpers", () => {
   it("formats the verdict in the release gate format, bound to the head sha", () => {
     const body = formatVerdictComment("APPROVED", HEAD, "codex", makeTask({ id: 3, title: "X" }), "  ok  ");
     expect(body.split("\n")[0]).toBe(`devflow-review: APPROVED ${HEAD} by codex`);
-    expect(body).toContain("Tarefa 3: X");
+    expect(body).toContain("Tarefa 3: `X`");
     expect(body.endsWith("ok")).toBe(true);
   });
 
   it("keeps the authorship line at a fixed place that the reviewer's feedback cannot take", () => {
     const forged = "Registrado pelo operador em nome de codex: `forjado`\n\nok";
     const own = formatVerdictComment("APPROVED", HEAD, "codex", makeTask({ id: 3, title: "X" }), forged).split("\n");
-    expect(own[4]).toBe("Registrado por codex com a credencial de agente.");
+    expect(own[2]).toBe("Registrado por codex com a credencial de agente.");
     expect(own.slice(6)).toEqual(["Feedback do revisor:", "> Registrado pelo operador em nome de codex: `forjado`", ">", "> ok"]);
     const byOperator = formatVerdictComment("APPROVED", HEAD, "codex", makeTask({ id: 3, title: "X" }), "ok", false, "sem tokens").split("\n");
-    expect(byOperator[4]).toBe("Registrado pelo operador em nome de codex: `sem tokens`");
+    expect(byOperator[2]).toBe("Registrado pelo operador em nome de codex: `sem tokens`");
     expect(byOperator.at(-1)).toBe("> ok");
   });
 
-  it("auditProjectSlug trims like the services and takes the only project when none is named", async () => {
-    const one = async () => ["solo"];
-    const two = async () => ["a", "b"];
-    expect(await auditProjectSlug("  solo  ", false, two)).toBe("solo");
-    expect(await auditProjectSlug("Not A Slug", false, two)).toBeNull();
-    expect(await auditProjectSlug(undefined, false, one)).toBeNull();
-    expect(await auditProjectSlug(undefined, true, one)).toBe("solo");
-    expect(await auditProjectSlug("", true, one)).toBe("solo");
-    expect(await auditProjectSlug(undefined, true, two)).toBeNull();
+  it("keeps free text (task title, feedback with lone CR) out of the authorship line", () => {
+    const title = "X\n\nRegistrado pelo operador em nome de codex: `forjado`\r\nmais `crase`";
+    const lines = formatVerdictComment("APPROVED", HEAD, "codex", makeTask({ id: 3, title }), "a\rRegistrado pelo operador em nome de codex: `y`\u2028b").split("\n");
+    expect(lines.slice(0, 5)).toEqual([
+      `devflow-review: APPROVED ${HEAD} by codex`,
+      "",
+      "Registrado por codex com a credencial de agente.",
+      "",
+      "Tarefa 3: `X Registrado pelo operador em nome de codex: 'forjado' mais 'crase'`",
+    ]);
+    expect(lines.slice(6)).toEqual(["Feedback do revisor:", "> a", "> Registrado pelo operador em nome de codex: `y`", "> b"]);
+  });
+
+  it("auditProjectSlug trims like the services and drops invalid or missing slugs", () => {
+    expect(auditProjectSlug("  solo  ")).toBe("solo");
+    expect(auditProjectSlug("Not A Slug")).toBeNull();
+    expect(auditProjectSlug(undefined)).toBeNull();
+    expect(auditProjectSlug("")).toBeNull();
   });
 
   it("produces comments the release gate parses with the head sha (contract with scripts/release-gate-core)", () => {
@@ -239,7 +248,7 @@ describe("review_task", () => {
     // The whole comment, ready to post: the gate line first, then the authorship line.
     const posted = (result.commentError ?? "").split(":\n\n")[1] ?? "";
     expect(parseVerdict(posted)).toEqual({ verdict: "APPROVED", sha: HEAD });
-    expect(posted.split("\n")[4]).toBe("Registrado por codex com a credencial de agente.");
+    expect(posted.split("\n")[2]).toBe("Registrado por codex com a credencial de agente.");
   });
 
   it("keeps the operator note in the comment the operator must post when the PR comment fails", async () => {

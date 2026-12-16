@@ -50,6 +50,14 @@ export function prNumberInRepo(prUrl: string, owner: string, repo: string): numb
  * approval must not clear a PR nobody reviewed before it shipped, and a post-merge veto must not
  * block deploys that include it (the fix ships in a new PR, reviewed on its own).
  */
+/** Every line break a renderer may honor, lone CR and Unicode separators included. */
+const LINE_BREAK = /\r\n|[\r\n\u0085\u2028\u2029]/;
+
+/** Free text as one literal line: breaks collapsed, backticks replaced so the span cannot close. */
+function codeSpan(value: string): string {
+  return `\`${value.split(LINE_BREAK).map((part) => part.trim()).filter((part) => part !== "").join(" ").replaceAll("`", "'")}\``;
+}
+
 export function formatVerdictComment(
   verdict: ReviewVerdict,
   headSha: string,
@@ -59,15 +67,21 @@ export function formatVerdictComment(
   postMerge = false,
   operatorReason: string | null = null,
 ): string {
-  // The release gate reads only the first line. Line 5 always states who recorded the verdict, so
-  // the reviewer's free text (quoted below it) cannot pass for the operator's note.
-  // Code span: mentions and links in the operator's free text stay inert on GitHub.
+  // The release gate reads only the first line. Line 3 states who recorded the verdict, before any
+  // free text: the task title goes on one line as a code span and the reviewer's feedback is quoted,
+  // so neither can pass for the operator's note. Code spans also keep mentions and links inert.
   const authorship = operatorReason === null
     ? `Registrado por ${agent} com a credencial de agente.`
-    : `Registrado pelo operador em nome de ${agent}: \`${operatorReason.replaceAll("`", "'")}\``;
-  const lines = [`${postMerge ? "devflow-postmerge-review" : "devflow-review"}: ${verdict} ${headSha} by ${agent}`, "", `Tarefa ${task.seq}: ${task.title}`, "", authorship];
+    : `Registrado pelo operador em nome de ${agent}: ${codeSpan(operatorReason)}`;
+  const lines = [
+    `${postMerge ? "devflow-postmerge-review" : "devflow-review"}: ${verdict} ${headSha} by ${agent}`,
+    "",
+    authorship,
+    "",
+    `Tarefa ${task.seq}: ${codeSpan(task.title)}`,
+  ];
   if (feedback !== null && feedback.trim() !== "") {
-    lines.push("", "Feedback do revisor:", ...feedback.trim().split(/\r?\n/).map((line) => (line === "" ? ">" : `> ${line}`)));
+    lines.push("", "Feedback do revisor:", ...feedback.trim().split(LINE_BREAK).map((line) => (line === "" ? ">" : `> ${line}`)));
   }
   return lines.join("\n");
 }

@@ -23,7 +23,7 @@ import { ServiceError } from "../services/errors";
 import { ACTING_AGENT_ARGS, ON_BEHALF_ARGS, accessDenial, actingAgent, isGuardedTool, operatorDenial } from "./access";
 import { agentWriteDenial } from "./agent-guards";
 import { backfillMemoryVectors, queryMemory, saveMemory } from "../services/memory";
-import { ON_BEHALF_REASON_MAX, listOperatorActions, markOperatorAction, normalizeReason, recordOperatorAction } from "../services/operator-actions";
+import { ON_BEHALF_REASON_MAX, listOperatorActions, markOperatorAction, normalizeReason, recordOperatorAction, setOperatorActionProject } from "../services/operator-actions";
 import { pollExecutor, AGENT_CAPABILITIES, configureAgentProfile, listAgentProfiles, recommendAgents, rebalanceTasks, setAgentQuota, setAgentTier } from "../services/rebalancer";
 import { reviewTask } from "../services/review";
 import { routeSpecialist, SPECIALIST_FAMILIES } from "../services/specialist-routing";
@@ -82,7 +82,7 @@ function withOnBehalfSchema(name: string, config: unknown): unknown {
 /** Removes the on_behalf fields and any internal operator note before the service sees the input. */
 function withoutOnBehalf(input: Record<string, unknown>): Record<string, unknown> {
   const rest = { ...input };
-  for (const field of [...ON_BEHALF_ARGS, "operator_reason"]) delete rest[field];
+  for (const field of [...ON_BEHALF_ARGS, "operator_reason", "operator_action_id"]) delete rest[field];
   return rest;
 }
 
@@ -106,7 +106,6 @@ function operatorRegistrar(server: McpServer, env: AppEnv): Pick<McpServer, "reg
           reason = normalizeReason(input.on_behalf_reason);
           actionId = await recordOperatorAction(env, {
             projectSlug: input.project_slug,
-            implicitSingleProject: name === "command", // like resolveProject in src/services/command-interpreter.ts
             task: input.task,
             tool: name,
             actingAgent: agentName,
@@ -120,6 +119,8 @@ function operatorRegistrar(server: McpServer, env: AppEnv): Pick<McpServer, "reg
       }
       const scoped = withoutOnBehalf(input);
       if (actionId !== null && name === "review_task") scoped.operator_reason = reason;
+      // command settles its project after interpreting the text; it reports it back before running.
+      if (actionId !== null && name === "command") scoped.operator_action_id = actionId;
       const mark = async (succeeded: boolean): Promise<void> => {
         if (actionId === null) return;
         try {
@@ -287,7 +288,15 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
       inputSchema: { text: z.string().max(2000), project_slug: project.optional(), confirm: z.boolean().optional(), agent: agent.optional() },
       annotations: WRITE,
     },
-    (a) => run(() => executeCommand(env, coord, a, { operator: boundAgent === undefined })),
+    (a) => {
+      // Set only by operatorRegistrar after recording an on_behalf call (never from the client).
+      const actionId = (a as { operator_action_id?: unknown }).operator_action_id;
+      const operator = boundAgent === undefined;
+      const options = typeof actionId === "number"
+        ? { operator, onScope: (slug: string | null) => setOperatorActionProject(env, actionId, slug) }
+        : { operator };
+      return run(() => executeCommand(env, coord, a, options));
+    },
   );
 
   // ------------------------------------------------------------------ workflow

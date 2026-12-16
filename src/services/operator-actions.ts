@@ -34,41 +34,43 @@ export function normalizeReason(value: unknown): string {
 }
 
 /**
- * The project a call will act on, resolved like the services do: the slug is trimmed
- * (projectSlug), and `command` without one takes the only existing project. null when no
- * project applies or the slug is invalid (the call then fails on its own and is kept unscoped).
+ * The project slug as the services read it (trimmed, src/services/errors.ts projectSlug); null when
+ * missing or invalid (the call then fails on its own and the row stays without a project).
  */
-export async function auditProjectSlug(
-  value: unknown,
-  implicitSingleProject: boolean,
-  listSlugs: () => Promise<readonly string[]>,
-): Promise<string | null> {
-  if (typeof value === "string" && value.trim() !== "") {
-    try {
-      return projectSlug(value);
-    } catch {
-      return null;
-    }
+export function auditProjectSlug(value: unknown): string | null {
+  if (typeof value !== "string" || value.trim() === "") return null;
+  try {
+    return projectSlug(value);
+  } catch {
+    return null;
   }
-  if (!implicitSingleProject) return null;
-  const slugs = await listSlugs();
-  return slugs.length === 1 ? (slugs[0] ?? null) : null;
+}
+
+async function projectIdOf(env: Env, value: unknown): Promise<number | null> {
+  const slug = auditProjectSlug(value);
+  if (slug === null) return null;
+  const project = await env.DB.prepare("SELECT id FROM projects WHERE slug = ?").bind(slug).first<{ id: number }>();
+  return project?.id ?? null;
+}
+
+/**
+ * `command` decides its project only after interpreting the text (src/services/command-interpreter.ts):
+ * it calls this, before running, with the scope it will run with (null for global actions).
+ */
+export async function setOperatorActionProject(env: Env, id: number, slug: string | null): Promise<void> {
+  await env.DB.prepare("UPDATE operator_actions SET project_id = ? WHERE id = ?").bind(await projectIdOf(env, slug), id).run();
 }
 
 export async function recordOperatorAction(
   env: Env,
-  action: { projectSlug: unknown; implicitSingleProject: boolean; task: unknown; tool: string; actingAgent: string; reason: string },
+  action: { projectSlug: unknown; task: unknown; tool: string; actingAgent: string; reason: string },
 ): Promise<number> {
-  const slug = await auditProjectSlug(action.projectSlug, action.implicitSingleProject, async () => {
-    const { results } = await env.DB.prepare("SELECT slug FROM projects LIMIT 2").all<{ slug: string }>();
-    return results.map((r) => r.slug);
-  });
-  const project = slug === null ? null : await env.DB.prepare("SELECT id FROM projects WHERE slug = ?").bind(slug).first<{ id: number }>();
+  const projectId = await projectIdOf(env, action.projectSlug);
   const task = typeof action.task === "number" && Number.isSafeInteger(action.task) && action.task > 0 ? action.task : null;
   const row = await env.DB.prepare(
     `INSERT INTO operator_actions (project_id, task_seq, tool, acting_agent, reason, created_at)
      VALUES (?, ?, ?, ?, ?, ?) RETURNING id`,
-  ).bind(project?.id ?? null, task, action.tool, action.actingAgent, action.reason, Date.now()).first<{ id: number }>();
+  ).bind(projectId, task, action.tool, action.actingAgent, action.reason, Date.now()).first<{ id: number }>();
   if (row === null) throw new Error("operator action was not recorded");
   return row.id;
 }
