@@ -1,9 +1,10 @@
 -- Operator credentials (MCP_AUTH_TOKEN, Cloudflare Access) may act for an agent family only with
 -- an explicit on_behalf flag and reason (ADRs #46/#47 of devflow-agent-identity). Each such call
--- is recorded here before it runs; `succeeded` is filled once the tool returns. Additive only.
+-- is recorded here before it runs; `succeeded` is filled once the tool returns (NULL = outcome
+-- unknown, e.g. the Worker stopped). Additive only; deleting a project keeps its audit rows.
 CREATE TABLE operator_actions (
   id           INTEGER PRIMARY KEY AUTOINCREMENT,
-  project_id   INTEGER REFERENCES projects(id) ON DELETE CASCADE,
+  project_id   INTEGER REFERENCES projects(id) ON DELETE SET NULL,
   task_seq     INTEGER CHECK (task_seq IS NULL OR task_seq > 0),
   tool         TEXT    NOT NULL CHECK (length(tool) BETWEEN 1 AND 100),
   acting_agent TEXT    NOT NULL CHECK (length(acting_agent) BETWEEN 1 AND 100),

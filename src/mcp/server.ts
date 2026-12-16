@@ -23,7 +23,7 @@ import { ServiceError } from "../services/errors";
 import { ACTING_AGENT_ARGS, ON_BEHALF_ARGS, accessDenial, actingAgent, isGuardedTool, operatorDenial } from "./access";
 import { agentWriteDenial } from "./agent-guards";
 import { backfillMemoryVectors, queryMemory, saveMemory } from "../services/memory";
-import { ON_BEHALF_REASON_MAX, markOperatorAction, normalizeReason, recordOperatorAction } from "../services/operator-actions";
+import { ON_BEHALF_REASON_MAX, listOperatorActions, markOperatorAction, normalizeReason, recordOperatorAction } from "../services/operator-actions";
 import { pollExecutor, AGENT_CAPABILITIES, configureAgentProfile, listAgentProfiles, recommendAgents, rebalanceTasks, setAgentQuota, setAgentTier } from "../services/rebalancer";
 import { reviewTask } from "../services/review";
 import { routeSpecialist, SPECIALIST_FAMILIES } from "../services/specialist-routing";
@@ -105,20 +105,30 @@ function operatorRegistrar(server: McpServer, env: AppEnv): Pick<McpServer, "reg
         if (agentName !== null) {
           reason = normalizeReason(input.on_behalf_reason);
           actionId = await recordOperatorAction(env, { projectSlug: input.project_slug, task: input.task, tool: name, actingAgent: agentName, reason });
+          // The reason stays in D1 (it may name people); the log carries the identifiers only.
+          log.info("mcp.operator_action", { id: actionId, tool: name, actingAgent: agentName, project: input.project_slug ?? null });
         }
       } catch (error) {
         return toolError(error);
       }
       const scoped = withoutOnBehalf(input);
       if (actionId !== null && name === "review_task") scoped.operator_reason = reason;
-      const result = (await cb(scoped, ...rest)) as ToolResult;
-      if (actionId !== null) {
+      const mark = async (succeeded: boolean): Promise<void> => {
+        if (actionId === null) return;
         try {
-          await markOperatorAction(env, actionId, result.isError !== true);
+          await markOperatorAction(env, actionId, succeeded);
         } catch (error) {
-          log.error("mcp.operator_action_outcome_failed", { tool: name, error });
+          log.error("mcp.operator_action_outcome_failed", { id: actionId, tool: name, error });
         }
+      };
+      let result: ToolResult;
+      try {
+        result = (await cb(scoped, ...rest)) as ToolResult;
+      } catch (error) {
+        await mark(false);
+        throw error;
       }
+      await mark(result.isError !== true);
       return result;
     };
   };
@@ -367,6 +377,17 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
       annotations: WRITE,
     },
     (a) => run(() => workflow.completeTask(env, coord, a, { requireLiveLease: boundAgent !== undefined })),
+  );
+  tools.registerTool(
+    "list_operator_actions",
+    {
+      description: "Só operador: últimas 50 chamadas feitas com on_behalf (em nome de uma família), de um projeto ou de todos, inclusive sem projeto.",
+      inputSchema: { project_slug: project.optional() },
+      annotations: READ,
+    },
+    (a) => run(async () => ({
+      actions: await listOperatorActions(env, a.project_slug === undefined ? null : (await workflow.getProject(env, a.project_slug)).id),
+    })),
   );
   tools.registerTool(
     "update_task",

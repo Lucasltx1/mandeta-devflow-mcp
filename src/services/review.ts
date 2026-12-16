@@ -61,7 +61,8 @@ export function formatVerdictComment(
 ): string {
   const lines = [`${postMerge ? "devflow-postmerge-review" : "devflow-review"}: ${verdict} ${headSha} by ${agent}`, "", `Tarefa ${task.seq}: ${task.title}`];
   // The release gate reads only the first line; the operator note (already one line) goes below it.
-  if (operatorReason !== null) lines.push("", `Registrado pelo operador em nome de ${agent}: ${operatorReason}`);
+  // Code span: mentions and links in the operator's free text stay inert on GitHub.
+  if (operatorReason !== null) lines.push("", `Registrado pelo operador em nome de ${agent}: \`${operatorReason.replaceAll("`", "'")}\``);
   if (feedback !== null && feedback.trim() !== "") lines.push("", feedback.trim());
   return lines.join("\n");
 }
