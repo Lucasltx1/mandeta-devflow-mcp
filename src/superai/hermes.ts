@@ -26,12 +26,18 @@ import { ServiceError, agentId as validAgentId, invalid, projectSlug, reqString,
 import { queryMemory, type Memory, type MemoryEnv } from "../services/memory";
 import { validateSkillContent, validateSkillName } from "../services/skill-format";
 import { hasOpenDraft, holdForReview } from "./learning-drafts";
+import { MAX_SOURCES_PER_CYCLE } from "./precheck";
 
 export const DEFAULT_LEARNER = "hermes";
 /** Cosine score at or above which a learning repeats an existing memory. */
 export const DUPLICATE_SCORE = 0.9;
 export const MAX_LEARNINGS_PER_CYCLE = 5;
-const MAX_MATERIAL_ITEMS = 10;
+/**
+ * One item per changed source: the cycle checks at most MAX_SOURCES_PER_CYCLE sources, so Hermes
+ * must accept that many. A lower cap made a cycle with more relevant changes fail before learning,
+ * leaving the sources unmarked and repeating the Scout calls on every cycle.
+ */
+export const MAX_MATERIAL_ITEMS = MAX_SOURCES_PER_CYCLE;
 const MAX_MATERIAL_CHARS = 4_000;
 const MAX_CONTEXT_MEMORIES = 5;
 const MAX_CONTEXT_CHARS = 3_000;
