@@ -150,6 +150,7 @@ describe("review loops", () => {
       maxRounds: MAX_REVIEW_ROUNDS,
       status: "pending",
       reviewers: [],
+      authorAgent: null,
     });
     expect(MAX_REVIEW_ROUNDS).toBe(3);
   });
