@@ -9,6 +9,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { z } from "zod";
+import { configuredBearers } from "../auth";
 import { ConfigError, type AppEnv } from "../env";
 import { GitHubClient, MAX_PR_PAGE, assertNoReviewVerdict } from "../github/client";
 import { GitHubApiError, GitHubInputError, GitHubRateLimitError, ProtectedBranchError, type FileChange } from "../github/types";
@@ -23,7 +24,16 @@ import { ServiceError } from "../services/errors";
 import { ACTING_AGENT_ARGS, ON_BEHALF_ARGS, accessDenial, actingAgent, isGuardedTool, operatorDenial } from "./access";
 import { agentWriteDenial } from "./agent-guards";
 import { backfillMemoryVectors, queryMemory, saveMemory } from "../services/memory";
-import { ON_BEHALF_REASON_MAX, listOperatorActions, markOperatorAction, normalizeReason, recordOperatorAction, setOperatorActionProject } from "../services/operator-actions";
+import {
+  ON_BEHALF_REASON_MAX,
+  auditProjectSlug,
+  listOperatorActions,
+  markOperatorAction,
+  normalizeReason,
+  recordOperatorAction,
+  setOperatorActionProject,
+  withoutConfiguredBearer,
+} from "../services/operator-actions";
 import { pollExecutor, AGENT_CAPABILITIES, configureAgentProfile, listAgentProfiles, recommendAgents, rebalanceTasks, setAgentQuota, setAgentTier } from "../services/rebalancer";
 import { reviewTask } from "../services/review";
 import { routeSpecialist, SPECIALIST_FAMILIES } from "../services/specialist-routing";
@@ -104,7 +114,7 @@ function operatorRegistrar(server: McpServer, env: AppEnv): Pick<McpServer, "reg
         const denial = operatorDenial(name, input);
         if (denial !== null) return toolError(denial);
         if (agentName !== null) {
-          reason = normalizeReason(input.on_behalf_reason);
+          reason = withoutConfiguredBearer(normalizeReason(input.on_behalf_reason), input.on_behalf_reason, configuredBearers(env));
           actionId = await recordOperatorAction(env, {
             // command decides its project only after interpreting the text; it reports it via onScope.
             projectSlug: name === "command" ? null : input.project_slug,
@@ -114,7 +124,13 @@ function operatorRegistrar(server: McpServer, env: AppEnv): Pick<McpServer, "reg
             reason,
           });
           // The reason stays in D1 (it may name people); the log carries the identifiers only.
-          log.info("mcp.operator_action", { id: actionId, tool: name, actingAgent: agentName, project: input.project_slug ?? null });
+          // command settles its project later: logged by its onScope as mcp.operator_action_scope.
+          log.info("mcp.operator_action", {
+            id: actionId,
+            tool: name,
+            actingAgent: agentName,
+            project: name === "command" ? null : auditProjectSlug(input.project_slug),
+          });
         }
       } catch (error) {
         return toolError(error);
@@ -295,7 +311,13 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
       const actionId = (a as { operator_action_id?: unknown }).operator_action_id;
       const operator = boundAgent === undefined;
       const options = typeof actionId === "number"
-        ? { operator, onScope: (slug: string | null) => setOperatorActionProject(env, actionId, slug) }
+        ? {
+            operator,
+            onScope: async (slug: string | null) => {
+              await setOperatorActionProject(env, actionId, slug);
+              log.info("mcp.operator_action_scope", { id: actionId, tool: "command", project: slug });
+            },
+          }
         : { operator };
       return run(() => executeCommand(env, coord, a, options));
     },

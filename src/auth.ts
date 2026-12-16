@@ -318,6 +318,15 @@ interface BearerSecrets {
   readonly agents: ReadonlyMap<string, string>;
 }
 
+/**
+ * Every configured bearer value (operator, read-only, agents), so free text can be checked for a
+ * pasted token. Callers must never log or echo the values.
+ */
+export function configuredBearers(env: AuthEnv): readonly string[] {
+  const { operator, readOnly, agents } = loadBearerSecrets(env);
+  return [operator, ...(readOnly === null ? [] : [readOnly]), ...agents.values()];
+}
+
 /** Loads every bearer secret and fails closed unless all of them are distinct. */
 function loadBearerSecrets(env: AuthEnv): BearerSecrets {
   const operator = requireSecret(env, "MCP_AUTH_TOKEN");

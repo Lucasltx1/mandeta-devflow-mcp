@@ -3,7 +3,7 @@
  * (src/mcp/server.ts) records the call before it runs and marks the outcome afterwards, so a
  * failed insert refuses the action instead of letting it go unrecorded.
  */
-import { projectSlug, withoutCredential } from "./errors";
+import { invalid, projectSlug, withoutCredential } from "./errors";
 
 export const ON_BEHALF_REASON_MAX = 500;
 const LIST_LIMIT = 50;
@@ -59,6 +59,18 @@ async function projectIdOf(env: Env, value: unknown): Promise<number | null> {
  */
 export async function setOperatorActionProject(env: Env, id: number, slug: string | null): Promise<void> {
   await env.DB.prepare("UPDATE operator_actions SET project_id = ? WHERE id = ?").bind(await projectIdOf(env, slug), id).run();
+}
+
+/**
+ * Refuses a reason that holds one of the server's own bearers. They may be random strings without a
+ * known prefix, so the generic credential filter does not catch them. The message never echoes them.
+ */
+export function withoutConfiguredBearer(reason: string, raw: unknown, bearers: readonly string[]): string {
+  const texts = typeof raw === "string" ? [reason, raw] : [reason];
+  if (bearers.some((bearer) => bearer !== "" && texts.some((text) => text.includes(bearer)))) {
+    throw invalid("on_behalf_reason looks like it contains a credential; remove it and send again");
+  }
+  return reason;
 }
 
 export async function recordOperatorAction(

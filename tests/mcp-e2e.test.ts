@@ -692,6 +692,36 @@ describe("/mcp operator acting for an agent family (on_behalf)", () => {
     expect(await last()).toEqual(expect.objectContaining({ tool: "command", project: slug }));
   });
 
+  it("refuses a reason holding the operator's own bearer, without echoing it or recording", async () => {
+    const before = (await ok<{ actions: unknown[] }>("list_operator_actions", {})).actions.length;
+    const slug = uniqueSlug("bearer");
+    await ok("create_project", { slug, name: "Bearer", tasks: [{ title: "A", assignee: "claude" }] });
+    const out = await rawTool("claim_task", {
+      project_slug: slug, task: 1, agent: "claude", on_behalf: true, on_behalf_reason: `colei sem querer ${testSecrets.MCP_AUTH_TOKEN} aqui`,
+    });
+    expect(out.isError).toBe(true);
+    expect(out.text).toMatch(/^invalid_input: on_behalf_reason looks like it contains a credential/);
+    expect(out.text).not.toContain(testSecrets.MCP_AUTH_TOKEN);
+    expect((await ok<{ actions: unknown[] }>("list_operator_actions", {})).actions).toHaveLength(before);
+    expect((await ok<{ tasks: { status: string }[] }>("project_status", { project_slug: slug })).tasks[0]?.status).toBe("PENDING");
+  });
+
+  it("logs a command action without the given project, then the scope it runs with", async () => {
+    const slug = uniqueSlug("cmdlog");
+    await ok("create_project", { slug, name: "Cmd log", tasks: [{ title: "A", assignee: "claude" }] });
+    const spy = vi.spyOn(console, "info");
+    try {
+      await rawTool("command", { text: "reindexar repositório", project_slug: slug, agent: "codex", on_behalf: true, on_behalf_reason: "log" });
+      const events = spy.mock.calls.map(([line]) => JSON.parse(String(line)) as Record<string, unknown>);
+      const recorded = events.find((e) => e.event === "mcp.operator_action" && e.tool === "command");
+      expect(recorded).toBeDefined();
+      expect(recorded?.project).toBeNull();
+      expect(events.find((e) => e.event === "mcp.operator_action_scope" && e.id === recorded?.id)).toEqual(expect.objectContaining({ project: null }));
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it("refuses on_behalf on a call that names no agent", async () => {
     const out = await rawTool("command", { text: "o que falta fazer?", on_behalf: true, on_behalf_reason: "x" });
     expect(out.isError).toBe(true);
@@ -1096,6 +1126,20 @@ describe("/mcp agent-bound credentials (MCP_AGENT_TOKENS)", () => {
     expect(other.isError).toBe(true);
     const status = await ok<{ tasks: { status: string }[]; operatorActions: unknown[] }>("project_status", { project_slug: slug });
     expect(status.tasks.map((t) => t.status)).toEqual(["PENDING", "PENDING"]);
+    expect(status.operatorActions).toEqual([]);
+  });
+
+  it("refuses an on_behalf reason holding any configured agent bearer", async () => {
+    const slug = uniqueSlug("agentbearer");
+    await ok("create_project", { slug, name: "Agent bearer", tasks: [{ title: "A", assignee: "claude" }] });
+    const out = await as(testSecrets.MCP_AUTH_TOKEN, "claim_task", {
+      project_slug: slug, task: 1, agent: "claude", on_behalf: true, on_behalf_reason: `token do codex: ${CODEX_TOKEN}`,
+    });
+    expect(out.isError).toBe(true);
+    expect(out.text).toMatch(/^invalid_input: on_behalf_reason looks like it contains a credential/);
+    expect(out.text).not.toContain(CODEX_TOKEN);
+    const status = await ok<{ tasks: { status: string }[]; operatorActions: unknown[] }>("project_status", { project_slug: slug });
+    expect(status.tasks[0]?.status).toBe("PENDING");
     expect(status.operatorActions).toEqual([]);
   });
 
