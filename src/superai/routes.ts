@@ -8,6 +8,8 @@ import type { Principal } from "../auth";
 import type { AppEnv } from "../env";
 import { logger } from "../logger";
 import { ServiceError } from "../services/errors";
+import { githubSkillProposer, settleDraft } from "./learning-drafts";
+import { reviewLoopFromRow } from "./models";
 import { listEscalated } from "./review-loop";
 import { addExternalSource } from "./scout";
 
@@ -397,9 +399,17 @@ export async function handleSuperAiRoute(
       decision,
       actorKind: principal.kind,
     });
+    // A learning draft behind the loop is promoted (approved) or discarded (rejected) right away;
+    // if promotion fails the decision stands and the cron cycle retries it.
+    let settle: unknown;
+    try {
+      settle = await settleDraft({ env, proposeSkill: githubSkillProposer(env), logger: log }, reviewLoopFromRow(updated));
+    } catch {
+      settle = { outcome: "deferred", reason: "promotion failed; the next cycle retries it" };
+    }
     return jsonResponse({
       success: true,
-      data: { loop: updated, decidedBy: actor, decision },
+      data: { loop: updated, decidedBy: actor, decision, settle },
       error: null,
     });
   }

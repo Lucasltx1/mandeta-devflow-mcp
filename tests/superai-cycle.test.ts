@@ -8,6 +8,7 @@ import { ProviderError, type LlmProvider } from "../src/superai/llm-gateway";
 import { SUPER_AI_CRON, handleScheduled, runSuperAiCycle, type CycleEnv } from "../src/superai/cycle";
 import type { Fetcher } from "../src/superai/precheck";
 import { addExternalSource } from "../src/superai/scout";
+import { holdForReview } from "../src/superai/learning-drafts";
 import { harness } from "./fakes";
 import { seedProject, uniqueSlug } from "./helpers";
 
@@ -67,6 +68,30 @@ beforeEach(async () => {
 });
 
 describe("runSuperAiCycle", () => {
+  it("promotes drafts whose review loop was approved before running the precheck", async () => {
+    const { env, agent, slug, h } = await setup();
+    const title = `Approved lesson ${uniqueSlug("t")}`;
+    const held = await holdForReview(db, {
+      kind: "memory",
+      projectSlug: slug,
+      authorAgent: agent,
+      title,
+      payload: { category: "convention", content: "Settle approved drafts on every cycle.", tags: ["idle-learning"] },
+    });
+    // An operator decision recorded while promotion could not run.
+    await db.prepare("UPDATE review_loops SET status = 'approved', round = 1 WHERE id = ?1").bind(held.loopId).run();
+    const llm = fakeProvider();
+
+    const result = await runSuperAiCycle({ env, providers: [llm.provider], now: () => NOW }, agent);
+
+    expect(result.action).toBe("noop");
+    expect(llm.calls).toHaveLength(0);
+    const memory = await db.prepare("SELECT id FROM memories WHERE title = ?1").bind(title).first<{ id: number }>();
+    expect(memory).not.toBeNull();
+    expect(h.vectors.has(`m:${memory?.id}`)).toBe(true);
+    expect(await db.prepare("SELECT status FROM learning_drafts WHERE id = ?1").bind(held.draftId).first()).toEqual({ status: "promoted" });
+  });
+
   it("records a noop cycle with zero LLM calls when there is no task and no change", async () => {
     const { env, agent } = await setup();
     const llm = fakeProvider();
@@ -97,8 +122,11 @@ describe("runSuperAiCycle", () => {
     expect(result).toMatchObject({ action: "learn", scout: { summarized: 1 }, learning: { mode: "idle_learning" } });
     expect(llm.calls).toEqual(["scout", "hermes"]);
     if (result.action !== "learn") throw new Error("unreachable");
-    expect(result.learning.savedMemories).toHaveLength(1);
-    expect(h.vectors.size).toBeGreaterThan(0);
+    // FR 6: the learning waits for cross-review; nothing reaches memories or Vectorize yet.
+    expect(result.learning.heldForReview).toHaveLength(1);
+    const memories = await db.prepare("SELECT count(*) AS n FROM memories WHERE author_agent = ?1").bind(agent).first<{ n: number }>();
+    expect(memories?.n).toBe(0);
+    expect([...h.vectors.keys()].some((id) => id.startsWith("m:"))).toBe(false);
     const seen = await db.prepare("SELECT last_etag, last_hash FROM external_sources WHERE id = ?1").bind(source.id).first();
     expect(seen).toMatchObject({ last_etag: '"v1"', last_hash: expect.stringMatching(/^[0-9a-f]{64}$/) });
     const budget = await db.prepare("SELECT tokens_used_today FROM agent_budgets WHERE agent_id = ?1").bind(agent).first<{ tokens_used_today: number }>();
