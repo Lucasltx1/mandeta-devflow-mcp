@@ -1,29 +1,21 @@
 """Typer CLI entrypoint for mcp-auto-sync."""
 
+import json
+import tomllib
 from pathlib import Path
-from urllib.parse import urlparse
 
 import httpx
 import typer
 from rich.console import Console
 from rich.table import Table
 
-from .client import CloudClient
+from .client import CloudClient, validate_api_url
 from .config import ALLOWED_AGENTS, load_config, save_cached_templates, save_config, validate_profile
-from .injector import inject_block, read_block
-from .paths import resolve_agent_path
+from .injector import _open_parent, _read, _regular_file, inject_block, read_block
+from .paths import resolve_agent_mcp_path, resolve_agent_path
 
 app = typer.Typer(help="Sync devflow-cloud MCP instructions across Antigravity, Claude Code, and Codex.")
 console = Console()
-
-
-def _validate_url(url: str) -> str:
-    parsed = urlparse(url.strip())
-    if parsed.scheme == "https" and parsed.netloc:
-        return url.strip().rstrip("/")
-    if parsed.scheme == "http" and parsed.hostname in {"localhost", "127.0.0.1"}:
-        return url.strip().rstrip("/")
-    raise ValueError("API URL must use https:// (http:// is allowed only for localhost/127.0.0.1).")
 
 
 def _get_client() -> tuple[CloudClient, dict]:
@@ -50,7 +42,7 @@ def login(
 ) -> None:
     """Save cloud API URL and Bearer token locally."""
     try:
-        clean_url = _validate_url(url)
+        clean_url = validate_api_url(url)
     except ValueError as exc:
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=1) from None
@@ -140,69 +132,131 @@ def push(
     console.print(f"[green]Pushed '{agent}' template to '{valid_profile}': {result}[/green]")
 
 
+def _check_mcp(agent: str, cfg: dict, installed: bool) -> tuple[str, str]:
+    try:
+        path = resolve_agent_mcp_path(agent, cfg)
+        with _open_parent(path.parent) as parent_fd:
+            name = path.name if parent_fd is not None else str(path)
+            info = _regular_file(name, parent_fd)
+            if info is None:
+                raise FileNotFoundError
+            text = _read(name, parent_fd, info).decode("utf-8-sig")
+        if agent == "codex":
+            settings = tomllib.loads(text)
+            key = "mcp_servers"
+        else:
+            settings = json.loads(text)
+            key = "mcpServers"
+        if not isinstance(settings, dict):
+            raise ValueError
+        servers = settings.get(key, {})
+        if not isinstance(servers, dict):
+            raise ValueError
+        if "devflow-cloud" in servers:
+            if not isinstance(servers["devflow-cloud"], dict):
+                raise ValueError
+            return "OK", "devflow-cloud is configured"
+    except FileNotFoundError:
+        if not installed:
+            return "NOT INSTALLED", "Agent files were not found"
+        return "MISSING", "MCP configuration file was not found"
+    except (OSError, ValueError, RuntimeError):
+        return "ERROR", "MCP configuration is invalid or unreadable"
+    return "MISSING", "devflow-cloud is not configured"
+
+
 @app.command()
 def doctor(
     profile: str = typer.Option("default", "--profile", help="Profile name to check."),
 ) -> None:
-    """Check cloud API connectivity, token validity, and local agent files."""
+    """Check the cloud API, token, agent rules, and devflow-cloud MCP configuration."""
     try:
         valid_profile = validate_profile(profile)
     except ValueError as exc:
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=1) from None
 
-    cfg = load_config()
     table = Table(title=f"mcp-auto-sync doctor ({valid_profile})")
     table.add_column("Check")
     table.add_column("Status")
     table.add_column("Details")
 
-    url = cfg.get("api_url")
-    token = cfg.get("token")
-    if not url or not token:
+    try:
+        cfg = load_config()
+    except (OSError, ValueError, RecursionError):
+        table.add_row("Config", "[red]ERROR[/red]", "config.json is invalid or unreadable")
+        console.print(table)
+        raise typer.Exit(code=1) from None
+
+    url, token = cfg.get("api_url"), cfg.get("token")
+    if not url or not isinstance(token, str) or not token.strip():
         table.add_row("Config", "[red]FAIL[/red]", "Missing api_url or token (run login)")
         console.print(table)
         raise typer.Exit(code=1)
+    try:
+        client = CloudClient(url, token)
+    except ValueError as exc:
+        table.add_row("Config", "[red]FAIL[/red]", str(exc))
+        console.print(table)
+        raise typer.Exit(code=1) from None
 
-    client = CloudClient(url, token)
+    failed = False
+
+    def add_check(check: str, status: str, details: str) -> None:
+        nonlocal failed
+        if status == "OK":
+            color = "green"
+        elif status == "NOT INSTALLED":
+            color = "yellow"
+        else:
+            color = "red"
+            failed = True
+        table.add_row(check, f"[{color}]{status}[/{color}]", details)
+
     try:
         health = client.health()
-        table.add_row("API Health", "[green]OK[/green]", str(health))
-    except httpx.HTTPError as exc:
-        table.add_row("API Health", "[red]FAIL[/red]", str(exc))
+        if not isinstance(health, dict) or health.get("status") != "ok":
+            raise ValueError
+        add_check("API Health", "OK", "API is healthy")
+    except (ValueError, httpx.HTTPError):
+        add_check("API Health", "FAIL", "Cloud API health check failed")
 
     try:
         client.get_templates(valid_profile)
-        table.add_row("Auth Token", "[green]OK[/green]", f"Valid Bearer token for '{valid_profile}'")
-    except (ValueError, httpx.HTTPError) as exc:
-        table.add_row("Auth Token", "[red]FAIL[/red]", str(exc))
+        add_check("Auth Token", "OK", f"Valid Bearer token for '{valid_profile}'")
+    except (ValueError, httpx.HTTPError):
+        add_check("Auth Token", "FAIL", "Could not verify the token for this profile")
 
     for agent in ALLOWED_AGENTS:
+        check = f"Agent: {agent}"
+        installed = False
         try:
             target = resolve_agent_path(agent, cfg)
-        except ValueError as exc:
-            table.add_row(f"Agent: {agent}", "[red]FAIL[/red]", str(exc))
-            continue
+        except ValueError:
+            add_check(check, "FAIL", "Invalid agent rules path")
+        else:
+            try:
+                installed = target.parent.exists()
+                lock_path = target.with_name(f"{target.name}.devflow-auto.lock")
+                if not installed:
+                    add_check(check, "NOT INSTALLED", "Agent rules directory was not found")
+                elif lock_path.exists():
+                    add_check(check, "LOCKED", "Agent rules file is locked")
+                elif not target.exists():
+                    add_check(check, "MISSING", "Agent rules file was not found")
+                elif read_block(target) is None:
+                    add_check(check, "NO BLOCK", "Managed rules block was not found")
+                else:
+                    add_check(check, "OK", "Managed rules block is present")
+            except (OSError, ValueError, RuntimeError):
+                add_check(check, "ERROR", "Agent rules file is invalid or unreadable")
 
-        lock_path = target.parent / f"{target.name}.devflow-auto.lock"
-        if lock_path.exists():
-            table.add_row(f"Agent: {agent}", "[red]LOCKED[/red]", f"Lock exists: {lock_path}")
-            continue
-        if not target.parent.exists():
-            table.add_row(f"Agent: {agent}", "[yellow]NOT INSTALLED[/yellow]", str(target.parent))
-            continue
-        if not target.exists():
-            table.add_row(f"Agent: {agent}", "[yellow]MISSING[/yellow]", str(target))
-            continue
-
-        try:
-            block = read_block(target)
-            status = "[green]OK[/green]" if block is not None else "[yellow]NO BLOCK[/yellow]"
-            table.add_row(f"Agent: {agent}", status, str(target))
-        except (ValueError, OSError) as exc:
-            table.add_row(f"Agent: {agent}", "[red]ERROR[/red]", str(exc))
+        status, details = _check_mcp(agent, cfg, installed)
+        add_check(f"MCP: {agent}", status, details)
 
     console.print(table)
+    if failed:
+        raise typer.Exit(code=1)
 
 
 if __name__ == "__main__":

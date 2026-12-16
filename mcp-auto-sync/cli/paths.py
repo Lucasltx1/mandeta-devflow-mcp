@@ -1,4 +1,4 @@
-"""Resolve agent rule files from defaults or overrides in local config.json."""
+"""Resolve agent rule files and MCP configs from local config.json."""
 
 import ntpath
 import sys
@@ -10,6 +10,11 @@ _DEFAULT_PATHS = {
     "antigravity": (".gemini", "GEMINI.md"),
     "claude": (".claude", "CLAUDE.md"),
     "codex": (".codex", "AGENTS.md"),
+}
+_DEFAULT_MCP_PATHS = {
+    "antigravity": (".gemini", "config", "mcp_config.json"),
+    "claude": (".claude.json",),
+    "codex": (".codex", "config.toml"),
 }
 _SYSTEMS = {"windows", "macos", "linux"}
 
@@ -34,27 +39,49 @@ def resolve_agent_path(
     Paths are absolute or start with ~/ (also ~\\ on Windows). A local
     project file can be selected by setting an absolute override.
     """
-    if agent not in _DEFAULT_PATHS:
+    return _resolve_path(agent, config, "paths", _DEFAULT_PATHS, system, home)
+
+
+def resolve_agent_mcp_path(
+    agent: str,
+    config: Mapping[str, object] | None = None,
+    *,
+    system: str | None = None,
+    home: Path | None = None,
+) -> Path:
+    """Resolve config['mcp_paths'][agent] using the same rules as 'paths'."""
+    return _resolve_path(agent, config, "mcp_paths", _DEFAULT_MCP_PATHS, system, home)
+
+
+def _resolve_path(
+    agent: str,
+    config: Mapping[str, object] | None,
+    key: str,
+    defaults: Mapping[str, tuple[str, ...]],
+    system: str | None,
+    home: Path | None,
+) -> Path:
+    if agent not in defaults:
         raise ValueError("Unknown agent family")
     if system is None:
         system = {"win32": "windows", "darwin": "macos", "linux": "linux"}.get(sys.platform)
     if system not in _SYSTEMS:
         raise ValueError("Unsupported operating system")
 
-    paths = {} if config is None else config.get("paths", {})
-    if not isinstance(paths, Mapping) or paths.keys() - _DEFAULT_PATHS.keys():
-        raise ValueError("Expected paths keyed by agent family")
+    paths = {} if config is None else config.get(key, {})
+    if not isinstance(paths, Mapping) or paths.keys() - defaults.keys():
+        raise ValueError(f"Expected {key} keyed by agent family")
 
     home = Path.home() if home is None else home
     if agent not in paths:
-        return _absolute_path(home.joinpath(*_DEFAULT_PATHS[agent]))
+        return _absolute_path(home.joinpath(*defaults[agent]))
 
     override = paths[agent]
     if isinstance(override, Mapping):
         if override.keys() - (_SYSTEMS | {"default"}):
             raise ValueError("Unknown operating system in agent paths")
         if system not in override and "default" not in override:
-            return _absolute_path(home.joinpath(*_DEFAULT_PATHS[agent]))
+            return _absolute_path(home.joinpath(*defaults[agent]))
         override = override.get(system, override.get("default"))
     if not isinstance(override, str) or not override.strip():
         raise ValueError("Expected a non-empty agent path")

@@ -312,7 +312,27 @@ def test_push_rejects_unknown_agent(logged_in, api, tmp_path):
 # --- doctor --------------------------------------------------------------------
 
 
-def test_doctor_reports_healthy_setup(logged_in, api):
+@pytest.fixture
+def doctor_setup(logged_in):
+    config_file = _config_file(logged_in)
+    config = json.loads(config_file.read_text(encoding="utf-8"))
+    mcp_dir = logged_in / "agents"
+    config["mcp_paths"] = {
+        "claude": str(mcp_dir / ".claude.json"),
+        "codex": str(mcp_dir / ".codex" / "config.toml"),
+        "antigravity": str(mcp_dir / ".gemini" / "config" / "mcp_config.json"),
+    }
+    config_file.write_text(json.dumps(config), encoding="utf-8")
+    (mcp_dir / ".claude.json").write_text(
+        '{"mcpServers":{"devflow-cloud":{"url":"https://mcp.example.test"}}}', encoding="utf-8"
+    )
+    (mcp_dir / ".codex" / "config.toml").write_text(
+        '[mcp_servers.devflow-cloud]\nurl = "https://mcp.example.test"\n', encoding="utf-8"
+    )
+    return logged_in
+
+
+def test_doctor_reports_healthy_setup(doctor_setup, api):
     runner.invoke(app, ["sync"])
 
     result = runner.invoke(app, ["doctor"])
@@ -323,20 +343,22 @@ def test_doctor_reports_healthy_setup(logged_in, api):
     assert "FAIL" not in result.output
 
 
-def test_doctor_reports_leftover_lock(logged_in, api):
-    claude = logged_in / "agents" / ".claude" / "CLAUDE.md"
+def test_doctor_reports_leftover_lock(doctor_setup, api):
+    claude = doctor_setup / "agents" / ".claude" / "CLAUDE.md"
     (claude.parent / "CLAUDE.md.devflow-auto.lock").write_text("", encoding="utf-8")
 
     result = runner.invoke(app, ["doctor"])
 
+    assert result.exit_code == 1
     assert "LOCKED" in result.output
 
 
-def test_doctor_reports_api_failures(logged_in, api):
+def test_doctor_reports_api_failures(doctor_setup, api):
     api.down = True
 
     result = runner.invoke(app, ["doctor"])
 
+    assert result.exit_code == 1
     assert "FAIL" in result.output
 
 
