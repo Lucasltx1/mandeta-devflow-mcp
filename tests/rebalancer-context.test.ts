@@ -322,7 +322,10 @@ describe("command interpreter", () => {
     };
     await executeCommand(h.env, h.coord, { text: "salva pitfall: escopo explicito", project_slug: `  ${slug}  `, agent: "claude" }, { onScope });
     await executeCommand(h.env, h.coord, { text: "codex sem token, passa tudo para o claude" }, { onScope });
-    expect(scopes).toEqual([slug, null]); // a global action is never attributed to a project
+    await executeCommand(h.env, h.coord, { text: "reindexar repositório", project_slug: slug }, { onScope }).catch(() => undefined);
+    await executeCommand(h.env, h.coord, { text: "o que falta fazer?", project_slug: slug }, { onScope });
+    // Global actions are never attributed to a project, even when one is named.
+    expect(scopes).toEqual([slug, null, null, slug]);
     await setAgentQuota(h.env, { agent_id: "codex", quota_status: "available" });
 
     const failing = async (): Promise<void> => {

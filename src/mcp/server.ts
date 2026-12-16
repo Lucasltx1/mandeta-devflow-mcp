@@ -106,7 +106,8 @@ function operatorRegistrar(server: McpServer, env: AppEnv): Pick<McpServer, "reg
         if (agentName !== null) {
           reason = normalizeReason(input.on_behalf_reason);
           actionId = await recordOperatorAction(env, {
-            projectSlug: input.project_slug,
+            // command decides its project only after interpreting the text; it reports it via onScope.
+            projectSlug: name === "command" ? null : input.project_slug,
             task: input.task,
             tool: name,
             actingAgent: agentName,

@@ -637,6 +637,7 @@ describe("/mcp operator acting for an agent family (on_behalf)", () => {
     propose_skill: () => ({ name: "some-skill", content: "---\nname: some-skill\n---\nbody", agent: "claude" }),
     review_skill: () => ({ name: "some-skill", version: "1.0.0", agent: "codex", verdict: "APPROVED" }),
     revoke_skill: () => ({ name: "some-skill", agent: "claude", reason: "r" }),
+    review_learning: () => ({ loop_id: 1, verdict: "approved", agent: "codex" }),
     acquire_file_lock: (slug) => ({ project_slug: slug, task: 1, path: "src/a.ts", agent: "claude" }),
     release_file_lock: () => ({ path: "src/a.ts", agent: "claude" }),
     save_memory: (slug) => ({ project_slug: slug, category: "adr", title: "t", content: "c", author_agent: "claude" }),
@@ -666,6 +667,29 @@ describe("/mcp operator acting for an agent family (on_behalf)", () => {
     expect(out.isError).toBe(false);
     const status = await ok<{ operatorActions: { tool: string; project: string | null }[] }>("project_status", { project_slug: slug });
     expect(status.operatorActions).toEqual([expect.objectContaining({ tool: "claim_task", project: slug })]);
+  });
+
+  it("keeps review_learning for agent credentials, even with on_behalf", async () => {
+    const out = await rawTool("review_learning", { loop_id: 1, verdict: "approved", agent: "codex", on_behalf: true, on_behalf_reason: "teste" });
+    expect(out.isError).toBe(true);
+    expect(out.text).toMatch(/^forbidden: review_learning needs an agent-bound credential/);
+  });
+
+  it("audits command under the project it actually runs on, never the slug it was given", async () => {
+    const slug = uniqueSlug("cmdscope");
+    await ok("create_project", { slug, name: "Cmd scope", tasks: [{ title: "A", assignee: "claude" }] });
+    const behalf = { on_behalf: true, on_behalf_reason: "escopo" };
+    const last = async (): Promise<Record<string, unknown> | undefined> =>
+      (await ok<{ actions: Record<string, unknown>[] }>("list_operator_actions", {})).actions.at(-1);
+
+    await rawTool("command", { text: "reindexar repositório", project_slug: slug, agent: "codex", ...behalf });
+    expect(await last()).toEqual(expect.objectContaining({ tool: "command", project: null })); // reindex is global
+
+    await rawTool("command", { text: "faça um bolo", project_slug: slug, agent: "codex", ...behalf });
+    expect(await last()).toEqual(expect.objectContaining({ tool: "command", project: null })); // nothing ran
+
+    await rawTool("command", { text: "salva pitfall: escopo do command", project_slug: `  ${slug}  `, agent: "claude", ...behalf });
+    expect(await last()).toEqual(expect.objectContaining({ tool: "command", project: slug }));
   });
 
   it("refuses on_behalf on a call that names no agent", async () => {
