@@ -177,6 +177,32 @@ describe("submitReview", () => {
   });
 });
 
+describe("migration 0016 (rejected status)", () => {
+  it("stores and reads a rejected loop, and keeps it closed to verdicts", async () => {
+    const { reviewerA, loop } = await setup(1);
+    await submitReview(db, { loopId: loop.id, reviewer: reviewerA, verdict: "changes_requested" });
+    await db.prepare("UPDATE review_loops SET status = 'rejected' WHERE id = ?1").bind(loop.id).run();
+    expect((await getReviewLoop(db, loop.id)).status).toBe("rejected");
+    await expect(submitReview(db, { loopId: loop.id, reviewer: reviewerA, verdict: "approved" })).rejects.toMatchObject({ code: "conflict" });
+    expect((await listEscalated(db, 200)).map((l) => l.id)).not.toContain(loop.id);
+  });
+
+  it("still refuses unknown statuses and keeps the one-pending-loop rule", async () => {
+    const target = uniqueSlug("rej");
+    await expect(
+      db.prepare("INSERT INTO review_loops (target_type, target_id, status) VALUES ('skill', ?1, 'merged')").bind(target).run(),
+    ).rejects.toThrow(/CHECK/);
+    await db.prepare("INSERT INTO review_loops (target_type, target_id, status) VALUES ('skill', ?1, 'rejected')").bind(target).run();
+    await db.prepare("INSERT INTO review_loops (target_type, target_id) VALUES ('skill', ?1)").bind(target).run();
+    await expect(db.prepare("INSERT INTO review_loops (target_type, target_id) VALUES ('skill', ?1)").bind(target).run()).rejects.toThrow(/UNIQUE/);
+  });
+
+  it("leaves no temporary table behind", async () => {
+    const row = await db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name = 'review_loops_new'").first<{ n: number }>();
+    expect(row?.n).toBe(0);
+  });
+});
+
 describe("migration 0015", () => {
   it("enforces one pending loop per target at the database", async () => {
     const target = uniqueSlug("dup");
