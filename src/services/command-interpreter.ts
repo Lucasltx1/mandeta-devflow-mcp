@@ -16,7 +16,7 @@ import { ServiceError, invalid, reqString } from "./errors";
 import { MEMORY_CATEGORIES, queryMemory, saveMemory, type MemoryCategory, type MemoryEnv } from "./memory";
 import { listAgentProfiles, QUOTA_STATUSES, rebalanceTasks, setAgentQuota, type QuotaStatus } from "./rebalancer";
 import { listProjects, projectStatus, type CoordinatorApi } from "./workflow";
-import { WORKERS_AI_MODEL } from "../superai/llm-gateway";
+import { WORKERS_AI_MODEL, workersAiText } from "../superai/llm-gateway";
 
 const log = logger.child({ component: "command" });
 
@@ -236,8 +236,8 @@ export async function interpretByAi(env: { readonly AI: Ai }, input: string, age
     ],
     temperature: 0,
     max_tokens: 300,
-  })) as { response?: unknown };
-  const reply = typeof output.response === "string" ? output.response : "";
+  })) as unknown;
+  const reply = workersAiText(output) ?? "";
   const json = /\{[\s\S]*\}/.exec(reply)?.[0];
   if (json === undefined) return { action: "unknown" };
   try {
