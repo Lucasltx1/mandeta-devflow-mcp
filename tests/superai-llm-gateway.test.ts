@@ -11,6 +11,7 @@ import {
   buildProviders,
   completeChat,
   errorDetail,
+  workersAiText,
   estimateTokens,
   openAiCompatibleProvider,
   parseLlmRequest,
@@ -299,6 +300,31 @@ describe("workers-ai provider", () => {
     await provider.complete(request, signal());
     expect(provider.model).toBe(WORKERS_AI_MODEL);
     expect(models).toEqual([WORKERS_AI_MODEL]);
+  });
+
+  it("reads the OpenAI-shaped reply that current models return, even when response is parsed JSON", async () => {
+    // Captured shape from @cf/meta/llama-3.3-70b-instruct-fp8-fast on 2026-12-17 (trimmed).
+    const content = '{"title":"New Flag","relevant":true}';
+    const ai = {
+      run: async () => ({
+        object: "chat.completion",
+        choices: [{ index: 0, message: { role: "assistant", content } }],
+        usage: { prompt_tokens: 66, completion_tokens: 23, total_tokens: 89 },
+        response: { title: "New Flag", relevant: true },
+      }),
+    } as unknown as Ai;
+    expect(await workersAiProvider(ai).complete(request, signal())).toEqual({ text: content, totalTokens: 89 });
+  });
+
+  it.each([
+    [{ choices: [{ message: { content: "from choices" } }], response: "ignored" }, "from choices"],
+    [{ response: "legacy text" }, "legacy text"],
+    [{ response: { a: 1 } }, '{"a":1}'],
+    [{ choices: [{ message: { content: "  " } }], response: "fallback" }, "fallback"],
+    [{}, null],
+    [null, null],
+  ])("workersAiText(%j) -> %j", (output, expected) => {
+    expect(workersAiText(output)).toBe(expected);
   });
 
   it("turns thrown binding errors and empty replies into retryable failures", async () => {

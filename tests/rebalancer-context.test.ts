@@ -273,6 +273,16 @@ describe("command interpreter", () => {
     expect(models).toEqual([COMMAND_MODEL]);
   });
 
+  it("reads the intent from the OpenAI-shaped reply of current models", async () => {
+    const ai = {
+      run: async () => ({
+        choices: [{ message: { content: '{"action":"reindex","mode":"full"}' } }],
+        response: { action: "reindex", mode: "full" },
+      }),
+    } as unknown as Ai;
+    expect(await interpretByAi({ AI: ai }, "refaz o índice inteiro por favor")).toEqual({ action: "reindex", mode: "full" });
+  });
+
   it.each<[string, unknown]>([
     ["o que falta fazer?", { action: "project_status" }],
     ["What's left?", { action: "project_status" }],

@@ -146,6 +146,21 @@ function usageTotal(usage: unknown): number | null {
   return typeof total === "number" && Number.isSafeInteger(total) && total >= 0 ? total : null;
 }
 
+/**
+ * The text of a Workers AI chat reply. Current models answer in the OpenAI shape: the text is in
+ * choices[0].message.content, and `response` holds the reply already parsed when it is JSON (an
+ * object, not a string). Older shapes put the text in `response`. Returns null when there is none.
+ */
+export function workersAiText(output: unknown): string | null {
+  const body = (typeof output === "object" && output !== null ? output : {}) as Record<string, unknown>;
+  const choices = Array.isArray(body.choices) ? body.choices : [];
+  const message = (choices[0] as { message?: { content?: unknown } } | undefined)?.message;
+  if (typeof message?.content === "string" && message.content.trim() !== "") return message.content;
+  if (typeof body.response === "string") return body.response;
+  if (typeof body.response === "object" && body.response !== null) return JSON.stringify(body.response);
+  return null;
+}
+
 /** The binding's error message as one bounded log-safe line; it never carries the prompt. */
 export function errorDetail(error: unknown): string {
   const raw = error instanceof Error ? `${error.name}: ${error.message}` : "unknown error";
@@ -196,7 +211,7 @@ export function workersAiProvider(ai: Ai, model = WORKERS_AI_MODEL): LlmProvider
         throw new ProviderError(name, true, null, `${name} call failed: ${errorDetail(error)}`);
       }
       const body = (typeof output === "object" && output !== null ? output : {}) as Record<string, unknown>;
-      return { text: replyText(body.response, name), totalTokens: usageTotal(body.usage) };
+      return { text: replyText(workersAiText(output), name), totalTokens: usageTotal(body.usage) };
     },
   };
 }
