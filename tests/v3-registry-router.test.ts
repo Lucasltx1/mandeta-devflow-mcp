@@ -135,6 +135,27 @@ describe("V3 contracts", () => {
     expect(AgentProfileSchema.safeParse(profile).success).toBe(false);
   });
 
+  it("validates checkpoint, resume and collect_artifacts payloads", () => {
+    const artifact = { artifactId: "art-1", mediaType: "text/plain", sizeBytes: 10 };
+    const runScope = { version: 3, projectId: "p", runId: "r" } as const;
+
+    expect(ExecutionGatewaySchemas.checkpoint.response.safeParse({ ...runScope, checkpointId: "c1" }).success).toBe(true);
+    expect(ExecutionGatewaySchemas.resume.request.safeParse(scope).success).toBe(false);
+    expect(ExecutionGatewaySchemas.resume.request.safeParse({ ...scope, checkpointId: "c1" }).success).toBe(true);
+    expect(ExecutionGatewaySchemas.collect_artifacts.response.safeParse({ ...runScope, artifacts: [artifact] }).success).toBe(true);
+    expect(ExecutionGatewaySchemas.collect_artifacts.response.safeParse({ ...runScope, artifacts: [{ ...artifact, mediaType: "not a type" }] }).success).toBe(false);
+    expect(ExecutionGatewaySchemas.collect_artifacts.response.safeParse({ ...runScope, artifacts: Array.from({ length: 101 }, () => artifact) }).success).toBe(false);
+  });
+
+  it("requires non-negative integer usage in a model response", () => {
+    const usage = { inputTokens: 1, outputTokens: 2, costUsdMicros: 3 };
+    const response = { ...scope, modelId: "m", providerId: "p", text: "ok", usage };
+
+    expect(ModelGatewaySchemas.generate.response.safeParse(response).success).toBe(true);
+    expect(ModelGatewaySchemas.generate.response.safeParse({ ...response, usage: { ...usage, costUsdMicros: -1 } }).success).toBe(false);
+    expect(ModelGatewaySchemas.generate.response.safeParse({ ...response, usage: { inputTokens: 1, outputTokens: 2 } }).success).toBe(false);
+  });
+
   it("rejects a model request without messages or with a role outside system/user/assistant", () => {
     const request = { ...scope, modelId: "m", providerId: "p", maxOutputTokens: 1 };
 
@@ -216,18 +237,35 @@ describe("Agent Registry v3", () => {
     expect(agentIds(await discoverAgents(env, slug, { capability: "test" }))).toEqual(["a-agent"]);
   });
 
-  it("hides agents whose provider or worker is disabled", async () => {
+  it("hides an agent while any of its runtime, worker, provider or model is disabled", async () => {
     const { slug, ids, profile } = await seedRegistry();
     await registerAgentProfile(env, profile("a-agent"));
+    const toggles: Record<string, (enabled: boolean) => Promise<void>> = {
+      runtime: (enabled) => registerRuntime(env, { runtimeId: ids.runtime, displayName: "OpenHands", enabled }),
+      worker: (enabled) => registerWorker(env, { workerId: ids.worker, runtimeId: ids.runtime, displayName: "worker 1", enabled }),
+      provider: (enabled) => registerProvider(env, { providerId: ids.provider, displayName: "vLLM", enabled }),
+      model: (enabled) => registerModel(env, { modelId: ids.model, providerId: ids.provider, displayName: "Qwen Coder", enabled }),
+    };
 
-    await registerProvider(env, { providerId: ids.provider, displayName: "vLLM", enabled: false });
-    const withProviderOff = await discoverAgents(env, slug);
-    await registerProvider(env, { providerId: ids.provider, displayName: "vLLM" });
-    await registerWorker(env, { workerId: ids.worker, runtimeId: ids.runtime, displayName: "worker 1", enabled: false });
-    const withWorkerOff = await discoverAgents(env, slug);
+    for (const [component, toggle] of Object.entries(toggles)) {
+      await toggle(false);
+      expect(agentIds(await discoverAgents(env, slug)), `${component} disabled`).toEqual([]);
+      await toggle(true);
+      expect(agentIds(await discoverAgents(env, slug)), `${component} enabled again`).toEqual(["a-agent"]);
+    }
+  });
 
-    expect(withProviderOff).toEqual([]);
-    expect(withWorkerOff).toEqual([]);
+  it("filters discovery by minimum trust level among agents of mixed trust", async () => {
+    const { slug, profile } = await seedRegistry();
+    await registerAgentProfile(env, profile("on-probation"));
+    await registerAgentProfile(env, profile("light-agent"));
+    await registerAgentProfile(env, profile("heavy-agent"));
+    await setAgentTrustLevel(env, { projectId: slug, agentId: "light-agent", trustLevel: "light" }, OPERATOR);
+    await setAgentTrustLevel(env, { projectId: slug, agentId: "heavy-agent", trustLevel: "heavy" }, OPERATOR);
+
+    expect(agentIds(await discoverAgents(env, slug))).toEqual(["heavy-agent", "light-agent", "on-probation"]);
+    expect(agentIds(await discoverAgents(env, slug, { minTrustLevel: "light" }))).toEqual(["heavy-agent", "light-agent"]);
+    expect(agentIds(await discoverAgents(env, slug, { minTrustLevel: "heavy" }))).toEqual(["heavy-agent"]);
   });
 
   it("keeps projects isolated and removes profiles with their project", async () => {
@@ -303,7 +341,9 @@ describe("Agent Router v3", () => {
     return route?.agent.profile.agentId ?? null;
   }
 
-  it("picks the same agent for the same state and breaks score ties by agent id", async () => {
+  // Discovery already returns agents in agent id order, so this cannot tell the router's own
+  // tie-break apart from the registry order; it pins the observable result.
+  it("picks the same agent for the same state, the lower agent id on a score tie", async () => {
     const { request, context } = await seedRouting();
     const router = new AgentRouter();
 
@@ -345,6 +385,47 @@ describe("Agent Router v3", () => {
 
     expect(await routeId(router, request, context({ remainingBudget: { tokens: 50, costUsdMicros: 1_000_000 } }))).toBeNull();
     expect(await routeId(router, request, context({ remainingBudget: { tokens: 10_000, costUsdMicros: 50 } }))).toBeNull();
+  });
+
+  it("caps estimates by the policy limits even when the remaining budget is larger", async () => {
+    const { request, policy, context } = await seedRouting();
+    const router = new AgentRouter();
+
+    expect(await routeId(router, request, context({ policy: { ...policy, maxTokensPerRun: 50 } }))).toBeNull();
+    expect(await routeId(router, request, context({ policy: { ...policy, maxCostUsdMicrosPerRun: 50 } }))).toBeNull();
+  });
+
+  it("refuses a policy that belongs to another project", async () => {
+    const { request, policy, context } = await seedRouting();
+
+    await expect(new AgentRouter().route(env, request, context({ policy: { ...policy, projectId: "other" } }))).rejects.toThrow(withCode("forbidden"));
+  });
+
+  it("skips an agent that has only part of the required capabilities", async () => {
+    const { request, context, profile } = await seedRouting();
+    await registerAgentProfile(env, profile("delta", { capabilities: ["build", "test"] }));
+    const estimates = [
+      { agentId: "alpha", tokens: 1, costUsdMicros: 1, latencyMs: 1 },
+      { agentId: "delta", tokens: 1, costUsdMicros: 1, latencyMs: 1 },
+    ];
+    const permissions = { projectId: request.projectId, capabilities: ["build", "test"] };
+
+    const route = await routeId(new AgentRouter(), { ...request, requiredCapabilities: ["build", "test"] }, context({ permissions, estimates }));
+
+    expect(route).toBe("delta");
+  });
+
+  it("honours the requested minimum trust level", async () => {
+    const { slug, request, context } = await seedRouting();
+    const router = new AgentRouter();
+    const lightOnly = { ...request, minTrustLevel: "light" as const };
+
+    const beforePromotion = await routeId(router, lightOnly, context());
+    await setAgentTrustLevel(env, { projectId: slug, agentId: "beta", trustLevel: "light" }, OPERATOR);
+    const afterPromotion = await routeId(router, lightOnly, context());
+
+    expect(beforePromotion).toBeNull();
+    expect(afterPromotion).toBe("beta");
   });
 
   it("refuses a grant for another project or without the required capability", async () => {
