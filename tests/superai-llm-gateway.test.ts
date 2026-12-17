@@ -2,7 +2,8 @@
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { ServiceError } from "../src/services/errors";
-import { BudgetExceededError, getBudget, nextUtcMidnight, reserveTokens, settleReservation } from "../src/superai/budget";
+import type { Logger } from "../src/logger";
+import { BudgetExceededError, budgetBlock, getBudget, nextUtcMidnight, reserveTokens, settleReservation } from "../src/superai/budget";
 import {
   LlmUnavailableError,
   ProviderError,
@@ -201,6 +202,43 @@ describe("completeChat", () => {
     await completeChat(deps([primary.provider], REQUEST_ESTIMATE), agent, REQUEST);
     await expect(completeChat(deps([primary.provider], REQUEST_ESTIMATE), agent, REQUEST)).rejects.toBeInstanceOf(BudgetExceededError);
     expect(primary.calls).toHaveLength(1);
+  });
+
+  it("alerts once per day when the budget runs out and clears the mark at the reset", async () => {
+    const agent = await registerAgent();
+    const events: { level: string; event: string; fields: unknown }[] = [];
+    const logger: Logger = {
+      debug: () => undefined,
+      info: () => undefined,
+      warn: () => undefined,
+      error: (event, fields) => events.push({ level: "error", event, fields }),
+      child: () => logger,
+    };
+    const primary = scripted("workers-ai", [{ text: "hi", totalTokens: REQUEST_ESTIMATE }]);
+    const limited = { ...deps([primary.provider], REQUEST_ESTIMATE), logger };
+    await completeChat(limited, agent, REQUEST);
+
+    const first = await completeChat(limited, agent, REQUEST).catch((e: unknown) => e);
+    await expect(completeChat(limited, agent, REQUEST)).rejects.toMatchObject({ name: "BudgetExceededError", firstExhaustion: false });
+
+    expect(first).toMatchObject({ name: "BudgetExceededError", reason: "exhausted", firstExhaustion: true, code: "conflict" });
+    expect(events).toEqual([
+      { level: "error", event: "superai.budget.exhausted", fields: { agent, dailyTokenLimit: REQUEST_ESTIMATE, resetsAt: "2026-12-17T00:00:00.000Z" } },
+    ]);
+    expect(await budgetBlock(env.DB, agent, NOW, REQUEST_ESTIMATE)).toBe("exhausted");
+    expect((await getBudget(env.DB, agent, NOW, REQUEST_ESTIMATE)).exhaustedAt).toBe(NOW);
+    const tomorrow = Date.UTC(2026, 11, 17, 0, 0, 1);
+    expect(await budgetBlock(env.DB, agent, tomorrow, REQUEST_ESTIMATE)).toBeNull();
+    expect((await getBudget(env.DB, agent, tomorrow, REQUEST_ESTIMATE)).exhaustedAt).toBeNull();
+  });
+
+  it("reports a manual pause without marking the day as exhausted", async () => {
+    const agent = await registerAgent();
+    await getBudget(env.DB, agent, NOW, 100);
+    await env.DB.prepare("UPDATE agent_budgets SET paused = 1 WHERE agent_id = ?1").bind(agent).run();
+    await expect(reserveTokens(env.DB, agent, 1, NOW, 100)).rejects.toMatchObject({ reason: "paused", firstExhaustion: false });
+    expect(await budgetBlock(env.DB, agent, NOW, 100)).toBe("paused");
+    expect((await getBudget(env.DB, agent, NOW, 100)).exhaustedAt).toBeNull();
   });
 
   it("propagates unexpected errors and still releases the reservation", async () => {

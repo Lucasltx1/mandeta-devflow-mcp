@@ -199,8 +199,8 @@ function renderAgents(agents) {
   }
   el.innerHTML = agents.map((a) => {
     const pct = a.dailyTokenLimit > 0 ? Math.min(100, Math.round((a.tokensUsedToday / a.dailyTokenLimit) * 100)) : 0;
-    const statusClass = a.paused ? "paused" : "ok";
-    const statusLabel = a.paused ? "pausado" : "ativo";
+    const statusClass = a.paused || a.exhausted ? "paused" : "ok";
+    const statusLabel = a.paused ? "pausado" : a.exhausted ? "sem orçamento até 00:00 UTC" : "ativo";
     return '<div class="agent-card">' +
       '<div class="agent-head">' +
       '<strong>' + escapeHtml(a.agentId) + '</strong>' +
@@ -343,15 +343,19 @@ export async function handleSuperAiRoute(
   // API: agents status & budgets
   if (method === "GET" && pathname === "/superai/api/agents/status") {
     const { results } = await env.DB.prepare(
-      "SELECT agent_id, daily_token_limit, tokens_used_today, reset_at, paused FROM agent_budgets ORDER BY agent_id",
+      "SELECT agent_id, daily_token_limit, tokens_used_today, reset_at, paused, exhausted_at FROM agent_budgets ORDER BY agent_id",
     ).all();
+    const now = Date.now();
     const agents = results.map((row) => {
       const r = row as Record<string, unknown>;
+      const resetAt = Number(r.reset_at ?? 0);
       return {
+        // Out of budget for the current UTC day; a past day's mark is cleared on the agent's next call.
+        exhausted: r.exhausted_at !== null && r.exhausted_at !== undefined && resetAt > now,
         agentId: String(r.agent_id),
         dailyTokenLimit: Number(r.daily_token_limit ?? 0),
         tokensUsedToday: Number(r.tokens_used_today ?? 0),
-        resetAt: Number(r.reset_at ?? 0),
+        resetAt,
         paused: Boolean(r.paused),
       };
     });

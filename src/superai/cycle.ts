@@ -13,11 +13,14 @@
  * discarded (learning-drafts.ts, FR 6). This never calls an LLM. Then the reviewer `argus`
  * (reviewer.ts) votes on up to 3 drafts still waiting; with no draft it makes no LLM call. A
  * reviewer failure is logged and never stops Hermes' part of the cycle.
+ * While Hermes is paused by the operator or its daily budget ran out (FR 4), the cycle stops after
+ * the reviewer: no source fetch and no model call until the 00:00 UTC reset.
  * Overlapping runs are skipped: a cycle of the same agent still open for less than
  * IN_FLIGHT_WINDOW_MS means the previous run has not finished.
  */
 import { logger as rootLogger, type Logger } from "../logger";
 import type { MemoryEnv } from "../services/memory";
+import { budgetBlock, type BudgetBlock } from "./budget";
 import { loadSuperAiConfig } from "./config";
 import { DEFAULT_LEARNER, fitMaterial, runIdleLearning, type Completer, type IdleLearningResult, type SkillProposer } from "./hermes";
 import { settleDrafts } from "./learning-drafts";
@@ -48,6 +51,8 @@ export interface CycleDeps {
 
 export type CycleResult =
   | { readonly action: "skipped"; readonly reason: "in_flight" }
+  /** FR 4: the agent is paused by the operator or out of budget until 00:00 UTC; nothing fetched. */
+  | { readonly action: "paused"; readonly reason: BudgetBlock; readonly review: ReviewerResult | null }
   | { readonly action: "task"; readonly cycleId: number; readonly readyTasks: number; readonly review: ReviewerResult | null }
   | {
       readonly action: "learn" | "noop";
@@ -125,6 +130,13 @@ export async function runSuperAiCycle(deps: CycleDeps, agent = DEFAULT_LEARNER):
     });
   } catch (error) {
     log.error("superai.cycle.reviewer_failed", { agent, kind: error instanceof Error ? error.name : "Error" });
+  }
+
+  // The reviewer has its own budget; Hermes' part of the cycle pauses while Hermes cannot spend.
+  const blocked = await budgetBlock(db, agent, now(), config.dailyTokenLimit);
+  if (blocked !== null) {
+    log.warn("superai.cycle.paused", { agent, reason: blocked });
+    return { action: "paused", reason: blocked, review };
   }
 
   const pre = await precheck({ db, ...(deps.fetcher === undefined ? {} : { fetcher: deps.fetcher }), now }, agent);

@@ -14,7 +14,7 @@
  */
 import type { Logger } from "../logger";
 import { invalid, reqInt } from "../services/errors";
-import { reserveTokens, settleReservation } from "./budget";
+import { BudgetExceededError, nextUtcMidnight, reserveTokens, settleReservation, type Reservation } from "./budget";
 import { loadSuperAiConfig, requireProviderKey, type FallbackProvider, type SuperAiEnv } from "./config";
 
 export const WORKERS_AI_MODEL = "@cf/meta/llama-3.1-8b-instruct";
@@ -270,7 +270,20 @@ export async function completeChat(deps: GatewayDeps, agent: unknown, input: unk
   if (deps.providers.length === 0) throw new LlmUnavailableError([]);
   const now = deps.now ?? Date.now;
   const timeoutMs = reqInt(deps.timeoutMs ?? DEFAULT_TIMEOUT_MS, "timeoutMs", 1, 300_000);
-  const reservation = await reserveTokens(deps.db, agent, estimateTokens(request), now(), deps.dailyTokenLimit);
+  let reservation: Reservation;
+  try {
+    reservation = await reserveTokens(deps.db, agent, estimateTokens(request), now(), deps.dailyTokenLimit);
+  } catch (error) {
+    if (error instanceof BudgetExceededError && error.firstExhaustion) {
+      // FR 4 alert: once per agent and UTC day; the cron pauses the agent until the reset.
+      deps.logger?.error("superai.budget.exhausted", {
+        agent: error.agent,
+        dailyTokenLimit: deps.dailyTokenLimit,
+        resetsAt: new Date(nextUtcMidnight(now())).toISOString(),
+      });
+    }
+    throw error;
+  }
   const attempts: { provider: string; status: number | null; retryable: boolean }[] = [];
   let usedTokens = 0;
   try {
