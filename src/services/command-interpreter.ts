@@ -41,11 +41,12 @@ export type CommandEnv = MemoryEnv & IndexingEnv & { readonly INDEX_QUEUE: Queue
 const SENSITIVE_ACTIONS = new Set<CommandIntent["action"]>(["reassign_agent", "rebalance"]);
 export const isSensitive = (intent: CommandIntent): boolean => SENSITIVE_ACTIONS.has(intent.action);
 /**
- * Author recorded when `command` runs without `agent` (a human at the operator credential). The dot
- * keeps it a valid agent id for `memories.author_agent` but outside AGENT_FAMILY_RE (src/auth.ts), so
- * no MCP_AGENT_TOKENS family can ever share this authorship. Rows written before it carry "user".
+ * Author recorded when `command` runs without `agent` (a human at the operator credential). It is a
+ * valid agent id for `memories.author_agent`, but its family part (agentFamily, src/services/tiers.ts)
+ * has an uppercase letter that AGENT_FAMILY_RE (src/auth.ts) rejects: no MCP_AGENT_TOKENS family owns
+ * it, so accessDenial refuses it to every agent credential. Rows written before it carry "user".
  */
-export const HUMAN_AUTHOR = "human.operator";
+export const HUMAN_AUTHOR = "Operator";
 
 /** Actions that mirror operator-only tools (src/mcp/access.ts); agent credentials cannot run them. */
 const OPERATOR_ACTIONS = new Set<CommandIntent["action"]>(["set_quota", "reassign_agent", "rebalance", "reindex"]);

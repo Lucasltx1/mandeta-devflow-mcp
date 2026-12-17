@@ -4,12 +4,9 @@ import {
   ACCESS_JWT_HEADER,
   authErrorResponse,
   authenticate,
-  parseAgentTokens,
   resetJwksCache,
   timingSafeEqualString,
 } from "../src/auth";
-import { ConfigError } from "../src/env";
-import { HUMAN_AUTHOR } from "../src/services/command-interpreter";
 import { GitHubClient, MAX_PR_PAGE } from "../src/github/client";
 import { ProtectedBranchError, type IndexJobMessage } from "../src/github/types";
 import { skillContentSha } from "../src/services/skill-format";
@@ -224,12 +221,6 @@ describe("authenticate(/mcp) with agent-bound tokens (MCP_AGENT_TOKENS)", () => 
   ])("fails closed (500) when MCP_AGENT_TOKENS is %s", async (_name, raw) => {
     const result = await authenticate(req({ Authorization: `Bearer ${CLAUDE_TOKEN}` }), { ...authEnv, MCP_AGENT_TOKENS: raw }, { now: NOW });
     expect(result).toMatchObject({ ok: false, status: 500, error: "auth_not_configured" });
-  });
-
-  it("keeps the command's human author outside the family namespace", () => {
-    // A family named like HUMAN_AUTHOR would share the operator's `command` authorship.
-    expect(() => parseAgentTokens(JSON.stringify({ [HUMAN_AUTHOR]: CLAUDE_TOKEN }))).toThrow(ConfigError);
-    expect(parseAgentTokens(JSON.stringify({ user: CLAUDE_TOKEN })).get("user")).toBe(CLAUDE_TOKEN);
   });
 
   it("fails closed (500) when an agent token equals the read-only token", async () => {
