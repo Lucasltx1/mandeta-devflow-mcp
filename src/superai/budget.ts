@@ -15,10 +15,15 @@ export const MAX_RESERVATION = 1_000_000;
 /** First instant of the next UTC day after `now`. */
 export const nextUtcMidnight = (now: number): number => (Math.floor(now / DAY_MS) + 1) * DAY_MS;
 
+export type BudgetBlock = "exhausted" | "paused";
+
 export class BudgetExceededError extends ServiceError {
+  override readonly name = "BudgetExceededError";
   constructor(
     readonly agent: string,
-    reason: "exhausted" | "paused",
+    readonly reason: BudgetBlock,
+    /** True only for the first refusal of the day for lack of budget: the one to alert on. */
+    readonly firstExhaustion = false,
   ) {
     super(
       "conflict",
@@ -45,7 +50,7 @@ function prepareDay(db: D1Database, agent: string, now: number, defaultLimit: nu
       .prepare("INSERT OR IGNORE INTO agent_budgets (agent_id, daily_token_limit, reset_at) VALUES (?1, ?2, ?3)")
       .bind(agent, defaultLimit, nextUtcMidnight(now)),
     db
-      .prepare("UPDATE agent_budgets SET tokens_used_today = 0, reset_at = ?2 WHERE agent_id = ?1 AND reset_at <= ?3")
+      .prepare("UPDATE agent_budgets SET tokens_used_today = 0, exhausted_at = NULL, reset_at = ?2 WHERE agent_id = ?1 AND reset_at <= ?3")
       .bind(agent, nextUtcMidnight(now), now),
   ];
 }
@@ -94,7 +99,23 @@ export async function reserveTokens(
   ]);
   if ((results[2]?.results.length ?? 0) === 1) return Object.freeze({ agentId: id, tokens: amount });
   const paused = (results[3]?.results[0] as { paused?: unknown } | undefined)?.paused === 1;
-  throw new BudgetExceededError(id, paused ? "paused" : "exhausted");
+  if (paused) throw new BudgetExceededError(id, "paused");
+  // Marks the day as exhausted; only the caller that sets the mark reports the first exhaustion.
+  const marked = await db
+    .prepare("UPDATE agent_budgets SET exhausted_at = ?2 WHERE agent_id = ?1 AND exhausted_at IS NULL RETURNING agent_id")
+    .bind(id, now)
+    .first();
+  throw new BudgetExceededError(id, "exhausted", marked !== null);
+}
+
+/**
+ * Why `agent` must not spend tokens now, or null: paused by the operator, or out of budget for the
+ * rest of the UTC day (a reservation was refused). The cron checks it to pause the agent's cycle.
+ */
+export async function budgetBlock(db: D1Database, agent: unknown, now: number, defaultLimit: number): Promise<BudgetBlock | null> {
+  const budget = await getBudget(db, agent, now, defaultLimit);
+  if (budget.paused) return "paused";
+  return budget.exhaustedAt === null ? null : "exhausted";
 }
 
 /**

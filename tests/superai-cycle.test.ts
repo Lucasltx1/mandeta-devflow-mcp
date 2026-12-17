@@ -234,10 +234,37 @@ describe("runSuperAiCycle", () => {
     const web = fakeWeb({ [source.url]: () => new Response("new docs") });
     const llm = fakeProvider();
     const result = await runSuperAiCycle({ env, providers: [llm.provider], fetcher: web.fetcher, now: () => NOW }, agent);
-    // BudgetExceededError is a ServiceError("conflict") and keeps that name.
-    expect(result).toMatchObject({ action: "learn", scout: { failed: [{ sourceId: source.id, reason: "ServiceError" }] } });
+    expect(result).toMatchObject({ action: "learn", scout: { failed: [{ sourceId: source.id, reason: "BudgetExceededError" }] } });
     expect(llm.calls).toHaveLength(0);
     expect((await db.prepare("SELECT last_hash FROM external_sources WHERE id = ?1").bind(source.id).first())?.last_hash).toBeNull();
+
+    // FR 4: the agent is now paused until 00:00 UTC; the next cycles fetch nothing.
+    const paused = await runSuperAiCycle({ env, providers: [llm.provider], fetcher: web.fetcher, now: () => NOW + 31 * 60_000 }, agent);
+    expect(paused).toMatchObject({ action: "paused", reason: "exhausted" });
+    expect(web.calls).toHaveLength(1);
+    expect(llm.calls).toHaveLength(0);
+
+    // After the reset (and with budget to spend) the source is fetched and learned again.
+    const nextDay = Date.UTC(2026, 11, 17, 0, 1);
+    const { env: funded } = { env: { ...env, SUPER_AI_DAILY_TOKEN_LIMIT: "200000" } as CycleEnv };
+    const resumed = await runSuperAiCycle({ env: funded, providers: [llm.provider], fetcher: web.fetcher, now: () => nextDay }, agent);
+    expect(resumed.action).toBe("learn");
+    expect(web.calls).toHaveLength(2);
+  });
+
+  it("pauses an agent the operator paused, before fetching any source", async () => {
+    const { env, agent } = await setup();
+    await db.prepare("INSERT INTO agent_budgets (agent_id, daily_token_limit, reset_at, paused) VALUES (?1, 1000, ?2, 1)").bind(agent, NOW + 1).run();
+    const source = await addExternalSource(db, { name: "Docs", url: `https://${uniqueSlug("docs")}.example.com/d`, kind: "docs" });
+    const web = fakeWeb({ [source.url]: () => new Response("new docs") });
+    const llm = fakeProvider();
+    expect(await runSuperAiCycle({ env, providers: [llm.provider], fetcher: web.fetcher, now: () => NOW }, agent)).toMatchObject({
+      action: "paused",
+      reason: "paused",
+    });
+    expect(web.calls).toHaveLength(0);
+    expect(llm.calls).toHaveLength(0);
+    expect((await cycles(agent)).results).toHaveLength(0);
   });
 
   it("records a noop and keeps the source when no provider answers the Scout", async () => {

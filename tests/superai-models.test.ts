@@ -52,11 +52,14 @@ describe("agent budgets", () => {
 
   it("applies defaults and freezes the result", () => {
     const budget = parseAgentBudget({ agentId: "codex:tests", dailyTokenLimit: 1, resetAt: NOW });
-    expect(budget).toEqual({ agentId: "codex:tests", dailyTokenLimit: 1, tokensUsedToday: 0, resetAt: NOW, paused: false });
+    expect(budget).toEqual({ agentId: "codex:tests", dailyTokenLimit: 1, tokensUsedToday: 0, resetAt: NOW, paused: false, exhaustedAt: null });
     expect(Object.isFrozen(budget)).toBe(true);
+    expect(parseAgentBudget({ agentId: "hermes", dailyTokenLimit: 1, resetAt: NOW, exhaustedAt: NOW }).exhaustedAt).toBe(NOW);
   });
 
   it.each([
+    [{ agentId: "hermes", dailyTokenLimit: 1, resetAt: NOW, exhaustedAt: -1 }, /exhaustedAt/],
+    [{ agentId: "hermes", dailyTokenLimit: 1, resetAt: NOW, exhaustedAt: "x" }, /exhaustedAt/],
     [{ agentId: "", dailyTokenLimit: 1, resetAt: NOW }, /agentId/],
     [{ agentId: "a b", dailyTokenLimit: 1, resetAt: NOW }, /agentId/],
     [{ agentId: "x".repeat(101), dailyTokenLimit: 1, resetAt: NOW }, /agentId/],

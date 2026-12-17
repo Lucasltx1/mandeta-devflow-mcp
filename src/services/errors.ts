@@ -15,7 +15,7 @@ export const SERVICE_ERROR_STATUS: Readonly<Record<ServiceErrorCode, number>> = 
 };
 
 export class ServiceError extends Error {
-  override readonly name = "ServiceError";
+  override readonly name: string = "ServiceError";
   constructor(
     readonly code: ServiceErrorCode,
     message: string,
