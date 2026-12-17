@@ -737,8 +737,11 @@ describe("/mcp operator acting for an agent family (on_behalf)", () => {
       const events = spy.mock.calls.map(([line]) => JSON.parse(String(line)) as Record<string, unknown>);
       const recorded = events.find((e) => e.event === "mcp.operator_action" && e.tool === "command");
       expect(recorded).toBeDefined();
-      expect(recorded?.project).toBeNull();
-      expect(events.find((e) => e.event === "mcp.operator_action_scope" && e.id === recorded?.id)).toEqual(expect.objectContaining({ project: null }));
+      expect(recorded).not.toHaveProperty("project"); // logs carry ids only, never a slug
+      expect(recorded?.projectId).toBeNull();
+      const scope = events.find((e) => e.event === "mcp.operator_action_scope" && e.id === recorded?.id);
+      expect(scope).toEqual(expect.objectContaining({ projectId: null }));
+      expect(scope).not.toHaveProperty("project");
 
       spy.mockClear();
       const pasted = "NOT-a-slug pasted-secret-0123456789abcdef";
@@ -749,7 +752,8 @@ describe("/mcp operator acting for an agent family (on_behalf)", () => {
       spy.mockClear();
       await rawTool("command", { text: "salva pitfall: slug bom", project_slug: `  ${slug}  `, agent: "claude", on_behalf: true, on_behalf_reason: "log" });
       const scoped = spy.mock.calls.map(([line]) => JSON.parse(String(line)) as Record<string, unknown>).find((e) => e.event === "mcp.operator_action_scope");
-      expect(scoped).toEqual(expect.objectContaining({ project: slug }));
+      expect(scoped).toEqual(expect.objectContaining({ projectId: expect.any(Number) }));
+      expect(JSON.stringify(scoped)).not.toContain(slug);
     } finally {
       spy.mockRestore();
     }
@@ -759,6 +763,20 @@ describe("/mcp operator acting for an agent family (on_behalf)", () => {
     const out = await rawTool("command", { text: "o que falta fazer?", on_behalf: true, on_behalf_reason: "x" });
     expect(out.isError).toBe(true);
     expect(out.text).toMatch(/^forbidden: on_behalf applies only to calls that name an agent/);
+  });
+
+  it("never logs a project_slug, even one shaped like a slug that is really a pasted token", async () => {
+    const pasted = "abc-0123456789abcdef0123456789abcdef0123"; // valid slug format, no such project
+    const spy = vi.spyOn(console, "info");
+    try {
+      await rawTool("claim_task", { project_slug: pasted, task: 1, agent: "claude", on_behalf: true, on_behalf_reason: "log" });
+      await rawTool("command", { text: "salva pitfall: projeto inexistente", project_slug: pasted, agent: "claude", on_behalf: true, on_behalf_reason: "log" });
+      const lines = spy.mock.calls.map(([line]) => String(line));
+      expect(lines.some((line) => line.includes("mcp.operator_action"))).toBe(true);
+      expect(lines.join("\n")).not.toContain(pasted);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("lists actions without a project, with the operator tool only", async () => {

@@ -26,7 +26,6 @@ import { agentWriteDenial } from "./agent-guards";
 import { backfillMemoryVectors, queryMemory, saveMemory } from "../services/memory";
 import {
   ON_BEHALF_REASON_MAX,
-  auditProjectSlug,
   checkActingAgents,
   listOperatorActions,
   markOperatorAction,
@@ -118,7 +117,7 @@ function operatorRegistrar(server: McpServer, env: AppEnv): Pick<McpServer, "reg
           const bearers = configuredBearers(env);
           checkActingAgents(input, ACTING_AGENT_ARGS[name] ?? [], bearers);
           reason = withoutConfiguredBearer(normalizeReason(input.on_behalf_reason), input.on_behalf_reason, bearers);
-          actionId = await recordOperatorAction(env, {
+          const recorded = await recordOperatorAction(env, {
             // command decides its project only after interpreting the text; it reports it via onScope.
             projectSlug: name === "command" ? null : input.project_slug,
             task: input.task,
@@ -126,14 +125,11 @@ function operatorRegistrar(server: McpServer, env: AppEnv): Pick<McpServer, "reg
             actingAgent: agentName,
             reason,
           });
-          // The reason stays in D1 (it may name people); the log carries the identifiers only.
+          actionId = recorded.id;
+          // The reason stays in D1 (it may name people). The log carries ids only, never the
+          // project_slug as given: a pasted token can be shaped like a valid slug.
           // command settles its project later: logged by its onScope as mcp.operator_action_scope.
-          log.info("mcp.operator_action", {
-            id: actionId,
-            tool: name,
-            actingAgent: agentName,
-            project: name === "command" ? null : auditProjectSlug(input.project_slug),
-          });
+          log.info("mcp.operator_action", { id: actionId, tool: name, actingAgent: agentName, projectId: recorded.projectId });
         }
       } catch (error) {
         return toolError(error);
@@ -328,8 +324,8 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
         ? {
             operator,
             onScope: async (slug: string | null) => {
-              await setOperatorActionProject(env, actionId, slug);
-              log.info("mcp.operator_action_scope", { id: actionId, tool: "command", project: slug });
+              const projectId = await setOperatorActionProject(env, actionId, slug);
+              log.info("mcp.operator_action_scope", { id: actionId, tool: "command", projectId });
             },
           }
         : { operator };

@@ -57,8 +57,11 @@ async function projectIdOf(env: Env, value: unknown): Promise<number | null> {
  * `command` decides its project only after interpreting the text (src/services/command-interpreter.ts):
  * it calls this, before running, with the scope it will run with (null for global actions).
  */
-export async function setOperatorActionProject(env: Env, id: number, slug: string | null): Promise<void> {
-  await env.DB.prepare("UPDATE operator_actions SET project_id = ? WHERE id = ?").bind(await projectIdOf(env, slug), id).run();
+/** Returns the resolved project id (null when none applies or it does not exist): logs carry ids, never slugs. */
+export async function setOperatorActionProject(env: Env, id: number, slug: string | null): Promise<number | null> {
+  const projectId = await projectIdOf(env, slug);
+  await env.DB.prepare("UPDATE operator_actions SET project_id = ? WHERE id = ?").bind(projectId, id).run();
+  return projectId;
 }
 
 /**
@@ -92,7 +95,7 @@ export function checkActingAgents(input: Readonly<Record<string, unknown>>, fiel
 export async function recordOperatorAction(
   env: Env,
   action: { projectSlug: unknown; task: unknown; tool: string; actingAgent: string; reason: string },
-): Promise<number> {
+): Promise<{ readonly id: number; readonly projectId: number | null }> {
   const projectId = await projectIdOf(env, action.projectSlug);
   const task = typeof action.task === "number" && Number.isSafeInteger(action.task) && action.task > 0 ? action.task : null;
   const row = await env.DB.prepare(
@@ -100,7 +103,7 @@ export async function recordOperatorAction(
      VALUES (?, ?, ?, ?, ?, ?) RETURNING id`,
   ).bind(projectId, task, action.tool, action.actingAgent, action.reason, Date.now()).first<{ id: number }>();
   if (row === null) throw new Error("operator action was not recorded");
-  return row.id;
+  return { id: row.id, projectId };
 }
 
 export async function markOperatorAction(env: Env, id: number, succeeded: boolean): Promise<void> {
