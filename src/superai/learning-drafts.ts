@@ -243,6 +243,28 @@ export async function listAwaitingRevision(db: D1Database, authorAgent: string, 
 }
 
 /**
+ * The author gives up a draft waiting for its revision: it is discarded and its loop closed as
+ * rejected, in one transaction. Returns false when the draft was no longer waiting.
+ */
+export async function withdrawDraft(db: D1Database, draftId: number, now: number): Promise<boolean> {
+  const [discarded] = await db.batch([
+    db
+      .prepare(
+        `UPDATE learning_drafts SET status = 'discarded', awaiting_revision = 0, updated_at = ?2
+         WHERE id = ?1 AND status = 'pending' AND awaiting_revision = 1 RETURNING id`,
+      )
+      .bind(draftId, now),
+    db
+      .prepare(
+        `UPDATE review_loops SET status = 'rejected', updated_at = ?2
+         WHERE id = (SELECT review_loop_id FROM learning_drafts WHERE id = ?1 AND status = 'discarded') AND status = 'pending'`,
+      )
+      .bind(draftId, now),
+  ]);
+  return (discarded?.results.length ?? 0) === 1;
+}
+
+/**
  * Ends the wait for a revision: with `revised`, replaces title and payload with the new version;
  * without, keeps the draft as it is (the author could not revise it) so the review goes on.
  * Returns false when the draft is no longer waiting (closed or revised meanwhile).

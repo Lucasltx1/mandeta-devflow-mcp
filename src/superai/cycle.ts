@@ -145,7 +145,7 @@ export async function runSuperAiCycle(deps: CycleDeps, agent = DEFAULT_LEARNER):
   const complete = gatewayCompleter(deps, providers, config.dailyTokenLimit, log);
   // Drafts the reviewer sent back are revised before new learning, so the next round sees them.
   const revision = await reviseDrafts({ env: deps.env, complete, logger: log, now }, agent);
-  if (revision.revised + revision.kept > 0 || revision.stopped !== null) log.info("superai.cycle.drafts_revised", { agent, ...revision });
+  if (revision.revised + revision.kept + revision.withdrawn > 0 || revision.stopped !== null) log.info("superai.cycle.drafts_revised", { agent, ...revision });
 
   const pre = await precheck({ db, ...(deps.fetcher === undefined ? {} : { fetcher: deps.fetcher }), now }, agent);
   if (pre.failures.length > 0) log.warn("superai.cycle.source_failures", { agent, failures: pre.failures });
