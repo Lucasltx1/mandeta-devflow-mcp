@@ -154,13 +154,24 @@ function operatorRegistrar(server: McpServer, env: AppEnv): Pick<McpServer, "reg
         await mark(false);
         throw error;
       }
-      await mark(result.isError !== true);
+      await mark(result.isError !== true && !(name === "command" && commandDidNotRun(result)));
       return result;
     };
   };
   const registerTool = (name: string, config: unknown, cb: ToolCallback) =>
     server.registerTool(name, withOnBehalfSchema(name, config) as never, wrap(name, cb) as never);
   return { registerTool: registerTool as unknown as McpServer["registerTool"] };
+}
+
+/** A command that was not understood answers without error but ran nothing: audited as not succeeded. */
+function commandDidNotRun(result: ToolResult): boolean {
+  const first = result.content[0];
+  if (first === undefined || first.type !== "text") return false;
+  try {
+    return (JSON.parse(first.text) as { status?: unknown } | null)?.status === "unknown";
+  } catch {
+    return false;
+  }
 }
 
 /**

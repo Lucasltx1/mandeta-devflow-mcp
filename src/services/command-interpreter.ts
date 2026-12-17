@@ -286,7 +286,8 @@ const OPTIONAL_PROJECT_ACTIONS = new Set<CommandIntent["action"]>(["reassign_age
 
 /** The project an intent runs on, decided once and used for both the audit (onScope) and the run. */
 async function intentScope(env: CommandEnv, intent: CommandIntent, slug: unknown): Promise<string | null> {
-  if (PROJECT_ACTIONS.has(intent.action)) return resolveProject(env, slug);
+  // projectSlug validates the format, so free text pasted into project_slug never reaches onScope (and its log).
+  if (PROJECT_ACTIONS.has(intent.action)) return projectSlug(await resolveProject(env, slug));
   if (OPTIONAL_PROJECT_ACTIONS.has(intent.action) && slug !== undefined) return projectSlug(slug);
   return null;
 }

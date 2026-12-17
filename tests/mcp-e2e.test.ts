@@ -686,7 +686,7 @@ describe("/mcp operator acting for an agent family (on_behalf)", () => {
     expect(await last()).toEqual(expect.objectContaining({ tool: "command", project: null })); // reindex is global
 
     await rawTool("command", { text: "faça um bolo", project_slug: slug, agent: "codex", ...behalf });
-    expect(await last()).toEqual(expect.objectContaining({ tool: "command", project: null })); // nothing ran
+    expect(await last()).toEqual(expect.objectContaining({ tool: "command", project: null, succeeded: false })); // nothing ran
 
     await rawTool("command", { text: "salva pitfall: escopo do command", project_slug: `  ${slug}  `, agent: "claude", ...behalf });
     expect(await last()).toEqual(expect.objectContaining({ tool: "command", project: slug }));
@@ -717,6 +717,17 @@ describe("/mcp operator acting for an agent family (on_behalf)", () => {
       expect(recorded).toBeDefined();
       expect(recorded?.project).toBeNull();
       expect(events.find((e) => e.event === "mcp.operator_action_scope" && e.id === recorded?.id)).toEqual(expect.objectContaining({ project: null }));
+
+      spy.mockClear();
+      const pasted = "NOT-a-slug pasted-secret-0123456789abcdef";
+      const bad = await rawTool("command", { text: "salva pitfall: slug ruim", project_slug: pasted, agent: "claude", on_behalf: true, on_behalf_reason: "log" });
+      expect(bad.isError).toBe(true);
+      expect(spy.mock.calls.map(([line]) => String(line)).join("\n")).not.toContain("pasted-secret");
+
+      spy.mockClear();
+      await rawTool("command", { text: "salva pitfall: slug bom", project_slug: `  ${slug}  `, agent: "claude", on_behalf: true, on_behalf_reason: "log" });
+      const scoped = spy.mock.calls.map(([line]) => JSON.parse(String(line)) as Record<string, unknown>).find((e) => e.event === "mcp.operator_action_scope");
+      expect(scoped).toEqual(expect.objectContaining({ project: slug }));
     } finally {
       spy.mockRestore();
     }

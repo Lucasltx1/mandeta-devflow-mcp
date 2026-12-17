@@ -319,12 +319,24 @@ interface BearerSecrets {
 }
 
 /**
- * Every configured bearer value (operator, read-only, agents), so free text can be checked for a
- * pasted token. Callers must never log or echo the values.
+ * Every bearer value that is set (operator, read-only, agents), so free text can be checked for a
+ * pasted token. Unlike loadBearerSecrets it never throws: an Access-only install (no
+ * MCP_AUTH_TOKEN) or a malformed MCP_AGENT_TOKENS must not break operator calls authenticated
+ * another way. Callers must never log or echo the values.
  */
 export function configuredBearers(env: AuthEnv): readonly string[] {
-  const { operator, readOnly, agents } = loadBearerSecrets(env);
-  return [operator, ...(readOnly === null ? [] : [readOnly]), ...agents.values()];
+  const found = [env.MCP_AUTH_TOKEN, env.MCP_READ_ONLY_TOKEN].filter((v): v is string => typeof v === "string" && v !== "");
+  if (typeof env.MCP_AGENT_TOKENS === "string") {
+    try {
+      const parsed: unknown = JSON.parse(env.MCP_AGENT_TOKENS);
+      if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+        for (const value of Object.values(parsed)) if (typeof value === "string" && value !== "") found.push(value);
+      }
+    } catch {
+      // Malformed: bearer auth already answers 500 auth_not_configured; nothing to collect here.
+    }
+  }
+  return found;
 }
 
 /** Loads every bearer secret and fails closed unless all of them are distinct. */
