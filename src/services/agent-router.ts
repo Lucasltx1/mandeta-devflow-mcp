@@ -175,6 +175,8 @@ export class AgentRouter {
       if (circuit.state === "half-open") {
         const completedAt = this.now();
         if (outcome === "success" && completedAt < circuit.expiresAt) this.circuits.delete(key);
+        // A cancelled probe says nothing about the provider: free the probe slot without a new cooldown.
+        else if (outcome === "cancelled") this.circuits.set(key, { state: "open", retryAt: completedAt });
         else this.circuits.set(key, { state: "open", retryAt: completedAt + this.config.cooldownMs });
         return;
       }
