@@ -2,11 +2,13 @@
 import { env as workerEnv } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { saveMemory } from "../src/services/memory";
+import { MAX_MESSAGE_CHARS } from "../src/superai/llm-gateway";
 import { MAX_SOURCES_PER_CYCLE } from "../src/superai/precheck";
 import {
   DEFAULT_LEARNER,
   MAX_MATERIAL_ITEMS,
   buildPrompt,
+  fitMaterial,
   parseMaterial,
   parseReply,
   runIdleLearning,
@@ -243,6 +245,29 @@ describe("prompt and parsing", () => {
     // Regression: 11 relevant sources used to exceed a cap of 10 and fail every cycle.
     expect(MAX_MATERIAL_ITEMS).toBeGreaterThanOrEqual(MAX_SOURCES_PER_CYCLE);
     expect(MAX_MATERIAL_ITEMS).toBe(20);
+  });
+
+  it("splits material so one prompt stays within the gateway message limit", () => {
+    const big = (i: number) => ({ title: `Release ${i} ${"t".repeat(180)}`, content: "s".repeat(1500), sourceUrl: `https://example.com/${i}` });
+    const material = Array.from({ length: MAX_MATERIAL_ITEMS }, (_, i) => big(i));
+    const { fits, deferred } = fitMaterial(material);
+    expect(fits.length).toBeGreaterThan(0);
+    expect(deferred.length).toBeGreaterThan(0);
+    expect([...fits, ...deferred]).toEqual(material);
+    // Worst case: the memory context is full too.
+    const prompt = buildPrompt(fits, "c".repeat(3_000));
+    expect(prompt.messages[1]?.content.length).toBeLessThanOrEqual(MAX_MESSAGE_CHARS);
+    expect(fitMaterial(MATERIAL).deferred).toEqual([]);
+  });
+
+  it("refuses material that would not fit one prompt", async () => {
+    const { h, slug, agent } = await setup();
+    const llm = fakeComplete({ learnings: [] });
+    const big = Array.from({ length: MAX_MATERIAL_ITEMS }, (_, i) => ({ title: `R ${i}`, content: "s".repeat(4_000) }));
+    await expect(runIdleLearning({ env: h.env, complete: llm.complete, now: () => NOW }, { projectSlug: slug, agentId: agent, material: big })).rejects.toThrow(
+      /fitMaterial/,
+    );
+    expect(llm.calls).toHaveLength(0);
   });
 
   it("validates material", () => {
