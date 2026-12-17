@@ -8,7 +8,7 @@ import type { Principal } from "../auth";
 import type { AppEnv } from "../env";
 import { logger } from "../logger";
 import { ServiceError } from "../services/errors";
-import { githubSkillProposer, settleDraft } from "./learning-drafts";
+import { githubSkillProposer, listDraftHistory, settleDraft } from "./learning-drafts";
 import { reviewLoopFromRow } from "./models";
 import { listEscalated } from "./review-loop";
 import { addExternalSource } from "./scout";
@@ -97,6 +97,13 @@ export const PANEL_HTML = `<!doctype html>
     </section>
 
     <section class="card">
+      <h2>Revisões &amp; Feedback</h2>
+      <div id="drafts-list" class="list">
+        <div class="skeleton">Carregando rascunhos...</div>
+      </div>
+    </section>
+
+    <section class="card">
       <h2>Feed de Aprendizado 24h</h2>
       <div id="cycles-list" class="list">
         <div class="skeleton">Carregando histórico...</div>
@@ -159,6 +166,14 @@ h1 { margin: 0; font-size: 1.25rem; }
 .btn.err { background: var(--err); }
 .banner { padding: 12px 16px; border-radius: 8px; background: rgba(239,68,68,0.15); border: 1px solid var(--err); color: var(--text); }
 .hidden { display: none; }
+.draft { display: block; }
+.draft-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+.excerpt { margin: 6px 0 0; }
+.badge.warn { background: rgba(245,158,11,0.15); color: var(--warn); }
+.badge.info { background: rgba(59,130,246,0.15); color: var(--accent); }
+.feedback { list-style: none; margin: 10px 0 0; padding: 0 0 0 12px; border-left: 2px solid var(--border); display: grid; gap: 6px; }
+.feedback .verdict-ok { color: var(--ok); font-weight: 600; }
+.feedback .verdict-changes { color: var(--warn); font-weight: 600; }
 .skeleton, .empty { color: var(--muted); padding: 12px 0; font-size: 0.9rem; }
 `;
 
@@ -248,6 +263,54 @@ function renderCycles(cycles) {
   }).join("");
 }
 
+const DRAFT_STATES = {
+  awaiting: ["warn", "aguardando o autor revisar"],
+  reviewing: ["info", "em revisão"],
+  escalated: ["paused", "escalado ao operador"],
+  promoted: ["ok", "promovido"],
+  discarded: ["paused", "descartado"],
+};
+
+function draftState(d) {
+  if (d.status === "promoted") return DRAFT_STATES.promoted;
+  if (d.status === "discarded") return DRAFT_STATES.discarded;
+  if (d.loopStatus === "escalated") return DRAFT_STATES.escalated;
+  if (d.awaitingRevision) return DRAFT_STATES.awaiting;
+  return DRAFT_STATES.reviewing;
+}
+
+function renderFeedback(list) {
+  if (!list || list.length === 0) return '<div class="muted">Sem veredito ainda.</div>';
+  return '<ul class="feedback">' + list.map((f) => {
+    const ok = f.verdict === "approved";
+    return '<li><span class="' + (ok ? "verdict-ok" : "verdict-changes") + '">' +
+      (ok ? "Aprovado" : "Pediu mudanças") + '</span> ' +
+      '<span class="muted">rodada ' + escapeHtml(f.round) + ' · ' + escapeHtml(f.reviewer) + '</span>' +
+      '<div>' + escapeHtml(f.feedback || "(sem motivo)") + '</div></li>';
+  }).join("") + '</ul>';
+}
+
+function renderDrafts(drafts) {
+  const el = document.getElementById("drafts-list");
+  if (!drafts || drafts.length === 0) {
+    el.innerHTML = '<div class="empty">Nenhum rascunho de aprendizado ainda.</div>';
+    return;
+  }
+  el.innerHTML = drafts.map((d) => {
+    const state = draftState(d);
+    const meta = escapeHtml(d.kind) + ' #' + escapeHtml(d.id) + ' · ' + escapeHtml(d.authorAgent) +
+      ' · rodada ' + escapeHtml(d.round) + '/' + escapeHtml(d.maxRounds) +
+      ' · versão ' + escapeHtml(d.revision + 1) + (d.promotedRef ? ' · ' + escapeHtml(d.promotedRef) : '');
+    return '<div class="item draft">' +
+      '<div class="draft-head"><div><strong>' + escapeHtml(d.title) + '</strong>' +
+      '<div class="muted">' + meta + '</div></div>' +
+      '<span class="badge ' + state[0] + '">' + escapeHtml(state[1]) + '</span></div>' +
+      (d.excerpt ? '<p class="muted excerpt">' + escapeHtml(d.excerpt) + '</p>' : '') +
+      renderFeedback(d.feedback) +
+      '</div>';
+  }).join("");
+}
+
 async function decide(id, decision) {
   try {
     await fetchJson("/superai/api/learning/review/" + encodeURIComponent(id), {
@@ -264,12 +327,14 @@ async function decide(id, decision) {
 async function loadAll() {
   showError(null);
   try {
-    const [status, history] = await Promise.all([
+    const [status, history, drafts] = await Promise.all([
       fetchJson("/superai/api/agents/status"),
       fetchJson("/superai/api/learning/history"),
+      fetchJson("/superai/api/learning/drafts"),
     ]);
     renderAgents(status.agents);
     renderEscalations(history.escalations);
+    renderDrafts(drafts.drafts);
     renderCycles(history.cycles);
   } catch (err) {
     showError(err.message);
@@ -369,6 +434,12 @@ export async function handleSuperAiRoute(
     ).all();
     const escalations = await listEscalated(env.DB, 50);
     return jsonResponse({ success: true, data: { cycles, escalations }, error: null });
+  }
+
+  // API: recent learning drafts with every verdict and its reason (feedback between rounds)
+  if (method === "GET" && pathname === "/superai/api/learning/drafts") {
+    const drafts = await listDraftHistory(env.DB, 30);
+    return jsonResponse({ success: true, data: { drafts }, error: null });
   }
 
   // API: operator approval/rejection of escalated review loop
