@@ -136,6 +136,85 @@ export async function listFeedback(db: D1Database, draftId: number): Promise<Dra
   return results.map((row) => Object.freeze({ round: row.round, reviewer: row.reviewer, verdict: row.verdict, feedback: row.feedback }));
 }
 
+/** A draft as the /superai panel shows it: its loop's progress and every verdict with its reason. */
+export interface DraftHistory {
+  readonly id: number;
+  readonly kind: DraftKind;
+  readonly title: string;
+  readonly authorAgent: string;
+  readonly status: string;
+  readonly promotedRef: string | null;
+  readonly revision: number;
+  readonly awaitingRevision: boolean;
+  /** First characters of the memory content or skill rationale. */
+  readonly excerpt: string;
+  readonly loopStatus: string | null;
+  readonly round: number;
+  readonly maxRounds: number;
+  readonly updatedAt: number;
+  readonly feedback: readonly DraftFeedback[];
+}
+
+const EXCERPT_CHARS = 300;
+
+function excerptOf(payloadJson: unknown): string {
+  try {
+    const payload = JSON.parse(String(payloadJson)) as Record<string, unknown>;
+    const text = typeof payload.content === "string" && payload.category !== undefined ? payload.content : payload.rationale;
+    return typeof text === "string" ? text.slice(0, EXCERPT_CHARS) : "";
+  } catch {
+    return "";
+  }
+}
+
+/** The most recently changed drafts with their feedback, in two queries (no per-draft lookups). */
+export async function listDraftHistory(db: D1Database, limit = 30): Promise<DraftHistory[]> {
+  const bounded = reqInt(limit, "limit", 1, 100);
+  const { results: drafts } = await db
+    .prepare(
+      `SELECT d.id, d.kind, d.title, d.author_agent, d.status, d.promoted_ref, d.revision, d.awaiting_revision,
+              d.payload_json, MAX(d.updated_at, COALESCE(l.updated_at, 0)) AS updated_at,
+              l.status AS loop_status, l.round, l.max_rounds
+       FROM learning_drafts d LEFT JOIN review_loops l ON l.id = d.review_loop_id
+       ORDER BY updated_at DESC, d.id DESC LIMIT ?1`,
+    )
+    .bind(bounded)
+    .all<Record<string, unknown>>();
+  if (drafts.length === 0) return [];
+  const ids = drafts.map((d) => Number(d.id));
+  const { results: rows } = await db
+    .prepare(
+      `SELECT draft_id, round, reviewer, verdict, feedback FROM learning_draft_feedback
+       WHERE draft_id IN (SELECT value FROM json_each(?1)) ORDER BY id`,
+    )
+    .bind(JSON.stringify(ids))
+    .all<{ draft_id: number; round: number; reviewer: string; verdict: ReviewVerdict; feedback: string | null }>();
+  const byDraft = new Map<number, DraftFeedback[]>();
+  for (const row of rows) {
+    const list = byDraft.get(row.draft_id) ?? [];
+    list.push(Object.freeze({ round: row.round, reviewer: row.reviewer, verdict: row.verdict, feedback: row.feedback }));
+    byDraft.set(row.draft_id, list);
+  }
+  return drafts.map((d) =>
+    Object.freeze({
+      id: Number(d.id),
+      kind: d.kind as DraftKind,
+      title: String(d.title),
+      authorAgent: String(d.author_agent),
+      status: String(d.status),
+      promotedRef: d.promoted_ref === null ? null : String(d.promoted_ref),
+      revision: Number(d.revision ?? 0),
+      awaitingRevision: Number(d.awaiting_revision) === 1,
+      excerpt: excerptOf(d.payload_json),
+      loopStatus: d.loop_status === null ? null : String(d.loop_status),
+      round: Number(d.round ?? 0),
+      maxRounds: Number(d.max_rounds ?? 0),
+      updatedAt: Number(d.updated_at ?? 0),
+      feedback: Object.freeze(byDraft.get(Number(d.id)) ?? []),
+    }),
+  );
+}
+
 export const draftTargetId = (draftId: number): string => `${DRAFT_TARGET_PREFIX}${draftId}`;
 
 function draftIdOf(loop: ReviewLoop): number | null {
