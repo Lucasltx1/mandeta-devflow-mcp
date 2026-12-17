@@ -39,7 +39,9 @@ export type ModelInput = z.input<typeof ModelInputSchema>;
 export type RuntimeInput = z.input<typeof RuntimeInputSchema>;
 export type WorkerInput = z.input<typeof WorkerInputSchema>;
 
-export interface RegisteredAgentProfile extends AgentProfile {
+/** A stored profile: the contract object as is, plus registry metadata kept outside it. */
+export interface RegisteredAgentProfile {
+  readonly profile: AgentProfile;
   readonly trustLevel: TrustLevel;
   readonly revision: number;
   readonly createdAt: number;
@@ -81,16 +83,18 @@ function parse<T>(schema: z.ZodType<T>, input: unknown, what: string): T {
 
 function toProfile(row: ProfileRow): RegisteredAgentProfile {
   return {
-    version: CONTRACT_VERSION,
-    projectId: row.project_slug,
-    agentId: row.agent_id,
-    displayName: row.display_name,
-    capabilities: JSON.parse(row.capabilities_json) as string[],
-    runtimeId: row.runtime_id,
-    modelId: row.model_id,
-    providerId: row.provider_id,
-    workerId: row.worker_id,
-    enabled: row.enabled === 1,
+    profile: {
+      version: CONTRACT_VERSION,
+      projectId: row.project_slug,
+      agentId: row.agent_id,
+      displayName: row.display_name,
+      capabilities: JSON.parse(row.capabilities_json) as string[],
+      runtimeId: row.runtime_id,
+      modelId: row.model_id,
+      providerId: row.provider_id,
+      workerId: row.worker_id,
+      enabled: row.enabled === 1,
+    },
     trustLevel: row.trust_level,
     revision: row.revision,
     createdAt: row.created_at,
@@ -194,8 +198,8 @@ export async function registerAgentProfile(
 ): Promise<RegisteredAgentProfile> {
   const profile = parse(AgentProfileSchema, input, "agent profile");
   withoutCredential(profile.displayName, "displayName");
-  if (new Set(profile.capabilities).size !== profile.capabilities.length) throw invalid("agent profile: capabilities must not repeat");
-  const capabilities = [...profile.capabilities].sort();
+  // The contract allows repeats; the registry stores each capability once, sorted.
+  const capabilities = [...new Set(profile.capabilities)].sort();
   const { expectedRevision } = options;
   if (expectedRevision !== undefined && (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1)) {
     throw invalid("expectedRevision must be a positive integer");
@@ -374,5 +378,5 @@ export async function setAgentTrustLevel(
   if (row !== null) return toProfile(row);
   const exists = await getAgentProfile(env, project, agent);
   if (exists === null) throw new ServiceError("not_found", `agent '${agent}' is not registered in project '${project}'`);
-  throw new ServiceError("conflict", `'${agent}' is enabled with ${heavyCapabilities(exists.capabilities).join(", ")}; disable it or remove those capabilities before lowering its trust level`);
+  throw new ServiceError("conflict", `'${agent}' is enabled with ${heavyCapabilities(exists.profile.capabilities).join(", ")}; disable it or remove those capabilities before lowering its trust level`);
 }

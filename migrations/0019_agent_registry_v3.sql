@@ -9,7 +9,7 @@
 -- revision counts profile writes for optimistic concurrency.
 
 CREATE TABLE v3_providers (
-  provider_id  TEXT    PRIMARY KEY CHECK (length(provider_id) BETWEEN 1 AND 128),
+  provider_id  TEXT    NOT NULL PRIMARY KEY CHECK (length(provider_id) BETWEEN 1 AND 128),
   display_name TEXT    NOT NULL CHECK (length(display_name) BETWEEN 1 AND 128),
   enabled      INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
   created_at   INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER)),
@@ -17,7 +17,7 @@ CREATE TABLE v3_providers (
 );
 
 CREATE TABLE v3_models (
-  model_id     TEXT    PRIMARY KEY CHECK (length(model_id) BETWEEN 1 AND 128),
+  model_id     TEXT    NOT NULL PRIMARY KEY CHECK (length(model_id) BETWEEN 1 AND 128),
   provider_id  TEXT    NOT NULL REFERENCES v3_providers(provider_id),
   display_name TEXT    NOT NULL CHECK (length(display_name) BETWEEN 1 AND 128),
   enabled      INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
@@ -27,7 +27,7 @@ CREATE TABLE v3_models (
 );
 
 CREATE TABLE v3_runtimes (
-  runtime_id   TEXT    PRIMARY KEY CHECK (length(runtime_id) BETWEEN 1 AND 128),
+  runtime_id   TEXT    NOT NULL PRIMARY KEY CHECK (length(runtime_id) BETWEEN 1 AND 128),
   display_name TEXT    NOT NULL CHECK (length(display_name) BETWEEN 1 AND 128),
   enabled      INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
   created_at   INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER)),
@@ -35,7 +35,7 @@ CREATE TABLE v3_runtimes (
 );
 
 CREATE TABLE v3_workers (
-  worker_id    TEXT    PRIMARY KEY CHECK (length(worker_id) BETWEEN 1 AND 128),
+  worker_id    TEXT    NOT NULL PRIMARY KEY CHECK (length(worker_id) BETWEEN 1 AND 128),
   runtime_id   TEXT    NOT NULL REFERENCES v3_runtimes(runtime_id),
   display_name TEXT    NOT NULL CHECK (length(display_name) BETWEEN 1 AND 128),
   enabled      INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
