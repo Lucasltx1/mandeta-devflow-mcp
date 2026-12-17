@@ -434,10 +434,15 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
     "review_learning",
     {
       description:
-        "Veredito sobre um rascunho de aprendizado (loop_id de list_learning_reviews). Exige credencial de agente de família diferente do autor. approved → promove (memória no D1 + Vectorize; skill vira PR de propose_skill); changes_requested consome uma rodada e, na última (max 3), escala ao operador.",
+        "Veredito sobre um rascunho de aprendizado (loop_id de list_learning_reviews). Exige credencial de agente de família diferente do autor. approved → promove (memória no D1 + Vectorize; skill vira PR de propose_skill); changes_requested consome uma rodada, devolve o rascunho ao autor para revisão com o feedback e, na última (max 3), escala ao operador.",
       inputSchema: {
         loop_id: z.number().int().positive(),
         verdict: z.enum(["approved", "changes_requested"]),
+        feedback: z
+          .string()
+          .max(1_000)
+          .optional()
+          .describe("Motivo do veredito; em changes_requested, o que o autor deve corrigir antes da próxima rodada"),
         agent: agent.optional().describe("Subagente da família da credencial; padrão: a família da credencial"),
       },
       annotations: WRITE,
@@ -446,7 +451,7 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
       run(async () =>
         reviewLearning(
           { env, proposeSkill: githubSkillProposer(env), logger: log },
-          { loopId: a.loop_id, reviewer: requireBoundAgent(a.agent), verdict: a.verdict },
+          { loopId: a.loop_id, reviewer: requireBoundAgent(a.agent), verdict: a.verdict, feedback: a.feedback },
         ),
       ),
   );

@@ -134,7 +134,10 @@ describe("prompt and parsing", () => {
           status: "pending",
           reviewLoopId: 1,
           promotedRef: null,
+          revision: 0,
+          awaitingRevision: false,
         },
+        feedback: [],
       },
       "data-abc",
     );
