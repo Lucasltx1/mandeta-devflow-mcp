@@ -70,6 +70,54 @@ beforeEach(async () => {
   await db.prepare("UPDATE learning_drafts SET status = 'discarded' WHERE status IN ('pending', 'promoting')").run();
 });
 
+describe("material that does not fit one Hermes prompt", () => {
+  it("passes Hermes only what fits the gateway limit and leaves the rest for the next cycle", async () => {
+    const { env, agent } = await setup();
+    const sources = [];
+    for (let i = 0; i < 18; i += 1) {
+      sources.push(await addExternalSource(db, { name: `Feed ${i}`, url: `https://${uniqueSlug("big")}.example.com/f`, kind: "rss" }));
+    }
+    const web = fakeWeb(Object.fromEntries(sources.map((s) => [s.url, () => new Response(`changed ${s.url}`)])));
+    let scoutCalls = 0;
+    const hermesMessages: number[] = [];
+    const provider: LlmProvider = {
+      name: "workers-ai",
+      model: "fake",
+      complete: async (request) => {
+        const system = request.messages[0]?.content ?? "";
+        if (system.startsWith("You are Scout")) {
+          scoutCalls += 1;
+          const summary = JSON.stringify({ title: `Release ${scoutCalls} ${"t".repeat(180)}`, summary: "s".repeat(1500), relevant: true });
+          return { text: summary, totalTokens: 100 };
+        }
+        if (system.startsWith("You are Argus")) return { text: JSON.stringify({ verdict: "approved", reason: "ok" }), totalTokens: 100 };
+        hermesMessages.push(request.messages[1]?.content.length ?? 0);
+        return { text: HERMES_REPLY, totalTokens: 100 };
+      },
+    };
+
+    // 18 maximal summaries (~1.8k chars each) would exceed the 32k-character message limit.
+    const result = await runSuperAiCycle({ env, providers: [provider], fetcher: web.fetcher, now: () => NOW }, agent);
+
+    expect(result).toMatchObject({ action: "learn", learning: { mode: "idle_learning" } });
+    expect(hermesMessages).toHaveLength(1);
+    expect(hermesMessages[0]).toBeLessThanOrEqual(32_000);
+    const marked = await db
+      .prepare(`SELECT count(*) AS n FROM external_sources WHERE id IN (${sources.map((s) => s.id).join(",")}) AND last_hash IS NOT NULL`)
+      .first<{ n: number }>();
+    expect(marked?.n).toBeGreaterThan(0);
+    expect(marked?.n).toBeLessThan(18);
+
+    // The deferred sources are summarized again and consumed on the next cycle.
+    const next = await runSuperAiCycle({ env, providers: [provider], fetcher: web.fetcher, now: () => NOW + 31 * 60_000 }, agent);
+    expect(next.action).toBe("learn");
+    const after = await db
+      .prepare(`SELECT count(*) AS n FROM external_sources WHERE id IN (${sources.map((s) => s.id).join(",")}) AND last_hash IS NOT NULL`)
+      .first<{ n: number }>();
+    expect(after?.n).toBe(18);
+  });
+});
+
 describe("runSuperAiCycle", () => {
   it("promotes drafts whose review loop was approved before running the precheck", async () => {
     const { env, agent, slug, h } = await setup();
