@@ -26,6 +26,7 @@ import { ServiceError, agentId as validAgentId, invalid, projectSlug, reqString,
 import { queryMemory, type Memory, type MemoryEnv } from "../services/memory";
 import { validateSkillContent, validateSkillName } from "../services/skill-format";
 import { hasOpenDraft, holdForReview } from "./learning-drafts";
+import { MAX_MESSAGE_CHARS } from "./llm-gateway";
 import { MAX_SOURCES_PER_CYCLE } from "./precheck";
 
 export const DEFAULT_LEARNER = "hermes";
@@ -129,6 +130,39 @@ export function parseMaterial(value: unknown): MaterialItem[] {
       sourceUrl: typeof sourceUrl === "string" ? sourceUrl : null,
     });
   });
+}
+
+/** Longest query the memory search accepts (MAX_QUERY_CHARS in indexing/search.ts). */
+const MAX_CONTEXT_QUERY_CHARS = 2_000;
+/** Tag, attributes and newlines around one material block in buildPrompt (rounded up). */
+const MATERIAL_BLOCK_OVERHEAD = 100;
+/**
+ * Room for material blocks in Hermes' user message: the gateway refuses a message over
+ * MAX_MESSAGE_CHARS, and the same message also carries the memory context and its framing.
+ */
+export const MATERIAL_PROMPT_BUDGET = MAX_MESSAGE_CHARS - MAX_CONTEXT_CHARS - 1_000;
+
+const materialBlockLength = (item: MaterialItem): number => item.title.length + item.content.length + MATERIAL_BLOCK_OVERHEAD;
+
+/**
+ * Splits material, in order, into what fits one Hermes prompt and what must wait for a later
+ * cycle. Without it, enough relevant sources make the prompt exceed the gateway limit, the cycle
+ * fails before learning and every source is summarized again on the next cycle.
+ */
+export function fitMaterial(material: readonly MaterialItem[]): { fits: MaterialItem[]; deferred: MaterialItem[] } {
+  const fits: MaterialItem[] = [];
+  const deferred: MaterialItem[] = [];
+  let used = 0;
+  for (const item of material) {
+    const length = materialBlockLength(item);
+    if (deferred.length === 0 && fits.length < MAX_MATERIAL_ITEMS && used + length <= MATERIAL_PROMPT_BUDGET) {
+      fits.push(item);
+      used += length;
+    } else {
+      deferred.push(item);
+    }
+  }
+  return { fits, deferred };
 }
 
 const randomTag = (): string => `data-${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
@@ -261,6 +295,9 @@ export async function runIdleLearning(deps: IdleLearningDeps, input: IdleLearnin
   const slug = projectSlug(input.projectSlug);
   const agent = validAgentId(input.agentId ?? DEFAULT_LEARNER, "agentId");
   const material = parseMaterial(input.material);
+  if (fitMaterial(material).deferred.length > 0) {
+    throw invalid(`material exceeds ${MATERIAL_PROMPT_BUDGET} characters for one prompt; split it with fitMaterial`);
+  }
   const db = deps.env.DB;
 
   if (material.length === 0) {
@@ -273,7 +310,8 @@ export async function runIdleLearning(deps: IdleLearningDeps, input: IdleLearnin
   let tokensUsed = 0;
   let provider: string | null = null;
   try {
-    const query = material.map((m) => m.title).join("\n");
+    // The memory search refuses queries over MAX_CONTEXT_QUERY_CHARS; many long titles must not fail the cycle.
+    const query = material.map((m) => m.title).join("\n").slice(0, MAX_CONTEXT_QUERY_CHARS);
     const context = compactContext(await queryMemory(deps.env, { project_slug: slug, query, limit: MAX_CONTEXT_MEMORIES }));
     const reply = await deps.complete(agent, buildPrompt(material, context));
     tokensUsed = reply.tokensUsed;

@@ -19,7 +19,7 @@
 import { logger as rootLogger, type Logger } from "../logger";
 import type { MemoryEnv } from "../services/memory";
 import { loadSuperAiConfig } from "./config";
-import { DEFAULT_LEARNER, runIdleLearning, type Completer, type IdleLearningResult, type SkillProposer } from "./hermes";
+import { DEFAULT_LEARNER, fitMaterial, runIdleLearning, type Completer, type IdleLearningResult, type SkillProposer } from "./hermes";
 import { settleDrafts } from "./learning-drafts";
 import { runLearningReview, type ReviewerResult } from "./reviewer";
 import { buildProviders, completeChat, type GatewayEnv, type LlmProvider } from "./llm-gateway";
@@ -139,17 +139,23 @@ export async function runSuperAiCycle(deps: CycleDeps, agent = DEFAULT_LEARNER):
   const complete = gatewayCompleter(deps, providers, config.dailyTokenLimit, log);
   const scout =
     pre.action === "learn" ? await summarizeChanges({ db, complete, logger: log, now, deferMarkSeen: true }, agent, pre.changes) : null;
-  // Sources are marked seen only after Hermes consumed their material: if learning fails, the next
-  // cycle sees the same change again instead of losing it.
+  // Hermes gets only what fits one prompt; the rest stays unmarked and is summarized again next
+  // cycle. Sources are marked seen only after Hermes consumed their material: if learning fails,
+  // the next cycle sees the same change again instead of losing it.
+  const { fits, deferred } = fitMaterial(scout?.material ?? []);
+  if (deferred.length > 0) log.warn("superai.cycle.material_deferred", { agent, used: fits.length, deferred: deferred.length });
   const learning = await runIdleLearning(
     { env: deps.env, complete, logger: log, now, maxReviewRounds: config.reviewMaxRounds },
     {
       projectSlug: deps.env.SUPER_AI_PROJECT_SLUG?.trim() || DEFAULT_LEARNING_PROJECT,
       agentId: agent,
-      material: scout?.material ?? [],
+      material: fits,
     },
   );
-  for (const change of scout?.seen ?? []) await markSourceSeen(db, change, now());
+  const deferredUrls = new Set(deferred.map((item) => item.sourceUrl));
+  for (const change of scout?.seen ?? []) {
+    if (!deferredUrls.has(change.source.url)) await markSourceSeen(db, change, now());
+  }
   log.info("superai.cycle.done", {
     agent,
     action: pre.action,

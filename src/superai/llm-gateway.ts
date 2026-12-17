@@ -25,7 +25,7 @@ const FALLBACK_ENDPOINTS: Readonly<Record<FallbackProvider, { url: string; model
 
 export const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_MESSAGES = 50;
-const MAX_MESSAGE_CHARS = 32_000;
+export const MAX_MESSAGE_CHARS = 32_000;
 const MAX_PROMPT_CHARS = 120_000;
 const MAX_OUTPUT_TOKENS = 4096;
 const MAX_REPLY_CHARS = 100_000;
