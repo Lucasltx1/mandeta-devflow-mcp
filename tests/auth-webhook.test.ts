@@ -822,7 +822,8 @@ describe("configuredBearers (on_behalf_reason check)", () => {
   });
   it("collects what is set and never throws on a malformed MCP_AGENT_TOKENS", () => {
     expect(configuredBearers({ MCP_AUTH_TOKEN: OPERATOR, MCP_AGENT_TOKENS: "{not json" } as never)).toEqual([OPERATOR]);
-    expect(configuredBearers({ MCP_AUTH_TOKEN: "short", MCP_AGENT_TOKENS: JSON.stringify({ codex: AGENT, bad: 7 }) } as never)).toEqual(["short", AGENT]);
+    // Only values that could ever work as a bearer: a blank or short entry must not block every reason.
+    expect(configuredBearers({ MCP_AUTH_TOKEN: "short", MCP_AGENT_TOKENS: JSON.stringify({ codex: AGENT, bad: 7, blank: " ", spaced: `${AGENT} x` }) } as never)).toEqual([AGENT]);
     expect(configuredBearers({ MCP_READ_ONLY_TOKEN: OPERATOR, MCP_AGENT_TOKENS: "[1,2]" } as never)).toEqual([OPERATOR]);
   });
 });

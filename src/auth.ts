@@ -325,12 +325,15 @@ interface BearerSecrets {
  * another way. Callers must never log or echo the values.
  */
 export function configuredBearers(env: AuthEnv): readonly string[] {
-  const found = [env.MCP_AUTH_TOKEN, env.MCP_READ_ONLY_TOKEN].filter((v): v is string => typeof v === "string" && v !== "");
+  // Only values that could ever authenticate (requireSecret / parseAgentTokens rules): a blank or
+  // short entry would otherwise refuse every reason containing a space or a short word.
+  const usable = (value: unknown): value is string => typeof value === "string" && value.length >= MIN_SECRET_LENGTH && !/\s/.test(value);
+  const found = [env.MCP_AUTH_TOKEN, env.MCP_READ_ONLY_TOKEN].filter(usable);
   if (typeof env.MCP_AGENT_TOKENS === "string") {
     try {
       const parsed: unknown = JSON.parse(env.MCP_AGENT_TOKENS);
       if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-        for (const value of Object.values(parsed)) if (typeof value === "string" && value !== "") found.push(value);
+        for (const value of Object.values(parsed)) if (usable(value)) found.push(value);
       }
     } catch {
       // Malformed: bearer auth already answers 500 auth_not_configured; nothing to collect here.

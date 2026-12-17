@@ -27,6 +27,7 @@ import { backfillMemoryVectors, queryMemory, saveMemory } from "../services/memo
 import {
   ON_BEHALF_REASON_MAX,
   auditProjectSlug,
+  checkActingAgents,
   listOperatorActions,
   markOperatorAction,
   normalizeReason,
@@ -114,7 +115,9 @@ function operatorRegistrar(server: McpServer, env: AppEnv): Pick<McpServer, "reg
         const denial = operatorDenial(name, input);
         if (denial !== null) return toolError(denial);
         if (agentName !== null) {
-          reason = withoutConfiguredBearer(normalizeReason(input.on_behalf_reason), input.on_behalf_reason, configuredBearers(env));
+          const bearers = configuredBearers(env);
+          checkActingAgents(input, ACTING_AGENT_ARGS[name] ?? [], bearers);
+          reason = withoutConfiguredBearer(normalizeReason(input.on_behalf_reason), input.on_behalf_reason, bearers);
           actionId = await recordOperatorAction(env, {
             // command decides its project only after interpreting the text; it reports it via onScope.
             projectSlug: name === "command" ? null : input.project_slug,

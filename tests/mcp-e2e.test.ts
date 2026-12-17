@@ -706,6 +706,28 @@ describe("/mcp operator acting for an agent family (on_behalf)", () => {
     expect((await ok<{ tasks: { status: string }[] }>("project_status", { project_slug: slug })).tasks[0]?.status).toBe("PENDING");
   });
 
+  it.each<[string, (slug: string) => Record<string, unknown>]>([
+    ["claim_task", (slug) => ({ project_slug: slug, task: 1, agent: testSecrets.MCP_AUTH_TOKEN })],
+    ["claim_task", (slug) => ({ project_slug: slug, task: 1, agent: "texto colado com espaços" })],
+    ["handoff_task", (slug) => ({ project_slug: slug, task: 1, from_agent: testSecrets.MCP_AUTH_TOKEN, to_agent: "codex", summary: "s" })],
+    ["save_memory", (slug) => ({ project_slug: slug, category: "adr", title: "t", content: "c", author_agent: testSecrets.MCP_AUTH_TOKEN })],
+  ])("validates the acting agent of %s before recording or logging it", async (name, args) => {
+    const slug = uniqueSlug("badagent");
+    await ok("create_project", { slug, name: "Bad agent", tasks: [{ title: "A", assignee: "claude" }] });
+    const before = (await ok<{ actions: unknown[] }>("list_operator_actions", {})).actions.length;
+    const spy = vi.spyOn(console, "info");
+    try {
+      const out = await rawTool(name, { ...args(slug), on_behalf: true, on_behalf_reason: "teste" });
+      expect(out.isError).toBe(true);
+      expect(out.text).toMatch(/^invalid_input: /);
+      expect(out.text).not.toContain(testSecrets.MCP_AUTH_TOKEN);
+      expect(spy.mock.calls.map(([line]) => String(line)).join("\n")).not.toContain(testSecrets.MCP_AUTH_TOKEN);
+    } finally {
+      spy.mockRestore();
+    }
+    expect((await ok<{ actions: unknown[] }>("list_operator_actions", {})).actions).toHaveLength(before);
+  });
+
   it("logs a command action without the given project, then the scope it runs with", async () => {
     const slug = uniqueSlug("cmdlog");
     await ok("create_project", { slug, name: "Cmd log", tasks: [{ title: "A", assignee: "claude" }] });

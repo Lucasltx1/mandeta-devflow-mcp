@@ -3,7 +3,7 @@
  * (src/mcp/server.ts) records the call before it runs and marks the outcome afterwards, so a
  * failed insert refuses the action instead of letting it go unrecorded.
  */
-import { invalid, projectSlug, withoutCredential } from "./errors";
+import { agentId, invalid, projectSlug, withoutCredential } from "./errors";
 
 export const ON_BEHALF_REASON_MAX = 500;
 const LIST_LIMIT = 50;
@@ -71,6 +71,22 @@ export function withoutConfiguredBearer(reason: string, raw: unknown, bearers: r
     throw invalid("on_behalf_reason looks like it contains a credential; remove it and send again");
   }
   return reason;
+}
+
+/**
+ * Validates every acting-agent field before it is recorded or logged: an id of the agent format
+ * (agentId), with no credential and none of the server's own bearers. Errors never echo the value.
+ */
+export function checkActingAgents(input: Readonly<Record<string, unknown>>, fields: readonly string[], bearers: readonly string[]): void {
+  for (const field of fields) {
+    const value = input[field];
+    if (value === undefined) continue;
+    const id = agentId(value, field);
+    withoutCredential(id, field);
+    if (bearers.some((bearer) => id.includes(bearer))) {
+      throw invalid(`${field} looks like it contains a credential; remove it and send again`);
+    }
+  }
 }
 
 export async function recordOperatorAction(
