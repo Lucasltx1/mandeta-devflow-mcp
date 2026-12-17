@@ -106,7 +106,7 @@ export interface IdleLearningResult {
   readonly provider: string | null;
 }
 
-interface Learning {
+export interface Learning {
   readonly category: (typeof LEARNING_CATEGORIES)[number];
   readonly title: string;
   readonly content: string;
@@ -207,7 +207,7 @@ interface ParsedReply {
   readonly skill: SkillProposal | null;
 }
 
-function parseLearning(value: unknown): Learning | null {
+export function parseLearning(value: unknown): Learning | null {
   if (typeof value !== "object" || value === null) return null;
   const record = value as Record<string, unknown>;
   const category = record.category;
@@ -222,7 +222,7 @@ function parseLearning(value: unknown): Learning | null {
   return Object.freeze({ category: category as Learning["category"], title, content, tags: Object.freeze(tags) });
 }
 
-function parseSkill(value: unknown): SkillProposal | null {
+export function parseSkill(value: unknown): SkillProposal | null {
   if (typeof value !== "object" || value === null) return null;
   const record = value as Record<string, unknown>;
   const { name, content, rationale } = record;

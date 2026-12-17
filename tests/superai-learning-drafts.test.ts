@@ -6,6 +6,7 @@ import type { AppEnv } from "../src/env";
 import type { SkillProposer } from "../src/superai/hermes";
 import {
   PROMOTION_LEASE_MS,
+  finishRevision,
   holdForReview,
   listPendingReviews,
   reviewLearning,
@@ -121,6 +122,8 @@ describe("reviewLearning", () => {
       const result = await reviewLearning({ env: h.env }, { loopId: held.loopId, reviewer: who, verdict: "changes_requested" });
       expect(result.loop).toMatchObject({ round: i + 1, status: i < 2 ? "pending" : "escalated" });
       expect(result.settle).toMatchObject({ outcome: "waiting" });
+      // Between rounds the draft goes back to its author; here the author keeps it unchanged.
+      if (i < 2) expect(await finishRevision(db, held.draftId, null, Date.now())).toBe(true);
     }
     expect(await memoriesTitled(held.title)).toHaveLength(0);
     expect((await listPendingReviews(db, { limit: 100 })).some((p) => p.loopId === held.loopId)).toBe(false);

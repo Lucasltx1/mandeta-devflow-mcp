@@ -13,6 +13,8 @@
  * discarded (learning-drafts.ts, FR 6). This never calls an LLM. Then the reviewer `argus`
  * (reviewer.ts) votes on up to 3 drafts still waiting; with no draft it makes no LLM call. A
  * reviewer failure is logged and never stops Hermes' part of the cycle.
+ * Then, unless paused (below), Hermes revises up to 3 of its drafts that a reviewer sent back with changes_requested
+ * (revision.ts), using the reviewers' feedback, so the next round reviews a new version.
  * While Hermes is paused by the operator or its daily budget ran out (FR 4), the cycle stops after
  * the reviewer: no source fetch and no model call until the 00:00 UTC reset.
  * Overlapping runs are skipped: a cycle of the same agent still open for less than
@@ -25,6 +27,7 @@ import { loadSuperAiConfig } from "./config";
 import { DEFAULT_LEARNER, fitMaterial, runIdleLearning, type Completer, type IdleLearningResult, type SkillProposer } from "./hermes";
 import { settleDrafts } from "./learning-drafts";
 import { runLearningReview, type ReviewerResult } from "./reviewer";
+import { reviseDrafts } from "./revision";
 import { buildProviders, completeChat, type GatewayEnv, type LlmProvider } from "./llm-gateway";
 import { markSourceSeen, precheck, type Fetcher } from "./precheck";
 import { summarizeChanges, type ScoutResult } from "./scout";
@@ -139,6 +142,11 @@ export async function runSuperAiCycle(deps: CycleDeps, agent = DEFAULT_LEARNER):
     return { action: "paused", reason: blocked, review };
   }
 
+  const complete = gatewayCompleter(deps, providers, config.dailyTokenLimit, log);
+  // Drafts the reviewer sent back are revised before new learning, so the next round sees them.
+  const revision = await reviseDrafts({ env: deps.env, complete, logger: log, now }, agent);
+  if (revision.revised + revision.kept > 0 || revision.stopped !== null) log.info("superai.cycle.drafts_revised", { agent, ...revision });
+
   const pre = await precheck({ db, ...(deps.fetcher === undefined ? {} : { fetcher: deps.fetcher }), now }, agent);
   if (pre.failures.length > 0) log.warn("superai.cycle.source_failures", { agent, failures: pre.failures });
 
@@ -148,7 +156,6 @@ export async function runSuperAiCycle(deps: CycleDeps, agent = DEFAULT_LEARNER):
     return { action: "task", cycleId, readyTasks: pre.readyTasks.length, review };
   }
 
-  const complete = gatewayCompleter(deps, providers, config.dailyTokenLimit, log);
   const scout =
     pre.action === "learn" ? await summarizeChanges({ db, complete, logger: log, now, deferMarkSeen: true }, agent, pre.changes) : null;
   // Hermes gets only what fits one prompt; the rest stays unmarked and is summarized again next
