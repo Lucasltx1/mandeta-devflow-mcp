@@ -7,8 +7,10 @@ import { BudgetExceededError, budgetBlock, getBudget, nextUtcMidnight, reserveTo
 import {
   LlmUnavailableError,
   ProviderError,
+  WORKERS_AI_MODEL,
   buildProviders,
   completeChat,
+  errorDetail,
   estimateTokens,
   openAiCompatibleProvider,
   parseLlmRequest,
@@ -255,6 +257,21 @@ describe("completeChat", () => {
     expect(await used(agent)).toBe(0);
   });
 
+  it("logs why each provider failed", async () => {
+    const agent = await registerAgent();
+    const warnings: Record<string, unknown>[] = [];
+    const logger = {
+      debug: () => undefined,
+      info: () => undefined,
+      warn: (_event: string, fields?: Readonly<Record<string, unknown>>) => { warnings.push({ ...fields }); },
+      error: () => undefined,
+      child: () => logger,
+    };
+    const dead = workersAiProvider({ run: async () => { throw new Error("5007: No such model"); } } as unknown as Ai);
+    await expect(completeChat({ ...deps([dead]), logger }, agent, REQUEST)).rejects.toBeInstanceOf(LlmUnavailableError);
+    expect(warnings).toContainEqual(expect.objectContaining({ provider: "workers-ai", status: null, reason: "workers-ai call failed: Error: 5007: No such model" }));
+  });
+
   it("times out a hung provider and falls back", async () => {
     const agent = await registerAgent();
     const hung = workersAiProvider({ run: () => new Promise(() => undefined) } as unknown as Ai);
@@ -273,11 +290,34 @@ describe("workers-ai provider", () => {
     expect(await workersAiProvider(ai).complete(request, signal())).toEqual({ text: "hi", totalTokens: 9 });
   });
 
+  it("defaults to a model of the current Workers AI catalog and sends it to the binding", async () => {
+    // llama-3.1-8b-instruct left the catalog and made every super-ai call fail.
+    expect(WORKERS_AI_MODEL).toBe("@cf/meta/llama-3.3-70b-instruct-fp8-fast");
+    const models: string[] = [];
+    const ai = { run: async (model: string) => { models.push(model); return { response: "ok" }; } } as unknown as Ai;
+    const provider = workersAiProvider(ai);
+    await provider.complete(request, signal());
+    expect(provider.model).toBe(WORKERS_AI_MODEL);
+    expect(models).toEqual([WORKERS_AI_MODEL]);
+  });
+
   it("turns thrown binding errors and empty replies into retryable failures", async () => {
     const throwing = { run: async () => { throw new Error("3040: Capacity temporarily exceeded"); } } as unknown as Ai;
-    await expect(workersAiProvider(throwing).complete(request, signal())).rejects.toMatchObject({ retryable: true });
+    await expect(workersAiProvider(throwing).complete(request, signal())).rejects.toMatchObject({
+      retryable: true,
+      status: null,
+      message: "workers-ai call failed: Error: 3040: Capacity temporarily exceeded",
+    });
     const empty = { run: async () => ({ response: "  " }) } as unknown as Ai;
     await expect(workersAiProvider(empty).complete(request, signal())).rejects.toMatchObject({ retryable: true });
+  });
+});
+
+describe("errorDetail", () => {
+  it("keeps one bounded line of the error", () => {
+    expect(errorDetail(new TypeError("5007: No such model\n  at run"))).toBe("TypeError: 5007: No such model at run");
+    expect(errorDetail(new Error("x".repeat(500)))).toHaveLength(200);
+    expect(errorDetail("not an error")).toBe("unknown error");
   });
 });
 

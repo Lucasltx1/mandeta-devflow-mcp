@@ -17,7 +17,13 @@ import { invalid, reqInt } from "../services/errors";
 import { BudgetExceededError, nextUtcMidnight, reserveTokens, settleReservation, type Reservation } from "./budget";
 import { loadSuperAiConfig, requireProviderKey, type FallbackProvider, type SuperAiEnv } from "./config";
 
-export const WORKERS_AI_MODEL = "@cf/meta/llama-3.1-8b-instruct";
+/**
+ * Must be in the account's Workers AI catalog (`wrangler ai models`). llama-3.1-8b-instruct left
+ * the catalog and every call failed, so no cycle could summarize or learn.
+ */
+export const WORKERS_AI_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
+/** Longest provider error detail kept in a log line. */
+const MAX_ERROR_DETAIL = 200;
 const FALLBACK_ENDPOINTS: Readonly<Record<FallbackProvider, { url: string; model: string }>> = {
   groq: { url: "https://api.groq.com/openai/v1/chat/completions", model: "llama-3.1-8b-instant" },
   openrouter: { url: "https://openrouter.ai/api/v1/chat/completions", model: "meta-llama/llama-3.1-8b-instruct" },
@@ -140,6 +146,12 @@ function usageTotal(usage: unknown): number | null {
   return typeof total === "number" && Number.isSafeInteger(total) && total >= 0 ? total : null;
 }
 
+/** The binding's error message as one bounded log-safe line; it never carries the prompt. */
+export function errorDetail(error: unknown): string {
+  const raw = error instanceof Error ? `${error.name}: ${error.message}` : "unknown error";
+  return raw.replace(/\s+/g, " ").trim().slice(0, MAX_ERROR_DETAIL);
+}
+
 /** Rejects when `signal` aborts, so a hung binding call cannot hold the cycle. */
 function abortable<T>(promise: Promise<T>, signal: AbortSignal, provider: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -178,9 +190,10 @@ export function workersAiProvider(ai: Ai, model = WORKERS_AI_MODEL): LlmProvider
         );
       } catch (error) {
         if (error instanceof ProviderError) throw error;
-        // The binding reports capacity limits and outages as thrown errors without a stable status;
-        // every one of them is a reason to try the external fallbacks.
-        throw new ProviderError(name, true, null, `${name} call failed`);
+        // The binding reports capacity limits, outages and unknown models as thrown errors without a
+        // stable status; every one of them is a reason to try the external fallbacks. Its message is
+        // kept (bounded, one line) so the logs say why the call failed.
+        throw new ProviderError(name, true, null, `${name} call failed: ${errorDetail(error)}`);
       }
       const body = (typeof output === "object" && output !== null ? output : {}) as Record<string, unknown>;
       return { text: replyText(body.response, name), totalTokens: usageTotal(body.usage) };
@@ -303,6 +316,7 @@ export async function completeChat(deps: GatewayDeps, agent: unknown, input: unk
           provider: error.provider,
           status: error.status,
           retryable: error.retryable,
+          reason: error.message,
         });
         if (!error.retryable) break;
       }

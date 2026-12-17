@@ -19,6 +19,12 @@ export const MAX_SOURCES_PER_CYCLE = 20;
 export const MAX_BODY_BYTES = 512 * 1024;
 export const FETCH_TIMEOUT_MS = 10_000;
 const MAX_REDIRECTS = 3;
+/**
+ * Sent on every source request. Workers' fetch sends no User-Agent, and hosts such as GitHub
+ * refuse requests without one, so every source failed and no cycle ever learned. Generic on
+ * purpose: it names the client, not the operator or the deployment.
+ */
+export const SOURCE_USER_AGENT = "devflow-superai-scout/1.0";
 const MAX_READY_TASKS = 20;
 const BLOCKED_HOST_SUFFIXES = [".localhost", ".local", ".internal", ".intranet", ".lan", ".home.arpa", ".corp"];
 const IPV4_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
@@ -136,7 +142,11 @@ async function conditionalGet(fetcher: Fetcher, url: string, etag: string | null
     try {
       response = await fetcher(current, {
         method: "GET",
-        headers: { accept: "application/rss+xml, application/atom+xml, application/json, text/*", ...(etag === null ? {} : { "if-none-match": etag }) },
+        headers: {
+          accept: "application/rss+xml, application/atom+xml, application/json, text/*",
+          "user-agent": SOURCE_USER_AGENT,
+          ...(etag === null ? {} : { "if-none-match": etag }),
+        },
         redirect: "manual",
         signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       });
