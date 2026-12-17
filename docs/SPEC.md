@@ -36,7 +36,7 @@ Construir um servidor MCP remoto hospedado na Cloudflare (`mandeta-devflow-mcp`)
    - Guardrail obrigatório: recusar escrita direta na branch padrão (`GITHUB_DEFAULT_BRANCH`).
 6. **Comandos em Linguagem Padrão (Natural Language Command Layer)**:
    - Ferramenta MCP `command` (além de MCP Prompts pré-configurados) que aceita instruções em português/inglês simples (ex.: *"codex sem token, passa tudo para o claude"*, *"busca onde valida webhook"*, *"salva ADR: usar D1"*, *"o que falta fazer?"*) e roteia para a ação estruturada correspondente.
-   - Usa matcher determinístico rápido + fallback estruturado via Workers AI (`@cf/meta/llama-3.1-8b-instruct`). A redistribuição do operador executa na mesma chamada e respeita o projeto informado. A cota da família continua global. Para simular, use `rebalance_tasks(dry_run=true)`.
+   - Usa matcher determinístico rápido + fallback estruturado via Workers AI (`@cf/meta/llama-3.3-70b-instruct-fp8-fast`, o mesmo modelo do gateway super-ai). A redistribuição do operador executa na mesma chamada e respeita o projeto informado. A cota da família continua global. Para simular, use `rebalance_tasks(dry_run=true)`.
 
 ## Requisitos não funcionais
 - **Segurança & identidade única**:

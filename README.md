@@ -150,7 +150,7 @@ qwen mcp add --transport http devflow-cloud https://mandeta-devflow-mcp.mandetal
 - **Worker (`src/index.ts`)**: roteia `/mcp` (Streamable HTTP stateless), `/webhooks/github` e `/superai` (painel e API do super-ai, `src/superai/routes.ts`); qualquer outro caminho devolve `404`. Também executa o ciclo 24/7 do super-ai pelo Cron Trigger (`src/superai/cycle.ts`).
 - **Durable Object (`AgentCoordinatorDO`)**: serializa `claim_task`, `heartbeat_task`, a expiração automática de leases e os locks lógicos de arquivos (`acquire_file_lock` / `release_file_lock`).
 - **Cloudflare D1 (`DB`)**: projetos, tarefas, histórico de handoffs, perfis/cotas de agentes, memórias/ADRs, arquivos indexados (`blob_sha`) e `sync_runs`.
-- **Cloudflare Vectorize (`VECTORIZE`) + Workers AI (`AI`)**: embeddings `@cf/baai/bge-m3` (1024 dimensões, métrica `cosine`) segmentados pelo metadado `scope` (`repo-code` e `agent-memory`). O comando em linguagem padrão usa `@cf/meta/llama-3.1-8b-instruct` como fallback.
+- **Cloudflare Vectorize (`VECTORIZE`) + Workers AI (`AI`)**: embeddings `@cf/baai/bge-m3` (1024 dimensões, métrica `cosine`) segmentados pelo metadado `scope` (`repo-code` e `agent-memory`). O comando em linguagem padrão usa `@cf/meta/llama-3.3-70b-instruct-fp8-fast` como fallback (o mesmo modelo do gateway super-ai).
 - **Cloudflare Queues (`INDEX_QUEUE`)**: reindexação incremental e completa assíncrona, com denylist rígida (nunca indexa `.env*`, `*.pem`, `*.key`, `secrets/`, `node_modules/`, `dist/`, `.git/`, binários).
 
 ---

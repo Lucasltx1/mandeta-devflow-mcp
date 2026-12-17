@@ -1,6 +1,7 @@
 import { env } from "cloudflare:workers";
 import { afterEach, describe, expect, it } from "vitest";
-import { HUMAN_AUTHOR, executeCommand, interpretByRules, validateIntent, type CommandEnv } from "../src/services/command-interpreter";
+import { COMMAND_MODEL, HUMAN_AUTHOR, executeCommand, interpretByAi, interpretByRules, validateIntent, type CommandEnv } from "../src/services/command-interpreter";
+import { WORKERS_AI_MODEL } from "../src/superai/llm-gateway";
 import { estimateTokens, getContextPack } from "../src/services/context-pack";
 import { ServiceError } from "../src/services/errors";
 import { queryMemory, saveMemory } from "../src/services/memory";
@@ -262,6 +263,16 @@ describe("get_context_pack", () => {
 // ---------------------------------------------------------------------------------------------
 
 describe("command interpreter", () => {
+  it("falls back to the Workers AI catalog model shared with the super-ai gateway", async () => {
+    // llama-3.1-8b-instruct left the catalog and made this fallback fail on every call.
+    expect(COMMAND_MODEL).toBe(WORKERS_AI_MODEL);
+    expect(COMMAND_MODEL).toBe("@cf/meta/llama-3.3-70b-instruct-fp8-fast");
+    const models: string[] = [];
+    const ai = { run: async (model: string) => { models.push(model); return { response: '{"action":"unknown"}' }; } } as unknown as Ai;
+    expect(await interpretByAi({ AI: ai }, "faça um bolo")).toEqual({ action: "unknown" });
+    expect(models).toEqual([COMMAND_MODEL]);
+  });
+
   it.each<[string, unknown]>([
     ["o que falta fazer?", { action: "project_status" }],
     ["What's left?", { action: "project_status" }],
