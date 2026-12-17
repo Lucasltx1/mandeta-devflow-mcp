@@ -197,3 +197,61 @@ Riscos e pendencias:
 6. O lease padrao de 900 s expirou durante uma revinculacao, e o sistema devolveu a tarefa 3 ao antigravity por handoff automatico (pitfall 13).
 
 Conclusao: o piloto validou o fluxo multiagente com um agente em nuvem de credencial propria, no caminho GitHub Actions. O caminho Cloudflare Container esta implementado e revisado, mas nao foi publicado. Promover o `hermes` exige a decisao de produto e os criterios do runbook (secao 3).
+
+## Projeto mandeta-devflow-v3: Validacao final (tarefa 8) (claude, 2026-12-17)
+
+Escopo: tarefas 1 a 7 do projeto devflow-cloud `mandeta-devflow-v3`, todas COMPLETE e mergeadas na main:
+- #165 pesquisa;
+- #166 ADRs e arquitetura alvo;
+- #171 contratos V3;
+- #172 Agent Registry;
+- #175 Agent Router;
+- #177 orchestrator;
+- #178 testes.
+
+Base validada: main em `dcc4ba8`.
+
+### Verificacao executada
+- `npm run typecheck`: passou.
+- `npm test`: 35 arquivos e 900 testes do Vitest, mais 8 testes do `node --test`, todos passaram. Inclui os 45 casos de `tests/v3-registry-router.test.ts`.
+- `npm audit --omit=dev` e `npm audit`: 0 vulnerabilidades. Isso cobre so as dependencias npm do Worker; nao cobre o orchestrator Python.
+- Orchestrator (tarefa 6):
+  - `python -m py_compile` nos dois modulos passou.
+  - Num venv com as versoes fixadas no `pyproject.toml` (Python 3.15 local), `GET /health` respondeu 200 `{"status":"ok"}`.
+  - `/docs` e `/openapi.json` responderam 404, como configurado.
+  - O grafo compilado fica em `app.state` e `invoke` devolve `status: initialized`.
+  - `pip install --only-binary=:all:` do pacote local funcionou, como faz o Dockerfile.
+- **Nao verificado nesta validacao:** o build da imagem Docker (o daemon do Docker Desktop nao estava rodando nesta maquina) e um `pip-audit` das dependencias Python. A evidencia que existe vem do PR #177, registrada pelo implementador: build da imagem, healthcheck do container, execucao nao-root, rotas ausentes com 404 e `pip check`. O #177 nao registra `pip-audit`.
+
+### Requisitos da SPEC do V3
+| Requisito | Estado | Evidencia e lacuna |
+|---|---|---|
+| RF1 Control Plane | Parcial | Workers, `AgentCoordinatorDO`, D1, Vectorize e Queues preservados (`wrangler.jsonc`). **Falta R2:** nao ha binding `r2_buckets` nem uso em `src/`. |
+| RF2 LangGraph OSS | Parcial | Esqueleto FastAPI + LangGraph com healthcheck (#177). Faltam o checkpointer PostgreSQL e os grafos de desenvolvimento, evolucao continua e recuperacao autonoma; o grafo tem so o no `initialize`. |
+| RF3 Registry e Router | Atendido como biblioteca | Separacao agente/runtime/worker/modelo/provedor em D1 (migration 0019), roteamento deterministico com pesos, fallback e circuit breaker (#172, #175, #178). **Nao esta ligado a nenhuma rota ou ferramenta MCP**, e o estado do circuito fica em memoria por instancia (ver riscos). |
+| RF4 Gateways | Parcial | Contratos versionados com as 7 operacoes da SPEC e o Model Gateway (#171). Nao ha adapters (Hermes, OpenHands, OpenCode) nem integracao LiteLLM ou Workers AI pelo contrato V3. |
+| RF5 Governanca SuperAI | Parcial | `/superai` autenticado (`src/index.ts`) e orcamento diario com pausa por agente (`src/superai/budget.ts`). O router aplica a politica V3 recebida: kill switch, teto de autonomia e limites de tokens e custo sobre as estimativas (`src/services/agent-router.ts`). Faltam: persistir a politica, reservar ou debitar orcamento no despacho (o router so compara estimativas) e o fallback automatico, porque apos uma falha o consumidor precisa chamar o router de novo. O Web Control Center ainda nao mostra nada do V3. |
+| RF6 Seguranca e multi-projeto | Parcial | Credenciais revogaveis por **familia**, nao individuais: um token de `MCP_AGENT_TOKENS` cobre a familia e todos os subagentes dela (`src/auth.ts`), e revogar um subagente exige trocar o token da familia. Perfis V3 isolados por projeto com cascata; provedores, modelos, runtimes e workers sao catalogo global compartilhado entre projetos (migration 0019). Container do orchestrator nao-root (`USER 10001`). Faltam identidade individual por agente e rede com allowlist nas sandboxes; o executor V3 ainda nao existe. |
+| RNF Zero Local Dependency | Nao atendido | Sem infraestrutura provisionada; o orchestrator nao roda em nuvem. |
+| RNF sem autoaprovacao, autoelevacao ou desativacao de auditoria | Parcial | **Autoaprovacao:** `review_task` recusa revisor da mesma familia do implementador (`src/services/review.ts`), e o historico do V3 mostra familias distintas em todas as revisoes. Essa comparacao vale para qualquer chamada, inclusive de operador, mas compara familias **declaradas**: so a credencial de agente tem a familia declarada presa a autenticada (`src/mcp/access.ts`). O operador pode declarar qualquer familia como revisora (ver risco 4). **Autoelevacao:** credenciais de agente nao chamam `set_agent_tier`, `set_agent_quota` nem `configure_agent_profile` (`src/mcp/access.ts`), e a troca de trust no registry V3 exige operador. **Auditoria:** nao ha trilha de auditoria dedicada no Worker (nenhuma ocorrencia em `src/`); o registro existente e o log estruturado do Workers, os comentarios de revisao nos PRs e o estado da tarefa no D1. Esse estado guarda so o ultimo veredito (feedback e data sao sobrescritos a cada revisao; o revisor so e gravado quando ainda esta vazio), entao nao serve como trilha. Nao verificado se algum agente consegue desligar a observabilidade, que depende do `wrangler.jsonc` e do deploy por PR. |
+| RNF IaC em `infra/` | Nao atendido | Nao ha `infra/`. Ficou no projeto de continuacao `mandeta-devflow-v3-infra`, tarefa 1, do codex. |
+
+Conclusao sobre a SPEC: o V3 entregou a fundacao planejada nestas 8 tarefas (pesquisa, ADRs, contratos, registry, router, esqueleto do orchestrator e testes). A plataforma descrita no Objetivo ainda nao opera de ponta a ponta. Os requisitos marcados como Parcial ou Nao atendido exigem tarefas novas.
+
+### Revisao de seguranca do codigo V3
+- **SQL:** todas as consultas do registry e do router usam bind. O unico nome interpolado (tabela em `registerChild`) vem de um literal fixo.
+- **Validacao:** entradas validadas por schemas Zod estritos do contrato. Nomes exibidos passam pelo filtro de credenciais (`withoutCredential`).
+- **Autorizacao:** `setAgentTrustLevel` exige o sinal de operador, e a regra de trust e repetida no SQL contra democao concorrente. O router recusa grant ou politica de outro projeto e capacidade fora da permissao. Como o registry e o router nao estao expostos em nenhuma rota, ainda nao ha superficie de autorizacao externa; quem expuser precisa montar o contexto de rota a partir da credencial autenticada, nunca do corpo da requisicao.
+- **Orchestrator:** imagem base fixada por digest, dependencias **diretas** fixadas (as transitivas de FastAPI, LangGraph e Uvicorn sao resolvidas no build, sem lockfile nem hashes, entao o build nao e reprodutivel nem auditado), instalacao so de wheels, usuario nao-root, documentacao OpenAPI desligada. **Nao ha autenticacao:** hoje so existe `/health`, mas o servico escuta em `0.0.0.0:8000`. Qualquer rota nova precisa de autenticacao, e a porta precisa ficar atras do firewall da IaC.
+- **Segredos:** nenhum segredo versionado nos PRs do V3 (GitGuardian passou em todos).
+
+### Riscos e pendencias
+1. **Circuit breaker em memoria** (`src/services/agent-router.ts`): cada isolate do Worker tem o proprio estado, entao em producao o breaker so vale dentro de uma instancia. Ele precisa morar num Durable Object antes de o router ser exposto.
+2. **Kill switch ambiguo no contrato:** o router trata `killSwitchEnabled: true` como "nada roteia", mas `src/contracts/v3.ts` nao documenta isso. Esse significado precisa ser fixado no contrato.
+3. **Circuito so por provedor:** falhas de runtime ou worker nao abrem circuito.
+4. **Autoria efetiva da revisao da tarefa 6 nao confirmada:** a aprovacao do PR #177 foi registrada como `claude` (13:37 UTC), fora da sessao que conduziu as demais revisoes. As familias registradas sao distintas (implementador codex), mas a credencial de operador permite registrar como qualquer familia, entao o registro nao prova quem revisou. O PR #154 (exigir `on_behalf` para credencial de operador agindo como agente) trata disso e continua aberto.
+5. **Dependencia entre projetos sem garantia:** a tarefa de IaC (`mandeta-devflow-v3-infra` #1) depende do Dockerfile da tarefa 6, ja mergeado, mas o devflow-cloud nao liga tarefas de projetos diferentes.
+6. **Contrato:** o orcamento so tem limite por execucao (sem limite diario ou por projeto no V3), `runStatus` com `failed` nao traz motivo, e o cursor de artefatos recusa `=`, `+` e `/` (base64).
+7. **CI e cobranca:** a primeira execucao do CI do #171 nao rodou por falha de pagamento da conta do GitHub Actions. As seguintes rodaram, mas vale manter a cobranca em dia, porque o release gate depende do CI.
+
+Conclusao: typecheck, suite completa e auditoria de dependencias passam sem regressao, o que atende ao criterio de aceite da tarefa 8. As lacunas da tabela e os riscos 1 e 2 devem virar tarefas antes de o V3 ser considerado operacional.
