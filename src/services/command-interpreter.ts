@@ -1,6 +1,6 @@
 /**
  * Natural-language command layer (docs/SPEC.md "Requisitos funcionais" 6): MCP `command` and
- * POST /api/command. Deterministic PT/EN rules first; Workers AI (@cf/meta/llama-3.1-8b-instruct,
+ * POST /api/command. Deterministic PT/EN rules first; Workers AI (COMMAND_MODEL, the super-ai model,
  * temperature 0) only when no rule matches. The model output is untrusted data: it is parsed and
  * validated against the same closed set of intents the rules produce, never executed as-is.
  *
@@ -16,10 +16,15 @@ import { ServiceError, invalid, reqString } from "./errors";
 import { MEMORY_CATEGORIES, queryMemory, saveMemory, type MemoryCategory, type MemoryEnv } from "./memory";
 import { listAgentProfiles, QUOTA_STATUSES, rebalanceTasks, setAgentQuota, type QuotaStatus } from "./rebalancer";
 import { listProjects, projectStatus, type CoordinatorApi } from "./workflow";
+import { WORKERS_AI_MODEL } from "../superai/llm-gateway";
 
 const log = logger.child({ component: "command" });
 
-export const COMMAND_MODEL = "@cf/meta/llama-3.1-8b-instruct";
+/**
+ * The same catalog model as the super-ai gateway, so one constant follows the Workers AI catalog.
+ * llama-3.1-8b-instruct left the catalog and made this fallback fail on every unmatched command.
+ */
+export const COMMAND_MODEL = WORKERS_AI_MODEL;
 const MAX_COMMAND_CHARS = 2_000;
 const BUILTIN_AGENTS = ["claude", "codex", "antigravity"] as const;
 
