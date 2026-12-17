@@ -5,6 +5,7 @@ import type { ChatRequest, Completer } from "../src/superai/hermes";
 import {
   MAX_BODY_BYTES,
   assertPublicHttpsUrl,
+  SOURCE_USER_AGENT,
   checkSource,
   precheck,
   readyTasksFor,
@@ -121,6 +122,7 @@ describe("precheck", () => {
     expect(result).toMatchObject({ action: "noop", readyTasks: [], changes: [], failures: [] });
     expect(llm.calls).toHaveLength(0);
     expect(new Headers(web.calls[0]?.init.headers).get("if-none-match")).toBe('W/"v1"');
+    expect(new Headers(web.calls[0]?.init.headers).get("user-agent")).toBe("devflow-superai-scout/1.0");
     expect(await storedSource(created.id)).toMatchObject({ last_checked_at: NOW, last_etag: 'W/"v1"' });
   });
 
@@ -191,6 +193,9 @@ describe("checkSource fetch safety", () => {
     });
     expect((await checkSource(web.fetcher, s))?.content).toBe("moved body");
     expect(web.calls.every((c) => c.init.redirect === "manual")).toBe(true);
+    // Every hop identifies the client: hosts like GitHub refuse requests without a User-Agent.
+    expect(web.calls).toHaveLength(2);
+    expect(web.calls.every((c) => new Headers(c.init.headers).get("user-agent") === SOURCE_USER_AGENT)).toBe(true);
   });
 
   it.each(["https://169.254.169.254/latest/meta-data", "http://example.com/x", "https://localhost/x", "https://10.1.2.3/"])(
