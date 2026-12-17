@@ -1,6 +1,6 @@
 import { env } from "cloudflare:workers";
 import { afterEach, describe, expect, it } from "vitest";
-import { executeCommand, interpretByRules, validateIntent, type CommandEnv } from "../src/services/command-interpreter";
+import { HUMAN_AUTHOR, executeCommand, interpretByRules, validateIntent, type CommandEnv } from "../src/services/command-interpreter";
 import { estimateTokens, getContextPack } from "../src/services/context-pack";
 import { ServiceError } from "../src/services/errors";
 import { queryMemory, saveMemory } from "../src/services/memory";
@@ -320,7 +320,12 @@ describe("command interpreter", () => {
     expect(ai).toMatchObject({ source: "ai", status: "done" });
     expect(await executeCommand(h.env, h.coord, { text: "o que falta?", project_slug: slug })).toMatchObject({ status: "done", source: "rules" });
     const saved = await executeCommand(h.env, h.coord, { text: "salva pitfall: nao commitar .env", project_slug: slug, agent: "claude" });
-    expect(saved).toMatchObject({ status: "done", result: { category: "pitfall" } });
+    expect(saved).toMatchObject({ status: "done", result: { category: "pitfall", authorAgent: "claude" } });
+    // Without `agent` (or with an empty one) the author is the human marker, never a family id like "user".
+    const human = await executeCommand(h.env, h.coord, { text: "salva pitfall: rodar tsc antes do PR", project_slug: slug });
+    expect(human).toMatchObject({ status: "done", result: { authorAgent: HUMAN_AUTHOR } });
+    const empty = await executeCommand(h.env, h.coord, { text: "salva pitfall: nao usar force push", project_slug: slug, agent: "" });
+    expect(empty).toMatchObject({ status: "done", result: { authorAgent: HUMAN_AUTHOR } });
 
     const plain = harness();
     expect(await executeCommand(plain.env, plain.coord, { text: "faça um bolo", project_slug: slug })).toMatchObject({ status: "unknown" });

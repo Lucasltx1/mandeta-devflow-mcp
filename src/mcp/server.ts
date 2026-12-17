@@ -66,7 +66,7 @@ type ToolCallback = (...args: unknown[]) => unknown;
 
 /**
  * Registrar for an agent-bound credential: guarded tools first check src/mcp/access.ts; `command`
- * without `agent` runs as the credential's family instead of the anonymous "user".
+ * without `agent` runs as the credential's family instead of HUMAN_AUTHOR.
  */
 function agentRegistrar(server: McpServer, family: string, env: AppEnv): Pick<McpServer, "registerTool"> {
   const wrap = (name: string, cb: ToolCallback): ToolCallback => {
