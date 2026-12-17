@@ -18,7 +18,7 @@
 import type { AppEnv } from "../env";
 import { GitHubClient } from "../github/client";
 import { logger as rootLogger, type Logger } from "../logger";
-import { ServiceError, agentId as validAgentId, reqInt } from "../services/errors";
+import { ServiceError, agentId as validAgentId, invalid, reqInt } from "../services/errors";
 import { saveMemory, type MemoryEnv } from "../services/memory";
 import { proposeSkill } from "../services/skills";
 import { agentFamily } from "../services/tiers";
@@ -59,6 +59,18 @@ export interface LearningDraft {
   readonly status: DraftStatus;
   readonly reviewLoopId: number | null;
   readonly promotedRef: string | null;
+  /** Times the author revised it after feedback. */
+  readonly revision: number;
+  /** True between a changes_requested verdict and the author's revision. */
+  readonly awaitingRevision: boolean;
+}
+
+/** One reviewer verdict on a draft, with the reviewer's reason (untrusted text). */
+export interface DraftFeedback {
+  readonly round: number;
+  readonly reviewer: string;
+  readonly verdict: ReviewVerdict;
+  readonly feedback: string | null;
 }
 
 export interface SettleDeps {
@@ -83,6 +95,8 @@ interface DraftRow {
   readonly status: DraftStatus;
   readonly review_loop_id: number | null;
   readonly promoted_ref: string | null;
+  readonly revision: number;
+  readonly awaiting_revision: number;
 }
 
 function draftFromRow(row: DraftRow): LearningDraft {
@@ -96,7 +110,30 @@ function draftFromRow(row: DraftRow): LearningDraft {
     status: row.status,
     reviewLoopId: row.review_loop_id,
     promotedRef: row.promoted_ref,
+    revision: row.revision,
+    awaitingRevision: row.awaiting_revision === 1,
   });
+}
+
+/** Longest reviewer reason kept per verdict. */
+export const MAX_FEEDBACK_CHARS = 1_000;
+
+/** Optional reviewer reason: trimmed, control characters removed, at most MAX_FEEDBACK_CHARS. */
+export function parseFeedback(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string") throw invalid("feedback must be a string");
+  const text = value.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "").trim();
+  if (text.length > MAX_FEEDBACK_CHARS) throw invalid(`feedback must have at most ${MAX_FEEDBACK_CHARS} characters`);
+  return text === "" ? null : text;
+}
+
+/** Every verdict recorded on a draft, oldest first. */
+export async function listFeedback(db: D1Database, draftId: number): Promise<DraftFeedback[]> {
+  const { results } = await db
+    .prepare("SELECT round, reviewer, verdict, feedback FROM learning_draft_feedback WHERE draft_id = ?1 ORDER BY id")
+    .bind(draftId)
+    .all<{ round: number; reviewer: string; verdict: ReviewVerdict; feedback: string | null }>();
+  return results.map((row) => Object.freeze({ round: row.round, reviewer: row.reviewer, verdict: row.verdict, feedback: row.feedback }));
 }
 
 export const draftTargetId = (draftId: number): string => `${DRAFT_TARGET_PREFIX}${draftId}`;
@@ -151,11 +188,14 @@ export interface PendingReview {
   readonly maxRounds: number;
   readonly reviewers: readonly string[];
   readonly draft: LearningDraft;
+  /** Earlier verdicts and reasons, so the next reviewer can check they were addressed. */
+  readonly feedback: readonly DraftFeedback[];
 }
 
 /**
  * Drafts waiting for a reviewer verdict, oldest first. With `reviewer`, drafts authored by the
- * reviewer's own family are left out (it could not review them anyway).
+ * reviewer's own family are left out (it could not review them anyway). Drafts waiting for their
+ * author's revision are left out too: reviewing the same text again would waste a round.
  */
 export async function listPendingReviews(db: D1Database, options: { reviewer?: string; limit?: unknown } = {}): Promise<PendingReview[]> {
   const limit = reqInt(options.limit ?? 20, "limit", 1, MAX_LIST);
@@ -164,24 +204,65 @@ export async function listPendingReviews(db: D1Database, options: { reviewer?: s
       `SELECT d.*, l.id AS loop_id, l.target_type, l.target_id, l.round, l.max_rounds, l.status AS loop_status,
               l.reviewers_json, l.author_agent AS loop_author
        FROM learning_drafts d JOIN review_loops l ON l.id = d.review_loop_id
-       WHERE d.status = 'pending' AND l.status = 'pending'
+       WHERE d.status = 'pending' AND d.awaiting_revision = 0 AND l.status = 'pending'
        ORDER BY l.updated_at, l.id LIMIT ?1`,
     )
     .bind(MAX_LIST)
     .all<DraftRow & Record<string, unknown>>();
   const family = options.reviewer === undefined ? null : agentFamily(options.reviewer);
-  return results
-    .filter((row) => family === null || agentFamily(row.author_agent) !== family)
-    .slice(0, limit)
-    .map((row) => {
-      const loop = reviewLoopFromRow({
-        ...row,
-        id: row.loop_id,
-        status: row.loop_status,
-        author_agent: row.loop_author,
-      });
-      return Object.freeze({ loopId: loop.id as number, round: loop.round, maxRounds: loop.maxRounds, reviewers: loop.reviewers, draft: draftFromRow(row) });
+  const rows = results.filter((row) => family === null || agentFamily(row.author_agent) !== family).slice(0, limit);
+  const pending: PendingReview[] = [];
+  for (const row of rows) {
+    const loop = reviewLoopFromRow({
+      ...row,
+      id: row.loop_id,
+      status: row.loop_status,
+      author_agent: row.loop_author,
     });
+    const feedback = loop.round === 0 ? [] : await listFeedback(db, row.id);
+    pending.push(
+      Object.freeze({ loopId: loop.id as number, round: loop.round, maxRounds: loop.maxRounds, reviewers: loop.reviewers, draft: draftFromRow(row), feedback }),
+    );
+  }
+  return pending;
+}
+
+/** The author's drafts that received changes_requested and wait for a revision, oldest first. */
+export async function listAwaitingRevision(db: D1Database, authorAgent: string, limit: number): Promise<{ draft: LearningDraft; feedback: DraftFeedback[] }[]> {
+  const { results } = await db
+    .prepare(
+      `SELECT d.* FROM learning_drafts d JOIN review_loops l ON l.id = d.review_loop_id
+       WHERE d.author_agent = ?1 AND d.status = 'pending' AND d.awaiting_revision = 1 AND l.status = 'pending'
+       ORDER BY d.updated_at, d.id LIMIT ?2`,
+    )
+    .bind(authorAgent, reqInt(limit, "limit", 1, MAX_LIST))
+    .all<DraftRow>();
+  const out: { draft: LearningDraft; feedback: DraftFeedback[] }[] = [];
+  for (const row of results) out.push({ draft: draftFromRow(row), feedback: await listFeedback(db, row.id) });
+  return out;
+}
+
+/**
+ * Ends the wait for a revision: with `revised`, replaces title and payload with the new version;
+ * without, keeps the draft as it is (the author could not revise it) so the review goes on.
+ * Returns false when the draft is no longer waiting (closed or revised meanwhile).
+ */
+export async function finishRevision(
+  db: D1Database,
+  draftId: number,
+  revised: { readonly title: string; readonly payload: MemoryDraftPayload | SkillProposal } | null,
+  now: number,
+): Promise<boolean> {
+  const statement =
+    revised === null
+      ? db.prepare("UPDATE learning_drafts SET awaiting_revision = 0, updated_at = ?2 WHERE id = ?1 AND status = 'pending' AND awaiting_revision = 1 RETURNING id").bind(draftId, now)
+      : db
+          .prepare(
+            `UPDATE learning_drafts SET title = ?3, payload_json = ?4, revision = revision + 1, awaiting_revision = 0, updated_at = ?2
+             WHERE id = ?1 AND status = 'pending' AND awaiting_revision = 1 RETURNING id`,
+          )
+          .bind(draftId, now, revised.title, JSON.stringify(revised.payload));
+  return (await statement.first()) !== null;
 }
 
 /** Claims a pending (or abandoned 'promoting') draft for promotion. */
@@ -310,6 +391,8 @@ export interface ReviewLearningInput {
   /** Authenticated reviewer identity (from the credential, never from a request body). */
   readonly reviewer: string;
   readonly verdict: unknown;
+  /** Why: kept with the verdict and shown to the author before the next round. */
+  readonly feedback?: unknown;
 }
 
 export interface ReviewLearningResult {
@@ -320,15 +403,37 @@ export interface ReviewLearningResult {
 
 /**
  * A reviewer verdict on a learning draft. Same rules as submitReview (other family, registered,
- * 3-round breaker). On approval the draft is promoted at once; if promotion fails the verdict
- * stands and the cron cycle retries the promotion.
+ * 3-round breaker). The verdict and its reason are kept; changes_requested on a loop that stays
+ * open sends the draft back to its author for a revision before the next round. On approval the
+ * draft is promoted at once; if promotion fails the verdict stands and the cron cycle retries it.
  */
 export async function reviewLearning(deps: SettleDeps, input: ReviewLearningInput): Promise<ReviewLearningResult> {
   const reviewer = validAgentId(input.reviewer, "reviewer");
-  const current = await getReviewLoop(deps.env.DB, input.loopId);
+  const feedback = parseFeedback(input.feedback);
+  const db = deps.env.DB;
+  const current = await getReviewLoop(db, input.loopId);
   const draftId = draftIdOf(current);
   if (draftId === null) throw new ServiceError("not_found", `review loop ${current.id} is not a learning draft`);
-  const loop = await submitReview(deps.env.DB, { loopId: current.id, reviewer, verdict: input.verdict as ReviewVerdict }, deps.logger);
+  const waiting = await db.prepare("SELECT awaiting_revision FROM learning_drafts WHERE id = ?1").bind(draftId).first<{ awaiting_revision: number }>();
+  if (waiting?.awaiting_revision === 1) {
+    throw new ServiceError("conflict", `learning draft ${draftId} is waiting for its author's revision`);
+  }
+  const loop = await submitReview(db, { loopId: current.id, reviewer, verdict: input.verdict as ReviewVerdict }, deps.logger);
+  const verdict = input.verdict as ReviewVerdict;
+  const statements = [
+    db
+      .prepare("INSERT INTO learning_draft_feedback (draft_id, round, reviewer, verdict, feedback) VALUES (?1, ?2, ?3, ?4, ?5)")
+      .bind(draftId, loop.round, reviewer, verdict, feedback),
+  ];
+  // Only a loop that stays open goes back to the author; an escalated one waits for the operator.
+  if (verdict === "changes_requested" && loop.status === "pending") {
+    statements.push(
+      db
+        .prepare("UPDATE learning_drafts SET awaiting_revision = 1, updated_at = ?2 WHERE id = ?1 AND status = 'pending'")
+        .bind(draftId, (deps.now ?? Date.now)()),
+    );
+  }
+  await db.batch(statements);
   try {
     return { loop, draftId, settle: await settleDraft(deps, loop) };
   } catch {

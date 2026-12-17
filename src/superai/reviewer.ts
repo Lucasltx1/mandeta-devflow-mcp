@@ -18,7 +18,7 @@ import { ServiceError } from "../services/errors";
 import type { ChatRequest, Completer } from "./hermes";
 import { BudgetExceededError } from "./budget";
 import { LlmUnavailableError } from "./llm-gateway";
-import { listPendingReviews, reviewLearning, type PendingReview, type SettleDeps } from "./learning-drafts";
+import { MAX_FEEDBACK_CHARS, listPendingReviews, parseFeedback, reviewLearning, type PendingReview, type SettleDeps } from "./learning-drafts";
 import type { ReviewVerdict } from "./review-loop";
 
 export const DEFAULT_REVIEWER = "argus";
@@ -54,7 +54,15 @@ export function buildReviewPrompt(pending: PendingReview, tag = randomTag()): Ch
     'Answer with JSON only: {"verdict":"approved"|"changes_requested","reason":"one sentence"}',
   ].join("\n");
   const body = JSON.stringify({ kind: pending.draft.kind, title: pending.draft.title, ...pending.draft.payload }, null, 2).slice(0, MAX_DRAFT_CHARS);
-  const user = `Round ${pending.round + 1} of ${pending.maxRounds}. Draft:\n<${tag} kind="${pending.draft.kind}">\n${body}\n</${tag}>`;
+  const earlier = pending.feedback
+    .filter((f) => f.verdict === "changes_requested")
+    .map((f) => `- round ${f.round} (${f.reviewer}): ${f.feedback ?? "(no reason given)"}`)
+    .join("\n");
+  const previous =
+    earlier === ""
+      ? ""
+      : `\n\nEarlier review feedback; the draft was revised after it. Check it was addressed:\n<${tag} kind="feedback">\n${earlier}\n</${tag}>`;
+  const user = `Round ${pending.round + 1} of ${pending.maxRounds}. Draft:\n<${tag} kind="${pending.draft.kind}">\n${body}\n</${tag}>${previous}`;
   return Object.freeze({
     messages: Object.freeze([
       Object.freeze({ role: "system" as const, content: system }),
@@ -65,17 +73,25 @@ export function buildReviewPrompt(pending: PendingReview, tag = randomTag()): Ch
   });
 }
 
-/** Schema-checks the reply; anything else is null and records nothing. */
-export function parseVerdict(text: string): ReviewVerdict | null {
+/**
+ * Schema-checks the reply; anything else is null and records nothing. The reason becomes the
+ * feedback the author sees before the next round (cut to MAX_FEEDBACK_CHARS).
+ */
+export function parseReview(text: string): { readonly verdict: ReviewVerdict; readonly reason: string | null } | null {
   const json = /\{[\s\S]*\}/.exec(text)?.[0];
   if (json === undefined) return null;
   try {
-    const verdict = (JSON.parse(json) as { verdict?: unknown }).verdict;
-    return verdict === "approved" || verdict === "changes_requested" ? verdict : null;
+    const body = JSON.parse(json) as { verdict?: unknown; reason?: unknown };
+    if (body.verdict !== "approved" && body.verdict !== "changes_requested") return null;
+    const reason = typeof body.reason === "string" ? parseFeedback(body.reason.slice(0, MAX_FEEDBACK_CHARS)) : null;
+    return { verdict: body.verdict, reason };
   } catch {
     return null;
   }
 }
+
+/** The verdict alone (see parseReview). */
+export const parseVerdict = (text: string): ReviewVerdict | null => parseReview(text)?.verdict ?? null;
 
 /** Reviews up to MAX_REVIEWS_PER_CYCLE drafts as `reviewer`. Never throws for one bad draft. */
 export async function runLearningReview(deps: ReviewerDeps, reviewer = DEFAULT_REVIEWER): Promise<ReviewerResult> {
@@ -84,11 +100,11 @@ export async function runLearningReview(deps: ReviewerDeps, reviewer = DEFAULT_R
   const result = { reviewed: 0, approved: 0, changesRequested: 0, promoted: 0, skipped: 0, tokensUsed: 0, stopped: null as string | null };
 
   for (const item of pending) {
-    let verdict: ReviewVerdict | null;
+    let review: ReturnType<typeof parseReview>;
     try {
       const reply = await deps.complete(reviewer, buildReviewPrompt(item));
       result.tokensUsed += reply.tokensUsed;
-      verdict = parseVerdict(reply.text);
+      review = parseReview(reply.text);
     } catch (error) {
       if (error instanceof BudgetExceededError || error instanceof LlmUnavailableError) {
         result.stopped = error instanceof BudgetExceededError ? "budget" : "no_provider";
@@ -97,13 +113,14 @@ export async function runLearningReview(deps: ReviewerDeps, reviewer = DEFAULT_R
       }
       throw error;
     }
-    if (verdict === null) {
+    if (review === null) {
       result.skipped += 1;
       log.warn("superai.reviewer.off_schema", { reviewer, loopId: item.loopId });
       continue;
     }
+    const { verdict } = review;
     try {
-      const outcome = await reviewLearning(deps, { loopId: item.loopId, reviewer, verdict });
+      const outcome = await reviewLearning(deps, { loopId: item.loopId, reviewer, verdict, feedback: review.reason });
       result.reviewed += 1;
       if (verdict === "approved") result.approved += 1;
       else result.changesRequested += 1;

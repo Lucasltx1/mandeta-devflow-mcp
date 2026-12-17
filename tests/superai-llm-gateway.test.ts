@@ -2,12 +2,16 @@
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { ServiceError } from "../src/services/errors";
-import { BudgetExceededError, getBudget, nextUtcMidnight, reserveTokens, settleReservation } from "../src/superai/budget";
+import type { Logger } from "../src/logger";
+import { BudgetExceededError, budgetBlock, getBudget, nextUtcMidnight, reserveTokens, settleReservation } from "../src/superai/budget";
 import {
   LlmUnavailableError,
   ProviderError,
+  WORKERS_AI_MODEL,
   buildProviders,
   completeChat,
+  errorDetail,
+  workersAiText,
   estimateTokens,
   openAiCompatibleProvider,
   parseLlmRequest,
@@ -203,6 +207,43 @@ describe("completeChat", () => {
     expect(primary.calls).toHaveLength(1);
   });
 
+  it("alerts once per day when the budget runs out and clears the mark at the reset", async () => {
+    const agent = await registerAgent();
+    const events: { level: string; event: string; fields: unknown }[] = [];
+    const logger: Logger = {
+      debug: () => undefined,
+      info: () => undefined,
+      warn: () => undefined,
+      error: (event, fields) => events.push({ level: "error", event, fields }),
+      child: () => logger,
+    };
+    const primary = scripted("workers-ai", [{ text: "hi", totalTokens: REQUEST_ESTIMATE }]);
+    const limited = { ...deps([primary.provider], REQUEST_ESTIMATE), logger };
+    await completeChat(limited, agent, REQUEST);
+
+    const first = await completeChat(limited, agent, REQUEST).catch((e: unknown) => e);
+    await expect(completeChat(limited, agent, REQUEST)).rejects.toMatchObject({ name: "BudgetExceededError", firstExhaustion: false });
+
+    expect(first).toMatchObject({ name: "BudgetExceededError", reason: "exhausted", firstExhaustion: true, code: "conflict" });
+    expect(events).toEqual([
+      { level: "error", event: "superai.budget.exhausted", fields: { agent, dailyTokenLimit: REQUEST_ESTIMATE, resetsAt: "2026-12-17T00:00:00.000Z" } },
+    ]);
+    expect(await budgetBlock(env.DB, agent, NOW, REQUEST_ESTIMATE)).toBe("exhausted");
+    expect((await getBudget(env.DB, agent, NOW, REQUEST_ESTIMATE)).exhaustedAt).toBe(NOW);
+    const tomorrow = Date.UTC(2026, 11, 17, 0, 0, 1);
+    expect(await budgetBlock(env.DB, agent, tomorrow, REQUEST_ESTIMATE)).toBeNull();
+    expect((await getBudget(env.DB, agent, tomorrow, REQUEST_ESTIMATE)).exhaustedAt).toBeNull();
+  });
+
+  it("reports a manual pause without marking the day as exhausted", async () => {
+    const agent = await registerAgent();
+    await getBudget(env.DB, agent, NOW, 100);
+    await env.DB.prepare("UPDATE agent_budgets SET paused = 1 WHERE agent_id = ?1").bind(agent).run();
+    await expect(reserveTokens(env.DB, agent, 1, NOW, 100)).rejects.toMatchObject({ reason: "paused", firstExhaustion: false });
+    expect(await budgetBlock(env.DB, agent, NOW, 100)).toBe("paused");
+    expect((await getBudget(env.DB, agent, NOW, 100)).exhaustedAt).toBeNull();
+  });
+
   it("propagates unexpected errors and still releases the reservation", async () => {
     const agent = await registerAgent();
     const broken = scripted("workers-ai", [new TypeError("bug")]);
@@ -215,6 +256,21 @@ describe("completeChat", () => {
     await expect(completeChat(deps([scripted("x", []).provider]), agent, { messages: [] })).rejects.toThrow(/messages/);
     await expect(completeChat(deps([]), agent, REQUEST)).rejects.toBeInstanceOf(LlmUnavailableError);
     expect(await used(agent)).toBe(0);
+  });
+
+  it("logs why each provider failed", async () => {
+    const agent = await registerAgent();
+    const warnings: Record<string, unknown>[] = [];
+    const logger = {
+      debug: () => undefined,
+      info: () => undefined,
+      warn: (_event: string, fields?: Readonly<Record<string, unknown>>) => { warnings.push({ ...fields }); },
+      error: () => undefined,
+      child: () => logger,
+    };
+    const dead = workersAiProvider({ run: async () => { throw new Error("5007: No such model"); } } as unknown as Ai);
+    await expect(completeChat({ ...deps([dead]), logger }, agent, REQUEST)).rejects.toBeInstanceOf(LlmUnavailableError);
+    expect(warnings).toContainEqual(expect.objectContaining({ provider: "workers-ai", status: null, reason: "workers-ai call failed: Error: 5007: No such model" }));
   });
 
   it("times out a hung provider and falls back", async () => {
@@ -235,11 +291,59 @@ describe("workers-ai provider", () => {
     expect(await workersAiProvider(ai).complete(request, signal())).toEqual({ text: "hi", totalTokens: 9 });
   });
 
+  it("defaults to a model of the current Workers AI catalog and sends it to the binding", async () => {
+    // llama-3.1-8b-instruct left the catalog and made every super-ai call fail.
+    expect(WORKERS_AI_MODEL).toBe("@cf/meta/llama-3.3-70b-instruct-fp8-fast");
+    const models: string[] = [];
+    const ai = { run: async (model: string) => { models.push(model); return { response: "ok" }; } } as unknown as Ai;
+    const provider = workersAiProvider(ai);
+    await provider.complete(request, signal());
+    expect(provider.model).toBe(WORKERS_AI_MODEL);
+    expect(models).toEqual([WORKERS_AI_MODEL]);
+  });
+
+  it("reads the OpenAI-shaped reply that current models return, even when response is parsed JSON", async () => {
+    // Captured shape from @cf/meta/llama-3.3-70b-instruct-fp8-fast on 2026-12-17 (trimmed).
+    const content = '{"title":"New Flag","relevant":true}';
+    const ai = {
+      run: async () => ({
+        object: "chat.completion",
+        choices: [{ index: 0, message: { role: "assistant", content } }],
+        usage: { prompt_tokens: 66, completion_tokens: 23, total_tokens: 89 },
+        response: { title: "New Flag", relevant: true },
+      }),
+    } as unknown as Ai;
+    expect(await workersAiProvider(ai).complete(request, signal())).toEqual({ text: content, totalTokens: 89 });
+  });
+
+  it.each([
+    [{ choices: [{ message: { content: "from choices" } }], response: "ignored" }, "from choices"],
+    [{ response: "legacy text" }, "legacy text"],
+    [{ response: { a: 1 } }, '{"a":1}'],
+    [{ choices: [{ message: { content: "  " } }], response: "fallback" }, "fallback"],
+    [{}, null],
+    [null, null],
+  ])("workersAiText(%j) -> %j", (output, expected) => {
+    expect(workersAiText(output)).toBe(expected);
+  });
+
   it("turns thrown binding errors and empty replies into retryable failures", async () => {
     const throwing = { run: async () => { throw new Error("3040: Capacity temporarily exceeded"); } } as unknown as Ai;
-    await expect(workersAiProvider(throwing).complete(request, signal())).rejects.toMatchObject({ retryable: true });
+    await expect(workersAiProvider(throwing).complete(request, signal())).rejects.toMatchObject({
+      retryable: true,
+      status: null,
+      message: "workers-ai call failed: Error: 3040: Capacity temporarily exceeded",
+    });
     const empty = { run: async () => ({ response: "  " }) } as unknown as Ai;
     await expect(workersAiProvider(empty).complete(request, signal())).rejects.toMatchObject({ retryable: true });
+  });
+});
+
+describe("errorDetail", () => {
+  it("keeps one bounded line of the error", () => {
+    expect(errorDetail(new TypeError("5007: No such model\n  at run"))).toBe("TypeError: 5007: No such model at run");
+    expect(errorDetail(new Error("x".repeat(500)))).toHaveLength(200);
+    expect(errorDetail("not an error")).toBe("unknown error");
   });
 });
 

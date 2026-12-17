@@ -47,6 +47,8 @@ export interface AgentBudget {
   readonly tokensUsedToday: number;
   readonly resetAt: number;
   readonly paused: boolean;
+  /** When a reservation was first refused today for lack of budget; null after the daily reset. */
+  readonly exhaustedAt: number | null;
 }
 
 export interface ExternalSource {
@@ -137,6 +139,8 @@ export function parseAgentBudget(value: unknown): AgentBudget {
     tokensUsedToday: reqInt(input.tokensUsedToday ?? 0, "tokensUsedToday", 0, MAX_TOKENS),
     resetAt: reqInt(input.resetAt, "resetAt", 0, MAX_TIMESTAMP),
     paused: bool(input.paused, "paused", false),
+    exhaustedAt:
+      input.exhaustedAt === undefined || input.exhaustedAt === null ? null : reqInt(input.exhaustedAt, "exhaustedAt", 0, MAX_TIMESTAMP),
   });
 }
 
@@ -218,6 +222,7 @@ export const agentBudgetFromRow = (row: Row): AgentBudget =>
     tokensUsedToday: row.tokens_used_today,
     resetAt: row.reset_at,
     paused: rowBool(row.paused, "paused"),
+    exhaustedAt: row.exhausted_at,
   });
 
 export const externalSourceFromRow = (row: Row): ExternalSource =>

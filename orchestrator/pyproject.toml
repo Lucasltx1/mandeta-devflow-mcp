@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools==84.2.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mandeta-devflow-orchestrator"
+version = "0.1.0"
+description = "LangGraph OSS orchestrator for Mandeta DevFlow"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi==0.168.1",
+    "langgraph==1.3.4",
+    "uvicorn==0.58.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["app", "app.*"]
+namespaces = true

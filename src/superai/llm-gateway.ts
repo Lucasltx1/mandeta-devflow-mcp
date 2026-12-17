@@ -14,10 +14,16 @@
  */
 import type { Logger } from "../logger";
 import { invalid, reqInt } from "../services/errors";
-import { reserveTokens, settleReservation } from "./budget";
+import { BudgetExceededError, nextUtcMidnight, reserveTokens, settleReservation, type Reservation } from "./budget";
 import { loadSuperAiConfig, requireProviderKey, type FallbackProvider, type SuperAiEnv } from "./config";
 
-export const WORKERS_AI_MODEL = "@cf/meta/llama-3.1-8b-instruct";
+/**
+ * Must be in the account's Workers AI catalog (`wrangler ai models`). llama-3.1-8b-instruct left
+ * the catalog and every call failed, so no cycle could summarize or learn.
+ */
+export const WORKERS_AI_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
+/** Longest provider error detail kept in a log line. */
+const MAX_ERROR_DETAIL = 200;
 const FALLBACK_ENDPOINTS: Readonly<Record<FallbackProvider, { url: string; model: string }>> = {
   groq: { url: "https://api.groq.com/openai/v1/chat/completions", model: "llama-3.1-8b-instant" },
   openrouter: { url: "https://openrouter.ai/api/v1/chat/completions", model: "meta-llama/llama-3.1-8b-instruct" },
@@ -25,7 +31,7 @@ const FALLBACK_ENDPOINTS: Readonly<Record<FallbackProvider, { url: string; model
 
 export const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_MESSAGES = 50;
-const MAX_MESSAGE_CHARS = 32_000;
+export const MAX_MESSAGE_CHARS = 32_000;
 const MAX_PROMPT_CHARS = 120_000;
 const MAX_OUTPUT_TOKENS = 4096;
 const MAX_REPLY_CHARS = 100_000;
@@ -140,6 +146,27 @@ function usageTotal(usage: unknown): number | null {
   return typeof total === "number" && Number.isSafeInteger(total) && total >= 0 ? total : null;
 }
 
+/**
+ * The text of a Workers AI chat reply. Current models answer in the OpenAI shape: the text is in
+ * choices[0].message.content, and `response` holds the reply already parsed when it is JSON (an
+ * object, not a string). Older shapes put the text in `response`. Returns null when there is none.
+ */
+export function workersAiText(output: unknown): string | null {
+  const body = (typeof output === "object" && output !== null ? output : {}) as Record<string, unknown>;
+  const choices = Array.isArray(body.choices) ? body.choices : [];
+  const message = (choices[0] as { message?: { content?: unknown } } | undefined)?.message;
+  if (typeof message?.content === "string" && message.content.trim() !== "") return message.content;
+  if (typeof body.response === "string") return body.response;
+  if (typeof body.response === "object" && body.response !== null) return JSON.stringify(body.response);
+  return null;
+}
+
+/** The binding's error message as one bounded log-safe line; it never carries the prompt. */
+export function errorDetail(error: unknown): string {
+  const raw = error instanceof Error ? `${error.name}: ${error.message}` : "unknown error";
+  return raw.replace(/\s+/g, " ").trim().slice(0, MAX_ERROR_DETAIL);
+}
+
 /** Rejects when `signal` aborts, so a hung binding call cannot hold the cycle. */
 function abortable<T>(promise: Promise<T>, signal: AbortSignal, provider: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -178,12 +205,13 @@ export function workersAiProvider(ai: Ai, model = WORKERS_AI_MODEL): LlmProvider
         );
       } catch (error) {
         if (error instanceof ProviderError) throw error;
-        // The binding reports capacity limits and outages as thrown errors without a stable status;
-        // every one of them is a reason to try the external fallbacks.
-        throw new ProviderError(name, true, null, `${name} call failed`);
+        // The binding reports capacity limits, outages and unknown models as thrown errors without a
+        // stable status; every one of them is a reason to try the external fallbacks. Its message is
+        // kept (bounded, one line) so the logs say why the call failed.
+        throw new ProviderError(name, true, null, `${name} call failed: ${errorDetail(error)}`);
       }
       const body = (typeof output === "object" && output !== null ? output : {}) as Record<string, unknown>;
-      return { text: replyText(body.response, name), totalTokens: usageTotal(body.usage) };
+      return { text: replyText(workersAiText(output), name), totalTokens: usageTotal(body.usage) };
     },
   };
 }
@@ -270,7 +298,20 @@ export async function completeChat(deps: GatewayDeps, agent: unknown, input: unk
   if (deps.providers.length === 0) throw new LlmUnavailableError([]);
   const now = deps.now ?? Date.now;
   const timeoutMs = reqInt(deps.timeoutMs ?? DEFAULT_TIMEOUT_MS, "timeoutMs", 1, 300_000);
-  const reservation = await reserveTokens(deps.db, agent, estimateTokens(request), now(), deps.dailyTokenLimit);
+  let reservation: Reservation;
+  try {
+    reservation = await reserveTokens(deps.db, agent, estimateTokens(request), now(), deps.dailyTokenLimit);
+  } catch (error) {
+    if (error instanceof BudgetExceededError && error.firstExhaustion) {
+      // FR 4 alert: once per agent and UTC day; the cron pauses the agent until the reset.
+      deps.logger?.error("superai.budget.exhausted", {
+        agent: error.agent,
+        dailyTokenLimit: deps.dailyTokenLimit,
+        resetsAt: new Date(nextUtcMidnight(now())).toISOString(),
+      });
+    }
+    throw error;
+  }
   const attempts: { provider: string; status: number | null; retryable: boolean }[] = [];
   let usedTokens = 0;
   try {
@@ -290,6 +331,7 @@ export async function completeChat(deps: GatewayDeps, agent: unknown, input: unk
           provider: error.provider,
           status: error.status,
           retryable: error.retryable,
+          reason: error.message,
         });
         if (!error.retryable) break;
       }

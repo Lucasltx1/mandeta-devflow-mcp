@@ -1,6 +1,7 @@
 import { env } from "cloudflare:workers";
 import { afterEach, describe, expect, it } from "vitest";
-import { executeCommand, interpretByRules, validateIntent, type CommandEnv } from "../src/services/command-interpreter";
+import { COMMAND_MODEL, HUMAN_AUTHOR, executeCommand, interpretByAi, interpretByRules, validateIntent, type CommandEnv } from "../src/services/command-interpreter";
+import { WORKERS_AI_MODEL } from "../src/superai/llm-gateway";
 import { estimateTokens, getContextPack } from "../src/services/context-pack";
 import { ServiceError } from "../src/services/errors";
 import { queryMemory, saveMemory } from "../src/services/memory";
@@ -262,6 +263,26 @@ describe("get_context_pack", () => {
 // ---------------------------------------------------------------------------------------------
 
 describe("command interpreter", () => {
+  it("falls back to the Workers AI catalog model shared with the super-ai gateway", async () => {
+    // llama-3.1-8b-instruct left the catalog and made this fallback fail on every call.
+    expect(COMMAND_MODEL).toBe(WORKERS_AI_MODEL);
+    expect(COMMAND_MODEL).toBe("@cf/meta/llama-3.3-70b-instruct-fp8-fast");
+    const models: string[] = [];
+    const ai = { run: async (model: string) => { models.push(model); return { response: '{"action":"unknown"}' }; } } as unknown as Ai;
+    expect(await interpretByAi({ AI: ai }, "faça um bolo")).toEqual({ action: "unknown" });
+    expect(models).toEqual([COMMAND_MODEL]);
+  });
+
+  it("reads the intent from the OpenAI-shaped reply of current models", async () => {
+    const ai = {
+      run: async () => ({
+        choices: [{ message: { content: '{"action":"reindex","mode":"full"}' } }],
+        response: { action: "reindex", mode: "full" },
+      }),
+    } as unknown as Ai;
+    expect(await interpretByAi({ AI: ai }, "refaz o índice inteiro por favor")).toEqual({ action: "reindex", mode: "full" });
+  });
+
   it.each<[string, unknown]>([
     ["o que falta fazer?", { action: "project_status" }],
     ["What's left?", { action: "project_status" }],
@@ -343,7 +364,12 @@ describe("command interpreter", () => {
     expect(ai).toMatchObject({ source: "ai", status: "done" });
     expect(await executeCommand(h.env, h.coord, { text: "o que falta?", project_slug: slug })).toMatchObject({ status: "done", source: "rules" });
     const saved = await executeCommand(h.env, h.coord, { text: "salva pitfall: nao commitar .env", project_slug: slug, agent: "claude" });
-    expect(saved).toMatchObject({ status: "done", result: { category: "pitfall" } });
+    expect(saved).toMatchObject({ status: "done", result: { category: "pitfall", authorAgent: "claude" } });
+    // Without `agent` (or with an empty one) the author is the human marker, never a family id like "user".
+    const human = await executeCommand(h.env, h.coord, { text: "salva pitfall: rodar tsc antes do PR", project_slug: slug });
+    expect(human).toMatchObject({ status: "done", result: { authorAgent: HUMAN_AUTHOR } });
+    const empty = await executeCommand(h.env, h.coord, { text: "salva pitfall: nao usar force push", project_slug: slug, agent: "" });
+    expect(empty).toMatchObject({ status: "done", result: { authorAgent: HUMAN_AUTHOR } });
 
     const plain = harness();
     expect(await executeCommand(plain.env, plain.coord, { text: "faça um bolo", project_slug: slug })).toMatchObject({ status: "unknown" });

@@ -1,5 +1,5 @@
 /**
- * Audit trail of operator credentials acting for an agent family (migrations/0019). The MCP layer
+ * Audit trail of operator credentials acting for an agent family (migrations/0021). The MCP layer
  * (src/mcp/server.ts) records the call before it runs and marks the outcome afterwards, so a
  * failed insert refuses the action instead of letting it go unrecorded.
  */

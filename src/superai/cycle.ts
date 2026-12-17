@@ -13,15 +13,21 @@
  * discarded (learning-drafts.ts, FR 6). This never calls an LLM. Then the reviewer `argus`
  * (reviewer.ts) votes on up to 3 drafts still waiting; with no draft it makes no LLM call. A
  * reviewer failure is logged and never stops Hermes' part of the cycle.
+ * Then, unless paused (below), Hermes revises up to 3 of its drafts that a reviewer sent back with changes_requested
+ * (revision.ts), using the reviewers' feedback, so the next round reviews a new version.
+ * While Hermes is paused by the operator or its daily budget ran out (FR 4), the cycle stops after
+ * the reviewer: no source fetch and no model call until the 00:00 UTC reset.
  * Overlapping runs are skipped: a cycle of the same agent still open for less than
  * IN_FLIGHT_WINDOW_MS means the previous run has not finished.
  */
 import { logger as rootLogger, type Logger } from "../logger";
 import type { MemoryEnv } from "../services/memory";
+import { budgetBlock, type BudgetBlock } from "./budget";
 import { loadSuperAiConfig } from "./config";
-import { DEFAULT_LEARNER, runIdleLearning, type Completer, type IdleLearningResult, type SkillProposer } from "./hermes";
+import { DEFAULT_LEARNER, fitMaterial, runIdleLearning, type Completer, type IdleLearningResult, type SkillProposer } from "./hermes";
 import { settleDrafts } from "./learning-drafts";
 import { runLearningReview, type ReviewerResult } from "./reviewer";
+import { reviseDrafts } from "./revision";
 import { buildProviders, completeChat, type GatewayEnv, type LlmProvider } from "./llm-gateway";
 import { markSourceSeen, precheck, type Fetcher } from "./precheck";
 import { summarizeChanges, type ScoutResult } from "./scout";
@@ -48,6 +54,8 @@ export interface CycleDeps {
 
 export type CycleResult =
   | { readonly action: "skipped"; readonly reason: "in_flight" }
+  /** FR 4: the agent is paused by the operator or out of budget until 00:00 UTC; nothing fetched. */
+  | { readonly action: "paused"; readonly reason: BudgetBlock; readonly review: ReviewerResult | null }
   | { readonly action: "task"; readonly cycleId: number; readonly readyTasks: number; readonly review: ReviewerResult | null }
   | {
       readonly action: "learn" | "noop";
@@ -127,6 +135,18 @@ export async function runSuperAiCycle(deps: CycleDeps, agent = DEFAULT_LEARNER):
     log.error("superai.cycle.reviewer_failed", { agent, kind: error instanceof Error ? error.name : "Error" });
   }
 
+  // The reviewer has its own budget; Hermes' part of the cycle pauses while Hermes cannot spend.
+  const blocked = await budgetBlock(db, agent, now(), config.dailyTokenLimit);
+  if (blocked !== null) {
+    log.warn("superai.cycle.paused", { agent, reason: blocked });
+    return { action: "paused", reason: blocked, review };
+  }
+
+  const complete = gatewayCompleter(deps, providers, config.dailyTokenLimit, log);
+  // Drafts the reviewer sent back are revised before new learning, so the next round sees them.
+  const revision = await reviseDrafts({ env: deps.env, complete, logger: log, now }, agent);
+  if (revision.revised + revision.kept > 0 || revision.stopped !== null) log.info("superai.cycle.drafts_revised", { agent, ...revision });
+
   const pre = await precheck({ db, ...(deps.fetcher === undefined ? {} : { fetcher: deps.fetcher }), now }, agent);
   if (pre.failures.length > 0) log.warn("superai.cycle.source_failures", { agent, failures: pre.failures });
 
@@ -136,20 +156,25 @@ export async function runSuperAiCycle(deps: CycleDeps, agent = DEFAULT_LEARNER):
     return { action: "task", cycleId, readyTasks: pre.readyTasks.length, review };
   }
 
-  const complete = gatewayCompleter(deps, providers, config.dailyTokenLimit, log);
   const scout =
     pre.action === "learn" ? await summarizeChanges({ db, complete, logger: log, now, deferMarkSeen: true }, agent, pre.changes) : null;
-  // Sources are marked seen only after Hermes consumed their material: if learning fails, the next
-  // cycle sees the same change again instead of losing it.
+  // Hermes gets only what fits one prompt; the rest stays unmarked and is summarized again next
+  // cycle. Sources are marked seen only after Hermes consumed their material: if learning fails,
+  // the next cycle sees the same change again instead of losing it.
+  const { fits, deferred } = fitMaterial(scout?.material ?? []);
+  if (deferred.length > 0) log.warn("superai.cycle.material_deferred", { agent, used: fits.length, deferred: deferred.length });
   const learning = await runIdleLearning(
     { env: deps.env, complete, logger: log, now, maxReviewRounds: config.reviewMaxRounds },
     {
       projectSlug: deps.env.SUPER_AI_PROJECT_SLUG?.trim() || DEFAULT_LEARNING_PROJECT,
       agentId: agent,
-      material: scout?.material ?? [],
+      material: fits,
     },
   );
-  for (const change of scout?.seen ?? []) await markSourceSeen(db, change, now());
+  const deferredUrls = new Set(deferred.map((item) => item.sourceUrl));
+  for (const change of scout?.seen ?? []) {
+    if (!deferredUrls.has(change.source.url)) await markSourceSeen(db, change, now());
+  }
   log.info("superai.cycle.done", {
     agent,
     action: pre.action,

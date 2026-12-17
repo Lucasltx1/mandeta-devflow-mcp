@@ -1,6 +1,6 @@
 /**
  * Natural-language command layer (docs/SPEC.md "Requisitos funcionais" 6): MCP `command` and
- * POST /api/command. Deterministic PT/EN rules first; Workers AI (@cf/meta/llama-3.1-8b-instruct,
+ * POST /api/command. Deterministic PT/EN rules first; Workers AI (COMMAND_MODEL, the super-ai model,
  * temperature 0) only when no rule matches. The model output is untrusted data: it is parsed and
  * validated against the same closed set of intents the rules produce, never executed as-is.
  *
@@ -16,10 +16,15 @@ import { ServiceError, invalid, projectSlug, reqString } from "./errors";
 import { MEMORY_CATEGORIES, queryMemory, saveMemory, type MemoryCategory, type MemoryEnv } from "./memory";
 import { listAgentProfiles, QUOTA_STATUSES, rebalanceTasks, setAgentQuota, type QuotaStatus } from "./rebalancer";
 import { listProjects, projectStatus, type CoordinatorApi } from "./workflow";
+import { WORKERS_AI_MODEL, workersAiText } from "../superai/llm-gateway";
 
 const log = logger.child({ component: "command" });
 
-export const COMMAND_MODEL = "@cf/meta/llama-3.1-8b-instruct";
+/**
+ * The same catalog model as the super-ai gateway, so one constant follows the Workers AI catalog.
+ * llama-3.1-8b-instruct left the catalog and made this fallback fail on every unmatched command.
+ */
+export const COMMAND_MODEL = WORKERS_AI_MODEL;
 const MAX_COMMAND_CHARS = 2_000;
 const BUILTIN_AGENTS = ["claude", "codex", "antigravity"] as const;
 
@@ -40,6 +45,14 @@ export type CommandEnv = MemoryEnv & IndexingEnv & { readonly INDEX_QUEUE: Queue
 
 const SENSITIVE_ACTIONS = new Set<CommandIntent["action"]>(["reassign_agent", "rebalance"]);
 export const isSensitive = (intent: CommandIntent): boolean => SENSITIVE_ACTIONS.has(intent.action);
+/**
+ * Author recorded when `command` runs without `agent` (a human at the operator credential). It is a
+ * valid agent id for `memories.author_agent`, but its family part (agentFamily, src/services/tiers.ts)
+ * has an uppercase letter that AGENT_FAMILY_RE (src/auth.ts) rejects: no MCP_AGENT_TOKENS family owns
+ * it, so accessDenial refuses it to every agent credential. Rows written before it carry "user".
+ */
+export const HUMAN_AUTHOR = "Operator";
+
 /** Actions that mirror operator-only tools (src/mcp/access.ts); agent credentials cannot run them. */
 const OPERATOR_ACTIONS = new Set<CommandIntent["action"]>(["set_quota", "reassign_agent", "rebalance", "reindex"]);
 
@@ -223,8 +236,8 @@ export async function interpretByAi(env: { readonly AI: Ai }, input: string, age
     ],
     temperature: 0,
     max_tokens: 300,
-  })) as { response?: unknown };
-  const reply = typeof output.response === "string" ? output.response : "";
+  })) as unknown;
+  const reply = workersAiText(output) ?? "";
   const json = /\{[\s\S]*\}/.exec(reply)?.[0];
   if (json === undefined) return { action: "unknown" };
   try {
@@ -344,7 +357,7 @@ export async function executeCommand(
   } = {},
 ): Promise<CommandResult> {
   const raw = reqString(input.text, "text", MAX_COMMAND_CHARS);
-  const agent = typeof input.agent === "string" && input.agent !== "" ? input.agent : "user";
+  const agent = typeof input.agent === "string" && input.agent !== "" ? input.agent : HUMAN_AUTHOR;
   const agentIds = (await listAgentProfiles(env)).map((profile) => profile.agentId);
   const { intent, source } = await interpretCommand(env, raw, agentIds);
   log.info("command.interpreted", { action: intent.action, source });
