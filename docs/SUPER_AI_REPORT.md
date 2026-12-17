@@ -1,6 +1,6 @@
 # Super AI Model — Final validation report
 
-devflow-cloud project `super-ai-model`, task #8. First validated on `main` at `17329c1`; **updated on `3216be7` (2026-12-16) to include PR #164**.
+devflow-cloud project `super-ai-model`, task #8. First validated on `main` at `17329c1`; **updated on `3216be7` (2026-12-16) to include PR #164, and on `cf5f49b` (2026-12-17) to include #167 and #169**.
 The super-ai model lives inside this Worker (ADR: memory 48, "super-ai-model lives in the Worker; do not write Python").
 
 ## Delivered
@@ -16,8 +16,23 @@ The super-ai model lives inside this Worker (ADR: memory 48, "super-ai-model liv
 | #7 Monitoring API and panel | #162 (antigravity; reviewed by claude) | `src/superai/routes.ts` | COMPLETE |
 | #8 Final validation | #163 | this report | REVIEW |
 | Follow-up: review gate for Hermes output (FR 6) | #164 (no devflow task) | `migrations/0017–0018`, `src/superai/learning-drafts.ts`, `reviewer.ts`; changes in `hermes.ts`, `cycle.ts`, `routes.ts`, `src/mcp/*` | n/a |
+| Follow-up: material cap 10 → 20 | #167 (no devflow task) | `src/superai/hermes.ts` | n/a |
+| Follow-up: Hermes prompt within gateway limits | #169 (no devflow task) | `src/superai/hermes.ts`, `cycle.ts`, `llm-gateway.ts` | n/a |
 
-All PRs merged by the operator. The deploy workflow succeeded for `12c7b9e`, `194d8fe`, `17329c1`, `8be7748` (#164) and `3216be7`, so migrations 0014–0018, the cron and the `argus` reviewer are live.
+All PRs merged by the operator. The deploy workflow succeeded for `12c7b9e`, `194d8fe`, `17329c1`, `8be7748` (#164), `3216be7`, `3f5b3de` (#167, 2026-12-16 16:23 UTC) and `cf5f49b` (#169), so migrations 0014–0018, the cron, the `argus` reviewer and both material fixes are live.
+
+### What #167 and #169 changed
+
+They close the "material cap can stall learning" risk found in the first update of this report.
+
+- **#167:** `MAX_MATERIAL_ITEMS` now equals `MAX_SOURCES_PER_CYCLE` (20), so Hermes accepts every summary the Scout can produce in one cycle.
+- **#169:** with 20 items, two other limits could still fail the Hermes call and cause the same loop (no source marked seen, all Scout calls repeated every cycle):
+  - **Prompt size:** each summary takes up to ~1.8k characters, so more than ~16 relevant summaries exceed the gateway's 32,000-character message limit.
+  - **Context query:** the memory search refuses queries over 2,000 characters, and 11 long titles were enough.
+- **How #169 fixes them:**
+  - `fitMaterial()` passes Hermes only what fits one prompt. The rest stays unmarked, is summarized again next cycle and is logged as `superai.cycle.material_deferred`.
+  - The context query is truncated to 2,000 characters.
+  - `runIdleLearning` refuses oversized material before any LLM call.
 
 ### What #164 changed
 
@@ -40,6 +55,7 @@ Review note: #164 was implemented by a separate session and merged without a cro
 - `npm test`: 31 files / 794 tests passed; node tests 8 passed, 0 failed (first run on `17329c1`: 29 files / 765).
 - `npx tsc --noEmit`: exit 0.
 - `npx wrangler deploy --dry-run` (on `17329c1`): builds.
+- #169 branch (base `3f5b3de`): `npm test` 31 files / 798 tests passed, node tests 8 passed; `npx tsc --noEmit` exit 0. GitHub CI green on the PR and on the deploy of `cf5f49b`.
 - Not verified: production `learning_cycles` / `learning_drafts` rows written by the cron (needs D1 access with operator credentials).
 
 ## Requirements (SPEC "Requisitos funcionais")
@@ -77,10 +93,10 @@ Review note: #164 was implemented by a separate session and merged without a cro
 
 ## Open points (recommended follow-ups)
 
-1. **Material cap can stall learning (new, high):** `hermes.ts` refuses more than 10 material items (`MAX_MATERIAL_ITEMS = 10`) while the Scout can summarize up to 20 sources per cycle, and 11 sources are now enabled. If more than 10 summaries come back relevant, `runIdleLearning` throws before recording a cycle, no source is marked seen, and the next cycle summarizes all of them again: Scout tokens are spent every 30 min until the budget runs out, with nothing learned. Fix: pass at most 10 items to Hermes and mark seen only the sources whose material was consumed (the rest wait for the next cycle).
+1. ~~**Material cap can stall learning (high)**~~ **Resolved by #167 and #169** (see above). Remaining: a source whose change is deferred spends Scout tokens again on the next cycle; with many large changes at once, learning takes several cycles.
 2. **Budget alert and auto-pause (FR 4):** set `paused` or emit `superai.budget.exhausted` when the limit is hit; give `BudgetExceededError` its own name.
 3. **Review feedback between rounds (FR 6):** store reviewer feedback and let Hermes revise the draft, so rounds 2 and 3 are not repeats.
 4. **OpenRouter `:free` model (FR 3)** if billing must stay at zero.
 5. **Cloudflare Access for `/superai` (FR 7).**
-6. **Process:** tasks #1–#6 and #8 stay in REVIEW because no reviewer of another family was available; #164 has no devflow task and no recorded cross-family review.
+6. **Process:** tasks #1–#6 and #8 stay in REVIEW because no reviewer of another family was available; #164, #167 and #169 have no devflow task and no recorded cross-family review.
 7. `learning_cycles` grows ~48 rows/day per agent with no retention policy.
