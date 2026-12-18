@@ -91,3 +91,47 @@ export function foreignVersion(text: string): string | null {
   }
   return null;
 }
+
+/**
+ * GitHub repositories whose releases map to a declared package. `sharedLine`: every package the
+ * repo releases follows the same major line (the MCP SDK 2.x ships as @modelcontextprotocol/server,
+ * client, ...), so an undeclared package name there still belongs to the declared package's line.
+ */
+const RELEASE_REPOS: Readonly<Record<string, { readonly pkg: string; readonly sharedLine: boolean }>> = {
+  "modelcontextprotocol/typescript-sdk": { pkg: "@modelcontextprotocol/sdk", sharedLine: true },
+  "cloudflare/workers-sdk": { pkg: "wrangler", sharedLine: false },
+  "microsoft/typescript": { pkg: "typescript", sharedLine: false },
+  "colinhacks/zod": { pkg: "zod", sharedLine: false },
+  "vitest-dev/vitest": { pkg: "vitest", sharedLine: false },
+};
+
+/** The declared package a name refers to (the package name or one of its aliases), or null. */
+function declaredPackage(name: string): string | null {
+  const wanted = name.trim().toLowerCase();
+  for (const pkg of DECLARED.keys()) {
+    if ([pkg, ...(ALIASES[pkg] ?? [])].some((candidate) => candidate.toLowerCase() === wanted)) return pkg;
+  }
+  return null;
+}
+
+/** "owner/repo" of a GitHub releases feed url, lower case; null for any other url. */
+function releaseRepo(sourceUrl: string): string | null {
+  const match = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/releases(?:[/.?]|$)/i.exec(sourceUrl);
+  return match?.[1]?.toLowerCase() ?? null;
+}
+
+/**
+ * True when a release title ("1.32.3", "v2.6.0", "TypeScript 6.0.3", "@modelcontextprotocol/server@2.6.0")
+ * is on a major line this repo does not declare. Titles without a version, or naming a package the
+ * repo neither declares nor ties to the feed's line, are kept: only a known mismatch is dropped.
+ */
+export function isForeignRelease(title: string, sourceUrl: string): boolean {
+  const match = /^\s*(?:(.+?)[@/\s])?v?(\d+)\.\d+/.exec(title);
+  if (match === null) return false;
+  const [, name, majorText] = match;
+  const line = RELEASE_REPOS[releaseRepo(sourceUrl) ?? ""];
+  const pkg = name === undefined ? (line?.pkg ?? null) : (declaredPackage(name) ?? (line?.sharedLine === true ? line.pkg : null));
+  if (pkg === null) return false;
+  const majors = new Set((DECLARED.get(pkg) ?? []).map(majorOf).filter((m): m is number => m !== null));
+  return majors.size > 0 && !majors.has(Number(majorText));
+}

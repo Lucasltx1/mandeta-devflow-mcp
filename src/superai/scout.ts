@@ -15,6 +15,7 @@ import type { Completer, MaterialItem } from "./hermes";
 import { parseExternalSource, type ExternalSource } from "./models";
 import { assertPublicHttpsUrl, markSourceSeen, type SourceChange } from "./precheck";
 import { TEAM_CONTEXT } from "./quality";
+import { isForeignRelease } from "./repo-facts";
 
 const MAX_PROMPT_CONTENT = 12_000;
 const MAX_SUMMARY = 1_500;
@@ -45,6 +46,30 @@ export function plainText(content: string): string {
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, MAX_PROMPT_CONTENT);
+}
+
+const ENTRY = /<entry[\s>][\s\S]*?<\/entry>/g;
+const ENTRY_TITLE = /<title[^>]*>([^<]*)<\/title>/;
+
+/**
+ * Drops the entries of a GitHub releases feed that are on a major line this repo does not declare
+ * (the MCP SDK feed carries several 2.x releases per 1.x one). It runs before plainText cuts the
+ * text, so the entries that matter are the ones that fit in the prompt. Other kinds pass through.
+ */
+export function withoutForeignReleases(change: SourceChange): { readonly content: string; readonly kept: number; readonly dropped: number } {
+  if (change.source.kind !== "github_release") return { content: change.content, kept: 0, dropped: 0 };
+  let kept = 0;
+  let dropped = 0;
+  const content = change.content.replace(ENTRY, (entry) => {
+    const title = ENTRY_TITLE.exec(entry)?.[1] ?? "";
+    if (isForeignRelease(title, change.source.url)) {
+      dropped += 1;
+      return "";
+    }
+    kept += 1;
+    return entry;
+  });
+  return { content, kept, dropped };
 }
 
 const randomTag = (): string => `data-${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
@@ -132,9 +157,20 @@ export async function summarizeChanges(deps: ScoutDeps, agent: string, changes: 
   let irrelevant = 0;
   const seen: SourceChange[] = [];
   for (const change of changes) {
+    const releases = withoutForeignReleases(change);
+    if (releases.dropped > 0) {
+      deps.logger?.info("superai.scout.foreign_releases_dropped", { sourceId: change.source.id, dropped: releases.dropped, kept: releases.kept });
+    }
+    if (releases.dropped > 0 && releases.kept === 0) {
+      // Only releases of another major line changed: nothing to summarize, no model call.
+      seen.push(change);
+      if (deps.deferMarkSeen !== true) await markSourceSeen(deps.db, change, now());
+      irrelevant += 1;
+      continue;
+    }
     let reply;
     try {
-      reply = await deps.complete(agent, buildSummaryPrompt(change));
+      reply = await deps.complete(agent, buildSummaryPrompt({ ...change, content: releases.content }));
     } catch (error) {
       // Budget exhausted or no provider: stop here, the remaining changes wait for the next cycle.
       failed.push({ sourceId: change.source.id, reason: error instanceof Error ? error.name : "Error" });
