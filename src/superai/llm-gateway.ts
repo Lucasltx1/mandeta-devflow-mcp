@@ -167,8 +167,8 @@ export function errorDetail(error: unknown): string {
   return raw.replace(/\s+/g, " ").trim().slice(0, MAX_ERROR_DETAIL);
 }
 
-/** Rejects when `signal` aborts, so a hung binding call cannot hold the cycle. */
-function abortable<T>(promise: Promise<T>, signal: AbortSignal, provider: string): Promise<T> {
+/** Rejects when `signal` aborts, so a hung binding call cannot hold the cycle (also used by the V3 Model Gateway). */
+export function abortable<T>(promise: Promise<T>, signal: AbortSignal, provider: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const onAbort = (): void => reject(new ProviderError(provider, true, null, `${provider} timed out`));
     if (signal.aborted) return onAbort();
