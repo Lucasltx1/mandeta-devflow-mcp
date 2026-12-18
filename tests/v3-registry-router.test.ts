@@ -1,6 +1,7 @@
 /**
  * mandeta-devflow-v3 task 7: V3 contracts (src/contracts/v3.ts), Agent Registry
  * (src/services/agent-registry.ts) and Agent Router (src/services/agent-router.ts) on the local D1.
+ * mandeta-devflow-v3-runtime task 1: circuit state shared through ProviderCircuitDO.
  */
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
@@ -337,7 +338,7 @@ describe("Agent Router v3", () => {
 
   async function routeId(router: AgentRouter, request: RoutingRequest, context: RoutingContext): Promise<string | null> {
     const route = await router.route(env, request, context);
-    route?.finish("success");
+    await route?.finish("success");
     return route?.agent.profile.agentId ?? null;
   }
 
@@ -472,7 +473,7 @@ describe("Agent Router v3", () => {
       for (let attempt = 0; attempt < 2; attempt++) {
         const route = await router.route(env, request, context);
         expect(route?.agent.profile.agentId).toBe("alpha");
-        route?.finish("provider_failure");
+        await route?.finish("provider_failure");
       }
     }
 
@@ -490,10 +491,10 @@ describe("Agent Router v3", () => {
       const router = new AgentRouter({ failureThreshold: 2, cooldownMs: 1_000 }, () => 0);
 
       const failed = await router.route(env, request, context());
-      failed?.finish("provider_failure");
+      await failed?.finish("provider_failure");
       await routeId(router, request, context());
       const failedAgain = await router.route(env, request, context());
-      failedAgain?.finish("provider_failure");
+      await failedAgain?.finish("provider_failure");
 
       expect(await routeId(router, request, context())).toBe("alpha");
     });
@@ -507,7 +508,7 @@ describe("Agent Router v3", () => {
       now = 1_500;
       const probe = await router.route(env, request, context());
       const duringProbe = await routeId(router, request, context());
-      probe?.finish("success");
+      await probe?.finish("success");
       const afterProbe = await routeId(router, request, context());
 
       expect(probe?.agent.profile.agentId).toBe("alpha");
@@ -522,7 +523,7 @@ describe("Agent Router v3", () => {
       await failTwice(router, request, context());
 
       now = 1_500;
-      (await router.route(env, request, context()))?.finish("provider_failure");
+      await (await router.route(env, request, context()))?.finish("provider_failure");
       now = 2_000;
       const beforeCooldown = await routeId(router, request, context());
       now = 2_600;
@@ -539,7 +540,7 @@ describe("Agent Router v3", () => {
       await failTwice(router, request, context());
 
       now = 1_500;
-      (await router.route(env, request, context()))?.finish("cancelled");
+      await (await router.route(env, request, context()))?.finish("cancelled");
       now = 1_600;
 
       expect(await routeId(router, request, context())).toBe("alpha");
@@ -555,7 +556,7 @@ describe("Agent Router v3", () => {
       const silentProbe = await router.route(env, request, context());
       now = 2_100;
       const nextProbe = await router.route(env, request, context());
-      nextProbe?.finish("success");
+      await nextProbe?.finish("success");
 
       expect(silentProbe?.agent.profile.agentId).toBe("alpha");
       expect(nextProbe?.agent.profile.agentId).toBe("alpha");
@@ -578,5 +579,92 @@ describe("Agent Router v3", () => {
       expect(await routeId(router, first.request, first.context())).toBe("beta");
       expect(await routeId(router, otherRequest, otherContext)).toBe("alpha");
     });
+
+    it("counts a repeated finish of the same attempt once", async () => {
+      const { request, context } = await seedRouting();
+      const router = new AgentRouter({ failureThreshold: 2, cooldownMs: 1_000 }, () => 0);
+
+      const route = await router.route(env, request, context());
+      await route?.finish("provider_failure");
+      await route?.finish("provider_failure");
+
+      expect(await routeId(router, request, context())).toBe("alpha");
+    });
+
+    it("shares the circuit between router instances", async () => {
+      const { request, context } = await seedRouting();
+      const config = { failureThreshold: 2, cooldownMs: 1_000 };
+
+      await failTwice(new AgentRouter(config, () => 0), request, context());
+
+      expect(await routeId(new AgentRouter(config, () => 0), request, context())).toBe("beta");
+    });
+
+    it("grants a single probe when two routers race after the cooldown", async () => {
+      const { request, context } = await seedRouting();
+      let now = 0;
+      const config = { failureThreshold: 2, cooldownMs: 1_000, probeTimeoutMs: 500 };
+      const first = new AgentRouter(config, () => now);
+      const second = new AgentRouter(config, () => now);
+      await failTwice(first, request, context());
+
+      now = 1_500;
+      const routes = await Promise.all([first.route(env, request, context()), second.route(env, request, context())]);
+
+      expect(routes.map((route) => route?.agent.profile.agentId).sort()).toEqual(["alpha", "beta"]);
+    });
+
+    it("ignores a late result from an attempt granted before the circuit opened", async () => {
+      const { request, context } = await seedRouting();
+      let now = 0;
+      const router = new AgentRouter({ failureThreshold: 2, cooldownMs: 1_000, probeTimeoutMs: 500 }, () => now);
+      const early = await router.route(env, request, context());
+      await failTwice(router, request, context());
+
+      now = 1_500;
+      const probe = await router.route(env, request, context());
+      await early?.finish("success");
+      const whileProbing = await routeId(router, request, context());
+
+      expect(early?.agent.profile.agentId).toBe("alpha");
+      expect(probe?.agent.profile.agentId).toBe("alpha");
+      // The early success must not close the circuit while the probe is still out.
+      expect(whileProbing).toBe("beta");
+    });
+
+    it("rejects instead of routing when the circuit state is unreachable", async () => {
+      const { request, context } = await seedRouting();
+      const down = new Error("circuit store down");
+      const brokenEnv = {
+        DB: env.DB,
+        PROVIDER_CIRCUIT_DO: circuitNamespace(() => ({ acquire: () => Promise.reject(down) })),
+      };
+
+      await expect(new AgentRouter().route(brokenEnv, request, context())).rejects.toBe(down);
+    });
+
+    it("rejects finish when the outcome cannot be recorded", async () => {
+      const { request, context } = await seedRouting();
+      const down = new Error("circuit store down");
+      let calls = 0;
+      const flakyEnv = {
+        DB: env.DB,
+        PROVIDER_CIRCUIT_DO: circuitNamespace((id) =>
+          calls++ === 0 ? env.PROVIDER_CIRCUIT_DO.get(id) : { finish: () => Promise.reject(down) }),
+      };
+
+      const route = await new AgentRouter().route(flakyEnv, request, context());
+
+      expect(route?.agent.profile.agentId).toBe("alpha");
+      await expect(route?.finish("success")).rejects.toBe(down);
+    });
   });
 });
+
+/** Circuit namespace whose stubs come from `get`, to simulate an unreachable or failing store. */
+function circuitNamespace(get: (id: DurableObjectId) => unknown): typeof env.PROVIDER_CIRCUIT_DO {
+  return {
+    idFromName: (name: string) => env.PROVIDER_CIRCUIT_DO.idFromName(name),
+    get,
+  } as unknown as typeof env.PROVIDER_CIRCUIT_DO;
+}

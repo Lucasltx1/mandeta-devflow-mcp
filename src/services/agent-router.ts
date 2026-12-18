@@ -4,6 +4,8 @@ import {
   discoverAgents, HEAVY_CAPABILITIES, MAX_DISCOVERY_LIMIT, TRUST_LEVELS,
 } from "./agent-registry";
 import type { RegisteredAgentProfile } from "./agent-registry";
+import { circuitStub } from "../do/provider-circuit";
+import type { CircuitNamespace, CircuitOutcome, CircuitSettings } from "../do/provider-circuit";
 import { invalid, ServiceError } from "./errors";
 
 const { projectId, agentId, capabilities } = AgentProfileSchema.shape;
@@ -45,22 +47,23 @@ export type RoutingContext = z.input<typeof ContextSchema>;
 /** Weights combine trust rank, remaining cost headroom and inverse expected latency. */
 export type AgentRouterConfig = z.input<typeof ConfigSchema>;
 
+/** Registry database plus the shared circuit state (src/do/provider-circuit.ts). */
+export type RouterEnv = Parameters<typeof discoverAgents>[0] & { readonly PROVIDER_CIRCUIT_DO: CircuitNamespace };
+
 type Estimate = z.output<typeof ContextSchema>["estimates"][number];
-type RouteOutcome = "success" | "provider_failure" | "cancelled";
-type FinishAttempt = (outcome: RouteOutcome) => void;
+type FinishAttempt = (outcome: CircuitOutcome) => Promise<void>;
 
 export interface AgentRoute {
   readonly agent: RegisteredAgentProfile;
   readonly score: number;
   readonly estimate: Readonly<Estimate>;
-  /** Call once per attempt. Quota errors count as provider failures; unrelated errors count as cancelled. */
+  /**
+   * Call once per attempt and await it: it records the outcome in the shared circuit and rejects
+   * if that record fails. Quota errors count as provider failures; unrelated errors count as
+   * cancelled.
+   */
   readonly finish: FinishAttempt;
 }
-
-type Circuit =
-  | { state: "closed"; failures: number; inFlight: number }
-  | { state: "open"; retryAt: number }
-  | { state: "half-open"; expiresAt: number };
 
 function parse<T>(schema: z.ZodType<T>, input: unknown, label: string): T {
   const result = schema.safeParse(input);
@@ -75,21 +78,24 @@ function compareAgentIds(a: string, b: string): number {
 }
 
 /**
- * Selects one route per attempt. Keep the instance alive across attempts to preserve provider
- * health. After reporting a failure, call route again with the updated budget and the attempted
- * agent IDs excluded. The router estimates eligibility; dispatch must enforce or reserve budget
- * against the authoritative state before spending.
+ * Selects one route per attempt. Provider health lives in one ProviderCircuitDO per project and
+ * provider, so every router instance and isolate sees the same circuit. After reporting a failure,
+ * call route again with the updated budget and the attempted agent IDs excluded. The router
+ * estimates eligibility; dispatch must enforce or reserve budget against the authoritative state
+ * before spending. If the circuit state cannot be reached, route rejects instead of routing blind.
  */
 export class AgentRouter {
   private readonly config: z.output<typeof ConfigSchema>;
-  private readonly circuits = new Map<string, Circuit>();
+  private readonly circuitSettings: CircuitSettings;
 
   constructor(config: AgentRouterConfig = {}, private readonly now: () => number = Date.now) {
     this.config = parse(ConfigSchema, config, "router config");
+    const { failureThreshold, cooldownMs, probeTimeoutMs } = this.config;
+    this.circuitSettings = { failureThreshold, cooldownMs, probeTimeoutMs };
   }
 
   async route(
-    env: Parameters<typeof discoverAgents>[0],
+    env: RouterEnv,
     request: RoutingRequest,
     context: RoutingContext,
   ): Promise<AgentRoute | null> {
@@ -145,50 +151,23 @@ export class AgentRouter {
     ranked.sort((a, b) => b.score - a.score || compareAgentIds(a.agent.profile.agentId, b.agent.profile.agentId));
 
     for (const candidate of ranked) {
-      const finish = this.acquire(input.projectId, candidate.agent.profile.providerId);
+      const finish = await this.acquire(env.PROVIDER_CIRCUIT_DO, input.projectId, candidate.agent.profile.providerId);
       if (finish) return { ...candidate, finish };
     }
     return null;
   }
 
-  private acquire(project: string, provider: string): FinishAttempt | undefined {
-    const key = project + "\u0000" + provider;
-    const now = this.now();
-    const current = this.circuits.get(key);
-    if (current?.state === "open" && now < current.retryAt) return;
-    if (current?.state === "half-open" && now < current.expiresAt) return;
-
-    const circuit: Circuit = !current
-      ? { state: "closed", failures: 0, inFlight: 0 }
-      : current.state === "closed"
-        ? current
-        : { state: "half-open", expiresAt: now + this.config.probeTimeoutMs };
-    if (circuit.state === "closed") circuit.inFlight++;
-    this.circuits.set(key, circuit);
+  private async acquire(namespace: CircuitNamespace, project: string, provider: string): Promise<FinishAttempt | undefined> {
+    const settings = this.circuitSettings;
+    const attempt = await circuitStub(namespace, project, provider).acquire(this.now(), settings);
+    if (attempt === null) return;
 
     let finished = false;
-    return (outcome) => {
+    return async (outcome) => {
       if (finished) return;
       finished = true;
-      if (this.circuits.get(key) !== circuit) return;
-
-      if (circuit.state === "half-open") {
-        const completedAt = this.now();
-        if (outcome === "success" && completedAt < circuit.expiresAt) this.circuits.delete(key);
-        // A cancelled probe says nothing about the provider: free the probe slot without a new cooldown.
-        else if (outcome === "cancelled") this.circuits.set(key, { state: "open", retryAt: completedAt });
-        else this.circuits.set(key, { state: "open", retryAt: completedAt + this.config.cooldownMs });
-        return;
-      }
-
-      circuit.inFlight--;
-      if (outcome === "success") circuit.failures = 0;
-      if (outcome === "provider_failure") circuit.failures++;
-      if (circuit.failures >= this.config.failureThreshold) {
-        this.circuits.set(key, { state: "open", retryAt: this.now() + this.config.cooldownMs });
-      } else if (circuit.failures === 0 && circuit.inFlight === 0) {
-        this.circuits.delete(key);
-      }
+      // A fresh stub: finish may run in a later request than the one that routed.
+      await circuitStub(namespace, project, provider).finish(attempt, outcome, this.now(), settings);
     };
   }
 }

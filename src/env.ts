@@ -1,4 +1,5 @@
 import type { AgentCoordinatorDO } from "./do/coordinator";
+import type { ProviderCircuitDO } from "./do/provider-circuit";
 
 /**
  * Secrets set via `wrangler secret put` (and `.dev.vars` locally). They are not part of the
@@ -26,10 +27,11 @@ type ConfigVarName =
  * Worker environment: generated bindings, with vars widened to `string` (the generated literal
  * types only reflect the empty defaults in wrangler.jsonc) and a typed Durable Object namespace.
  */
-export type AppEnv = Omit<Env, ConfigVarName | "COORDINATOR_DO" | "ROUTER"> &
+export type AppEnv = Omit<Env, ConfigVarName | "COORDINATOR_DO" | "PROVIDER_CIRCUIT_DO" | "ROUTER"> &
   Readonly<Record<ConfigVarName, string>> &
   AppSecrets & {
     readonly COORDINATOR_DO: DurableObjectNamespace<AgentCoordinatorDO>;
+    readonly PROVIDER_CIRCUIT_DO: DurableObjectNamespace<ProviderCircuitDO>;
     /** Optional Service Binding to the extensao-mcp router; absent until that Worker is deployed. */
     readonly ROUTER?: Fetcher;
     readonly ROUTER_ADMIN_TOKEN?: string;

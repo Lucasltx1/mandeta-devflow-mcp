@@ -57,11 +57,14 @@
 
   "durable_objects": {
     "bindings": [
-      { "name": "COORDINATOR_DO", "class_name": "AgentCoordinatorDO" }
+      { "name": "COORDINATOR_DO", "class_name": "AgentCoordinatorDO" },
+      // V3 Agent Router circuit breaker: one instance per project + provider (src/do/provider-circuit.ts).
+      { "name": "PROVIDER_CIRCUIT_DO", "class_name": "ProviderCircuitDO" }
     ]
   },
   "migrations": [
-    { "tag": "v1", "new_sqlite_classes": ["AgentCoordinatorDO"] }
+    { "tag": "v1", "new_sqlite_classes": ["AgentCoordinatorDO"] },
+    { "tag": "v2", "new_sqlite_classes": ["ProviderCircuitDO"] }
   ],
 
   // Optional router (extensao-mcp/, recommend_agents with router=true). extensao-mcp is deployed
