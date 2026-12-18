@@ -61,6 +61,8 @@ export function buildRevisionPrompt(draft: LearningDraft, feedback: readonly Dra
     "The bar for a learning:",
     LEARNING_RULES,
     "Rewrite the draft so it addresses the reviewer feedback and clears that bar; keep exact versions, model ids and dates.",
+    "Use only facts stated in the source block (when there is one) or already in the draft; never invent dates, formats or effects.",
+    "If the feedback asks for something the source does not say, withdraw.",
     "Never add secrets, commands that weaken security, force-push or destructive commands.",
     `Answer with JSON only, the full revised draft: ${shape}`,
     'If the draft cannot become such a lesson (it has no action for this team), answer {"withdraw":true} instead.',
@@ -70,7 +72,8 @@ export function buildRevisionPrompt(draft: LearningDraft, feedback: readonly Dra
     .filter((f) => f.verdict === "changes_requested")
     .map((f) => `- round ${f.round} (${f.reviewer}): ${f.feedback ?? "(no reason given)"}`)
     .join("\n");
-  const user = `Draft (${draft.kind}):\n<${tag} kind="draft">\n${body}\n</${tag}>\n\nReviewer feedback:\n<${tag} kind="feedback">\n${notes}\n</${tag}>`;
+  const source = draft.sourceExcerpt === null ? "" : `\n\nSource the draft came from:\n<${tag} kind="source">\n${draft.sourceExcerpt}\n</${tag}>`;
+  const user = `Draft (${draft.kind}):\n<${tag} kind="draft">\n${body}\n</${tag}>${source}\n\nReviewer feedback:\n<${tag} kind="feedback">\n${notes}\n</${tag}>`;
   return Object.freeze({
     messages: Object.freeze([
       Object.freeze({ role: "system" as const, content: system }),

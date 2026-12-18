@@ -25,10 +25,11 @@ import { logger as rootLogger, type Logger } from "../logger";
 import { ServiceError, agentId as validAgentId, invalid, projectSlug, reqString, withoutCredential } from "../services/errors";
 import { queryMemory, type Memory, type MemoryEnv } from "../services/memory";
 import { validateSkillContent, validateSkillName } from "../services/skill-format";
-import { hasOpenDraft, holdForReview, listRecentDraftTitles } from "./learning-drafts";
+import { MAX_SOURCE_EXCERPT, hasOpenDraft, holdForReview, listRecentDraftTitles } from "./learning-drafts";
 import { MAX_MESSAGE_CHARS } from "./llm-gateway";
 import { MAX_SOURCES_PER_CYCLE } from "./precheck";
 import { LEARNING_RULES, TEAM_CONTEXT, isGenericTitle, isUpgradeAdvice } from "./quality";
+import { foreignVersion } from "./repo-facts";
 import { NEAR_DUPLICATE_SCORE, closest, embedOrNull } from "./similarity";
 
 export const DEFAULT_LEARNER = "hermes";
@@ -117,6 +118,8 @@ export interface Learning {
   readonly title: string;
   readonly content: string;
   readonly tags: readonly string[];
+  /** Index of the material item it came from, when the model said so. */
+  readonly source?: number;
 }
 
 export function parseMaterial(value: unknown): MaterialItem[] {
@@ -204,11 +207,11 @@ export function buildPrompt(material: readonly MaterialItem[], context: string, 
     'When nothing in the material qualifies, answer {"learnings":[],"skill":null}: that is a good answer.',
     "Optionally draft one skill only if the learnings justify a reusable procedure.",
     "Answer with JSON only, no prose:",
-    '{"learnings":[{"category":"pitfall|convention|adr","title":"...","content":"...","tags":["..."]}],',
+    '{"learnings":[{"category":"pitfall|convention|adr","title":"...","content":"...","tags":["..."],"source":<index of the material item>}],',
     '"skill":null or {"name":"kebab-case","content":"full SKILL.md with frontmatter","rationale":"..."}}',
   ].join("\n");
   const blocks = material
-    .map((m) => `<${tag} kind="material" title="${m.title.replace(/["<>]/g, "")}">\n${m.content}\n</${tag}>`)
+    .map((m, index) => `<${tag} kind="material" index="${index}" title="${m.title.replace(/["<>]/g, "")}">\n${m.content}\n</${tag}>`)
     .join("\n");
   const user = `Known memories:\n<${tag} kind="memories">\n${context}</${tag}>\n\nNew material:\n${blocks}`;
   return Object.freeze({
@@ -237,11 +240,35 @@ export function parseLearning(value: unknown): Learning | null {
   if (title === "" || title.length > 300 || content === "" || content.length > MAX_LEARNING_CONTENT) return null;
   // A news headline or a bare version bump is not a lesson (see quality.ts); it counts as rejected.
   if (isGenericTitle(title) || isUpgradeAdvice(title)) return null;
+  // A lesson about another major version of a declared package does not apply (repo-facts.ts).
+  if (foreignVersion(`${title}\n${content}`) !== null) return null;
   const rawTags = Array.isArray(record.tags) ? record.tags : [];
   const tags = rawTags
     .filter((t): t is string => typeof t === "string" && /^[a-z0-9][a-z0-9-]{0,49}$/i.test(t))
     .slice(0, 10);
-  return Object.freeze({ category: category as Learning["category"], title, content, tags: Object.freeze(tags) });
+  const source = Number.isSafeInteger(record.source) && (record.source as number) >= 0 ? (record.source as number) : null;
+  return Object.freeze({
+    category: category as Learning["category"],
+    title,
+    content,
+    tags: Object.freeze(tags),
+    ...(source === null ? {} : { source }),
+  });
+}
+
+const FALLBACK_ITEM_CHARS = 300;
+
+/**
+ * The material a learning came from, kept with its draft for the reviewer and the revision: the
+ * item the model pointed at, or a short excerpt of every item when it did not say (or said wrong).
+ */
+export function sourceExcerptFor(material: readonly MaterialItem[], learning: Learning): string {
+  const item = learning.source === undefined ? undefined : material[learning.source];
+  const text =
+    item !== undefined
+      ? `${item.title}\n${item.content}`
+      : material.map((m) => `${m.title}\n${m.content.slice(0, FALLBACK_ITEM_CHARS)}`).join("\n---\n");
+  return text.slice(0, MAX_SOURCE_EXCERPT);
 }
 
 export function parseSkill(value: unknown): SkillProposal | null {
@@ -385,6 +412,7 @@ export async function runIdleLearning(deps: IdleLearningDeps, input: IdleLearnin
           title: learning.title,
           payload: { category: learning.category, content: learning.content, tags: ["idle-learning", ...learning.tags] },
           cycleId,
+          sourceExcerpt: sourceExcerptFor(material, learning),
         },
         deps.maxReviewRounds,
       );

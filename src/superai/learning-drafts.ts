@@ -47,7 +47,12 @@ export interface HoldInput {
   readonly title: string;
   readonly payload: MemoryDraftPayload | SkillProposal;
   readonly cycleId?: number;
+  /** The material the learning came from (at most MAX_SOURCE_EXCERPT characters). */
+  readonly sourceExcerpt?: string;
 }
+
+/** Longest source excerpt kept with a draft (migration 0022). */
+export const MAX_SOURCE_EXCERPT = 2_000;
 
 export interface LearningDraft {
   readonly id: number;
@@ -63,6 +68,8 @@ export interface LearningDraft {
   readonly revision: number;
   /** True between a changes_requested verdict and the author's revision. */
   readonly awaitingRevision: boolean;
+  /** The material the learning came from (untrusted text); null for skills and older drafts. */
+  readonly sourceExcerpt: string | null;
 }
 
 /** One reviewer verdict on a draft, with the reviewer's reason (untrusted text). */
@@ -97,6 +104,7 @@ interface DraftRow {
   readonly promoted_ref: string | null;
   readonly revision: number;
   readonly awaiting_revision: number;
+  readonly source_excerpt?: string | null;
 }
 
 function draftFromRow(row: DraftRow): LearningDraft {
@@ -112,6 +120,7 @@ function draftFromRow(row: DraftRow): LearningDraft {
     promotedRef: row.promoted_ref,
     revision: row.revision,
     awaitingRevision: row.awaiting_revision === 1,
+    sourceExcerpt: row.source_excerpt ?? null,
   });
 }
 
@@ -236,10 +245,18 @@ async function loadDraft(db: D1Database, id: number): Promise<LearningDraft> {
 export async function holdForReview(db: D1Database, input: HoldInput, maxRounds = MAX_REVIEW_ROUNDS): Promise<{ draftId: number; loopId: number }> {
   const row = await db
     .prepare(
-      `INSERT INTO learning_drafts (kind, project_slug, author_agent, title, payload_json, cycle_id)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING id`,
+      `INSERT INTO learning_drafts (kind, project_slug, author_agent, title, payload_json, cycle_id, source_excerpt)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) RETURNING id`,
     )
-    .bind(input.kind, input.projectSlug, input.authorAgent, input.title, JSON.stringify(input.payload), input.cycleId ?? null)
+    .bind(
+      input.kind,
+      input.projectSlug,
+      input.authorAgent,
+      input.title,
+      JSON.stringify(input.payload),
+      input.cycleId ?? null,
+      input.sourceExcerpt === undefined ? null : input.sourceExcerpt.slice(0, MAX_SOURCE_EXCERPT),
+    )
     .first<{ id: number }>();
   if (row === null) throw new Error("learning_drafts insert returned no row");
   try {
