@@ -261,6 +261,19 @@ export async function hasOpenDraft(db: D1Database, projectSlug: string, kind: Dr
   return row !== null;
 }
 
+/**
+ * Titles of the drafts of `kind` created since `since`, newest first, whatever their status: a
+ * discarded draft must not come back reworded, and a pending one is not in the memory search yet.
+ */
+export async function listRecentDraftTitles(db: D1Database, projectSlug: string, kind: DraftKind, since: number, limit = 40): Promise<string[]> {
+  const bounded = reqInt(limit, "limit", 1, 100);
+  const { results } = await db
+    .prepare("SELECT title FROM learning_drafts WHERE project_slug = ?1 AND kind = ?2 AND created_at >= ?3 ORDER BY created_at DESC, id DESC LIMIT ?4")
+    .bind(projectSlug, kind, since, bounded)
+    .all<{ title: string }>();
+  return results.map((row) => row.title);
+}
+
 export interface PendingReview {
   readonly loopId: number;
   readonly round: number;
