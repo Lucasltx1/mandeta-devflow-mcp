@@ -1,7 +1,7 @@
 /**
  * Worker entry (docs/SPEC.md "Arquitetura"): routes /mcp, /webhooks/github, and /superai/*;
  * anything else is 404. Also the INDEX_QUEUE consumer, the super-ai Cron Trigger and the
- * AgentCoordinatorDO export.
+ * AgentCoordinatorDO and ProviderCircuitDO exports.
  */
 import { authenticate, authErrorResponse } from "./auth";
 import { boundRequestBody, MAX_MCP_BODY_BYTES } from "./body-limit";
@@ -19,6 +19,7 @@ import { githubSkillProposer } from "./superai/learning-drafts";
 import { handleSuperAiRoute } from "./superai/routes";
 
 export { AgentCoordinatorDO } from "./do/coordinator";
+export { ProviderCircuitDO } from "./do/provider-circuit";
 
 const log = logger.child({ component: "router" });
 
