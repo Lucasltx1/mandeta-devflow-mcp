@@ -8,6 +8,8 @@
  *   and the reply is schema-checked with the same rules as a new learning or skill.
  * - An off-schema or invalid reply keeps the draft as it was and ends the wait, so a draft never
  *   blocks the review loop; the next round then decides on the unchanged text.
+ * - When the reviewer repeats the same reason (similarity.ts), the draft is withdrawn without a
+ *   model call: the author has no source material to add the missing detail from.
  * - Hermes may withdraw a draft that cannot become a lesson for this team (quality.ts): it is
  *   discarded and its loop closed, instead of escalating a hopeless draft to the operator.
  * - Budget or provider failures stop the run and leave the draft waiting for the next cycle.
@@ -21,6 +23,7 @@ import { parseLearning, parseSkill, type ChatRequest, type Completer, type Skill
 import { finishRevision, listAwaitingRevision, withdrawDraft, type DraftFeedback, type LearningDraft, type MemoryDraftPayload } from "./learning-drafts";
 import { LlmUnavailableError } from "./llm-gateway";
 import { LEARNING_RULES, TEAM_CONTEXT } from "./quality";
+import { SAME_REASON_SCORE, cosine, embedOrNull } from "./similarity";
 
 /** Drafts revised per cycle: bounds tokens and cycle time. */
 export const MAX_REVISIONS_PER_CYCLE = 3;
@@ -116,6 +119,18 @@ export function parseRevision(
   }
 }
 
+/** True when the last two change requests carry reasons with the same meaning. */
+async function repeatsLastReason(env: RevisionDeps["env"], feedback: readonly DraftFeedback[], log: Logger): Promise<boolean> {
+  const reasons = feedback
+    .filter((f) => f.verdict === "changes_requested" && f.feedback !== null)
+    .map((f) => f.feedback as string)
+    .slice(-2);
+  if (reasons.length < 2) return false;
+  const vectors = await embedOrNull(env, reasons, log, "revision");
+  if (vectors === null || vectors.length !== 2) return false;
+  return cosine(vectors[0]!, vectors[1]!) >= SAME_REASON_SCORE;
+}
+
 /** Revises up to MAX_REVISIONS_PER_CYCLE of `agent`'s drafts that received changes_requested. */
 export async function reviseDrafts(deps: RevisionDeps, agent: string): Promise<RevisionResult> {
   const log = deps.logger ?? rootLogger.child({ component: "superai.revision" });
@@ -124,6 +139,15 @@ export async function reviseDrafts(deps: RevisionDeps, agent: string): Promise<R
   const result = { revised: 0, kept: 0, withdrawn: 0, tokensUsed: 0, stopped: null as RevisionResult["stopped"] };
 
   for (const { draft, feedback } of waiting) {
+    // The reviewer asked twice for the same missing thing: the author has no source to add it from
+    // (it would invent details), so the draft is withdrawn without spending a model call.
+    if (await repeatsLastReason(deps.env, feedback, log)) {
+      if (await withdrawDraft(deps.env.DB, draft.id, now())) {
+        result.withdrawn += 1;
+        log.info("superai.revision.withdrawn", { agent, draftId: draft.id, kind: draft.kind, reason: "same_feedback" });
+      }
+      continue;
+    }
     let text: string;
     try {
       const reply = await deps.complete(agent, buildRevisionPrompt(draft, feedback));

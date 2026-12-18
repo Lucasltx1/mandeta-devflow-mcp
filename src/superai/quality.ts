@@ -27,6 +27,10 @@ export const LEARNING_RULES = [
   "Categories: pitfall = ignoring it breaks or degrades our code; convention = how we should do something from now on;",
   "adr = a decision and its trade-off.",
   "A change that does not affect this stack, or needs no action from the team, is not a learning.",
+  "Upgrade advice (\"Update X to 1.2.3\", \"Upgrade to X 2.0\") is not a learning: dependency bumps are routine.",
+  "A release becomes a learning only when it removes, renames or changes something this code uses;",
+  "then the title names that change and the content says which code to touch.",
+  "Never invent details the source does not state (dates, features, effects).",
 ].join("\n");
 
 const NEWS_SUFFIX = /\s*\b(updates?|changelog|change log|release notes?|releases?|news|announcements?|what'?s new)\s*[.!]?\s*$/i;
@@ -47,3 +51,14 @@ export function isGenericTitle(title: string): boolean {
     .filter((word) => word !== "")
     .every((word) => HEADLINE_WORD.test(word));
 }
+
+/**
+ * "Update wrangler to 4.176.0 for ...", "Upgrade to MCP TypeScript SDK 2.6.0", "Use Miniflare
+ * 5.20261210.1 for local development": a verb of upgrading, at most four words, then a version.
+ * "Update EventStore stream IDs when upgrading to MCP TypeScript SDK 2.6.0" names the change to make
+ * and is not matched.
+ */
+const UPGRADE_ADVICE = /^(?:update|upgrade|bump|use|switch)\s+(?:to\s+)?(?:\S+\s+){0,4}?(?:to\s+)?v?\d+\.\d+/i;
+
+/** True for titles that only recommend moving to a newer version. */
+export const isUpgradeAdvice = (title: string): boolean => UPGRADE_ADVICE.test(title.trim());

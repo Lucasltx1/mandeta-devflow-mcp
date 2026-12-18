@@ -25,10 +25,11 @@ import { logger as rootLogger, type Logger } from "../logger";
 import { ServiceError, agentId as validAgentId, invalid, projectSlug, reqString, withoutCredential } from "../services/errors";
 import { queryMemory, type Memory, type MemoryEnv } from "../services/memory";
 import { validateSkillContent, validateSkillName } from "../services/skill-format";
-import { hasOpenDraft, holdForReview } from "./learning-drafts";
+import { hasOpenDraft, holdForReview, listRecentDraftTitles } from "./learning-drafts";
 import { MAX_MESSAGE_CHARS } from "./llm-gateway";
 import { MAX_SOURCES_PER_CYCLE } from "./precheck";
-import { LEARNING_RULES, TEAM_CONTEXT, isGenericTitle } from "./quality";
+import { LEARNING_RULES, TEAM_CONTEXT, isGenericTitle, isUpgradeAdvice } from "./quality";
+import { NEAR_DUPLICATE_SCORE, closest, embedOrNull } from "./similarity";
 
 export const DEFAULT_LEARNER = "hermes";
 /** Cosine score at or above which a learning repeats an existing memory. */
@@ -42,6 +43,10 @@ export const MAX_LEARNINGS_PER_CYCLE = 5;
 export const MAX_MATERIAL_ITEMS = MAX_SOURCES_PER_CYCLE;
 const MAX_MATERIAL_CHARS = 4_000;
 const MAX_CONTEXT_MEMORIES = 5;
+/** Drafts of the last week are shown to Hermes and checked for near-duplicates. */
+export const RECENT_DRAFTS_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+const MAX_RECENT_DRAFTS = 40;
+const MAX_RECENT_CHARS = 3_000;
 const MAX_CONTEXT_CHARS = 3_000;
 const MAX_CONTEXT_ITEM_CHARS = 500;
 const MAX_LEARNING_CONTENT = 4_000;
@@ -168,6 +173,17 @@ export function fitMaterial(material: readonly MaterialItem[]): { fits: Material
 
 const randomTag = (): string => `data-${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
 
+/** The known memories, then the titles proposed recently (they are not all memories yet). */
+function knownContext(memories: string, recentTitles: readonly string[]): string {
+  let recent = "";
+  for (const title of recentTitles) {
+    const line = `- ${title}\n`;
+    if (recent.length + line.length > MAX_RECENT_CHARS) break;
+    recent += line;
+  }
+  return recent === "" ? memories : `${memories}\nAlready proposed this week (approved, pending or discarded; do not repeat them, even reworded):\n${recent}`;
+}
+
 function compactContext(memories: readonly Memory[]): string {
   let text = "";
   for (const memory of memories) {
@@ -219,8 +235,8 @@ export function parseLearning(value: unknown): Learning | null {
   const title = typeof record.title === "string" ? record.title.trim() : "";
   const content = typeof record.content === "string" ? record.content.trim() : "";
   if (title === "" || title.length > 300 || content === "" || content.length > MAX_LEARNING_CONTENT) return null;
-  // A news headline is not a lesson (see quality.ts); it counts as rejected.
-  if (isGenericTitle(title)) return null;
+  // A news headline or a bare version bump is not a lesson (see quality.ts); it counts as rejected.
+  if (isGenericTitle(title) || isUpgradeAdvice(title)) return null;
   const rawTags = Array.isArray(record.tags) ? record.tags : [];
   const tags = rawTags
     .filter((t): t is string => typeof t === "string" && /^[a-z0-9][a-z0-9-]{0,49}$/i.test(t))
@@ -318,16 +334,21 @@ export async function runIdleLearning(deps: IdleLearningDeps, input: IdleLearnin
   try {
     // The memory search refuses queries over MAX_CONTEXT_QUERY_CHARS; many long titles must not fail the cycle.
     const query = material.map((m) => m.title).join("\n").slice(0, MAX_CONTEXT_QUERY_CHARS);
-    const context = compactContext(await queryMemory(deps.env, { project_slug: slug, query, limit: MAX_CONTEXT_MEMORIES }));
+    const recentTitles = await listRecentDraftTitles(db, slug, "memory", now() - RECENT_DRAFTS_WINDOW_MS, MAX_RECENT_DRAFTS);
+    const memories = compactContext(await queryMemory(deps.env, { project_slug: slug, query, limit: MAX_CONTEXT_MEMORIES }));
+    const context = knownContext(memories, recentTitles);
     const reply = await deps.complete(agent, buildPrompt(material, context));
     tokensUsed = reply.tokensUsed;
     provider = reply.provider;
 
     const parsed = parseReply(reply.text);
+    // One embedding call for the new titles and the recent ones; null (logged) falls back to exact titles.
+    const vectors = await embedOrNull(deps.env, [...parsed.learnings.map((l) => l.title), ...recentTitles], log, "idle_learning");
+    const known = vectors === null ? [] : vectors.slice(parsed.learnings.length);
     const held: number[] = [];
     let duplicates = 0;
     let rejected = parsed.rejected;
-    for (const learning of parsed.learnings) {
+    for (const [index, learning] of parsed.learnings.entries()) {
       try {
         // Same credential filter saveMemory applies at promotion, so a secret never waits in a draft.
         withoutCredential(learning.title, "title");
@@ -337,10 +358,19 @@ export async function runIdleLearning(deps: IdleLearningDeps, input: IdleLearnin
         rejected += 1;
         continue;
       }
+      const vector = vectors?.[index];
+      const near = vector === undefined ? null : closest(vector, known);
+      if (near !== null && near.score >= NEAR_DUPLICATE_SCORE) {
+        duplicates += 1;
+        log.info("superai.idle_learning.near_duplicate", { cycleId, score: Number(near.score.toFixed(3)), title: learning.title });
+        continue;
+      }
       if (await isDuplicate(deps.env, slug, learning)) {
         duplicates += 1;
         continue;
       }
+      // A learning held now is compared with the next ones of the same reply.
+      if (vector !== undefined) known.push(vector);
       const { loopId } = await holdForReview(
         db,
         {
