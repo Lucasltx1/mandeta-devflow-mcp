@@ -279,6 +279,17 @@ Secrets do repositório (Settings → Secrets and variables → Actions, ou `gh 
 
 Rodar o gate localmente (ex.: conferir um intervalo): `GITHUB_TOKEN=$(gh auth token) GITHUB_REPOSITORY=<owner>/<repo> GATE_BRANCH=main GATE_REQUIRE_REVIEW=false BEFORE_SHA=<último deploy> GITHUB_SHA=<sha> node scripts/release-gate.mjs`. No CI, `BEFORE_SHA` é a tag `deployed/production` (movida a cada deploy).
 
+### Provisionar o bucket R2 de artefatos V3
+
+Antes de incorporar o PR que adiciona `V3_ARTIFACTS`, o operador deve habilitar R2 na conta usada pelo deploy e criar o bucket privado com o nome fixado em `wrangler.jsonc`. Se o bucket já existir, confirme o nome e a conta com o comando de listagem.
+
+```bash
+npx wrangler r2 bucket create mandeta-devflow-v3-artifacts
+npx wrangler r2 bucket list
+```
+
+Use uma credencial da conta com **Workers R2 Storage: Edit** para o provisionamento. Configure também essa permissão no token do Actions da mesma conta para o deploy do binding. Confirme a existência do bucket antes do merge, pois o deploy automático passa a usar o binding nomeado.
+
 ### Blue/green do Vectorize
 Mudanças que afetam o banco vetorial (modelo de embedding, dimensões, metadados) nunca alteram o índice ativo no lugar. O índice ativo (`VECTORIZE`) continua servindo todas as buscas enquanto um índice candidato (`VECTORIZE_NEXT`) é preenchido e avaliado.
 

@@ -10,9 +10,9 @@
     "traces": { "enabled": true }
   },
 
-  // Wrangler provisions this bucket on deploy when no bucket name is set.
+  // Create the bucket before merging, as documented in README.md.
   "r2_buckets": [
-    { "binding": "V3_ARTIFACTS" }
+    { "binding": "V3_ARTIFACTS", "bucket_name": "mandeta-devflow-v3-artifacts" }
   ],
 
   "d1_databases": [

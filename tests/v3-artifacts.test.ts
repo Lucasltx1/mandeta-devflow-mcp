@@ -65,4 +65,23 @@ describe("V3 artifact store with local R2", () => {
     expect(second.artifacts.map(({ artifactId }) => artifactId)).toEqual(ids.slice(100));
     expect(second.nextCursor).toBeUndefined();
   });
+
+  it("returns a typed conflict for incomplete metadata written outside the service", async () => {
+    const badScope = { ...scope, runId: "invalid-metadata" };
+    const key = "v3/project-a/invalid-metadata/incomplete";
+    await env.V3_ARTIFACTS.put(key, body);
+
+    await expect(store.get(badScope, "incomplete")).rejects.toMatchObject({ code: "conflict" });
+    await expect(store.list({ ...listRequest, ...badScope })).rejects.toMatchObject({ code: "conflict" });
+  });
+
+  it("returns a typed conflict when a truncated page has no keyset cursor", async () => {
+    const unavailableCursor = createArtifactStore({
+      get: env.V3_ARTIFACTS.get.bind(env.V3_ARTIFACTS),
+      put: env.V3_ARTIFACTS.put.bind(env.V3_ARTIFACTS),
+      list: async () => ({ objects: [], delimitedPrefixes: [], truncated: true, cursor: "opaque" }),
+    });
+
+    await expect(unavailableCursor.list(listRequest)).rejects.toMatchObject({ code: "conflict" });
+  });
 });

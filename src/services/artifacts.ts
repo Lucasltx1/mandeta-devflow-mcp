@@ -3,7 +3,7 @@ import {
   type ExecutionRequest,
   type ExecutionResponse,
 } from "../contracts/v3";
-import { invalid } from "./errors";
+import { invalid, ServiceError } from "./errors";
 
 const collect = ExecutionGatewaySchemas.collect_artifacts;
 const scopeSchema = collect.response.pick({ version: true, projectId: true, runId: true });
@@ -27,16 +27,21 @@ function prefix(scope: ArtifactScope): string {
 }
 
 function describeObject(object: R2Object, keyPrefix: string): Artifact {
-  return artifactSchema.parse({
+  const parsed = artifactSchema.safeParse({
     artifactId: object.key.slice(keyPrefix.length),
     mediaType: object.httpMetadata?.contentType,
     sizeBytes: object.size,
   });
+  if (!object.key.startsWith(keyPrefix) || !parsed.success) {
+    throw new ServiceError("conflict", "stored artifact metadata does not match the artifact contract");
+  }
+  return parsed.data;
 }
 
 /** Internal storage. Callers must authorize project and run before passing their scope. */
-export function createArtifactStore(bucket: R2Bucket) {
+export function createArtifactStore(bucket: Pick<R2Bucket, "put" | "get" | "list">) {
   return {
+    /** Replaces an existing object with the same artifact ID in this project and run. */
     async put(scope: ArtifactScope, artifactId: string, mediaType: string, body: ArrayBuffer | Uint8Array<ArrayBuffer>): Promise<Artifact> {
       const keyPrefix = prefix(validateScope(scope));
       const parsed = artifactSchema.safeParse({ artifactId, mediaType, sizeBytes: body.byteLength });
@@ -72,6 +77,9 @@ export function createArtifactStore(bucket: R2Bucket) {
       });
       const artifacts = page.objects.map((object) => describeObject(object, keyPrefix));
       const nextCursor = page.truncated ? artifacts.at(-1)?.artifactId : undefined;
+      if (page.truncated && nextCursor === undefined) {
+        throw new ServiceError("conflict", "artifact listing returned a truncated page without a usable cursor");
+      }
       return collect.response.parse({
         version, projectId, runId, artifacts,
         ...(nextCursor === undefined ? {} : { nextCursor }),
