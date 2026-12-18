@@ -10,6 +10,11 @@
     "traces": { "enabled": true }
   },
 
+  // Wrangler provisions this bucket on deploy when no bucket name is set.
+  "r2_buckets": [
+    { "binding": "V3_ARTIFACTS" }
+  ],
+
   "d1_databases": [
     {
       "binding": "DB",
