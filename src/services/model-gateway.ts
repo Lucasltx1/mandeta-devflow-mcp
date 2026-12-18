@@ -6,7 +6,7 @@
  * Every request and every response goes through the contract schemas. A provider answer that does
  * not fit the contract is a ProviderError, never passed through. Usage is normalized to the
  * contract: reported token counts are used as they are; when a provider reports none, the gateway
- * charges the worst case (prompt estimate + maxOutputTokens) so budgets are never under-counted.
+ * charges an upper bound (prompt bound + maxOutputTokens) so budgets are never under-counted.
  *
  * Errors: a bad request is ServiceError("invalid_input"); an unknown provider or model is
  * ServiceError("not_found"); anything the provider does (timeout, HTTP status, unreachable, bad
@@ -18,12 +18,15 @@ import { ModelGatewaySchemas, type ModelGateway, type ModelRequest, type ModelRe
 import { ConfigError } from "../env";
 import type { Logger } from "../logger";
 import {
-  abortable, DEFAULT_TIMEOUT_MS, errorDetail, isRetryableStatus, ProviderError, workersAiText, type Fetcher,
+  abortable, DEFAULT_TIMEOUT_MS, isRetryableStatus, ProviderError, workersAiText, type Fetcher,
 } from "../superai/llm-gateway";
 import { invalid, ServiceError } from "./errors";
 
-/** Rough upper bound for open-weight tokenizers on mixed PT/EN text (same as src/superai). */
-const CHARS_PER_TOKEN = 3;
+/**
+ * Prompt bound when a provider reports no usage: byte-level BPE tokenizers emit at most one token
+ * per UTF-8 byte, and chat templates add role and separator tokens around each message.
+ */
+const MESSAGE_OVERHEAD_TOKENS = 16;
 const MAX_TIMEOUT_MS = 300_000;
 /** Largest upstream body read before parsing; far above the contract's 256 000-character text. */
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
@@ -153,8 +156,11 @@ function reportedTokens(value: unknown, provider: string): number | null {
 }
 
 function promptEstimate(request: ModelRequest): number {
-  const chars = request.messages.reduce((sum, message) => sum + message.content.length, 0);
-  return Math.ceil(chars / CHARS_PER_TOKEN);
+  const encoder = new TextEncoder();
+  return request.messages.reduce(
+    (sum, message) => sum + encoder.encode(message.content).byteLength + MESSAGE_OVERHEAD_TOKENS,
+    0,
+  );
 }
 
 function usageOf(body: Record<string, unknown>): { inputTokens: unknown; outputTokens: unknown } {
@@ -182,8 +188,8 @@ export function workersAiAdapter(providerId: string, ai: Ai, models: Readonly<Re
       } catch (error) {
         if (error instanceof ProviderError) throw error;
         // The binding reports capacity limits, outages and unknown models as thrown errors without
-        // a stable status. Its message never carries the prompt; keep it bounded to one line.
-        throw new ProviderError(providerId, true, null, `${providerId} call failed: ${errorDetail(error)}`);
+        // a stable status. Its message may echo input, so only the error class name is kept.
+        throw new ProviderError(providerId, true, null, `${providerId} call failed (${errorName(error)})`);
       }
       const body = typeof output === "object" && output !== null ? output as Record<string, unknown> : {};
       const text = workersAiText(output);
@@ -247,7 +253,7 @@ export function openAiCompatibleAdapter(config: OpenAiCompatibleConfig): ModelAd
         throw new ProviderError(providerId, true, null, signal.aborted ? `${providerId} timed out` : `${providerId} unreachable`);
       }
       if (!response.ok) {
-        await response.body?.cancel();
+        await discard(response.body);
         throw new ProviderError(providerId, isRetryableStatus(response.status), response.status, `${providerId} answered ${response.status}`);
       }
       const body = await readJson(response, providerId, signal);
@@ -274,6 +280,17 @@ function chatCompletionsUrl(baseUrl: string): string {
 
 class ResponseTooLarge extends Error {}
 
+/** Cancels an unread body. A failing cancel must not replace the typed error being raised. */
+async function discard(body: ReadableStream | null): Promise<void> {
+  await body?.cancel().catch(() => undefined);
+}
+
+/** The thrown value's class name only (e.g. "InferenceUpstreamError"), safe to log. */
+function errorName(error: unknown): string {
+  const name = error instanceof Error ? error.name : "";
+  return /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(name) ? name : "unknown error";
+}
+
 /** Reads the body as UTF-8, cancelling the stream once it passes `limit` bytes, with or without a content-length. */
 async function readLimited(response: Response, limit: number): Promise<string> {
   if (!response.body) return "";
@@ -285,7 +302,7 @@ async function readLimited(response: Response, limit: number): Promise<string> {
     if (done) break;
     size += value.byteLength;
     if (size > limit) {
-      await reader.cancel();
+      await reader.cancel().catch(() => undefined);
       throw new ResponseTooLarge();
     }
     chunks.push(value);
@@ -302,7 +319,7 @@ async function readLimited(response: Response, limit: number): Promise<string> {
 async function readJson(response: Response, provider: string, signal: AbortSignal): Promise<Record<string, unknown>> {
   const declared = Number(response.headers.get("content-length"));
   if (Number.isFinite(declared) && declared > MAX_RESPONSE_BYTES) {
-    await response.body?.cancel();
+    await discard(response.body);
     throw new ProviderError(provider, true, response.status, `${provider} response is too large`);
   }
   let raw: string;

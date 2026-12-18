@@ -82,24 +82,37 @@ describe("Model Gateway: Workers AI adapter", () => {
     expect(calls).toEqual([{ model: "upstream/model-1", input: { messages: [{ role: "user", content: PROMPT }], max_tokens: 50 } }]);
   });
 
-  it("charges the worst case when the provider reports no usage", async () => {
+  it("charges an upper bound (UTF-8 bytes plus template overhead) when the provider reports no usage", async () => {
     const ai = fakeAi(async () => ({ response: "legacy shape" }));
     const gateway = createModelGateway({ adapters: [workersAiAdapter("wai", ai, MODELS)] });
+    const messages: ModelRequest["messages"] = [{ role: "system", content: "ação" }, { role: "user", content: "abcdefg" }];
 
-    const response = await gateway.generate(request({ providerId: "wai", messages: [{ role: "user", content: "abcdefg" }] }));
+    const response = await gateway.generate(request({ providerId: "wai", messages }));
 
+    // "ação" is 6 bytes, "abcdefg" 7; each message adds 16 tokens of chat template.
     expect(response.text).toBe("legacy shape");
-    expect(response.usage).toEqual({ inputTokens: 3, outputTokens: 50, costUsdMicros: 206 });
+    expect(response.usage).toEqual({ inputTokens: 45, outputTokens: 50, costUsdMicros: 290 });
   });
 
   it("turns a binding failure, a missing text and a timeout into retryable provider errors", async () => {
-    const failing = createModelGateway({ adapters: [workersAiAdapter("wai", fakeAi(() => Promise.reject(new Error("capacity"))), MODELS)] });
     const empty = createModelGateway({ adapters: [workersAiAdapter("wai", fakeAi(async () => ({})), MODELS)] });
     const hung = createModelGateway({ adapters: [workersAiAdapter("wai", fakeAi(() => new Promise(() => {})), MODELS)], timeoutMs: 20 });
 
-    await expect(failing.generate(request({ providerId: "wai" }))).rejects.toEqual(providerError({ provider: "wai", retryable: true, message: /call failed: Error: capacity/ }));
     await expect(empty.generate(request({ providerId: "wai" }))).rejects.toEqual(providerError({ retryable: true, message: /returned no text/ }));
     await expect(hung.generate(request({ providerId: "wai" }))).rejects.toEqual(providerError({ retryable: true, message: /timed out/ }));
+  });
+
+  it("keeps only the error class name when the binding throws, never its message", async () => {
+    const thrown = Object.assign(new Error(`upstream rejected ${PROMPT} with ${API_KEY}`), { name: "InferenceUpstreamError" });
+    const { logger, lines } = captureLogger();
+    const gateway = createModelGateway({ adapters: [workersAiAdapter("wai", fakeAi(() => Promise.reject(thrown)), MODELS)], logger });
+
+    const error = await gateway.generate(request({ providerId: "wai" })).catch((e: unknown) => e);
+
+    expect(error).toEqual(providerError({ provider: "wai", retryable: true, message: /^wai call failed \(InferenceUpstreamError\)$/ }));
+    const exposed = JSON.stringify([String(error), lines]);
+    expect(exposed).not.toContain(PROMPT);
+    expect(exposed).not.toContain(API_KEY);
   });
 });
 
@@ -138,6 +151,23 @@ describe("Model Gateway: OpenAI-compatible adapter", () => {
     expect(lines.map((line) => line.event)).toEqual(Array(4).fill("model_gateway.provider_failed"));
     expect(exposed).not.toContain(API_KEY);
     expect(exposed).not.toContain(PROMPT);
+  });
+
+  it("keeps the typed error when cancelling an unread body fails", async () => {
+    const failingCancel = () => new ReadableStream<Uint8Array>({
+      pull() { /* never sends: the gateway must cancel it */ },
+      cancel() { throw new Error(`cancel failed near ${API_KEY}`); },
+    });
+    const status = createModelGateway({ adapters: [openAi(async () => new Response(failingCancel(), { status: 500 }))] });
+    const tooLarge = createModelGateway({
+      adapters: [openAi(async () => new Response(failingCancel(), { headers: { "content-length": String(3 * 1024 * 1024) } }))],
+    });
+
+    const errors = [await status.generate(request()).catch((e: unknown) => e), await tooLarge.generate(request()).catch((e: unknown) => e)];
+
+    expect(errors[0]).toEqual(providerError({ retryable: true, status: 500, message: /^oa answered 500$/ }));
+    expect(errors[1]).toEqual(providerError({ retryable: true, message: /^oa response is too large$/ }));
+    expect(errors.map(String).join(" ")).not.toContain(API_KEY);
   });
 
   it("reports an unreachable provider without the transport error text", async () => {
