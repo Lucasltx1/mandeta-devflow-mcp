@@ -196,12 +196,12 @@ export function workersAiAdapter(providerId: string, ai: Ai, models: Readonly<Re
           signal,
           providerId,
         );
-      } catch (error) {
-        if (error instanceof ProviderError) throw error;
+      } catch {
         // The binding reports capacity limits, outages and unknown models as thrown errors without
-        // a stable status. Nothing of the thrown value is kept: its message and even its (mutable)
-        // name could carry input or credentials.
-        throw new ProviderError(providerId, true, null, `${providerId} call failed`);
+        // a stable status. Nothing of the thrown value is kept, whatever its type: its message and
+        // even its (mutable) name could carry input or credentials. Only our own signal decides
+        // whether this was a timeout.
+        throw new ProviderError(providerId, true, null, signal.aborted ? `${providerId} timed out` : `${providerId} call failed`);
       }
       const body = typeof output === "object" && output !== null ? output as Record<string, unknown> : {};
       const text = workersAiText(output);

@@ -125,6 +125,11 @@ describe("Model Gateway: Workers AI adapter", () => {
     expect(error).toEqual(providerError({ provider: "wai", retryable: true, message: /^wai call failed$/ }));
     const exposed = JSON.stringify([String(error), lines]);
     expect(exposed).not.toContain("sk_live_0123456789abcdef");
+
+    const disguised = new ProviderError("wai", false, 418, `forged ${API_KEY}`);
+    const forging = createModelGateway({ adapters: [workersAiAdapter("wai", fakeAi(() => Promise.reject(disguised)), MODELS)] });
+    const forged = await forging.generate(request({ providerId: "wai" })).catch((e: unknown) => e);
+    expect(forged).toEqual(providerError({ retryable: true, status: null, message: /^wai call failed$/ }));
     expect(exposed).not.toContain(PROMPT);
     expect(exposed).not.toContain(API_KEY);
   });
