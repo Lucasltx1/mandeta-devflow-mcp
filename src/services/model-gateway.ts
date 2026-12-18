@@ -23,10 +23,13 @@ import {
 import { invalid, ServiceError } from "./errors";
 
 /**
- * Prompt bound when a provider reports no usage: byte-level BPE tokenizers emit at most one token
- * per UTF-8 byte, and chat templates add role and separator tokens around each message.
+ * Prompt estimate when a provider reports no usage: byte-level BPE tokenizers emit at most one token
+ * per UTF-8 byte, and chat templates add role and separator tokens around each message. The
+ * template overhead depends on the model, so each model may set its own; this is the default.
+ * It stays an estimate: a model whose template adds more than its configured overhead is undercharged.
  */
-const MESSAGE_OVERHEAD_TOKENS = 16;
+export const DEFAULT_MESSAGE_OVERHEAD_TOKENS = 16;
+const MAX_MESSAGE_OVERHEAD_TOKENS = 4_096;
 const MAX_TIMEOUT_MS = 300_000;
 /** Largest upstream body read before parsing; far above the contract's 256 000-character text. */
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
@@ -42,6 +45,8 @@ export interface ModelPrice {
 export interface AdapterModel {
   readonly upstreamModel: string;
   readonly price: ModelPrice;
+  /** Chat-template tokens charged per message when the provider reports no usage (default 16). */
+  readonly messageOverheadTokens?: number;
 }
 
 export interface AdapterCall {
@@ -75,7 +80,11 @@ const PriceSchema = z.strictObject({
   inputUsdMicrosPerMillionTokens: count,
   outputUsdMicrosPerMillionTokens: count,
 });
-const AdapterModelSchema = z.strictObject({ upstreamModel: z.string().min(1).max(256), price: PriceSchema });
+const AdapterModelSchema = z.strictObject({
+  upstreamModel: z.string().min(1).max(256),
+  price: PriceSchema,
+  messageOverheadTokens: z.int().min(0).max(MAX_MESSAGE_OVERHEAD_TOKENS).optional(),
+});
 
 export function createModelGateway(deps: ModelGatewayDeps): ModelGateway {
   const timeoutMs = deps.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -110,7 +119,7 @@ export function createModelGateway(deps: ModelGatewayDeps): ModelGateway {
           { upstreamModel: model.upstreamModel, messages: request.messages, maxOutputTokens: request.maxOutputTokens },
           AbortSignal.timeout(timeoutMs),
         );
-        return toResponse(request, model.price, reply);
+        return toResponse(request, model, reply);
       } catch (error) {
         if (error instanceof ProviderError) {
           deps.logger?.warn("model_gateway.provider_failed", {
@@ -123,9 +132,11 @@ export function createModelGateway(deps: ModelGatewayDeps): ModelGateway {
   };
 }
 
-function toResponse(request: ModelRequest, price: ModelPrice, reply: AdapterReply): ModelResponse {
+function toResponse(request: ModelRequest, model: AdapterModel, reply: AdapterReply): ModelResponse {
+  const { price } = model;
   const provider = request.providerId;
-  const inputTokens = reportedTokens(reply.inputTokens, provider) ?? promptEstimate(request);
+  const overhead = model.messageOverheadTokens ?? DEFAULT_MESSAGE_OVERHEAD_TOKENS;
+  const inputTokens = reportedTokens(reply.inputTokens, provider) ?? promptEstimate(request, overhead);
   const outputTokens = reportedTokens(reply.outputTokens, provider) ?? request.maxOutputTokens;
   const costUsdMicros = Math.ceil(
     (inputTokens * price.inputUsdMicrosPerMillionTokens + outputTokens * price.outputUsdMicrosPerMillionTokens) /
@@ -155,10 +166,10 @@ function reportedTokens(value: unknown, provider: string): number | null {
   throw new ProviderError(provider, true, null, `${provider} reported an invalid token count`);
 }
 
-function promptEstimate(request: ModelRequest): number {
+function promptEstimate(request: ModelRequest, messageOverheadTokens: number): number {
   const encoder = new TextEncoder();
   return request.messages.reduce(
-    (sum, message) => sum + encoder.encode(message.content).byteLength + MESSAGE_OVERHEAD_TOKENS,
+    (sum, message) => sum + encoder.encode(message.content).byteLength + messageOverheadTokens,
     0,
   );
 }
@@ -188,8 +199,9 @@ export function workersAiAdapter(providerId: string, ai: Ai, models: Readonly<Re
       } catch (error) {
         if (error instanceof ProviderError) throw error;
         // The binding reports capacity limits, outages and unknown models as thrown errors without
-        // a stable status. Its message may echo input, so only the error class name is kept.
-        throw new ProviderError(providerId, true, null, `${providerId} call failed (${errorName(error)})`);
+        // a stable status. Nothing of the thrown value is kept: its message and even its (mutable)
+        // name could carry input or credentials.
+        throw new ProviderError(providerId, true, null, `${providerId} call failed`);
       }
       const body = typeof output === "object" && output !== null ? output as Record<string, unknown> : {};
       const text = workersAiText(output);
@@ -283,12 +295,6 @@ class ResponseTooLarge extends Error {}
 /** Cancels an unread body. A failing cancel must not replace the typed error being raised. */
 async function discard(body: ReadableStream | null): Promise<void> {
   await body?.cancel().catch(() => undefined);
-}
-
-/** The thrown value's class name only (e.g. "InferenceUpstreamError"), safe to log. */
-function errorName(error: unknown): string {
-  const name = error instanceof Error ? error.name : "";
-  return /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(name) ? name : "unknown error";
 }
 
 /** Reads the body as UTF-8, cancelling the stream once it passes `limit` bytes, with or without a content-length. */

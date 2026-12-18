@@ -94,6 +94,19 @@ describe("Model Gateway: Workers AI adapter", () => {
     expect(response.usage).toEqual({ inputTokens: 45, outputTokens: 50, costUsdMicros: 290 });
   });
 
+  it("uses the model's own template overhead when it sets one", async () => {
+    const ai = fakeAi(async () => ({ response: "ok" }));
+    const models = { m1: { ...MODELS.m1!, messageOverheadTokens: 100 }, m0: { ...MODELS.m1!, messageOverheadTokens: 0 } };
+    const gateway = createModelGateway({ adapters: [workersAiAdapter("wai", ai, models)] });
+    const messages: ModelRequest["messages"] = [{ role: "system", content: "ação" }, { role: "user", content: "abcdefg" }];
+
+    const large = await gateway.generate(request({ providerId: "wai", messages }));
+    const none = await gateway.generate(request({ providerId: "wai", modelId: "m0", messages }));
+
+    expect(large.usage.inputTokens).toBe(213);
+    expect(none.usage.inputTokens).toBe(13);
+  });
+
   it("turns a binding failure, a missing text and a timeout into retryable provider errors", async () => {
     const empty = createModelGateway({ adapters: [workersAiAdapter("wai", fakeAi(async () => ({})), MODELS)] });
     const hung = createModelGateway({ adapters: [workersAiAdapter("wai", fakeAi(() => new Promise(() => {})), MODELS)], timeoutMs: 20 });
@@ -102,15 +115,16 @@ describe("Model Gateway: Workers AI adapter", () => {
     await expect(hung.generate(request({ providerId: "wai" }))).rejects.toEqual(providerError({ retryable: true, message: /timed out/ }));
   });
 
-  it("keeps only the error class name when the binding throws, never its message", async () => {
-    const thrown = Object.assign(new Error(`upstream rejected ${PROMPT} with ${API_KEY}`), { name: "InferenceUpstreamError" });
+  it("keeps nothing of what the binding throws, neither its message nor its name", async () => {
+    const thrown = Object.assign(new Error(`upstream rejected ${PROMPT} with ${API_KEY}`), { name: "sk_live_0123456789abcdef" });
     const { logger, lines } = captureLogger();
     const gateway = createModelGateway({ adapters: [workersAiAdapter("wai", fakeAi(() => Promise.reject(thrown)), MODELS)], logger });
 
     const error = await gateway.generate(request({ providerId: "wai" })).catch((e: unknown) => e);
 
-    expect(error).toEqual(providerError({ provider: "wai", retryable: true, message: /^wai call failed \(InferenceUpstreamError\)$/ }));
+    expect(error).toEqual(providerError({ provider: "wai", retryable: true, message: /^wai call failed$/ }));
     const exposed = JSON.stringify([String(error), lines]);
+    expect(exposed).not.toContain("sk_live_0123456789abcdef");
     expect(exposed).not.toContain(PROMPT);
     expect(exposed).not.toContain(API_KEY);
   });
@@ -233,12 +247,16 @@ describe("Model Gateway: request routing and configuration", () => {
     await expect(gateway.generate(request({ modelId: "toString" }))).rejects.toThrow(withCode("not_found"));
   });
 
-  it("refuses a duplicate adapter, an invalid price and an out-of-range timeout", () => {
+  it("refuses a duplicate adapter, an invalid price or overhead and an out-of-range timeout", () => {
     const fetcher = async () => json({});
     const badPrice = { m1: { upstreamModel: "x", price: { inputUsdMicrosPerMillionTokens: -1, outputUsdMicrosPerMillionTokens: 0 } } };
 
     expect(() => createModelGateway({ adapters: [openAi(fetcher), openAi(fetcher)] })).toThrow(withCode("invalid_input"));
     expect(() => createModelGateway({ adapters: [{ ...openAi(fetcher), models: badPrice }] })).toThrow(withCode("invalid_input"));
+    for (const messageOverheadTokens of [-1, 1.5, 4_097]) {
+      const models = { m1: { ...MODELS.m1!, messageOverheadTokens } };
+      expect(() => createModelGateway({ adapters: [{ ...openAi(fetcher), models }] })).toThrow(withCode("invalid_input"));
+    }
     expect(() => createModelGateway({ adapters: [], timeoutMs: 0 })).toThrow(withCode("invalid_input"));
   });
 
