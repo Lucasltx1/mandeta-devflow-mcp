@@ -8,8 +8,9 @@
  *
  * Each RPC runs synchronously against synchronous storage, so a read-modify-write never
  * interleaves with another call: two routers racing for a half-open probe get exactly one slot.
- * The caller passes its clock and settings, which keeps AgentRouter's injectable clock and
- * per-router configuration; only the Worker itself can reach this namespace.
+ * Times come from this object's own clock, read when the call runs, so a slow RPC cannot hand out
+ * a probe whose deadline already passed. A caller may pass an explicit time instead (AgentRouter's
+ * injectable clock, for tests); only the Worker itself can reach this namespace.
  */
 import { DurableObject } from "cloudflare:workers";
 import type { AppEnv } from "../env";
@@ -41,7 +42,8 @@ const EMPTY: CircuitRecord = { generation: 0, circuit: null };
 
 export class ProviderCircuitDO extends DurableObject<AppEnv> {
   /** Returns the attempt's generation, or null while the circuit refuses new attempts. */
-  acquire(now: number, settings: CircuitSettings): number | null {
+  acquire(at: number | null, settings: CircuitSettings): number | null {
+    const now = at ?? Date.now();
     const { generation, circuit } = this.load();
     if (circuit?.state === "open" && now < circuit.retryAt) return null;
     if (circuit?.state === "half-open" && now < circuit.expiresAt) return null;
@@ -60,7 +62,8 @@ export class ProviderCircuitDO extends DurableObject<AppEnv> {
     return next;
   }
 
-  finish(attempt: number, outcome: CircuitOutcome, now: number, settings: CircuitSettings): void {
+  finish(attempt: number, outcome: CircuitOutcome, at: number | null, settings: CircuitSettings): void {
+    const now = at ?? Date.now();
     const { generation, circuit } = this.load();
     if (circuit === null || generation !== attempt) return;
 

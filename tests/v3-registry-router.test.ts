@@ -23,6 +23,7 @@ import {
   registerWorker,
   setAgentTrustLevel,
 } from "../src/services/agent-registry";
+import type { CircuitOutcome, CircuitSettings } from "../src/do/provider-circuit";
 import { AgentRouter, type RoutingContext, type RoutingRequest } from "../src/services/agent-router";
 import { seedProject, uniqueSlug } from "./helpers";
 
@@ -630,6 +631,42 @@ describe("Agent Router v3", () => {
       expect(probe?.agent.profile.agentId).toBe("alpha");
       // The early success must not close the circuit while the probe is still out.
       expect(whileProbing).toBe("beta");
+    });
+
+    it("leaves the time to the circuit object when no test clock is injected", async () => {
+      const { request, context } = await seedRouting();
+      const times: unknown[] = [];
+      const recordingEnv = {
+        DB: env.DB,
+        PROVIDER_CIRCUIT_DO: circuitNamespace((id) => {
+          const stub = env.PROVIDER_CIRCUIT_DO.get(id);
+          return {
+            acquire: (at: number | null, settings: CircuitSettings) => (times.push(at), stub.acquire(at, settings)),
+            finish: (attempt: number, outcome: CircuitOutcome, at: number | null, settings: CircuitSettings) =>
+              (times.push(at), stub.finish(attempt, outcome, at, settings)),
+          };
+        }),
+      };
+
+      const route = await new AgentRouter().route(recordingEnv, request, context());
+      await route?.finish("success");
+
+      expect(route?.agent.profile.agentId).toBe("alpha");
+      expect(times).toEqual([null, null]);
+    });
+
+    it("starts the probe deadline on the circuit object's clock when it grants the probe", async () => {
+      const stub = env.PROVIDER_CIRCUIT_DO.get(env.PROVIDER_CIRCUIT_DO.idFromName(uniqueSlug("circuit")));
+      const settings = { failureThreshold: 1, cooldownMs: 1, probeTimeoutMs: 60_000 };
+      const first = await stub.acquire(0, settings);
+      await stub.finish(first ?? -1, "provider_failure", 0, settings);
+
+      const probe = await stub.acquire(null, settings);
+      const secondProbe = await stub.acquire(null, settings);
+
+      expect(first).not.toBeNull();
+      expect(probe).not.toBeNull();
+      expect(secondProbe).toBeNull();
     });
 
     it("rejects instead of routing when the circuit state is unreachable", async () => {

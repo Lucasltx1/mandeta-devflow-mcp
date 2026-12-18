@@ -88,7 +88,11 @@ export class AgentRouter {
   private readonly config: z.output<typeof ConfigSchema>;
   private readonly circuitSettings: CircuitSettings;
 
-  constructor(config: AgentRouterConfig = {}, private readonly now: () => number = Date.now) {
+  /**
+   * `now` overrides the circuit clock, for tests. Without it the circuit object uses its own clock
+   * at the moment it decides, so RPC latency cannot shift probe deadlines or cooldowns.
+   */
+  constructor(config: AgentRouterConfig = {}, private readonly now?: () => number) {
     this.config = parse(ConfigSchema, config, "router config");
     const { failureThreshold, cooldownMs, probeTimeoutMs } = this.config;
     this.circuitSettings = { failureThreshold, cooldownMs, probeTimeoutMs };
@@ -159,7 +163,7 @@ export class AgentRouter {
 
   private async acquire(namespace: CircuitNamespace, project: string, provider: string): Promise<FinishAttempt | undefined> {
     const settings = this.circuitSettings;
-    const attempt = await circuitStub(namespace, project, provider).acquire(this.now(), settings);
+    const attempt = await circuitStub(namespace, project, provider).acquire(this.now?.() ?? null, settings);
     if (attempt === null) return;
 
     let finished = false;
@@ -167,7 +171,7 @@ export class AgentRouter {
       if (finished) return;
       finished = true;
       // A fresh stub: finish may run in a later request than the one that routed.
-      await circuitStub(namespace, project, provider).finish(attempt, outcome, this.now(), settings);
+      await circuitStub(namespace, project, provider).finish(attempt, outcome, this.now?.() ?? null, settings);
     };
   }
 }
