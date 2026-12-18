@@ -9,6 +9,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { z } from "zod";
+import { configuredBearers } from "../auth";
 import { ConfigError, type AppEnv } from "../env";
 import { GitHubClient, MAX_PR_PAGE, assertNoReviewVerdict } from "../github/client";
 import { GitHubApiError, GitHubInputError, GitHubRateLimitError, ProtectedBranchError, type FileChange } from "../github/types";
@@ -20,9 +21,19 @@ import { logger } from "../logger";
 import { executeCommand } from "../services/command-interpreter";
 import { getContextPack } from "../services/context-pack";
 import { ServiceError } from "../services/errors";
-import { accessDenial, isGuardedTool } from "./access";
+import { ACTING_AGENT_ARGS, ON_BEHALF_ARGS, accessDenial, actingAgent, isGuardedTool, operatorDenial } from "./access";
 import { agentWriteDenial } from "./agent-guards";
 import { backfillMemoryVectors, queryMemory, saveMemory } from "../services/memory";
+import {
+  ON_BEHALF_REASON_MAX,
+  checkActingAgents,
+  listOperatorActions,
+  markOperatorAction,
+  normalizeReason,
+  recordOperatorAction,
+  setOperatorActionProject,
+  withoutConfiguredBearer,
+} from "../services/operator-actions";
 import { pollExecutor, AGENT_CAPABILITIES, configureAgentProfile, listAgentProfiles, recommendAgents, rebalanceTasks, setAgentQuota, setAgentTier } from "../services/rebalancer";
 import { reviewTask } from "../services/review";
 import { routeSpecialist, SPECIALIST_FAMILIES } from "../services/specialist-routing";
@@ -63,6 +74,104 @@ export function toolError(error: unknown): ToolResult {
 }
 
 type ToolCallback = (...args: unknown[]) => unknown;
+type ToolConfig = { inputSchema?: Record<string, unknown> } & Record<string, unknown>;
+
+/** Tools that name an acting agent accept the operator's on_behalf fields (refused to agent credentials). */
+function withOnBehalfSchema(name: string, config: unknown): unknown {
+  if (ACTING_AGENT_ARGS[name] === undefined) return config;
+  const typed = config as ToolConfig;
+  return {
+    ...typed,
+    inputSchema: {
+      ...(typed.inputSchema ?? {}),
+      on_behalf: z.boolean().optional().describe("Só credencial de operador: true para agir em nome da família indicada (fica registrado)"),
+      on_behalf_reason: z.string().max(ON_BEHALF_REASON_MAX).optional().describe("Motivo, obrigatório com on_behalf; aparece em project_status e no veredito do PR"),
+    },
+  };
+}
+
+/** Removes the on_behalf fields and any internal operator note before the service sees the input. */
+function withoutOnBehalf(input: Record<string, unknown>): Record<string, unknown> {
+  const rest = { ...input };
+  for (const field of [...ON_BEHALF_ARGS, "operator_reason", "operator_action_id"]) delete rest[field];
+  return rest;
+}
+
+/**
+ * Registrar for operator credentials: a call that names an agent needs on_behalf + reason
+ * (src/mcp/access.ts) and is recorded before it runs; a failed record refuses the call.
+ * review_task also gets the reason, for the PR verdict comment.
+ */
+function operatorRegistrar(server: McpServer, env: AppEnv): Pick<McpServer, "registerTool"> {
+  const wrap = (name: string, cb: ToolCallback): ToolCallback => {
+    if (ACTING_AGENT_ARGS[name] === undefined) return cb;
+    return async (args: unknown, ...rest: unknown[]) => {
+      const input = (args ?? {}) as Record<string, unknown>;
+      const agentName = actingAgent(name, input);
+      let actionId: number | null = null;
+      let reason = "";
+      try {
+        const denial = operatorDenial(name, input);
+        if (denial !== null) return toolError(denial);
+        if (agentName !== null) {
+          const bearers = configuredBearers(env);
+          checkActingAgents(input, ACTING_AGENT_ARGS[name] ?? [], bearers);
+          reason = withoutConfiguredBearer(normalizeReason(input.on_behalf_reason), input.on_behalf_reason, bearers);
+          const recorded = await recordOperatorAction(env, {
+            // command decides its project only after interpreting the text; it reports it via onScope.
+            projectSlug: name === "command" ? null : input.project_slug,
+            task: input.task,
+            tool: name,
+            actingAgent: agentName,
+            reason,
+          });
+          actionId = recorded.id;
+          // The reason stays in D1 (it may name people). The log carries ids only, never the
+          // project_slug as given: a pasted token can be shaped like a valid slug.
+          // command settles its project later: logged by its onScope as mcp.operator_action_scope.
+          log.info("mcp.operator_action", { id: actionId, tool: name, actingAgent: agentName, projectId: recorded.projectId });
+        }
+      } catch (error) {
+        return toolError(error);
+      }
+      const scoped = withoutOnBehalf(input);
+      if (actionId !== null && name === "review_task") scoped.operator_reason = reason;
+      // command settles its project after interpreting the text; it reports it back before running.
+      if (actionId !== null && name === "command") scoped.operator_action_id = actionId;
+      const mark = async (succeeded: boolean): Promise<void> => {
+        if (actionId === null) return;
+        try {
+          await markOperatorAction(env, actionId, succeeded);
+        } catch (error) {
+          log.error("mcp.operator_action_outcome_failed", { id: actionId, tool: name, error });
+        }
+      };
+      let result: ToolResult;
+      try {
+        result = (await cb(scoped, ...rest)) as ToolResult;
+      } catch (error) {
+        await mark(false);
+        throw error;
+      }
+      await mark(result.isError !== true && !(name === "command" && commandDidNotRun(result)));
+      return result;
+    };
+  };
+  const registerTool = (name: string, config: unknown, cb: ToolCallback) =>
+    server.registerTool(name, withOnBehalfSchema(name, config) as never, wrap(name, cb) as never);
+  return { registerTool: registerTool as unknown as McpServer["registerTool"] };
+}
+
+/** A command that was not understood answers without error but ran nothing: audited as not succeeded. */
+function commandDidNotRun(result: ToolResult): boolean {
+  const first = result.content[0];
+  if (first === undefined || first.type !== "text") return false;
+  try {
+    return (JSON.parse(first.text) as { status?: unknown } | null)?.status === "unknown";
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Registrar for an agent-bound credential: guarded tools first check src/mcp/access.ts; `command`
@@ -81,12 +190,13 @@ function agentRegistrar(server: McpServer, family: string, env: AppEnv): Pick<Mc
       } catch (error) {
         return toolError(error);
       }
-      const scoped = name === "command" && input.agent === undefined ? { ...input, agent: family } : input;
+      const own = withoutOnBehalf(input);
+      const scoped = name === "command" && own.agent === undefined ? { ...own, agent: family } : own;
       return cb(scoped, ...rest);
     };
   };
   const registerTool = (name: string, config: unknown, cb: ToolCallback) =>
-    server.registerTool(name, config as never, wrap(name, cb) as never);
+    server.registerTool(name, withOnBehalfSchema(name, config) as never, wrap(name, cb) as never);
   return { registerTool: registerTool as unknown as McpServer["registerTool"] };
 }
 
@@ -193,7 +303,7 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
   }, () => run(async () => boundAgent === undefined
     ? { mode: "operator" }
     : { mode: "agent", agent: boundAgent }));
-  const tools = boundAgent === undefined ? server : agentRegistrar(server, boundAgent, env);
+  const tools = boundAgent === undefined ? operatorRegistrar(server, env) : agentRegistrar(server, boundAgent, env);
 
   const github = (): GitHubClient => new GitHubClient(env);
 
@@ -206,7 +316,21 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
       inputSchema: { text: z.string().max(2000), project_slug: project.optional(), confirm: z.boolean().optional(), agent: agent.optional() },
       annotations: WRITE,
     },
-    (a) => run(() => executeCommand(env, coord, a, { operator: boundAgent === undefined })),
+    (a) => {
+      // Set only by operatorRegistrar after recording an on_behalf call (never from the client).
+      const actionId = (a as { operator_action_id?: unknown }).operator_action_id;
+      const operator = boundAgent === undefined;
+      const options = typeof actionId === "number"
+        ? {
+            operator,
+            onScope: async (slug: string | null) => {
+              const projectId = await setOperatorActionProject(env, actionId, slug);
+              log.info("mcp.operator_action_scope", { id: actionId, tool: "command", projectId });
+            },
+          }
+        : { operator };
+      return run(() => executeCommand(env, coord, a, options));
+    },
   );
 
   // ------------------------------------------------------------------ workflow
@@ -303,6 +427,17 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
       annotations: WRITE,
     },
     (a) => run(() => workflow.completeTask(env, coord, a, { requireLiveLease: boundAgent !== undefined })),
+  );
+  tools.registerTool(
+    "list_operator_actions",
+    {
+      description: "Só operador: últimas 50 chamadas feitas com on_behalf (em nome de uma família), de um projeto ou de todos, inclusive sem projeto.",
+      inputSchema: { project_slug: project.optional() },
+      annotations: READ,
+    },
+    (a) => run(async () => ({
+      actions: await listOperatorActions(env, a.project_slug === undefined ? null : (await workflow.getProject(env, a.project_slug)).id),
+    })),
   );
   tools.registerTool(
     "update_task",

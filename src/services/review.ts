@@ -50,6 +50,14 @@ export function prNumberInRepo(prUrl: string, owner: string, repo: string): numb
  * approval must not clear a PR nobody reviewed before it shipped, and a post-merge veto must not
  * block deploys that include it (the fix ships in a new PR, reviewed on its own).
  */
+/** Every line break a renderer may honor, lone CR and Unicode separators included. */
+const LINE_BREAK = /\r\n|[\r\n\u0085\u2028\u2029]/;
+
+/** Free text as one literal line: breaks collapsed, backticks replaced so the span cannot close. */
+function codeSpan(value: string): string {
+  return `\`${value.split(LINE_BREAK).map((part) => part.trim()).filter((part) => part !== "").join(" ").replaceAll("`", "'")}\``;
+}
+
 export function formatVerdictComment(
   verdict: ReviewVerdict,
   headSha: string,
@@ -57,9 +65,24 @@ export function formatVerdictComment(
   task: Task,
   feedback: string | null,
   postMerge = false,
+  operatorReason: string | null = null,
 ): string {
-  const lines = [`${postMerge ? "devflow-postmerge-review" : "devflow-review"}: ${verdict} ${headSha} by ${agent}`, "", `Tarefa ${task.seq}: ${task.title}`];
-  if (feedback !== null && feedback.trim() !== "") lines.push("", feedback.trim());
+  // The release gate reads only the first line. Line 3 states who recorded the verdict, before any
+  // free text: the task title goes on one line as a code span and the reviewer's feedback is quoted,
+  // so neither can pass for the operator's note. Code spans also keep mentions and links inert.
+  const authorship = operatorReason === null
+    ? `Registrado por ${agent} com a credencial de agente.`
+    : `Registrado pelo operador em nome de ${agent}: ${codeSpan(operatorReason)}`;
+  const lines = [
+    `${postMerge ? "devflow-postmerge-review" : "devflow-review"}: ${verdict} ${headSha} by ${agent}`,
+    "",
+    authorship,
+    "",
+    `Tarefa ${task.seq}: ${codeSpan(task.title)}`,
+  ];
+  if (feedback !== null && feedback.trim() !== "") {
+    lines.push("", "Feedback do revisor:", ...feedback.trim().split(LINE_BREAK).map((line) => (line === "" ? ">" : `> ${line}`)));
+  }
   return lines.join("\n");
 }
 
@@ -105,8 +128,10 @@ async function recordVerdict(env: WorkflowEnv, task: Task, agent: string, verdic
 export async function reviewTask(
   env: WorkflowEnv,
   pulls: PullRequestPort,
-  input: { project_slug: unknown; task?: unknown; agent: unknown; verdict: unknown; head_sha?: unknown; feedback?: unknown; website_security_evidence?: unknown },
+  input: { project_slug: unknown; task?: unknown; agent: unknown; verdict: unknown; head_sha?: unknown; feedback?: unknown; website_security_evidence?: unknown; operator_reason?: unknown },
 ): Promise<ReviewResult> {
+  // Set only by the MCP operator registrar after on_behalf was checked and recorded (src/mcp/server.ts).
+  const operatorReason = typeof input.operator_reason === "string" && input.operator_reason !== "" ? input.operator_reason : null;
   const agent = agentId(input.agent);
   const verdict = oneOf(input.verdict, "verdict", REVIEW_VERDICTS);
   const notes = withoutCredential(
@@ -161,18 +186,19 @@ export async function reviewTask(
 
   try {
     // Keep detailed website evidence in the task record, out of the GitHub comment.
-    const comment = await pulls.commentPr(prNumber, formatVerdictComment(verdict, headSha, agent, task, notes, postMerge));
+    const comment = await pulls.commentPr(prNumber, formatVerdictComment(verdict, headSha, agent, task, notes, postMerge, operatorReason));
     return { task: reviewed, comment: { url: comment.url }, commentError: null };
   } catch (error) {
     // The verdict stands; without the comment the release gate keeps blocking the deploy (fail closed).
     log.warn("task.review_comment_failed", { taskId: task.id, pr: prNumber, error });
     const reason = error instanceof Error ? error.message : "unknown error";
-    // comment_pr refuses verdicts, so only the operator can post this line by hand.
-    const verdictLine = formatVerdictComment(verdict, headSha, agent, task, feedback, postMerge).split("\n", 1)[0] ?? "";
+    // comment_pr refuses verdicts, so only the operator can post it by hand: the whole comment,
+    // so the authorship line (and an operator's reason) is not lost.
+    const body = formatVerdictComment(verdict, headSha, agent, task, notes, postMerge, operatorReason);
     return {
       task: reviewed,
       comment: null,
-      commentError: `verdict recorded but the PR comment failed (${reason}); ask the operator to post on PR #${prNumber}: ${verdictLine}`,
+      commentError: `verdict recorded but the PR comment failed (${reason}); ask the operator to post this comment on PR #${prNumber}:\n\n${body}`,
     };
   }
 }

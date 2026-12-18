@@ -1,6 +1,7 @@
 import { env } from "cloudflare:workers";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  configuredBearers,
   ACCESS_JWT_HEADER,
   authErrorResponse,
   authenticate,
@@ -810,5 +811,19 @@ describe("GitHubClient default fetcher", () => {
     vi.stubGlobal("fetch", brandedFetch);
     const client = new GitHubClient({ ...env, GITHUB_TOKEN: "t".repeat(40), GITHUB_REPO_OWNER: "acme", GITHUB_REPO_NAME: "app" } as never);
     await expect(client.getDefaultBranch()).resolves.toBe("main");
+  });
+});
+
+describe("configuredBearers (on_behalf_reason check)", () => {
+  const OPERATOR = "operator-token-0123456789abcdef0123456789";
+  const AGENT = "agent-token-0123456789abcdef0123456789ab";
+  it("works for an Access-only install, without MCP_AUTH_TOKEN", () => {
+    expect(configuredBearers({ ALLOWED_USER_EMAIL: "o@example.com" } as never)).toEqual([]);
+  });
+  it("collects what is set and never throws on a malformed MCP_AGENT_TOKENS", () => {
+    expect(configuredBearers({ MCP_AUTH_TOKEN: OPERATOR, MCP_AGENT_TOKENS: "{not json" } as never)).toEqual([OPERATOR]);
+    // Only values that could ever work as a bearer: a blank or short entry must not block every reason.
+    expect(configuredBearers({ MCP_AUTH_TOKEN: "short", MCP_AGENT_TOKENS: JSON.stringify({ codex: AGENT, bad: 7, blank: " ", spaced: `${AGENT} x` }) } as never)).toEqual([AGENT]);
+    expect(configuredBearers({ MCP_READ_ONLY_TOKEN: OPERATOR, MCP_AGENT_TOKENS: "[1,2]" } as never)).toEqual([OPERATOR]);
   });
 });

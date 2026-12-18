@@ -6,6 +6,7 @@ import { createExecutionContext, waitOnExecutionContext } from "cloudflare:test"
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import worker from "../src/index";
+import { ACTING_AGENT_ARGS } from "../src/mcp/access";
 import { setAgentQuota } from "../src/services/rebalancer";
 import { fakeGitHub, harness, PR_HEAD_SHA, type Harness } from "./fakes";
 import { holdForReview } from "../src/superai/learning-drafts";
@@ -60,7 +61,19 @@ interface ToolOutcome {
   data: unknown;
 }
 
+/** Operator credentials act for an agent family only with an explicit, recorded reason. */
+const ON_BEHALF = { on_behalf: true, on_behalf_reason: "e2e: the operator drives the agent steps" } as const;
+
+function actsAsAgent(name: string, args: Record<string, unknown>): boolean {
+  return (ACTING_AGENT_ARGS[name] ?? []).some((field) => args[field] !== undefined && args[field] !== null);
+}
+
+/** Operator call; steps that act as an agent carry ON_BEHALF unless the test sets the fields itself. */
 async function tool(name: string, args: Record<string, unknown> = {}): Promise<ToolOutcome> {
+  return rawTool(name, actsAsAgent(name, args) && !("on_behalf" in args) ? { ...ON_BEHALF, ...args } : args);
+}
+
+async function rawTool(name: string, args: Record<string, unknown> = {}): Promise<ToolOutcome> {
   const result = await rpc<{ content: { type: string; text: string }[]; isError?: boolean }>("tools/call", { name, arguments: args });
   const text = result.content[0]?.text ?? "";
   let data: unknown = null;
@@ -187,6 +200,7 @@ describe("/mcp protocol surface", () => {
         "handoff_task",
         "complete_task",
         "update_task",
+        "list_operator_actions",
         "review_task",
         "split_task",
         "acquire_file_lock",
@@ -610,6 +624,260 @@ describe("/mcp command tool (natural language)", () => {
   });
 });
 
+describe("/mcp operator acting for an agent family (on_behalf)", () => {
+  /** Valid arguments for every tool that names an agent; the key check below keeps it complete. */
+  const ACTING_CALLS: Readonly<Record<string, (slug: string) => Record<string, unknown>>> = {
+    command: (slug) => ({ text: "o que falta fazer?", project_slug: slug, agent: "codex" }),
+    claim_task: (slug) => ({ project_slug: slug, task: 1, agent: "claude" }),
+    heartbeat_task: (slug) => ({ project_slug: slug, task: 1, agent: "claude" }),
+    handoff_task: (slug) => ({ project_slug: slug, task: 1, from_agent: "claude", to_agent: "codex", summary: "s" }),
+    complete_task: (slug) => ({ project_slug: slug, task: 1, agent: "claude", status: "BLOCKED", report: "r" }),
+    split_task: (slug) => ({ project_slug: slug, task: 1, agent: "claude", subtasks: [{ title: "child" }] }),
+    review_task: (slug) => ({ project_slug: slug, task: 1, agent: "codex", verdict: "APPROVED" }),
+    propose_skill: () => ({ name: "some-skill", content: "---\nname: some-skill\n---\nbody", agent: "claude" }),
+    review_skill: () => ({ name: "some-skill", version: "1.0.0", agent: "codex", verdict: "APPROVED" }),
+    revoke_skill: () => ({ name: "some-skill", agent: "claude", reason: "r" }),
+    review_learning: () => ({ loop_id: 1, verdict: "approved", agent: "codex" }),
+    acquire_file_lock: (slug) => ({ project_slug: slug, task: 1, path: "src/a.ts", agent: "claude" }),
+    release_file_lock: () => ({ path: "src/a.ts", agent: "claude" }),
+    save_memory: (slug) => ({ project_slug: slug, category: "adr", title: "t", content: "c", author_agent: "claude" }),
+  };
+
+  it("covers every tool that names an agent", () => {
+    expect(Object.keys(ACTING_CALLS).sort()).toEqual(Object.keys(ACTING_AGENT_ARGS).sort());
+  });
+
+  it.each(Object.keys(ACTING_CALLS))("refuses %s from the operator credential without on_behalf, before any change", async (name) => {
+    const slug = uniqueSlug("nobehalf");
+    await ok("create_project", { slug, name: "No behalf", tasks: [{ title: "A", assignee: "claude" }] });
+    const before = (await ok<{ actions: unknown[] }>("list_operator_actions", {})).actions.length;
+    const out = await rawTool(name, ACTING_CALLS[name]?.(slug) ?? {});
+    expect(out.isError).toBe(true);
+    expect(out.text).toMatch(/^forbidden: .*on_behalf/);
+    const status = await ok<{ tasks: { status: string }[]; operatorActions: unknown[] }>("project_status", { project_slug: slug });
+    expect(status.tasks[0]?.status).toBe("PENDING");
+    expect(status.operatorActions).toEqual([]);
+    expect((await ok<{ actions: unknown[] }>("list_operator_actions", {})).actions).toHaveLength(before);
+  });
+
+  it("records the action under the project when the slug has surrounding spaces", async () => {
+    const slug = uniqueSlug("spaced");
+    await ok("create_project", { slug, name: "Spaced", tasks: [{ title: "A", assignee: "claude" }] });
+    const out = await rawTool("claim_task", { project_slug: `  ${slug}  `, task: 1, agent: "claude", on_behalf: true, on_behalf_reason: "espacos" });
+    expect(out.isError).toBe(false);
+    const status = await ok<{ operatorActions: { tool: string; project: string | null }[] }>("project_status", { project_slug: slug });
+    expect(status.operatorActions).toEqual([expect.objectContaining({ tool: "claim_task", project: slug })]);
+  });
+
+  it("keeps review_learning for agent credentials, even with on_behalf", async () => {
+    const out = await rawTool("review_learning", { loop_id: 1, verdict: "approved", agent: "codex", on_behalf: true, on_behalf_reason: "teste" });
+    expect(out.isError).toBe(true);
+    expect(out.text).toMatch(/^forbidden: review_learning needs an agent-bound credential/);
+  });
+
+  it("audits command under the project it actually runs on, never the slug it was given", async () => {
+    const slug = uniqueSlug("cmdscope");
+    await ok("create_project", { slug, name: "Cmd scope", tasks: [{ title: "A", assignee: "claude" }] });
+    const behalf = { on_behalf: true, on_behalf_reason: "escopo" };
+    const last = async (): Promise<Record<string, unknown> | undefined> =>
+      (await ok<{ actions: Record<string, unknown>[] }>("list_operator_actions", {})).actions.at(-1);
+
+    await rawTool("command", { text: "reindexar repositório", project_slug: slug, agent: "codex", ...behalf });
+    expect(await last()).toEqual(expect.objectContaining({ tool: "command", project: null })); // reindex is global
+
+    await rawTool("command", { text: "faça um bolo", project_slug: slug, agent: "codex", ...behalf });
+    expect(await last()).toEqual(expect.objectContaining({ tool: "command", project: null, succeeded: false })); // nothing ran
+
+    await rawTool("command", { text: "salva pitfall: escopo do command", project_slug: `  ${slug}  `, agent: "claude", ...behalf });
+    expect(await last()).toEqual(expect.objectContaining({ tool: "command", project: slug }));
+  });
+
+  it("refuses a reason holding the operator's own bearer, without echoing it or recording", async () => {
+    const before = (await ok<{ actions: unknown[] }>("list_operator_actions", {})).actions.length;
+    const slug = uniqueSlug("bearer");
+    await ok("create_project", { slug, name: "Bearer", tasks: [{ title: "A", assignee: "claude" }] });
+    const out = await rawTool("claim_task", {
+      project_slug: slug, task: 1, agent: "claude", on_behalf: true, on_behalf_reason: `colei sem querer ${testSecrets.MCP_AUTH_TOKEN} aqui`,
+    });
+    expect(out.isError).toBe(true);
+    expect(out.text).toMatch(/^invalid_input: on_behalf_reason looks like it contains a credential/);
+    expect(out.text).not.toContain(testSecrets.MCP_AUTH_TOKEN);
+    expect((await ok<{ actions: unknown[] }>("list_operator_actions", {})).actions).toHaveLength(before);
+    expect((await ok<{ tasks: { status: string }[] }>("project_status", { project_slug: slug })).tasks[0]?.status).toBe("PENDING");
+  });
+
+  it.each<[string, (slug: string) => Record<string, unknown>]>([
+    ["claim_task", (slug) => ({ project_slug: slug, task: 1, agent: testSecrets.MCP_AUTH_TOKEN })],
+    ["claim_task", (slug) => ({ project_slug: slug, task: 1, agent: "texto colado com espaços" })],
+    ["handoff_task", (slug) => ({ project_slug: slug, task: 1, from_agent: testSecrets.MCP_AUTH_TOKEN, to_agent: "codex", summary: "s" })],
+    ["save_memory", (slug) => ({ project_slug: slug, category: "adr", title: "t", content: "c", author_agent: testSecrets.MCP_AUTH_TOKEN })],
+  ])("validates the acting agent of %s before recording or logging it", async (name, args) => {
+    const slug = uniqueSlug("badagent");
+    await ok("create_project", { slug, name: "Bad agent", tasks: [{ title: "A", assignee: "claude" }] });
+    const before = (await ok<{ actions: unknown[] }>("list_operator_actions", {})).actions.length;
+    const spy = vi.spyOn(console, "info");
+    try {
+      const out = await rawTool(name, { ...args(slug), on_behalf: true, on_behalf_reason: "teste" });
+      expect(out.isError).toBe(true);
+      expect(out.text).toMatch(/^invalid_input: /);
+      expect(out.text).not.toContain(testSecrets.MCP_AUTH_TOKEN);
+      expect(spy.mock.calls.map(([line]) => String(line)).join("\n")).not.toContain(testSecrets.MCP_AUTH_TOKEN);
+    } finally {
+      spy.mockRestore();
+    }
+    expect((await ok<{ actions: unknown[] }>("list_operator_actions", {})).actions).toHaveLength(before);
+  });
+
+  it("logs a command action without the given project, then the scope it runs with", async () => {
+    const slug = uniqueSlug("cmdlog");
+    await ok("create_project", { slug, name: "Cmd log", tasks: [{ title: "A", assignee: "claude" }] });
+    const spy = vi.spyOn(console, "info");
+    try {
+      await rawTool("command", { text: "reindexar repositório", project_slug: slug, agent: "codex", on_behalf: true, on_behalf_reason: "log" });
+      const events = spy.mock.calls.map(([line]) => JSON.parse(String(line)) as Record<string, unknown>);
+      const recorded = events.find((e) => e.event === "mcp.operator_action" && e.tool === "command");
+      expect(recorded).toBeDefined();
+      expect(recorded).not.toHaveProperty("project"); // logs carry ids only, never a slug
+      expect(recorded?.projectId).toBeNull();
+      const scope = events.find((e) => e.event === "mcp.operator_action_scope" && e.id === recorded?.id);
+      expect(scope).toEqual(expect.objectContaining({ projectId: null }));
+      expect(scope).not.toHaveProperty("project");
+
+      spy.mockClear();
+      const pasted = "NOT-a-slug pasted-secret-0123456789abcdef";
+      const bad = await rawTool("command", { text: "salva pitfall: slug ruim", project_slug: pasted, agent: "claude", on_behalf: true, on_behalf_reason: "log" });
+      expect(bad.isError).toBe(true);
+      expect(spy.mock.calls.map(([line]) => String(line)).join("\n")).not.toContain("pasted-secret");
+
+      spy.mockClear();
+      await rawTool("command", { text: "salva pitfall: slug bom", project_slug: `  ${slug}  `, agent: "claude", on_behalf: true, on_behalf_reason: "log" });
+      const scoped = spy.mock.calls.map(([line]) => JSON.parse(String(line)) as Record<string, unknown>).find((e) => e.event === "mcp.operator_action_scope");
+      expect(scoped).toEqual(expect.objectContaining({ projectId: expect.any(Number) }));
+      expect(JSON.stringify(scoped)).not.toContain(slug);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("refuses on_behalf on a call that names no agent", async () => {
+    const out = await rawTool("command", { text: "o que falta fazer?", on_behalf: true, on_behalf_reason: "x" });
+    expect(out.isError).toBe(true);
+    expect(out.text).toMatch(/^forbidden: on_behalf applies only to calls that name an agent/);
+  });
+
+  it("never logs a project_slug, even one shaped like a slug that is really a pasted token", async () => {
+    const pasted = "abc-0123456789abcdef0123456789abcdef0123"; // valid slug format, no such project
+    const spy = vi.spyOn(console, "info");
+    try {
+      await rawTool("claim_task", { project_slug: pasted, task: 1, agent: "claude", on_behalf: true, on_behalf_reason: "log" });
+      await rawTool("command", { text: "salva pitfall: projeto inexistente", project_slug: pasted, agent: "claude", on_behalf: true, on_behalf_reason: "log" });
+      const lines = spy.mock.calls.map(([line]) => String(line));
+      expect(lines.some((line) => line.includes("mcp.operator_action"))).toBe(true);
+      expect(lines.join("\n")).not.toContain(pasted);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("lists actions without a project, with the operator tool only", async () => {
+    const out = await rawTool("release_file_lock", { path: "src/none.ts", agent: "claude", on_behalf: true, on_behalf_reason: "sem projeto" });
+    expect(out.isError).toBe(false); // releasing a lock nobody holds is a no-op
+    const listed = await ok<{ actions: Record<string, unknown>[] }>("list_operator_actions", {});
+    expect(listed.actions.at(-1)).toEqual(expect.objectContaining({
+      tool: "release_file_lock", actingAgent: "claude", project: null, task: null, reason: "sem projeto", succeeded: true,
+    }));
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ["missing reason", { on_behalf: true }],
+    ["blank reason", { on_behalf: true, on_behalf_reason: "   " }],
+    ["on_behalf false", { on_behalf: false, on_behalf_reason: "x" }],
+    ["reason without the flag", { on_behalf_reason: "x" }],
+  ])("refuses on_behalf with %s", async (_label, extra) => {
+    const slug = uniqueSlug("badbehalf");
+    await ok("create_project", { slug, name: "Bad", tasks: [{ title: "A", assignee: "claude" }] });
+    const out = await rawTool("claim_task", { project_slug: slug, task: 1, agent: "claude", ...extra });
+    expect(out.isError).toBe(true);
+    expect(out.text).toMatch(/^forbidden: .*on_behalf/);
+  });
+
+  it("rejects an oversized reason at the schema edge, before any change", async () => {
+    const slug = uniqueSlug("longbehalf");
+    await ok("create_project", { slug, name: "Long", tasks: [{ title: "A", assignee: "claude" }] });
+    const out = await rawTool("claim_task", { project_slug: slug, task: 1, agent: "claude", on_behalf: true, on_behalf_reason: "x".repeat(501) });
+    expect(out.isError).toBe(true);
+    expect(out.text).toMatch(/on_behalf_reason/);
+    const status = await ok<{ tasks: { status: string }[]; operatorActions: unknown[] }>("project_status", { project_slug: slug });
+    expect(status.tasks[0]?.status).toBe("PENDING");
+    expect(status.operatorActions).toEqual([]);
+  });
+
+  it("refuses a reason that looks like a credential, without recording it", async () => {
+    const slug = uniqueSlug("secretbehalf");
+    await ok("create_project", { slug, name: "Secret", tasks: [{ title: "A", assignee: "claude" }] });
+    const out = await rawTool("claim_task", {
+      project_slug: slug, task: 1, agent: "claude", on_behalf: true, on_behalf_reason: "token ghp_0123456789abcdefghijklmnopqrstuvwxyzAB",
+    });
+    expect(out.isError).toBe(true);
+    expect(out.text).toMatch(/^invalid_input: on_behalf_reason/);
+    expect((await ok<{ operatorActions: unknown[] }>("project_status", { project_slug: slug })).operatorActions).toEqual([]);
+  });
+
+  it("records a failed action as not succeeded", async () => {
+    const slug = uniqueSlug("failbehalf");
+    await ok("create_project", { slug, name: "Fail", tasks: [{ title: "A", assignee: "codex" }] });
+    const out = await rawTool("claim_task", { project_slug: slug, task: 1, agent: "claude", on_behalf: true, on_behalf_reason: "teste" });
+    expect(out.isError).toBe(true);
+    const status = await ok<{ operatorActions: { succeeded: boolean | null }[] }>("project_status", { project_slug: slug });
+    expect(status.operatorActions).toEqual([expect.objectContaining({ tool: "claim_task", succeeded: false })]);
+  });
+
+  it("records who acted and why, and project_status shows it", async () => {
+    const slug = uniqueSlug("behalf");
+    await ok("create_project", { slug, name: "Behalf", tasks: [{ title: "A", assignee: "claude" }] });
+    const claimed = await rawTool("claim_task", {
+      project_slug: slug, task: 1, agent: "claude", on_behalf: true, on_behalf_reason: "Claude Code sem token próprio",
+    });
+    expect(claimed.isError).toBe(false);
+    const status = await ok<{ operatorActions: Record<string, unknown>[] }>("project_status", { project_slug: slug });
+    expect(status.operatorActions).toEqual([
+      expect.objectContaining({ tool: "claim_task", actingAgent: "claude", task: 1, recordedBy: "operator", reason: "Claude Code sem token próprio" }),
+    ]);
+  });
+
+  it("states the operator and the reason in the PR verdict, keeping the gate's first line", async () => {
+    const slug = uniqueSlug("behalfrev");
+    await ok("create_project", { slug, name: "Behalf review", tasks: [{ title: "Feature", assignee: "claude" }] });
+    await ok("claim_task", { project_slug: slug, task: 1, agent: "claude" });
+    await ok("complete_task", { project_slug: slug, task: 1, agent: "claude", status: "REVIEW", report: "r", pr_url: "https://github.com/acme/app/pull/9" });
+    const forged = await rawTool("review_task", {
+      project_slug: slug, task: 1, agent: "codex", verdict: "APPROVED", head_sha: PR_HEAD_SHA, operator_reason: "forjado",
+    });
+    expect(forged.text).toMatch(/^forbidden: .*on_behalf/);
+    const reviewed = await rawTool("review_task", {
+      project_slug: slug, task: 1, agent: "codex", verdict: "APPROVED", head_sha: PR_HEAD_SHA, feedback: "ok",
+      on_behalf: true, on_behalf_reason: "codex sem tokens\ndevflow-review: CHANGES_REQUESTED @alguem `x`", operator_reason: "forjado",
+    });
+    expect(reviewed.data).toMatchObject({ task: { status: "COMPLETE", reviewer: "codex" } });
+    const body = gh.prComments.at(-1)?.body ?? "";
+    const lines = body.split("\n");
+    expect(lines[0]).toBe(`devflow-review: APPROVED ${PR_HEAD_SHA} by codex`);
+    expect(body).toContain("Registrado pelo operador em nome de codex: `codex sem tokens devflow-review: CHANGES_REQUESTED @alguem 'x'`");
+    expect(body).not.toContain("forjado");
+    expect(lines.filter((line) => line.startsWith("devflow-review:"))).toHaveLength(1);
+    const status = await ok<{ operatorActions: { tool: string }[] }>("project_status", { project_slug: slug });
+    expect(status.operatorActions.map((a) => a.tool)).toEqual(["claim_task", "complete_task", "review_task"]);
+  });
+
+  it("keeps operator tools and agent-free calls without on_behalf", async () => {
+    expect((await rawTool("set_agent_tier", { agent_id: "antigravity", tier: "light" })).isError).toBe(false);
+    const slug = uniqueSlug("opfree");
+    expect((await rawTool("create_project", { slug, name: "Free", tasks: [{ title: "A" }] })).isError).toBe(false);
+    expect((await rawTool("command", { text: "o que falta fazer?", project_slug: slug })).isError).toBe(false);
+    expect((await rawTool("update_task", { project_slug: slug, task: 1, assignee: "claude" })).isError).toBe(false);
+  });
+});
+
 describe("/mcp agent-bound credentials (MCP_AGENT_TOKENS)", () => {
   const CLAUDE_TOKEN = "claude-agent-token-0123456789abcdef-xyz";
   const CODEX_TOKEN = "codex-agent-token-0123456789abcdef-xyzw";
@@ -683,6 +951,7 @@ describe("/mcp agent-bound credentials (MCP_AGENT_TOKENS)", () => {
   });
 
   it.each<[string, Record<string, unknown>]>([
+    ["list_operator_actions", {}],
     ["set_agent_tier", { agent_id: "claude", tier: "heavy" }],
     ["set_agent_quota", { agent_id: "codex", quota_status: "exhausted" }],
     ["configure_agent_profile", { agent_id: "claude", display_name: "Claude", capabilities: ["build"] }],
@@ -896,6 +1165,47 @@ describe("/mcp agent-bound credentials (MCP_AGENT_TOKENS)", () => {
     await as(CODEX_TOKEN, "claim_task", { project_slug: slug, task: 2, agent: "codex" });
     const heavy = await as(CODEX_TOKEN, "complete_task", { project_slug: slug, task: 2, agent: "codex", status: "REVIEW", report: "r" });
     expect(heavy.data).toMatchObject({ status: "REVIEW" });
+  });
+
+  it("refuses on_behalf from an agent credential, even for its own family", async () => {
+    const slug = uniqueSlug("agentbehalf");
+    await ok("create_project", { slug, name: "Agent behalf", tasks: [{ title: "A", assignee: "claude" }, { title: "B", assignee: "codex" }] });
+    const own = await as(CLAUDE_TOKEN, "claim_task", { project_slug: slug, task: 1, agent: "claude", on_behalf: true, on_behalf_reason: "x" });
+    expect(own.isError).toBe(true);
+    expect(own.text).toMatch(/^forbidden: .*on_behalf.*operator/);
+    const other = await as(CLAUDE_TOKEN, "claim_task", { project_slug: slug, task: 2, agent: "codex", on_behalf: true, on_behalf_reason: "x" });
+    expect(other.isError).toBe(true);
+    const status = await ok<{ tasks: { status: string }[]; operatorActions: unknown[] }>("project_status", { project_slug: slug });
+    expect(status.tasks.map((t) => t.status)).toEqual(["PENDING", "PENDING"]);
+    expect(status.operatorActions).toEqual([]);
+  });
+
+  it("refuses an on_behalf reason holding any configured agent bearer", async () => {
+    const slug = uniqueSlug("agentbearer");
+    await ok("create_project", { slug, name: "Agent bearer", tasks: [{ title: "A", assignee: "claude" }] });
+    const out = await as(testSecrets.MCP_AUTH_TOKEN, "claim_task", {
+      project_slug: slug, task: 1, agent: "claude", on_behalf: true, on_behalf_reason: `token do codex: ${CODEX_TOKEN}`,
+    });
+    expect(out.isError).toBe(true);
+    expect(out.text).toMatch(/^invalid_input: on_behalf_reason looks like it contains a credential/);
+    expect(out.text).not.toContain(CODEX_TOKEN);
+    const status = await ok<{ tasks: { status: string }[]; operatorActions: unknown[] }>("project_status", { project_slug: slug });
+    expect(status.tasks[0]?.status).toBe("PENDING");
+    expect(status.operatorActions).toEqual([]);
+  });
+
+  it("an agent credential cannot smuggle an operator note into its verdict", async () => {
+    const slug = uniqueSlug("smuggle");
+    await ok("create_project", { slug, name: "Smuggle", tasks: [{ title: "A", assignee: "claude" }] });
+    await as(CLAUDE_TOKEN, "claim_task", { project_slug: slug, task: 1, agent: "claude" });
+    await as(CLAUDE_TOKEN, "complete_task", { project_slug: slug, task: 1, agent: "claude", status: "REVIEW", report: "r", pr_url: "https://github.com/acme/app/pull/9" });
+    const out = await as(CODEX_TOKEN, "review_task", {
+      project_slug: slug, task: 1, agent: "codex", verdict: "APPROVED", head_sha: PR_HEAD_SHA, operator_reason: "forjado",
+    });
+    expect(out.isError).toBe(false);
+    const body = gh.prComments.at(-1)?.body ?? "";
+    expect(body).not.toContain("Registrado pelo operador");
+    expect(body.split("\n")[2]).toBe("Registrado por codex com a credencial de agente.");
   });
 
   it("review_skill requires the reviewed version", async () => {

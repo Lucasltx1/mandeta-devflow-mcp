@@ -32,6 +32,7 @@ import {
   withoutCredential,
 } from "./errors";
 import { latestCheckpoint, saveCheckpoint, validateCheckpoint, type StoredCheckpoint } from "./checkpoints";
+import { listOperatorActions, type OperatorAction } from "./operator-actions";
 import { TASK_WEIGHTS, agentFamily, agentTier, assertCanTake, canTake, type TaskWeight } from "./tiers";
 import { WEBSITE_SECURITY_CRITERIA, websiteSecurityFlag } from "./website-security";
 
@@ -356,6 +357,8 @@ export interface ProjectStatus {
   readonly next: { assignee: string | null; seq: number; title: string }[];
   /** Tasks waiting for review_task, with who implemented them and who should review. */
   readonly reviews: { seq: number; title: string; implementedBy: string | null; reviewer: string | null; prUrl: string | null }[];
+  /** Calls the operator credential made for an agent family (on_behalf), most recent 50. */
+  readonly operatorActions: readonly OperatorAction[];
 }
 
 export async function projectStatus(env: WorkflowEnv, slug: unknown, options: { detail?: unknown } = {}): Promise<ProjectStatus> {
@@ -376,6 +379,7 @@ export async function projectStatus(env: WorkflowEnv, slug: unknown, options: { 
     tasks: options.detail === true ? tasks : tasks.map(summarizeTask),
     next,
     reviews,
+    operatorActions: await listOperatorActions(env, project.id),
   };
 }
 

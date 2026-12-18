@@ -334,6 +334,29 @@ describe("command interpreter", () => {
     expect((await getAgentProfile(h.env, "codex"))?.quotaStatus).toBe("exhausted");
   });
 
+  it("reports the scope it will run with to onScope before running, and stops if onScope fails", async () => {
+    const h = harness();
+    const { slug } = await seed(h.env);
+    const scopes: (string | null)[] = [];
+    const onScope = async (scope: string | null): Promise<void> => {
+      scopes.push(scope);
+    };
+    await executeCommand(h.env, h.coord, { text: "salva pitfall: escopo explicito", project_slug: `  ${slug}  `, agent: "claude" }, { onScope });
+    await executeCommand(h.env, h.coord, { text: "codex sem token, passa tudo para o claude" }, { onScope });
+    await executeCommand(h.env, h.coord, { text: "reindexar repositório", project_slug: slug }, { onScope }).catch(() => undefined);
+    await executeCommand(h.env, h.coord, { text: "o que falta fazer?", project_slug: slug }, { onScope });
+    // Global actions are never attributed to a project, even when one is named.
+    expect(scopes).toEqual([slug, null, null, slug]);
+    await setAgentQuota(h.env, { agent_id: "codex", quota_status: "available" });
+
+    const failing = async (): Promise<void> => {
+      throw new Error("audit down");
+    };
+    await expect(executeCommand(h.env, h.coord, { text: "salva pitfall: nao deve gravar", project_slug: slug, agent: "claude" }, { onScope: failing })).rejects.toThrow("audit down");
+    const found = await queryMemory(h.env, { project_slug: slug, query: "nao deve gravar" });
+    expect(JSON.stringify(found)).not.toContain("nao deve gravar");
+  });
+
   it("falls back to the AI interpreter, executes reads directly and reports unknown", async () => {
     const h = harness({ llm: 'Sure! {"action":"rebalance"}' });
     const { slug } = await seed(h.env);

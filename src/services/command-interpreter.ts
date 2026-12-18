@@ -12,7 +12,7 @@ import { enqueueReindex, type IndexingEnv } from "../indexing/queue-consumer";
 import { semanticSearch } from "../indexing/search";
 import { logger } from "../logger";
 import { getContextPack } from "./context-pack";
-import { ServiceError, invalid, reqString } from "./errors";
+import { ServiceError, invalid, projectSlug, reqString } from "./errors";
 import { MEMORY_CATEGORIES, queryMemory, saveMemory, type MemoryCategory, type MemoryEnv } from "./memory";
 import { listAgentProfiles, QUOTA_STATUSES, rebalanceTasks, setAgentQuota, type QuotaStatus } from "./rebalancer";
 import { listProjects, projectStatus, type CoordinatorApi } from "./workflow";
@@ -281,6 +281,16 @@ export const COMMAND_EXAMPLES = [
 ];
 
 const PROJECT_ACTIONS = new Set<CommandIntent["action"]>(["project_status", "save_memory", "context_pack"]);
+/** Actions that narrow to a project when one is named; every other action ignores project_slug. */
+const OPTIONAL_PROJECT_ACTIONS = new Set<CommandIntent["action"]>(["reassign_agent", "rebalance", "query_memory"]);
+
+/** The project an intent runs on, decided once and used for both the audit (onScope) and the run. */
+async function intentScope(env: CommandEnv, intent: CommandIntent, slug: unknown): Promise<string | null> {
+  // projectSlug validates the format, so free text pasted into project_slug never reaches onScope (and its log).
+  if (PROJECT_ACTIONS.has(intent.action)) return projectSlug(await resolveProject(env, slug));
+  if (OPTIONAL_PROJECT_ACTIONS.has(intent.action) && slug !== undefined) return projectSlug(slug);
+  return null;
+}
 
 async function resolveProject(env: CommandEnv, slug: unknown): Promise<string> {
   if (typeof slug === "string" && slug.trim() !== "") return slug.trim();
@@ -341,7 +351,11 @@ export async function executeCommand(
   env: CommandEnv,
   coord: CoordinatorApi,
   input: { text: unknown; project_slug?: unknown; confirm?: unknown; agent?: unknown },
-  options: { readonly operator?: boolean } = {},
+  options: {
+    readonly operator?: boolean;
+    /** Called with the project the action will run on (null: none), before it runs; a throw stops it. */
+    readonly onScope?: (slug: string | null) => Promise<void>;
+  } = {},
 ): Promise<CommandResult> {
   const raw = reqString(input.text, "text", MAX_COMMAND_CHARS);
   const agent = typeof input.agent === "string" && input.agent !== "" ? input.agent : HUMAN_AUTHOR;
@@ -356,7 +370,8 @@ export async function executeCommand(
     throw new ServiceError("forbidden", `'${intent.action}' is an operator action; agent credentials cannot run it`);
   }
   if (input.confirm !== undefined && typeof input.confirm !== "boolean") throw invalid("confirm must be a boolean");
-  const slug = PROJECT_ACTIONS.has(intent.action) ? await resolveProject(env, input.project_slug) : typeof input.project_slug === "string" ? input.project_slug : null;
+  const slug = await intentScope(env, intent, input.project_slug);
+  await options.onScope?.(slug);
   const result = await runIntent(env, coord, intent, slug, agent);
   return { status: "done", intent, source, message: describe(intent), result };
 }
