@@ -10,8 +10,14 @@
 import { embedTexts } from "../indexing/search";
 import type { Logger } from "../logger";
 
-/** Cosine at or above which two learning titles say the same thing. Tune from the logged scores. */
-export const NEAR_DUPLICATE_SCORE = 0.88;
+/**
+ * Cosine at or above which two learning titles say the same thing. Measured on bge-m3 title
+ * embeddings of the 24 production drafts (2026-12-18): the known duplicate pairs scored 0.962,
+ * 0.876, 0.840, 0.825 and 0.777; the closest distinct pair scored 0.801. 0.82 catches four of the
+ * five with no false positive, but the gap to 0.801 is thin and the sample small: re-check it from
+ * the logged `superai.idle_learning.near_duplicate` scores once there are more drafts.
+ */
+export const NEAR_DUPLICATE_SCORE = 0.82;
 /** Cosine at or above which two reviewer reasons ask for the same missing thing. */
 export const SAME_REASON_SCORE = 0.88;
 

@@ -273,6 +273,17 @@ export function parseReply(text: string): ParsedReply {
   return { learnings, rejected: raw.length - learnings.length, skill: parseSkill(record.skill) };
 }
 
+function hasCredential(learning: Learning): boolean {
+  try {
+    withoutCredential(learning.title, "title");
+    withoutCredential(learning.content, "content");
+    return false;
+  } catch (error) {
+    if (!(error instanceof ServiceError)) throw error;
+    return true;
+  }
+}
+
 async function isDuplicate(env: MemoryEnv, slug: string, learning: Learning): Promise<boolean> {
   if (await hasOpenDraft(env.DB, slug, "memory", learning.title)) return true;
   const hits = await queryMemory(env, { project_slug: slug, query: `${learning.title}\n${learning.content}`, limit: 1 });
@@ -342,22 +353,16 @@ export async function runIdleLearning(deps: IdleLearningDeps, input: IdleLearnin
     provider = reply.provider;
 
     const parsed = parseReply(reply.text);
+    // Same credential filter saveMemory applies at promotion, so a secret never waits in a draft.
+    // It runs before the embedding call, so a title carrying a credential never leaves for Workers AI.
+    const clean = parsed.learnings.filter((learning) => !hasCredential(learning));
     // One embedding call for the new titles and the recent ones; null (logged) falls back to exact titles.
-    const vectors = await embedOrNull(deps.env, [...parsed.learnings.map((l) => l.title), ...recentTitles], log, "idle_learning");
-    const known = vectors === null ? [] : vectors.slice(parsed.learnings.length);
+    const vectors = await embedOrNull(deps.env, [...clean.map((l) => l.title), ...recentTitles], log, "idle_learning");
+    const known = vectors === null ? [] : vectors.slice(clean.length);
     const held: number[] = [];
     let duplicates = 0;
-    let rejected = parsed.rejected;
-    for (const [index, learning] of parsed.learnings.entries()) {
-      try {
-        // Same credential filter saveMemory applies at promotion, so a secret never waits in a draft.
-        withoutCredential(learning.title, "title");
-        withoutCredential(learning.content, "content");
-      } catch (error) {
-        if (!(error instanceof ServiceError)) throw error;
-        rejected += 1;
-        continue;
-      }
+    const rejected = parsed.rejected + parsed.learnings.length - clean.length;
+    for (const [index, learning] of clean.entries()) {
       const vector = vectors?.[index];
       const near = vector === undefined ? null : closest(vector, known);
       if (near !== null && near.score >= NEAR_DUPLICATE_SCORE) {

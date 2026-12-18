@@ -6,7 +6,7 @@ import { RECENT_DRAFTS_WINDOW_MS, parseReply, runIdleLearning, type ChatRequest,
 import { holdForReview, listRecentDraftTitles, reviewLearning } from "../src/superai/learning-drafts";
 import { isUpgradeAdvice } from "../src/superai/quality";
 import { reviseDrafts } from "../src/superai/revision";
-import { closest, cosine, embedOrNull } from "../src/superai/similarity";
+import { NEAR_DUPLICATE_SCORE, SAME_REASON_SCORE, closest, cosine, embedOrNull } from "../src/superai/similarity";
 import { embed, harness } from "./fakes";
 import { seedProject, uniqueSlug } from "./helpers";
 
@@ -122,6 +122,48 @@ describe("near-duplicate learnings", () => {
     expect(cosine(a, new Array(a.length).fill(0))).toBe(0);
     expect(closest(a, [])).toEqual({ score: 0, index: -1 });
     expect(closest(a, [embed("vectorize range queries"), a]).index).toBe(1);
+  });
+});
+
+describe("near-duplicate threshold, measured on real bge-m3 title embeddings (2026-12-18)", () => {
+  // Cosine of the titles of the 24 production drafts; every known duplicate pair and the closest distinct ones.
+  it.each([
+    ["#14/#20 Set jurisdictions for DO-managed Containers (x2)", 0.962, true],
+    ["#17/#19 Update wrangler to 4.176.0 for jurisdiction registries (x2)", 0.876, true],
+    ["#15/#21 Update @cloudflare/workers-types to 5.20261216.1 (x2)", 0.84, true],
+    ["#15/#22 workerd 1.20261216.1 bump inside #15", 0.825, true],
+    ["#7/#10 EventStore stream IDs vs SDK 2.6.0 upgrade (distinct)", 0.801, false],
+    ["#18/#22 pin wrangler vs workerd bump (distinct)", 0.798, false],
+    ["#1/#15 Workers updates vs workers-types bump (distinct)", 0.791, false],
+  ])("%s at %f is a duplicate: %s", (_pair, score, duplicate) => {
+    expect(score >= NEAR_DUPLICATE_SCORE).toBe(duplicate);
+  });
+
+  it("leaves the reviewer-reason threshold unchanged", () => {
+    expect(NEAR_DUPLICATE_SCORE).toBe(0.82);
+    expect(SAME_REASON_SCORE).toBe(0.88);
+  });
+});
+
+describe("credential filter before the embedding call", () => {
+  it("never sends a learning that carries a credential to Workers AI", async () => {
+    const author = await family("hermes");
+    const { slug } = await seedProject([]);
+    const h = harness();
+    const sent: string[] = [];
+    const run = h.env.AI.run.bind(h.env.AI) as (model: string, input: { text?: string[] }) => Promise<unknown>;
+    const env = {
+      ...h.env,
+      AI: { run: async (model: string, input: { text?: string[] }) => { sent.push(...(input.text ?? [])); return run(model, input); } },
+    } as unknown as typeof h.env;
+    // Built at runtime: an obviously fake token shape, never a literal secret in the repo.
+    const token = `${"ghp_"}${"x".repeat(36)}`;
+    const llm = fakeComplete({ learnings: [learning(`Push with ${token} when CI is stuck`), learning("D1 jurisdiction pins where the database lives")] });
+    const result = await runIdleLearning({ env, complete: llm.complete, now: () => NOW }, { projectSlug: slug, agentId: author, material: MATERIAL });
+    expect(result.rejectedLearnings).toBe(1);
+    expect(result.heldForReview).toHaveLength(1);
+    expect(sent.length).toBeGreaterThan(0);
+    expect(sent.some((text) => text.includes(token))).toBe(false);
   });
 });
 
