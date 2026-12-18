@@ -1,0 +1,231 @@
+/**
+ * mandeta-devflow-v3-runtime task 4: V3 Model Gateway (src/services/model-gateway.ts) with the
+ * Workers AI and OpenAI-compatible adapters, against simulated AI bindings and fetchers.
+ */
+import { describe, expect, it } from "vitest";
+import type { ModelRequest } from "../src/contracts/v3";
+import { ConfigError } from "../src/env";
+import type { LogFields, Logger } from "../src/logger";
+import {
+  createModelGateway,
+  openAiCompatibleAdapter,
+  openAiCompatibleAdapterFromEnv,
+  workersAiAdapter,
+  type AdapterModel,
+  type ModelAdapter,
+} from "../src/services/model-gateway";
+import { ProviderError, type Fetcher } from "../src/superai/llm-gateway";
+
+const API_KEY = "sk-test-key-that-must-never-leak-0123456789";
+const PROMPT = "PROMPT-TEXT-THAT-MUST-NEVER-BE-LOGGED";
+const MODELS: Record<string, AdapterModel> = {
+  m1: { upstreamModel: "upstream/model-1", price: { inputUsdMicrosPerMillionTokens: 2_000_000, outputUsdMicrosPerMillionTokens: 4_000_000 } },
+};
+
+function request(overrides: Partial<ModelRequest> = {}): ModelRequest {
+  return {
+    version: 3,
+    projectId: "p1",
+    runId: "r1",
+    requestId: "q1",
+    modelId: "m1",
+    providerId: "oa",
+    messages: [{ role: "user", content: PROMPT }],
+    maxOutputTokens: 50,
+    ...overrides,
+  };
+}
+
+const withCode = (code: string) => expect.objectContaining({ name: "ServiceError", code });
+const providerError = (fields: Partial<Pick<ProviderError, "provider" | "retryable" | "status">> & { message?: RegExp }) => {
+  const { message, ...rest } = fields;
+  return expect.objectContaining({ name: "ProviderError", ...rest, ...(message ? { message: expect.stringMatching(message) } : {}) });
+};
+
+function captureLogger(): { logger: Logger; lines: { event: string; fields: LogFields | undefined }[] } {
+  const lines: { event: string; fields: LogFields | undefined }[] = [];
+  const record = (event: string, fields?: LogFields): void => void lines.push({ event, fields });
+  const logger: Logger = { debug: record, info: record, warn: record, error: record, child: () => logger };
+  return { logger, lines };
+}
+
+function fakeAi(run: (model: string, input: unknown) => Promise<unknown>): Ai {
+  return { run } as unknown as Ai;
+}
+
+const json = (body: unknown, init: ResponseInit = {}) =>
+  new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" }, ...init });
+
+function openAi(fetcher: Fetcher, providerId = "oa"): ModelAdapter {
+  return openAiCompatibleAdapter({ providerId, baseUrl: "https://llm.example.com/v1/", apiKey: API_KEY, models: MODELS, fetcher });
+}
+
+const neverAnswers = (_url: string, init: RequestInit) =>
+  new Promise<Response>((_resolve, reject) => init.signal?.addEventListener("abort", () => reject(new Error("aborted"))));
+
+describe("Model Gateway: Workers AI adapter", () => {
+  it("returns a contract response with reported usage and its cost", async () => {
+    const calls: { model: string; input: unknown }[] = [];
+    const ai = fakeAi(async (model, input) => {
+      calls.push({ model, input });
+      return { choices: [{ message: { content: "hello" } }], usage: { prompt_tokens: 10, completion_tokens: 5 } };
+    });
+    const gateway = createModelGateway({ adapters: [workersAiAdapter("wai", ai, MODELS)] });
+
+    const response = await gateway.generate(request({ providerId: "wai" }));
+
+    expect(response).toEqual({
+      version: 3, projectId: "p1", runId: "r1", requestId: "q1", modelId: "m1", providerId: "wai",
+      text: "hello",
+      usage: { inputTokens: 10, outputTokens: 5, costUsdMicros: 40 },
+    });
+    expect(calls).toEqual([{ model: "upstream/model-1", input: { messages: [{ role: "user", content: PROMPT }], max_tokens: 50 } }]);
+  });
+
+  it("charges the worst case when the provider reports no usage", async () => {
+    const ai = fakeAi(async () => ({ response: "legacy shape" }));
+    const gateway = createModelGateway({ adapters: [workersAiAdapter("wai", ai, MODELS)] });
+
+    const response = await gateway.generate(request({ providerId: "wai", messages: [{ role: "user", content: "abcdefg" }] }));
+
+    expect(response.text).toBe("legacy shape");
+    expect(response.usage).toEqual({ inputTokens: 3, outputTokens: 50, costUsdMicros: 206 });
+  });
+
+  it("turns a binding failure, a missing text and a timeout into retryable provider errors", async () => {
+    const failing = createModelGateway({ adapters: [workersAiAdapter("wai", fakeAi(() => Promise.reject(new Error("capacity"))), MODELS)] });
+    const empty = createModelGateway({ adapters: [workersAiAdapter("wai", fakeAi(async () => ({})), MODELS)] });
+    const hung = createModelGateway({ adapters: [workersAiAdapter("wai", fakeAi(() => new Promise(() => {})), MODELS)], timeoutMs: 20 });
+
+    await expect(failing.generate(request({ providerId: "wai" }))).rejects.toEqual(providerError({ provider: "wai", retryable: true, message: /call failed: Error: capacity/ }));
+    await expect(empty.generate(request({ providerId: "wai" }))).rejects.toEqual(providerError({ retryable: true, message: /returned no text/ }));
+    await expect(hung.generate(request({ providerId: "wai" }))).rejects.toEqual(providerError({ retryable: true, message: /timed out/ }));
+  });
+});
+
+describe("Model Gateway: OpenAI-compatible adapter", () => {
+  it("posts to chat/completions with the key, no redirects, and returns a contract response", async () => {
+    const seen: { url: string; init: RequestInit }[] = [];
+    const gateway = createModelGateway({
+      adapters: [openAi(async (url, init) => {
+        seen.push({ url, init });
+        return json({ choices: [{ message: { content: "answer" } }], usage: { prompt_tokens: 1_000, completion_tokens: 250 } });
+      })],
+    });
+
+    const response = await gateway.generate(request());
+
+    expect(response.text).toBe("answer");
+    expect(response.usage).toEqual({ inputTokens: 1_000, outputTokens: 250, costUsdMicros: 3_000 });
+    expect(seen).toHaveLength(1);
+    expect(seen[0]?.url).toBe("https://llm.example.com/v1/chat/completions");
+    expect(seen[0]?.init.redirect).toBe("error");
+    expect((seen[0]?.init.headers as Record<string, string>).authorization).toBe(`Bearer ${API_KEY}`);
+    expect(JSON.parse(String(seen[0]?.init.body))).toEqual({ model: "upstream/model-1", messages: [{ role: "user", content: PROMPT }], max_tokens: 50 });
+  });
+
+  it("marks 429 and 5xx as retryable and other statuses as final, without leaking the key or the body", async () => {
+    const echoing = (status: number) => openAi(async () => new Response(`bad key ${API_KEY} for ${PROMPT}`, { status }));
+    const { logger, lines } = captureLogger();
+    const results = await Promise.allSettled([429, 503, 401, 400].map((status) =>
+      createModelGateway({ adapters: [echoing(status)], logger }).generate(request())));
+
+    expect(results.map((r) => r.status === "rejected" && { retryable: r.reason.retryable, status: r.reason.status })).toEqual([
+      { retryable: true, status: 429 }, { retryable: true, status: 503 },
+      { retryable: false, status: 401 }, { retryable: false, status: 400 },
+    ]);
+    const exposed = JSON.stringify([results.map((r) => r.status === "rejected" && String(r.reason.message)), lines]);
+    expect(lines.map((line) => line.event)).toEqual(Array(4).fill("model_gateway.provider_failed"));
+    expect(exposed).not.toContain(API_KEY);
+    expect(exposed).not.toContain(PROMPT);
+  });
+
+  it("reports an unreachable provider without the transport error text", async () => {
+    const gateway = createModelGateway({ adapters: [openAi(() => Promise.reject(new Error(`connect failed with ${API_KEY}`)))] });
+
+    const error = await gateway.generate(request()).catch((e: unknown) => e);
+
+    expect(error).toEqual(providerError({ retryable: true, status: null, message: /^oa unreachable$/ }));
+  });
+
+  it("times out a provider that never answers", async () => {
+    const gateway = createModelGateway({ adapters: [openAi(neverAnswers)], timeoutMs: 20 });
+
+    await expect(gateway.generate(request())).rejects.toEqual(providerError({ retryable: true, message: /^oa timed out$/ }));
+  });
+
+  it("refuses answers outside the contract instead of passing them on", async () => {
+    const answering = (body: unknown) => createModelGateway({ adapters: [openAi(async () => body instanceof Response ? body : json(body))] });
+    const ok = { message: { content: "x" } };
+
+    await expect(answering(new Response("not json")).generate(request())).rejects.toEqual(providerError({ message: /invalid JSON/ }));
+    await expect(answering({ choices: [] }).generate(request())).rejects.toEqual(providerError({ message: /returned no text/ }));
+    await expect(answering({ choices: [{ message: { content: "x".repeat(256_001) } }] }).generate(request()))
+      .rejects.toEqual(providerError({ message: /outside the contract \(text\)/ }));
+    await expect(answering({ choices: [ok], usage: { prompt_tokens: -1, completion_tokens: 1 } }).generate(request()))
+      .rejects.toEqual(providerError({ message: /invalid token count/ }));
+    await expect(answering({ choices: [ok], usage: { prompt_tokens: 1, completion_tokens: 1.5 } }).generate(request()))
+      .rejects.toEqual(providerError({ message: /invalid token count/ }));
+  });
+
+  it("stops reading a body larger than the limit, even without a content-length", async () => {
+    const chunk = new Uint8Array(1024 * 1024).fill(32);
+    let sent = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        sent++;
+        if (sent > 10) controller.close();
+        else controller.enqueue(chunk);
+      },
+    });
+    const gateway = createModelGateway({ adapters: [openAi(async () => new Response(stream))] });
+
+    await expect(gateway.generate(request())).rejects.toEqual(providerError({ message: /too large/ }));
+    expect(sent).toBeLessThan(10);
+  });
+});
+
+describe("Model Gateway: request routing and configuration", () => {
+  it("rejects a request outside the contract before calling any adapter", async () => {
+    let called = false;
+    const gateway = createModelGateway({ adapters: [openAi(async () => ((called = true), json({})))] });
+
+    await expect(gateway.generate(request({ messages: [] }))).rejects.toThrow(withCode("invalid_input"));
+    await expect(gateway.generate({ ...request(), temperature: 1 } as ModelRequest)).rejects.toThrow(withCode("invalid_input"));
+    expect(called).toBe(false);
+  });
+
+  it("reports an unknown provider or model as not found", async () => {
+    const gateway = createModelGateway({ adapters: [openAi(async () => json({}))] });
+
+    await expect(gateway.generate(request({ providerId: "other" }))).rejects.toThrow(withCode("not_found"));
+    await expect(gateway.generate(request({ modelId: "m2" }))).rejects.toThrow(withCode("not_found"));
+    await expect(gateway.generate(request({ modelId: "toString" }))).rejects.toThrow(withCode("not_found"));
+  });
+
+  it("refuses a duplicate adapter, an invalid price and an out-of-range timeout", () => {
+    const fetcher = async () => json({});
+    const badPrice = { m1: { upstreamModel: "x", price: { inputUsdMicrosPerMillionTokens: -1, outputUsdMicrosPerMillionTokens: 0 } } };
+
+    expect(() => createModelGateway({ adapters: [openAi(fetcher), openAi(fetcher)] })).toThrow(withCode("invalid_input"));
+    expect(() => createModelGateway({ adapters: [{ ...openAi(fetcher), models: badPrice }] })).toThrow(withCode("invalid_input"));
+    expect(() => createModelGateway({ adapters: [], timeoutMs: 0 })).toThrow(withCode("invalid_input"));
+  });
+
+  it("reads the OpenAI-compatible base URL and key from the environment and fails closed", () => {
+    const env = { MODEL_GATEWAY_OPENAI_BASE_URL: "https://llm.example.com/v1", MODEL_GATEWAY_OPENAI_API_KEY: API_KEY };
+    const build = (overrides: Record<string, string | undefined>) => () =>
+      openAiCompatibleAdapterFromEnv({ ...env, ...overrides }, "oa", MODELS);
+
+    expect(build({})().providerId).toBe("oa");
+    expect(build({ MODEL_GATEWAY_OPENAI_BASE_URL: undefined })).toThrow(ConfigError);
+    expect(build({ MODEL_GATEWAY_OPENAI_API_KEY: "" })).toThrow(ConfigError);
+    expect(build({ MODEL_GATEWAY_OPENAI_BASE_URL: "http://llm.example.com/v1" })).toThrow(ConfigError);
+    expect(build({ MODEL_GATEWAY_OPENAI_BASE_URL: "https://user:pass@llm.example.com/v1" })).toThrow(ConfigError);
+    expect(build({ MODEL_GATEWAY_OPENAI_BASE_URL: "https://llm.example.com/v1?key=x" })).toThrow(ConfigError);
+    expect(build({ MODEL_GATEWAY_OPENAI_API_KEY: "has space" })).toThrow(ConfigError);
+    const messages = [build({ MODEL_GATEWAY_OPENAI_BASE_URL: "http://x" }), build({ MODEL_GATEWAY_OPENAI_API_KEY: "a b" })]
+      .map((fn) => { try { fn(); return ""; } catch (e) { return String(e); } });
+    expect(messages.join(" ")).not.toContain(API_KEY);
+  });
+});
