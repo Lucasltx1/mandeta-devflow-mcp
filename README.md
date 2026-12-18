@@ -290,6 +290,10 @@ npx wrangler r2 bucket list
 
 Use uma credencial da conta com **Workers R2 Storage: Edit** para o provisionamento. Configure também essa permissão no token do Actions da mesma conta para o deploy do binding. Confirme a existência do bucket antes do merge, pois o deploy automático passa a usar o binding nomeado.
 
+Crie o bucket vazio e dedique-o ao serviço de artefatos. A migração D1 `0022_v3_artifact_quota.sql` contabiliza os bytes armazenados e as reservas de gravação para todos os projetos e runs, com teto de **9.000.000.000 bytes**. Cada artefato continua limitado a 10 MiB. Escritas e exclusões diretas pelo painel, Wrangler ou API ficam fora da contabilidade do serviço.
+
+Uma sobrescrita reserva apenas o aumento de tamanho e libera espaço de uma redução depois que o R2 confirma a gravação. Uma pré-condição de escrita rejeitada libera a reserva. Uma falha com resultado incerto mantém a reserva no D1 até que o objeto correspondente seja confirmado ou o operador reconcilie o estado. Antes de alterar uma reserva pendente, confirme o resultado da escrita no R2 e a ausência de uma operação ainda em andamento. O campo `v3WriteId` nos metadados do objeto identifica a reserva que o gravou.
+
 ### Blue/green do Vectorize
 Mudanças que afetam o banco vetorial (modelo de embedding, dimensões, metadados) nunca alteram o índice ativo no lugar. O índice ativo (`VECTORIZE`) continua servindo todas as buscas enquanto um índice candidato (`VECTORIZE_NEXT`) é preenchido e avaliado.
 

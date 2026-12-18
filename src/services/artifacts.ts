@@ -10,11 +10,15 @@ const scopeSchema = collect.response.pick({ version: true, projectId: true, runI
 const artifactSchema = collect.response.shape.artifacts.element;
 const PAGE_SIZE = 100;
 export const MAX_ARTIFACT_BYTES = 10 * 1024 * 1024;
+export const MAX_ARTIFACT_STORAGE_BYTES = 9_000_000_000;
 
 type ArtifactScope = ReturnType<typeof scopeSchema.parse>;
 type Artifact = ReturnType<typeof artifactSchema.parse>;
 type ListRequest = ExecutionRequest<"collect_artifacts">;
 type ListResponse = ExecutionResponse<"collect_artifacts">;
+type ArtifactBucket = Pick<R2Bucket, "head" | "get" | "list"> & {
+  put(key: string, body: ArrayBuffer | Uint8Array<ArrayBuffer>, options: R2PutOptions & { onlyIf: R2Conditional }): Promise<R2Object | null>;
+};
 
 function validateScope(input: ArtifactScope): ArtifactScope {
   const parsed = scopeSchema.safeParse(input);
@@ -38,8 +42,38 @@ function describeObject(object: R2Object, keyPrefix: string): Artifact {
   return parsed.data;
 }
 
+async function reserveWrite(db: D1Database, key: string, bytes: number, reservationId: string): Promise<{ etag: string | null }> {
+  // Check capacity and claim the key in a single statement. The triggers update the
+  // total in the same transaction; a concurrent writer sees the committed reservation.
+  const reserved = await db.prepare(`
+    INSERT INTO v3_artifact_usage (object_key, stored_bytes, etag, reserved_bytes, reservation_id)
+    SELECT ?1, COALESCE(old.stored_bytes, 0), old.etag, MAX(0, ?2 - COALESCE(old.stored_bytes, 0)), ?3
+    FROM v3_artifact_quota quota
+    LEFT JOIN v3_artifact_usage old ON old.object_key = ?1
+    WHERE quota.singleton = 1 AND old.reservation_id IS NULL
+      AND quota.accounted_bytes + MAX(0, ?2 - COALESCE(old.stored_bytes, 0)) <= ?4
+    ON CONFLICT (object_key) DO UPDATE SET reserved_bytes = excluded.reserved_bytes, reservation_id = excluded.reservation_id
+    RETURNING etag
+  `).bind(key, bytes, reservationId, MAX_ARTIFACT_STORAGE_BYTES).first<{ etag: string | null }>();
+  if (reserved !== null) return reserved;
+
+  const pending = await db.prepare("SELECT 1 AS pending FROM v3_artifact_usage WHERE object_key = ?1 AND reservation_id IS NOT NULL")
+    .bind(key).first();
+  if (pending) throw new ServiceError("conflict", "an artifact write is already reserved", { reason: "write_pending" });
+  throw new ServiceError("conflict", "artifact storage quota exceeded", { reason: "quota_exceeded", limitBytes: MAX_ARTIFACT_STORAGE_BYTES });
+}
+
+async function releaseWrite(db: D1Database, key: string, reservationId: string): Promise<void> {
+  await db.batch([
+    db.prepare("DELETE FROM v3_artifact_usage WHERE object_key = ?1 AND reservation_id = ?2 AND etag IS NULL")
+      .bind(key, reservationId),
+    db.prepare("UPDATE v3_artifact_usage SET reserved_bytes = 0, reservation_id = NULL WHERE object_key = ?1 AND reservation_id = ?2")
+      .bind(key, reservationId),
+  ]);
+}
+
 /** Internal storage. Callers must authorize project and run before passing their scope. */
-export function createArtifactStore(bucket: Pick<R2Bucket, "put" | "get" | "list">) {
+export function createArtifactStore(bucket: ArtifactBucket, db: D1Database) {
   return {
     /** Replaces an existing object with the same artifact ID in this project and run. */
     async put(scope: ArtifactScope, artifactId: string, mediaType: string, body: ArrayBuffer | Uint8Array<ArrayBuffer>): Promise<Artifact> {
@@ -48,9 +82,38 @@ export function createArtifactStore(bucket: Pick<R2Bucket, "put" | "get" | "list
       if (!parsed.success) throw invalid("invalid artifact ID, media type or size");
       if (body.byteLength > MAX_ARTIFACT_BYTES) throw invalid("artifact exceeds the size limit");
 
-      await bucket.put(keyPrefix + parsed.data.artifactId, body, {
-        httpMetadata: { contentType: parsed.data.mediaType },
-      });
+      const key = keyPrefix + parsed.data.artifactId;
+      const payload = body.slice(0); // Keep the reserved length stable while the RPCs run.
+      const reservationId = crypto.randomUUID();
+      const { etag } = await reserveWrite(db, key, payload.byteLength, reservationId);
+      let object: R2Object | null;
+      try {
+        object = await bucket.put(key, payload, {
+          httpMetadata: { contentType: parsed.data.mediaType },
+          customMetadata: { v3WriteId: reservationId },
+          onlyIf: etag === null ? { etagDoesNotMatch: "*" } : { etagMatches: etag },
+        });
+      } catch {
+        // A rejected RPC can leave the write outcome unknown. Charge the reservation
+        // until the matching object is confirmed, so a late write cannot overrun the cap.
+        object = await bucket.head(key).catch(() => null);
+        if (object?.customMetadata?.v3WriteId !== reservationId) {
+          throw new ServiceError("conflict", "artifact write outcome is unknown", { reason: "write_unconfirmed" });
+        }
+      }
+      if (object === null) {
+        await releaseWrite(db, key, reservationId);
+        throw new ServiceError("conflict", "artifact changed outside the reserved write", { reason: "precondition_failed" });
+      }
+      if (object.size !== payload.byteLength) {
+        throw new ServiceError("conflict", "artifact size differs from its reservation", { reason: "write_unconfirmed" });
+      }
+
+      const committed = await db.prepare(`
+        UPDATE v3_artifact_usage SET stored_bytes = ?3, etag = ?4, reserved_bytes = 0, reservation_id = NULL
+        WHERE object_key = ?1 AND reservation_id = ?2 RETURNING object_key
+      `).bind(key, reservationId, object.size, object.etag).first();
+      if (committed === null) throw new ServiceError("conflict", "artifact reservation could not be finalized");
       return parsed.data;
     },
 

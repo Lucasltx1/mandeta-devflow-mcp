@@ -1,13 +1,38 @@
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { CONTRACT_VERSION, ExecutionGatewaySchemas } from "../src/contracts/v3";
-import { createArtifactStore, MAX_ARTIFACT_BYTES } from "../src/services/artifacts";
+import { createArtifactStore, MAX_ARTIFACT_BYTES, MAX_ARTIFACT_STORAGE_BYTES } from "../src/services/artifacts";
 
-const store = createArtifactStore(env.V3_ARTIFACTS);
+const store = createArtifactStore(env.V3_ARTIFACTS, env.DB);
 const scope = { version: CONTRACT_VERSION, projectId: "project-a", runId: "run-1" };
 const body = new TextEncoder().encode("hello");
 const listRequest = { ...scope, requestId: "request-1" };
 const mediaType = "text/plain";
+
+async function accountedBytes(): Promise<number> {
+  const result = await env.DB.prepare("SELECT accounted_bytes FROM v3_artifact_quota WHERE singleton = 1")
+    .first<number>("accounted_bytes");
+  if (result === null) throw new Error("artifact quota row missing");
+  return result;
+}
+
+async function withFreeBytes(bytes: number, run: () => Promise<void>): Promise<void> {
+  const key = "test/quota-fixture";
+  const occupied = MAX_ARTIFACT_STORAGE_BYTES - (await accountedBytes()) - bytes;
+  await env.DB.prepare("INSERT INTO v3_artifact_usage VALUES (?1, ?2, 'fixture', 0, NULL)").bind(key, occupied).run();
+  try {
+    await run();
+  } finally {
+    await env.DB.prepare("DELETE FROM v3_artifact_usage WHERE object_key = ?1").bind(key).run();
+  }
+}
+
+const bucketMethods = {
+  head: env.V3_ARTIFACTS.head.bind(env.V3_ARTIFACTS),
+  get: env.V3_ARTIFACTS.get.bind(env.V3_ARTIFACTS),
+  put: env.V3_ARTIFACTS.put.bind(env.V3_ARTIFACTS),
+  list: env.V3_ARTIFACTS.list.bind(env.V3_ARTIFACTS),
+};
 
 describe("V3 artifact store with local R2", () => {
   it("stores bytes and lists contract metadata", async () => {
@@ -77,11 +102,93 @@ describe("V3 artifact store with local R2", () => {
 
   it("returns a typed conflict when a truncated page has no keyset cursor", async () => {
     const unavailableCursor = createArtifactStore({
-      get: env.V3_ARTIFACTS.get.bind(env.V3_ARTIFACTS),
-      put: env.V3_ARTIFACTS.put.bind(env.V3_ARTIFACTS),
+      ...bucketMethods,
       list: async () => ({ objects: [], delimitedPrefixes: [], truncated: true, cursor: "opaque" }),
-    });
+    }, env.DB);
 
     await expect(unavailableCursor.list(listRequest)).rejects.toMatchObject({ code: "conflict" });
+  });
+
+  it("reserves the global quota before concurrent writes from different projects", async () => {
+    const first = { ...scope, runId: "quota-race" };
+    const other = { ...first, projectId: "project-b" };
+    const secondStore = createArtifactStore(env.V3_ARTIFACTS, env.DB);
+    await withFreeBytes(body.byteLength, async () => {
+      const outcomes = await Promise.allSettled([
+        store.put(first, "out", mediaType, body),
+        secondStore.put(other, "out", mediaType, body),
+      ]);
+      expect(outcomes.filter(({ status }) => status === "fulfilled")).toHaveLength(1);
+      expect(outcomes.find(({ status }) => status === "rejected")).toMatchObject({
+        status: "rejected", reason: { code: "conflict", details: { reason: "quota_exceeded" } },
+      });
+      expect(await accountedBytes()).toBe(MAX_ARTIFACT_STORAGE_BYTES);
+      expect(await Promise.all([
+        env.V3_ARTIFACTS.head("v3/project-a/quota-race/out"),
+        env.V3_ARTIFACTS.head("v3/project-b/quota-race/out"),
+      ]).then((objects) => objects.filter(Boolean))).toHaveLength(1);
+    });
+  });
+
+  it("accounts for the replacement size difference, including shrink and growth at the ceiling", async () => {
+    const quotaScope = { ...scope, runId: "quota-overwrite" };
+    await withFreeBytes(7, async () => {
+      await store.put(quotaScope, "result", mediaType, body);
+      await store.put(quotaScope, "result", mediaType, new Uint8Array(7));
+      expect(await accountedBytes()).toBe(MAX_ARTIFACT_STORAGE_BYTES);
+      await expect(store.put(quotaScope, "result", mediaType, new Uint8Array(8)))
+        .rejects.toMatchObject({ details: { reason: "quota_exceeded" } });
+      expect((await store.get(quotaScope, "result"))?.artifact.sizeBytes).toBe(7);
+
+      await store.put(quotaScope, "result", mediaType, new Uint8Array(2));
+      expect(await accountedBytes()).toBe(MAX_ARTIFACT_STORAGE_BYTES - 5);
+      await store.put(quotaScope, "other", mediaType, body);
+      expect(await accountedBytes()).toBe(MAX_ARTIFACT_STORAGE_BYTES);
+    });
+  });
+
+  it("releases capacity when R2 rejects the write precondition", async () => {
+    const failedScope = { ...scope, runId: "quota-rejected" };
+    const rejectedStore = createArtifactStore({ ...bucketMethods, put: async () => null }, env.DB);
+    await withFreeBytes(body.byteLength, async () => {
+      await expect(rejectedStore.put(failedScope, "result", mediaType, body))
+        .rejects.toMatchObject({ details: { reason: "precondition_failed" } });
+      expect(await accountedBytes()).toBe(MAX_ARTIFACT_STORAGE_BYTES - body.byteLength);
+      await expect(store.put(failedScope, "result", mediaType, body)).resolves.toMatchObject({ sizeBytes: body.byteLength });
+    });
+  });
+
+  it("keeps the reservation after an unconfirmed RPC failure", async () => {
+    const failedScope = { ...scope, runId: "quota-unknown" };
+    const interruptedStore = createArtifactStore({
+      ...bucketMethods,
+      put: async () => { throw new Error("interrupted RPC"); },
+    }, env.DB);
+    await withFreeBytes(body.byteLength, async () => {
+      await expect(interruptedStore.put(failedScope, "result", mediaType, body))
+        .rejects.toMatchObject({ details: { reason: "write_unconfirmed" } });
+      expect(await accountedBytes()).toBe(MAX_ARTIFACT_STORAGE_BYTES);
+      await expect(store.put(failedScope, "result", mediaType, body))
+        .rejects.toMatchObject({ details: { reason: "write_pending" } });
+      await expect(store.put({ ...failedScope, projectId: "project-b" }, "result", mediaType, body))
+        .rejects.toMatchObject({ details: { reason: "quota_exceeded" } });
+    });
+  });
+
+  it("settles the reservation when a read confirms the write despite a lost reply", async () => {
+    const lostReplyScope = { ...scope, runId: "quota-lost-reply" };
+    const lostReplyStore = createArtifactStore({
+      ...bucketMethods,
+      put: async (key, payload, options) => {
+        await bucketMethods.put(key, payload, options);
+        throw new Error("lost reply");
+      },
+    }, env.DB);
+    const before = await accountedBytes();
+    await expect(lostReplyStore.put(lostReplyScope, "result", mediaType, body))
+      .resolves.toMatchObject({ sizeBytes: body.byteLength });
+    await expect(store.put(lostReplyScope, "result", mediaType, new Uint8Array(3)))
+      .resolves.toMatchObject({ sizeBytes: 3 });
+    expect(await accountedBytes()).toBe(before + 3);
   });
 });
