@@ -136,6 +136,7 @@ describe("prompt and parsing", () => {
           promotedRef: null,
           revision: 0,
           awaitingRevision: false,
+          sourceExcerpt: null,
         },
         feedback: [],
       },
