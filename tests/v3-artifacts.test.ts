@@ -2,7 +2,7 @@ import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { CONTRACT_VERSION, ExecutionGatewaySchemas } from "../src/contracts/v3";
 import {
-  createArtifactStore, MAX_ARTIFACT_BYTES, MAX_ARTIFACT_STORAGE_BYTES, RECONCILE_GRACE_MS,
+  createArtifactStore, MAX_ARTIFACT_BYTES, MAX_ARTIFACT_STORAGE_BYTES, MAX_DELETE_RUN_KEYS, RECONCILE_GRACE_MS,
 } from "../src/services/artifacts";
 
 const store = createArtifactStore(env.V3_ARTIFACTS, env.DB);
@@ -53,6 +53,68 @@ function unconfirmedStore(lands: boolean) {
     },
     head: async () => { throw new Error("read failed"); },
   }, env.DB, { now });
+}
+
+type PutCall = Parameters<typeof bucketMethods.put>;
+
+/**
+ * A put whose request is held and never reaches R2 now, as if delayed in flight, reserved one grace
+ * period ago. Replaying the held call later shows whether a stale put could still land.
+ */
+function heldPutStore(): { store: ReturnType<typeof createArtifactStore>; replay: () => Promise<R2Object | null> } {
+  let held: PutCall | undefined;
+  const heldStore = createArtifactStore({
+    ...bucketMethods,
+    put: async (...call) => { held = call; throw new Error("lost reply"); },
+    head: async () => { throw new Error("read failed"); },
+  }, env.DB, { now: () => clock - RECONCILE_GRACE_MS });
+  return {
+    store: heldStore,
+    replay: async () => {
+      if (held === undefined) throw new Error("no held put");
+      return bucketMethods.put(...held);
+    },
+  };
+}
+
+async function reservationId(key: string): Promise<string> {
+  const id = await env.DB.prepare("SELECT reservation_id FROM v3_artifact_usage WHERE object_key = ?1").bind(key).first<string>("reservation_id");
+  if (id === null) throw new Error("no reservation");
+  return id;
+}
+
+/** Counts D1 statements executed through it, batched ones included. */
+function countingDb(db: D1Database): { db: D1Database; count: () => number } {
+  let statements = 0;
+  const targets = new WeakMap<object, D1PreparedStatement>();
+  const wrap = (statement: D1PreparedStatement): D1PreparedStatement => {
+    const proxy = new Proxy(statement, {
+      get(target, property) {
+        if (property === "bind") return (...values: unknown[]) => wrap(target.bind(...values));
+        if (property === "first" || property === "run" || property === "all" || property === "raw") {
+          return (...args: unknown[]) => { statements += 1; return (target[property] as (...a: unknown[]) => unknown)(...args); };
+        }
+        const value = Reflect.get(target, property, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    targets.set(proxy, statement);
+    return proxy;
+  };
+  const proxy = new Proxy(db, {
+    get(target, property) {
+      if (property === "prepare") return (query: string) => wrap(target.prepare(query));
+      if (property === "batch") {
+        return (list: D1PreparedStatement[]) => {
+          statements += list.length;
+          return target.batch(list.map((statement) => targets.get(statement) ?? statement));
+        };
+      }
+      const value = Reflect.get(target, property, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  return { db: proxy, count: () => statements };
 }
 
 async function text(scopeValue: typeof scope, artifactId: string): Promise<string | null> {
@@ -252,28 +314,68 @@ describe("V3 artifact reconciliation and deletion", () => {
   it("releases an unconfirmed write that never landed", async () => {
     const lostScope = { ...scope, runId: "reconcile-lost" };
     const before = await accountedBytes();
-    await expect(unconfirmedStore(false).put(lostScope, "result", mediaType, body))
+    const held = heldPutStore();
+    await expect(held.store.put(lostScope, "result", mediaType, body))
       .rejects.toMatchObject({ details: { reason: "write_unconfirmed" } });
     expect(await accountedBytes()).toBe(before + 5);
 
-    const late = createArtifactStore(env.V3_ARTIFACTS, env.DB, { now: later });
+    const late = createArtifactStore(env.V3_ARTIFACTS, env.DB, { now });
     await expect(late.reconcile(lostScope, "result")).resolves.toEqual({ outcome: "removed" });
     expect(await accountedBytes()).toBe(before);
+    await expect(store.get(lostScope, "result")).resolves.toBeNull();
+    await expect(store.list({ ...lostScope, requestId: "request-5" })).resolves.toEqual({ ...lostScope, artifacts: [] });
+
+    // The stale put, landing now, finds the fence and cannot write unaccounted bytes.
+    await expect(held.replay()).resolves.toBeNull();
     await expect(store.put(lostScope, "result", mediaType, body)).resolves.toMatchObject({ sizeBytes: 5 });
+    expect(await accountedBytes()).toBe(before + 5);
   });
 
-  it("keeps the previous object's bytes when an unconfirmed overwrite did not land", async () => {
+  it("settles a stale put that lands between the read and the fence", async () => {
+    const raceScope = { ...scope, runId: "reconcile-fence-race" };
+    const key = "v3/project-a/reconcile-fence-race/result";
+    const before = await accountedBytes();
+    await expect(unconfirmedStore(false).put(raceScope, "result", mediaType, body))
+      .rejects.toMatchObject({ details: { reason: "write_unconfirmed" } });
+    const staleWriteId = await reservationId(key);
+    let landed = false;
+    const racing = createArtifactStore({
+      ...bucketMethods,
+      put: async (target, payload, options) => {
+        if (!landed) {
+          landed = true;
+          await bucketMethods.put(target, body, {
+            httpMetadata: { contentType: mediaType }, customMetadata: { v3WriteId: staleWriteId }, onlyIf: { etagDoesNotMatch: "*" },
+          });
+        }
+        return bucketMethods.put(target, payload, options);
+      },
+    }, env.DB, { now: later });
+
+    await expect(racing.reconcile(raceScope, "result")).resolves.toEqual({ outcome: "settled", storedBytes: 5 });
+    expect(await text(raceScope, "result")).toBe("hello");
+    expect(await accountedBytes()).toBe(before + 5);
+  });
+
+  it("keeps charging the reserved growth of an unconfirmed overwrite that did not land", async () => {
     const overwriteScope = { ...scope, runId: "reconcile-overwrite" };
     await store.put(overwriteScope, "result", mediaType, body);
     const before = await accountedBytes();
-    await expect(unconfirmedStore(false).put(overwriteScope, "result", mediaType, new Uint8Array(9)))
+    const held = heldPutStore();
+    await expect(held.store.put(overwriteScope, "result", mediaType, new Uint8Array(9)))
       .rejects.toMatchObject({ details: { reason: "write_unconfirmed" } });
     expect(await accountedBytes()).toBe(before + 4);
 
-    const late = createArtifactStore(env.V3_ARTIFACTS, env.DB, { now: later });
-    await expect(late.reconcile(overwriteScope, "result")).resolves.toEqual({ outcome: "settled", storedBytes: 5 });
-    expect(await accountedBytes()).toBe(before);
+    const late = createArtifactStore(env.V3_ARTIFACTS, env.DB, { now });
+    await expect(late.reconcile(overwriteScope, "result")).resolves.toEqual({ outcome: "settled", storedBytes: 9 });
+    expect(await accountedBytes()).toBe(before + 4);
     expect(await text(overwriteScope, "result")).toBe("hello");
+
+    // R2 cannot stop the stale overwrite, but its bytes are already charged.
+    await expect(held.replay()).resolves.toMatchObject({ size: 9 });
+    expect(await accountedBytes()).toBe(before + 4);
+    await expect(store.delete(overwriteScope, "result")).resolves.toEqual({ artifactId: "result", releasedBytes: 9 });
+    expect(await accountedBytes()).toBe(before - 5);
   });
 
   it("deletes an artifact and releases exactly its accounted bytes", async () => {
@@ -423,5 +525,23 @@ describe("V3 artifact reconciliation and deletion", () => {
     await expect(store.reconcile(scope, "../run-2/result")).rejects.toMatchObject({ code: "invalid_input" });
     await expect(store.deleteRun({ ...scope, runId: "../x" })).rejects.toMatchObject({ code: "invalid_input" });
     await expect(store.reconcile(scope, "never-written")).resolves.toEqual({ outcome: "none" });
+  });
+
+  it("deletes a large run in bounded calls within D1 Free's query limit per invocation", async () => {
+    const bigScope = { ...scope, runId: "delete-run-big" };
+    const total = MAX_DELETE_RUN_KEYS + 5;
+    for (let index = 0; index < total; index += 1) await store.put(bigScope, `a-${String(index).padStart(3, "0")}`, mediaType, body);
+    const before = await accountedBytes();
+
+    const counted = countingDb(env.DB);
+    const bounded = createArtifactStore(env.V3_ARTIFACTS, counted.db);
+    const first = await bounded.deleteRun(bigScope);
+    expect(counted.count()).toBeLessThanOrEqual(50);
+    expect(first).toMatchObject({ deletedCount: MAX_DELETE_RUN_KEYS, releasedBytes: 5 * MAX_DELETE_RUN_KEYS, skipped: [] });
+    expect(first.nextCursor).toBe(`a-${String(MAX_DELETE_RUN_KEYS - 1).padStart(3, "0")}`);
+
+    await expect(bounded.deleteRun(bigScope, first.nextCursor)).resolves.toEqual({ deletedCount: 5, releasedBytes: 25, skipped: [] });
+    expect(await accountedBytes()).toBe(before - 5 * total);
+    await expect(store.list({ ...bigScope, requestId: "request-6" })).resolves.toEqual({ ...bigScope, artifacts: [] });
   });
 });

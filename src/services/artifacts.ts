@@ -12,12 +12,16 @@ const PAGE_SIZE = 100;
 export const MAX_ARTIFACT_BYTES = 10 * 1024 * 1024;
 export const MAX_ARTIFACT_STORAGE_BYTES = 9_000_000_000;
 /**
- * A reservation younger than this may belong to an RPC still in flight, so reconcile leaves it.
- * R2 offers no conditional delete and no way to cancel a put already sent, so this age is the
- * only fence against a stale mutation: an R2 RPC delayed by more than this can still land.
+ * Reconcile leaves reservations younger than this, so it does not race a request still running.
+ * Writes do not rely on it for the quota (see reconcileWrite). Deletes do: R2 has no conditional
+ * delete, so an R2 delete delayed by more than this can still remove a newer object.
  */
 export const RECONCILE_GRACE_MS = 60 * 60 * 1000;
+/** Most keys one deleteRun call handles: 1 + 2 D1 queries per key stays under D1 Free's 50 per invocation. */
+export const MAX_DELETE_RUN_KEYS = 20;
 const DELETE_RESERVATION = "delete:";
+const TOMBSTONE = "v3Tombstone";
+const RECONCILE_ATTEMPTS = 2;
 
 type ArtifactScope = ReturnType<typeof scopeSchema.parse>;
 type Artifact = ReturnType<typeof artifactSchema.parse>;
@@ -57,7 +61,15 @@ type DeleteRunResult = {
   deletedCount: number;
   releasedBytes: number;
   skipped: { artifactId: string; reason: string }[];
+  /** Present when the run has more keys: pass it back to continue. */
+  nextCursor?: string;
 };
+type ReservedRow = { etag: string | null; reservation_id: string; stored_bytes: number; reserved_bytes: number };
+
+/** An empty object that fences a released create: a stale put expecting no object cannot land. */
+function isTombstone(object: R2Object): boolean {
+  return object.customMetadata?.[TOMBSTONE] === "1";
+}
 
 function pendingConflict(): ServiceError {
   return new ServiceError("conflict", "an artifact write is already reserved", { reason: "write_pending" });
@@ -94,7 +106,7 @@ async function releaseWrite(db: D1Database, key: string, reservationId: string):
   await db.batch([
     db.prepare("DELETE FROM v3_artifact_usage WHERE object_key = ?1 AND reservation_id = ?2 AND etag IS NULL")
       .bind(key, reservationId),
-    db.prepare("UPDATE v3_artifact_usage SET reserved_bytes = 0, reservation_id = NULL WHERE object_key = ?1 AND reservation_id = ?2")
+    db.prepare("UPDATE v3_artifact_usage SET reserved_bytes = 0, reservation_id = NULL, reserved_at = NULL WHERE object_key = ?1 AND reservation_id = ?2")
       .bind(key, reservationId),
   ]);
 }
@@ -138,19 +150,78 @@ async function removeReservedRow(db: D1Database, key: string, reservationId: str
   if (removed === null) throw reservationChanged();
 }
 
-async function runKeys(bucket: ArtifactBucket, db: D1Database, keyPrefix: string): Promise<string[]> {
-  const keys = new Set<string>();
-  const accounted = await db.prepare("SELECT object_key FROM v3_artifact_usage WHERE substr(object_key, 1, length(?1)) = ?1")
-    .bind(keyPrefix).all<{ object_key: string }>();
-  for (const row of accounted.results) keys.add(row.object_key);
-  // Also remove objects written outside the service, which the quota table does not know.
-  let cursor: string | undefined;
-  do {
-    const page = await bucket.list({ prefix: keyPrefix, ...(cursor === undefined ? {} : { cursor }) });
-    for (const object of page.objects) keys.add(object.key);
-    cursor = page.truncated ? page.cursor : undefined;
-  } while (cursor !== undefined);
-  return [...keys].sort();
+/** The next keys of a run after `after`, sorted, from the quota table and from R2 (objects written outside). */
+async function runKeysPage(bucket: ArtifactBucket, db: D1Database, keyPrefix: string, after: string | undefined)
+  : Promise<{ keys: string[]; more: boolean }> {
+  const start = after === undefined ? keyPrefix : keyPrefix + after;
+  const accounted = await db.prepare(`
+    SELECT object_key FROM v3_artifact_usage
+    WHERE substr(object_key, 1, length(?1)) = ?1 AND object_key > ?2 ORDER BY object_key LIMIT ?3
+  `).bind(keyPrefix, start, MAX_DELETE_RUN_KEYS + 1).all<{ object_key: string }>();
+  const listed = await bucket.list({
+    prefix: keyPrefix, limit: MAX_DELETE_RUN_KEYS + 1, ...(after === undefined ? {} : { startAfter: start }),
+  });
+  const all = [...new Set([...accounted.results.map((row) => row.object_key), ...listed.objects.map((object) => object.key)])].sort();
+  return { keys: all.slice(0, MAX_DELETE_RUN_KEYS), more: all.length > MAX_DELETE_RUN_KEYS || listed.truncated };
+}
+
+async function settleReservation(db: D1Database, key: string, reservationId: string, object: R2Object, chargedBytes = object.size)
+  : Promise<void> {
+  const settled = await db.prepare(`
+    UPDATE v3_artifact_usage SET stored_bytes = ?3, etag = ?4, reserved_bytes = 0, reservation_id = NULL, reserved_at = NULL
+    WHERE object_key = ?1 AND reservation_id = ?2 RETURNING object_key
+  `).bind(key, reservationId, chargedBytes, object.etag).first();
+  if (settled === null) throw reservationChanged();
+}
+
+/** Puts a tombstone where a stale create expects no object, so that create's precondition can never pass. */
+function fenceStaleCreate(bucket: ArtifactBucket, key: string, reservationId: string): Promise<R2Object | null> {
+  return bucket.put(key, new Uint8Array(0), {
+    httpMetadata: { contentType: "application/octet-stream" },
+    customMetadata: { v3WriteId: reservationId, [TOMBSTONE]: "1" },
+    onlyIf: { etagDoesNotMatch: "*" },
+  });
+}
+
+/**
+ * Resolves an unconfirmed write. A failed R2 call propagates and keeps the reservation.
+ * - The write landed: charge it.
+ * - A create that did not land: fence it with a tombstone, so it can never land later.
+ * - An overwrite that did not land: R2 cannot fence it (re-uploading the same bytes keeps the etag,
+ *   and etagMatches overrides uploadedBefore), so keep charging the reserved growth until the next
+ *   write or delete of the key. A late landing then stays within the quota.
+ * - Any other object was written outside the service: release without adopting its bytes.
+ */
+async function reconcileWrite(bucket: ArtifactBucket, db: D1Database, key: string, row: ReservedRow): Promise<ReconcileResult> {
+  for (let attempt = 0; attempt < RECONCILE_ATTEMPTS; attempt += 1) {
+    const object = await bucket.head(key);
+    if (object?.customMetadata?.v3WriteId === row.reservation_id) {
+      await settleReservation(db, key, row.reservation_id, object);
+      return isTombstone(object) ? { outcome: "removed" } : { outcome: "settled", storedBytes: object.size };
+    }
+    if (object === null && row.etag !== null) {
+      // The accounted object was removed outside the service; a stale overwrite needs its etag and cannot land.
+      await removeReservedRow(db, key, row.reservation_id);
+      return { outcome: "removed" };
+    }
+    if (object !== null && object.etag === row.etag) {
+      const chargedBytes = row.stored_bytes + row.reserved_bytes;
+      await settleReservation(db, key, row.reservation_id, object, chargedBytes);
+      return { outcome: "settled", storedBytes: chargedBytes };
+    }
+    if (object !== null) {
+      // Its presence already fails a stale put's precondition; the key stays deletable.
+      await releaseWrite(db, key, row.reservation_id);
+      return { outcome: "unmatched" };
+    }
+    const fenced = await fenceStaleCreate(bucket, key, row.reservation_id);
+    if (fenced !== null) {
+      await settleReservation(db, key, row.reservation_id, fenced);
+      return { outcome: "removed" };
+    }
+    // The key changed between the read and the fence, perhaps because the stale create just landed: read again.
+  }
+  throw reservationChanged();
 }
 
 /** Internal storage. Callers must authorize project and run before passing their scope. */
@@ -202,7 +273,12 @@ export function createArtifactStore(bucket: ArtifactBucket, db: D1Database, opti
     async get(scope: ArtifactScope, artifactId: string): Promise<{ artifact: Artifact; body: ReadableStream } | null> {
       const keyPrefix = prefix(validateScope(scope));
       const object = await bucket.get(keyPrefix + validateArtifactId(artifactId));
-      return object === null ? null : { artifact: describeObject(object, keyPrefix), body: object.body };
+      if (object === null) return null;
+      if (isTombstone(object)) {
+        await object.body.cancel();
+        return null;
+      }
+      return { artifact: describeObject(object, keyPrefix), body: object.body };
     },
 
     async list(input: ListRequest): Promise<ListResponse> {
@@ -210,16 +286,17 @@ export function createArtifactStore(bucket: ArtifactBucket, db: D1Database, opti
       if (!parsed.success) throw invalid("invalid artifact list request");
       const { version, projectId, runId, cursor } = parsed.data;
       const keyPrefix = prefix({ version, projectId, runId });
-      // Use the last artifact ID as a keyset cursor. R2's opaque cursor need not fit
+      // Use the last listed key as a keyset cursor. R2's opaque cursor need not fit
       // the contract's identifier schema, and startAfter stays within this run's prefix.
       const page = await bucket.list({
         prefix: keyPrefix,
         limit: PAGE_SIZE,
-        include: ["httpMetadata"],
+        include: ["httpMetadata", "customMetadata"],
         ...(cursor === undefined ? {} : { startAfter: keyPrefix + cursor }),
       });
-      const artifacts = page.objects.map((object) => describeObject(object, keyPrefix));
-      const nextCursor = page.truncated ? artifacts.at(-1)?.artifactId : undefined;
+      const artifacts = page.objects.filter((object) => !isTombstone(object)).map((object) => describeObject(object, keyPrefix));
+      const lastKey = page.objects.at(-1)?.key;
+      const nextCursor = page.truncated && lastKey !== undefined ? lastKey.slice(keyPrefix.length) : undefined;
       if (page.truncated && nextCursor === undefined) {
         throw new ServiceError("conflict", "artifact listing returned a truncated page without a usable cursor");
       }
@@ -230,16 +307,16 @@ export function createArtifactStore(bucket: ArtifactBucket, db: D1Database, opti
     },
 
     /**
-     * Resolves a write or delete whose outcome was left unknown, once its reservation is older
-     * than RECONCILE_GRACE_MS. A delete is completed, never undone, so the key is not unlocked while
-     * an old delete could still remove a newer object. A write is settled only against an object
-     * that is either that write or the version already accounted; any other object is not adopted.
+     * Resolves a write or delete whose outcome was left unknown, once its reservation is older than
+     * RECONCILE_GRACE_MS. A write is settled so that a stale put landing later cannot exceed the
+     * quota (see reconcileWrite); an outside object is not adopted. A delete is completed, never
+     * undone, so the key is not unlocked while the object it targeted still exists.
      */
     async reconcile(scope: ArtifactScope, artifactId: string): Promise<ReconcileResult> {
       const key = prefix(validateScope(scope)) + validateArtifactId(artifactId);
       const row = await db.prepare(
-        "SELECT etag, reservation_id, reserved_at FROM v3_artifact_usage WHERE object_key = ?1 AND reservation_id IS NOT NULL",
-      ).bind(key).first<{ etag: string | null; reservation_id: string; reserved_at: number | null }>();
+        "SELECT etag, reservation_id, stored_bytes, reserved_bytes, reserved_at FROM v3_artifact_usage WHERE object_key = ?1 AND reservation_id IS NOT NULL",
+      ).bind(key).first<ReservedRow & { reserved_at: number | null }>();
       if (row === null) return { outcome: "none" };
       if (row.reserved_at === null) {
         // Reserved before migration 0023, possibly by an isolate still running: start the clock now.
@@ -248,37 +325,12 @@ export function createArtifactStore(bucket: ArtifactBucket, db: D1Database, opti
         return { outcome: "pending" };
       }
       if (now() - row.reserved_at < RECONCILE_GRACE_MS) return { outcome: "pending" };
+      if (!row.reservation_id.startsWith(DELETE_RESERVATION)) return reconcileWrite(bucket, db, key, row);
 
-      if (row.reservation_id.startsWith(DELETE_RESERVATION)) {
-        // A failed delete propagates and keeps the lock for a later attempt.
-        await bucket.delete(key);
-        await removeReservedRow(db, key, row.reservation_id);
-        return { outcome: "removed" };
-      }
-
-      // A failed read leaves the outcome unknown, so it propagates and nothing changes.
-      const object = await bucket.head(key);
-      if (object === null) {
-        await removeReservedRow(db, key, row.reservation_id);
-        return { outcome: "removed" };
-      }
-      if (object.customMetadata?.v3WriteId === row.reservation_id || (row.etag !== null && object.etag === row.etag)) {
-        // The reserved write landed, or the accounted version is untouched. Either fits the reservation.
-        const settled = await db.prepare(`
-          UPDATE v3_artifact_usage SET stored_bytes = ?3, etag = ?4, reserved_bytes = 0, reservation_id = NULL, reserved_at = NULL
-          WHERE object_key = ?1 AND reservation_id = ?2 RETURNING object_key
-        `).bind(key, row.reservation_id, object.size, object.etag).first();
-        if (settled === null) throw reservationChanged();
-        return { outcome: "settled", storedBytes: object.size };
-      }
-      // An object written outside the service. Release the reservation without adopting its bytes;
-      // the key stays deletable, and delete removes the object.
-      await db.batch([
-        db.prepare("DELETE FROM v3_artifact_usage WHERE object_key = ?1 AND reservation_id = ?2 AND etag IS NULL").bind(key, row.reservation_id),
-        db.prepare("UPDATE v3_artifact_usage SET reserved_bytes = 0, reservation_id = NULL, reserved_at = NULL WHERE object_key = ?1 AND reservation_id = ?2")
-          .bind(key, row.reservation_id),
-      ]);
-      return { outcome: "unmatched" };
+      // A failed delete propagates and keeps the lock for a later attempt.
+      await bucket.delete(key);
+      await removeReservedRow(db, key, row.reservation_id);
+      return { outcome: "removed" };
     },
 
     /** Removes one artifact and releases its accounted bytes. Deleting a missing artifact releases 0. */
@@ -287,11 +339,16 @@ export function createArtifactStore(bucket: ArtifactBucket, db: D1Database, opti
       return { artifactId, releasedBytes: await deleteKey(bucket, db, key, now) };
     },
 
-    /** Removes every artifact of one run. Artifacts with a reservation in progress are skipped and reported. */
-    async deleteRun(scope: ArtifactScope): Promise<DeleteRunResult> {
+    /**
+     * Removes the artifacts of one run, at most MAX_DELETE_RUN_KEYS per call; pass nextCursor back to
+     * continue. Artifacts with a reservation in progress are skipped and reported.
+     */
+    async deleteRun(scope: ArtifactScope, cursor?: string): Promise<DeleteRunResult> {
       const keyPrefix = prefix(validateScope(scope));
+      const after = cursor === undefined ? undefined : validateArtifactId(cursor);
       const result: DeleteRunResult = { deletedCount: 0, releasedBytes: 0, skipped: [] };
-      for (const key of await runKeys(bucket, db, keyPrefix)) {
+      const page = await runKeysPage(bucket, db, keyPrefix, after);
+      for (const key of page.keys) {
         const artifactId = key.slice(keyPrefix.length);
         try {
           result.releasedBytes += await deleteKey(bucket, db, key, now);
@@ -302,6 +359,8 @@ export function createArtifactStore(bucket: ArtifactBucket, db: D1Database, opti
           result.skipped.push({ artifactId, reason });
         }
       }
+      const last = page.keys.at(-1);
+      if (page.more && last !== undefined) result.nextCursor = last.slice(keyPrefix.length);
       return result;
     },
   };
