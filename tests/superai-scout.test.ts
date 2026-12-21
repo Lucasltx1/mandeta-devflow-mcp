@@ -179,8 +179,8 @@ describe("precheck", () => {
 });
 
 describe("checkSource fetch safety", () => {
-  const asStored = async () => {
-    const created = await source();
+  const asStored = async (kind = "rss") => {
+    const created = await source(kind);
     return { ...created, id: created.id as number };
   };
 
@@ -214,13 +214,66 @@ describe("checkSource fetch safety", () => {
     await expect(checkSource(web.fetcher, s)).rejects.toThrow(/too many redirects/);
   });
 
-  it("refuses bodies over the size limit, declared or streamed", async () => {
-    const s = await asStored();
+  it("refuses docs bodies over the size limit, declared or streamed", async () => {
+    const s = await asStored("docs");
     const big = "x".repeat(MAX_BODY_BYTES + 1);
     const declared = fakeWeb({ [s.url]: () => new Response("x", { headers: { "content-length": String(MAX_BODY_BYTES + 1) } }) });
     await expect(checkSource(declared.fetcher, s)).rejects.toThrow(/too large/);
     const streamed = fakeWeb({ [s.url]: () => new Response(new Blob([big]).stream()) });
     await expect(checkSource(streamed.fetcher, s)).rejects.toThrow(/too large/);
+  });
+
+  /** An Atom feed, newest entry first, padded with old entries until it passes `bytes`. */
+  function bigAtom(newest: string, bytes: number, tail = "old"): string {
+    const entry = (id: string) => `<entry><id>${id}</id><title>${id}</title><content>${"c".repeat(2_000)}</content></entry>`;
+    const parts = [`<?xml version="1.0"?><feed><title>Releases</title>`, entry(newest)];
+    for (let i = 0; parts.join("").length <= bytes; i += 1) parts.push(entry(`${tail}-${i}`));
+    return `${parts.join("")}</feed>`;
+  }
+
+  it("keeps only the complete newest entries of a feed over the size limit", async () => {
+    const s = await asStored("github_release");
+    const feed = bigAtom("v2.0.0", MAX_BODY_BYTES * 3);
+    // A declared length over the limit no longer refuses a feed: only the first bytes are read.
+    const web = fakeWeb({ [s.url]: () => new Response(new Blob([feed]).stream(), { headers: { "content-length": String(feed.length) } }) });
+    const change = await checkSource(web.fetcher, s);
+    expect(change).not.toBeNull();
+    const content = change?.content ?? "";
+    expect(content.length).toBeLessThanOrEqual(MAX_BODY_BYTES);
+    expect(content.startsWith(`<?xml version="1.0"?><feed>`)).toBe(true);
+    expect(content.endsWith("</entry>")).toBe(true);
+    expect(content).toContain("<id>v2.0.0</id>");
+    expect(content.split("<entry>").length - 1).toBe(content.split("</entry>").length - 1);
+    expect(feed.startsWith(content)).toBe(true);
+  });
+
+  it("treats a large feed as unchanged when only entries past the limit differ", async () => {
+    const s = await asStored("github_release");
+    const first = await checkSource(fakeWeb({ [s.url]: () => new Response(bigAtom("v2.0.0", MAX_BODY_BYTES * 2)) }).fetcher, s);
+    const stored = { ...s, lastHash: first?.hash ?? null };
+    // Same first bytes, more old entries past the limit: same hash, no change.
+    const longer = fakeWeb({ [s.url]: () => new Response(bigAtom("v2.0.0", MAX_BODY_BYTES * 3)) });
+    expect(await checkSource(longer.fetcher, stored)).toBeNull();
+    // A new entry on top is a change.
+    const newer = fakeWeb({ [s.url]: () => new Response(bigAtom("v2.1.0", MAX_BODY_BYTES * 2)) });
+    expect((await checkSource(newer.fetcher, stored))?.content).toContain("<id>v2.1.0</id>");
+  });
+
+  it("cuts a large RSS feed at its last complete item", async () => {
+    const s = await asStored("rss");
+    const item = (i: number) => `<item><title>Change ${i}</title><description>${"d".repeat(3_000)}</description></item>`;
+    const items = Array.from({ length: Math.ceil((MAX_BODY_BYTES * 2) / 3_050) }, (_, i) => item(i)).join("");
+    const feed = `<rss><channel><title>Changelog</title>${items}</channel></rss>`;
+    const change = await checkSource(fakeWeb({ [s.url]: () => new Response(feed) }).fetcher, s);
+    expect(change?.content.endsWith("</item>")).toBe(true);
+    expect(change?.content).toContain("<title>Change 0</title>");
+    expect((change?.content.length ?? 0)).toBeLessThanOrEqual(MAX_BODY_BYTES);
+  });
+
+  it("refuses a large feed whose first bytes hold no complete entry", async () => {
+    const s = await asStored("rss");
+    const feed = `<rss><channel><item><description>${"d".repeat(MAX_BODY_BYTES + 10)}</description></item></channel></rss>`;
+    await expect(checkSource(fakeWeb({ [s.url]: () => new Response(feed) }).fetcher, s)).rejects.toThrow(/too large/);
   });
 
   it("drops a blank ETag instead of storing it", async () => {
