@@ -30,7 +30,10 @@ export const BudgetPolicySchema = z.strictObject({
   maxAutonomyLevel: autonomyLevel,
   maxTokensPerRun: count,
   maxCostUsdMicrosPerRun: count,
-  killSwitchEnabled: z.boolean(),
+  killSwitchEnabled: z.boolean().describe(
+    "When true, the project's Agent Router returns no route for any request, including retries and fallbacks. " +
+    "It covers the whole project, only an operator may change it, and it does not cancel runs that already started. See docs/adr/ADR-004-kill-switch.md.",
+  ),
 });
 
 export type BudgetPolicy = z.infer<typeof BudgetPolicySchema>;

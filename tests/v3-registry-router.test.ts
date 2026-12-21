@@ -120,6 +120,15 @@ describe("V3 contracts", () => {
     expect(BudgetPolicySchema.safeParse({ ...policy, maxCostUsdMicrosPerRun: 1.5 }).success).toBe(false);
   });
 
+  it("documents the kill switch effect in the contract", () => {
+    const description = BudgetPolicySchema.shape.killSwitchEnabled.description;
+
+    expect(description).toMatch(/returns no route/);
+    expect(description).toMatch(/whole project/);
+    expect(description).toMatch(/only an operator/);
+    expect(description).toMatch(/does not cancel runs that already started/);
+  });
+
   it("rejects an agent profile with an empty display name", () => {
     const profile: AgentProfile = {
       version: 3,
