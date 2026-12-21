@@ -69,3 +69,40 @@ jobs:
       # Builds the image and runs run-hermes as container.exec() would (non-root drop, TLS bundle,
       # planted executables). Needs Docker only, not the Workers Paid plan.
       - run: sh scripts/image-test.sh
+
+  verify-orchestrator:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: orchestrator
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            orchestrator/requirements.lock
+            orchestrator/pyproject.toml
+      - name: Install test and locked runtime dependencies
+        run: |
+          python - <<'PY' > "$RUNNER_TEMP/orchestrator-test-requirements.txt"
+          import tomllib
+          from pathlib import Path
+
+          project = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]
+          print(*project["optional-dependencies"]["test"], sep="\n")
+          PY
+          python -m pip install --only-binary=:all: -r "$RUNNER_TEMP/orchestrator-test-requirements.txt"
+          python -m pip install --only-binary=:all: --require-hashes --force-reinstall -r requirements.lock
+          python -m pip check
+      - name: Run pytest with disposable PostgreSQL
+        run: python -m pytest
+      - name: Audit locked runtime dependencies
+        run: |
+          python -m venv "$RUNNER_TEMP/orchestrator-audit"
+          "$RUNNER_TEMP/orchestrator-audit/bin/python" -m pip install --only-binary=:all: pip-audit==2.10.1
+          "$RUNNER_TEMP/orchestrator-audit/bin/python" -m pip_audit --require-hashes -r requirements.lock
+      - name: Build orchestrator image
+        run: docker build --tag mandeta-devflow-orchestrator:ci .

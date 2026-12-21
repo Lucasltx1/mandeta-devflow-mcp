@@ -5,13 +5,13 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /srv/orchestrator
 
-RUN python -m pip install --no-cache-dir --only-binary=:all: --upgrade pip==26.3.1
+COPY requirements.lock ./
+RUN python -m pip install --no-cache-dir --only-binary=:all: --require-hashes -r requirements.lock \
+    && python -m pip check
 
-COPY pyproject.toml ./
 COPY app/auth.py ./app/auth.py
 COPY app/main.py ./app/main.py
 COPY app/graphs/dev_graph.py ./app/graphs/dev_graph.py
-RUN python -m pip install --no-cache-dir --only-binary=:all: .
 
 USER 10001:10001
 EXPOSE 8000
