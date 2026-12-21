@@ -1,5 +1,6 @@
 """Bearer authentication for every orchestrator route except the health check."""
 
+import re
 from hmac import compare_digest
 from os import getenv
 
@@ -8,9 +9,12 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 AUTH_TOKEN_ENV = "ORCHESTRATOR_AUTH_TOKEN"
 MIN_AUTH_TOKEN_LENGTH = 32
-PUBLIC_PATHS = frozenset({"/health"})
+# Only the HTTP GET health check is public.
+PUBLIC_ROUTES = frozenset({("GET", "/health")})
 WEBSOCKET_POLICY_VIOLATION = 1008
 _BEARER_SCHEME = b"bearer"
+# RFC 6750 section 2.1 b64token: the characters a Bearer credential may carry.
+_B64TOKEN = re.compile(r"[A-Za-z0-9\-._~+/]+=*")
 
 
 def load_auth_token() -> bytes:
@@ -20,8 +24,8 @@ def load_auth_token() -> bytes:
         raise RuntimeError(f"{AUTH_TOKEN_ENV} is required to authenticate the control plane")
     if len(token) < MIN_AUTH_TOKEN_LENGTH:
         raise RuntimeError(f"{AUTH_TOKEN_ENV} must have at least {MIN_AUTH_TOKEN_LENGTH} characters")
-    if not (token.isascii() and token.isprintable()) or any(char.isspace() for char in token):
-        raise RuntimeError(f"{AUTH_TOKEN_ENV} must contain only printable ASCII characters without spaces")
+    if not _B64TOKEN.fullmatch(token):
+        raise RuntimeError(f"{AUTH_TOKEN_ENV} must use only RFC 6750 token characters: A-Z a-z 0-9 - . _ ~ + / and trailing =")
     return token.encode("ascii")
 
 
@@ -36,6 +40,10 @@ def is_authorized(headers: list[tuple[bytes, bytes]], expected: bytes) -> bool:
     return compare_digest(provided, expected)
 
 
+def _is_public(scope: Scope) -> bool:
+    return scope["type"] == "http" and (scope["method"], scope["path"]) in PUBLIC_ROUTES
+
+
 class BearerAuthMiddleware:
     """Gate HTTP and WebSocket traffic; the token is loaded into app.state at startup."""
 
@@ -43,7 +51,7 @@ class BearerAuthMiddleware:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] not in ("http", "websocket") or scope["path"] in PUBLIC_PATHS:
+        if scope["type"] not in ("http", "websocket") or _is_public(scope):
             await self.app(scope, receive, send)
             return
 
