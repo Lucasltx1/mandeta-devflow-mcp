@@ -30,7 +30,9 @@ export const BudgetPolicySchema = z.strictObject({
   maxAutonomyLevel: autonomyLevel,
   maxTokensPerRun: count,
   maxCostUsdMicrosPerRun: count,
-  killSwitchEnabled: z.boolean(),
+  killSwitchEnabled: z
+    .boolean()
+    .describe("When true, blocks all new agent routing for the entire project (AgentRouter.route returns null); does not abort already-started runs."),
 });
 
 export type BudgetPolicy = z.infer<typeof BudgetPolicySchema>;
