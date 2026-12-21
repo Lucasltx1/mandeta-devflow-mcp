@@ -1,6 +1,6 @@
 import asyncio
 import json
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 
 import pytest
 from fastapi import FastAPI
@@ -12,13 +12,15 @@ from app.main import app, selector_loop_factory
 Header = tuple[bytes, bytes]
 
 
-async def request(asgi, path: str, headers: Iterable[Header] = ()) -> tuple[int, dict[bytes, bytes], bytes]:
+async def request(
+    asgi, path: str, headers: Iterable[Header] = (), method: str = "GET"
+) -> tuple[int, dict[bytes, bytes], bytes]:
     """Drive an ASGI app with one HTTP request, without a client library."""
     scope = {
         "type": "http",
         "asgi": {"version": "3.0"},
         "http_version": "1.1",
-        "method": "GET",
+        "method": method,
         "scheme": "http",
         "path": path,
         "raw_path": path.encode(),
@@ -139,6 +141,12 @@ def test_only_the_exact_health_path_is_public(auth_token: str) -> None:
     assert status == 401
 
 
+@pytest.mark.parametrize("method", ["HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"])
+def test_other_methods_on_health_need_a_token(auth_token: str, method: str) -> None:
+    status, _, _ = run(request(probe_app(auth_token), "/health", method=method))
+    assert status == 401
+
+
 def test_service_without_loaded_token_fails_closed() -> None:
     service = probe_app(None)
     status, _, _ = run(request(service, "/probe", [bearer("anything")]))
@@ -147,7 +155,8 @@ def test_service_without_loaded_token_fails_closed() -> None:
     assert status == 200
 
 
-def test_unauthenticated_websocket_is_closed(auth_token: str) -> None:
+@pytest.mark.parametrize("path", ["/probe", "/health"])
+def test_unauthenticated_websocket_is_closed(auth_token: str, path: str) -> None:
     service = probe_app(auth_token)
     sent: list[dict] = []
 
@@ -157,7 +166,7 @@ def test_unauthenticated_websocket_is_closed(auth_token: str) -> None:
     async def send(message: dict) -> None:
         sent.append(message)
 
-    scope = {"type": "websocket", "path": "/probe", "headers": [], "app": service}
+    scope = {"type": "websocket", "path": path, "headers": [], "app": service}
     run(BearerAuthMiddleware(service)(scope, receive, send))
     assert sent == [{"type": "websocket.close", "code": 1008}]
 
@@ -186,6 +195,9 @@ def test_startup_requires_auth_token(monkeypatch: pytest.MonkeyPatch, value: str
         pytest.param("a" * 20 + " " + "a" * 20, id="inner-space"),
         pytest.param("a" * 40 + "\u00e9", id="non-ascii"),
         pytest.param("a" * 40 + "\x07", id="control-char"),
+        pytest.param("a" * 40 + ",", id="comma"),
+        pytest.param("a" * 20 + "=" + "a" * 20, id="inner-equals"),
+        pytest.param("a" * 40 + '"', id="quote"),
     ],
 )
 def test_weak_or_malformed_token_is_refused_without_echo(monkeypatch: pytest.MonkeyPatch, token: str) -> None:
@@ -201,8 +213,30 @@ def test_minimum_length_token_is_accepted(monkeypatch: pytest.MonkeyPatch) -> No
     assert load_auth_token() == token.encode()
 
 
+def test_every_b64token_character_is_accepted(monkeypatch: pytest.MonkeyPatch) -> None:
+    token = "AZaz09-._~+/" * 3 + "=="
+    monkeypatch.setenv("ORCHESTRATOR_AUTH_TOKEN", token)
+    assert load_auth_token() == token.encode()
+
+
+@pytest.fixture
+def protected_route() -> Iterator[str]:
+    """Mount a route on the real app for the duration of one test."""
+    path = "/__test_protected"
+
+    async def protected() -> dict[str, str]:
+        return {"status": "reached"}
+
+    app.add_api_route(path, protected, methods=["GET"])
+    route = app.router.routes[-1]
+    try:
+        yield path
+    finally:
+        app.router.routes.remove(route)
+
+
 def test_running_service_gates_every_route_but_health(
-    monkeypatch: pytest.MonkeyPatch, postgres_dsn: str, auth_token: str
+    monkeypatch: pytest.MonkeyPatch, postgres_dsn: str, auth_token: str, protected_route: str
 ) -> None:
     monkeypatch.setenv("ORCHESTRATOR_DATABASE_URL", postgres_dsn)
 
@@ -210,12 +244,21 @@ def test_running_service_gates_every_route_but_health(
         async with app.router.lifespan_context(app):
             return {
                 "health": (await request(app, "/health"))[0],
-                "anonymous": (await request(app, "/not-a-route"))[0],
-                "wrong": (await request(app, "/not-a-route", [bearer("w" * len(auth_token))]))[0],
+                "anonymous": (await request(app, protected_route))[0],
+                "wrong": (await request(app, protected_route, [bearer("w" * len(auth_token))]))[0],
+                "authorized": (await request(app, protected_route, [bearer(auth_token)]))[0],
+                "unknown-anonymous": (await request(app, "/not-a-route"))[0],
                 # A valid token passes the gate and reaches routing, which has no such route.
-                "authorized": (await request(app, "/not-a-route", [bearer(auth_token)]))[0],
+                "unknown-authorized": (await request(app, "/not-a-route", [bearer(auth_token)]))[0],
             }
 
     statuses = asyncio.run(exercise(), loop_factory=selector_loop_factory())
-    assert statuses == {"health": 200, "anonymous": 401, "wrong": 401, "authorized": 404}
+    assert statuses == {
+        "health": 200,
+        "anonymous": 401,
+        "wrong": 401,
+        "authorized": 200,
+        "unknown-anonymous": 401,
+        "unknown-authorized": 404,
+    }
     assert not hasattr(app.state, "auth_token")
