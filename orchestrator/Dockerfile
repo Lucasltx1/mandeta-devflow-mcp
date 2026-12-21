@@ -8,6 +8,7 @@ WORKDIR /srv/orchestrator
 RUN python -m pip install --no-cache-dir --only-binary=:all: --upgrade pip==26.3.1
 
 COPY pyproject.toml ./
+COPY app/auth.py ./app/auth.py
 COPY app/main.py ./app/main.py
 COPY app/graphs/dev_graph.py ./app/graphs/dev_graph.py
 RUN python -m pip install --no-cache-dir --only-binary=:all: .
