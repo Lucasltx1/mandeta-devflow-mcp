@@ -255,3 +255,89 @@ Conclusao sobre a SPEC: o V3 entregou a fundacao planejada nestas 8 tarefas (pes
 7. **CI e cobranca:** a primeira execucao do CI do #171 nao rodou por falha de pagamento da conta do GitHub Actions. As seguintes rodaram, mas vale manter a cobranca em dia, porque o release gate depende do CI.
 
 Conclusao: typecheck, suite completa e auditoria de dependencias passam sem regressao, o que atende ao criterio de aceite da tarefa 8. As lacunas da tabela e os riscos 1 e 2 devem virar tarefas antes de o V3 ser considerado operacional.
+
+## Projeto mandeta-devflow-v3-runtime: Validacao final (tarefa 9) (claude, 2026-12-21)
+
+Escopo: tarefas 1 a 8 do projeto devflow-cloud `mandeta-devflow-v3-runtime`. Todas estao COMPLETE, mergeadas na main e foram revisadas por outra familia:
+
+| Tarefa | PR | Implementou | Revisou |
+|---|---|---|---|
+| 1 Circuit breaker em Durable Object | #184 | claude | codex |
+| 2 Semantica do kill switch e ADR-004 | #195 | antigravity | codex |
+| 3 Artefatos V3 em R2 | #188 | codex | claude |
+| 4 Model Gateway (Workers AI e OpenAI-compatible) | #186 | claude | codex |
+| 5 Checkpointer PostgreSQL no LangGraph | #191 | codex | claude (2 rodadas) |
+| 6 Autenticacao das rotas do orchestrator | #193 | claude | codex |
+| 7 Lock Python com hashes e pip-audit no CI | #196 | codex | claude |
+| 8 Ferramenta MCP `route_agent` | #198 | codex | claude |
+
+Fora do escopo, mas validados porque mexem no mesmo codigo:
+- #194 (`mandeta-devflow-v3-runtime-hardening`, tarefa 1): endurece a autenticacao da tarefa 6.
+- #197 (`mandeta-devflow-v3-infra`): acrescenta o `render.yaml` e o `infra/README.md`.
+
+Base validada: main em `5a93488`.
+
+### Verificacao executada
+- `npm run typecheck`: passou.
+- `npx vitest run`: 42 arquivos e 1066 testes, todos passaram.
+- `node --test` (copilot smoke e merge-reviewed): 8 de 8 passaram.
+- Orchestrator: `python -m pytest`, 45 testes passaram, com PostgreSQL 17 descartavel em Docker.
+  - Rodou localmente em Python 3.15.2, com as dependencias instaladas de `requirements.lock`.
+  - O job `verify-orchestrator` do CI roda a mesma suite em Python 3.12 e passou no head do #198.
+- `npm audit --omit=dev` e `npm audit`: 0 vulnerabilidades.
+- `pip-audit --require-hashes -r orchestrator/requirements.lock` (pip-audit 2.10.1): nenhuma vulnerabilidade conhecida. A auditoria cobre so os pacotes Python, nao os pacotes do sistema operacional da imagem.
+- Verificacoes feitas durante as revisoes, nesta mesma data:
+  - build da imagem Docker do orchestrator;
+  - smoke test do container: `GET /health` 200, outras rotas 401 sem token e 200 com o token correto; sem token, o servico nao sobe;
+  - mutacoes nas guardas de autenticacao (tarefa 6 e #194), no lock de migracao (tarefa 5) e no escopo do `route_agent` (tarefa 8).
+
+### Requisitos da SPEC do V3 Runtime
+| Requisito | Estado | Evidencia e lacuna |
+|---|---|---|
+| RF1 Circuit breaker duravel | Atendido | `ProviderCircuitDO` (`src/do/provider-circuit.ts`), uma instancia por projeto e provedor, com binding `PROVIDER_CIRCUIT_DO` e migration `v2` no `wrangler.jsonc`. Comportamento preservado: limiar, cooldown, half-open com probe unico, probe cancelado libera o slot. `tests/v3-registry-router.test.ts` cobre estado compartilhado entre instancias, corrida pelo probe e falha do DO (#184). |
+| RF2 Kill switch definido | Atendido | `BudgetPolicySchema.killSwitchEnabled` descreve o efeito: bloqueia novos roteamentos do projeto inteiro e nao cancela execucoes em andamento (`src/contracts/v3.ts:33`). `docs/adr/ADR-004-kill-switch.md` registra alcance, permissao do operador e execucoes em andamento. Sem mudanca de comportamento; `CONTRACT_VERSION` continua 3 (#195). |
+| RF3 Artefatos em R2 | Parcial | Binding `V3_ARTIFACTS` com o bucket fixo `mandeta-devflow-v3-artifacts`. `src/services/artifacts.ts` valida pelo contrato `collect_artifacts`, isola por prefixo de projeto e run, pagina com cursor compativel e aplica teto global atomico em D1 (migration 0022). 12 casos em `tests/v3-artifacts.test.ts` (#188). **Lacuna:** o servico nao tem chamador em `src/`, nenhuma ferramenta MCP nem rota expoe `collect_artifacts`. Tambem faltam retencao ou exclusao e a reconciliacao de reservas com resultado incerto (ver riscos). |
+| RF4 Model Gateway com adapters | Atendido como biblioteca | `src/services/model-gateway.ts`: adapters Workers AI e OpenAI-compatible, validacao de pedido e resposta pelo contrato, usage normalizado em tokens e micro USD, timeout e erros tipados. 16 casos com `fetch` e `AI` simulados (#186). **Lacuna:** sem chamador em `src/`; `MODEL_GATEWAY_OPENAI_BASE_URL` e o secret nao estao configurados no Worker. |
+| RF5 Router exposto | Atendido | `route_agent` em `src/mcp/server.ts:668`. Projeto e capacidades vem da credencial autenticada e da concessao em `V3_ROUTING_CONFIG`, nunca do corpo. Fora do escopo: `forbidden`. Kill switch ligado: `blocked`. Configuracao ausente ou invalida: `not_configured`. A credencial read-only nao lista a ferramenta. 7 testes de integracao MCP (#198). **Lacuna operacional:** `V3_ROUTING_CONFIG` nao esta configurado em producao. |
+| RF6 Orchestrator | Atendido no codigo; nao implantado | Checkpointer `AsyncPostgresSaver` com schema dedicado, setup serializado sem deadlock e pool fechado no shutdown (#191). Bearer em toda rota exceto `GET /health`, comparado com `hmac.compare_digest`, com falha fechada sem token (#193, #194). `requirements.lock` com hashes, Dockerfile com `--require-hashes` e job de CI com pytest, pip-audit e build da imagem (#196). **Lacuna:** o web service ainda nao existe no Render. O `render.yaml` (#197) declara `ORCHESTRATOR_DATABASE_URL` e `ORCHESTRATOR_AUTH_TOKEN` com `sync: false`; o operador preenche os dois ao aplicar o blueprint. |
+| RNF Contratos versionados | Atendido | As mudancas no contrato deste projeto so acrescentam descricao (`.describe()`), sem quebrar compatibilidade; `CONTRACT_VERSION = 3`. |
+| RNF Sem segredo versionado | Atendido | GitGuardian passou em todos os PRs. Segredos so por ambiente: `ORCHESTRATOR_*` no Render com `sync: false`, `MODEL_GATEWAY_OPENAI_API_KEY` e `V3_ROUTING_CONFIG` como bindings do Worker. |
+| RNF Branch + PR e revisao por outra familia | Atendido | Todos os PRs tiveram base main, sem empilhamento, e revisor de familia diferente (tabela acima). Correcoes feitas durante a revisao: **(1)** o commit de correcao da tarefa 5 foi escrito pelo codex (`codex exec`) e enviado pelo claude, como registra a mensagem do commit; **(2)** a tarefa 6 teve um parecer CHANGES_REQUESTED do `codex exec` read-only e foi aprovada pelo codex interativo, e os pontos do parecer viraram o #194. |
+| RNF Testes | Atendido | Vitest cobre o codigo novo do Worker (`tests/v3-*.test.ts`). Pytest cobre o orchestrator e agora roda no CI (`verify-orchestrator`). |
+
+Conclusao sobre a SPEC: os seis requisitos funcionais estao implementados e testados no codigo, e os riscos 1 e 2 da validacao anterior (circuito em memoria, kill switch ambiguo) estao resolvidos. O V3 ainda nao opera de ponta a ponta em producao: artefatos e Model Gateway nao tem chamador, `route_agent` depende de configuracao que nao existe em producao, e o orchestrator nao foi implantado.
+
+### Revisao de seguranca
+- **Auth do orchestrator:**
+  - So `GET /health` e publico; outros metodos e o WebSocket nesse caminho exigem token.
+  - O token tem pelo menos 32 caracteres no formato b64token da RFC 6750 e e comparado em tempo constante.
+  - Exige exatamente um header `Authorization`.
+  - Responde 503 antes do startup e nunca ecoa a credencial na resposta ou no log.
+  - O espaco em volta do valor configurado e removido por decisao do operador (ADR memoria 97 em `mandeta-devflow-v3-runtime-hardening`).
+- **Isolamento de artefatos:** a chave tem prefixo de projeto e run, e IDs que mudariam o prefixo sao recusados. Testes cobrem projetos e runs com prefixo compartilhado. O teto de bytes e reservado atomicamente em D1 antes do `put` condicional, e as consultas usam bind.
+- **Segredos do gateway:**
+  - A chave OpenAI-compatible vem de secret e nunca aparece em erro ou log (testes conferem o texto exposto).
+  - A URL base exige https, sem credenciais nem query, e `redirect: "error"` impede vazar a chave por redirecionamento.
+  - O corpo da resposta e limitado a 2 MiB.
+- **Escopo do `route_agent`:**
+  - Credencial de agente so roteia no projeto e nas capacidades da propria concessao.
+  - O schema estrito recusa permissoes injetadas no corpo.
+  - O operador escolhe o projeto, que precisa existir em D1 e ter politica configurada.
+  - Mutacoes que deixam o agente escolher o projeto, ser tratado como operador ou perder a resposta do kill switch fazem os testes falharem.
+- **Dependencias:** npm sem vulnerabilidades conhecidas. A imagem do orchestrator instala so wheels do lock com hash SHA-256, e o CI falha em vulnerabilidade Python conhecida.
+
+### Riscos e pendencias
+1. **Nada do V3 Runtime roda em producao ainda.** Para operar, falta:
+   - criar o servico no Render a partir do `render.yaml` e preencher os dois segredos;
+   - configurar `V3_ROUTING_CONFIG` no Worker;
+   - ligar artefatos e Model Gateway a algum chamador.
+2. **Orcamento estatico no `route_agent`:** `remainingBudget` vem da configuracao e nao diminui com o uso. Qualquer despacho futuro precisa reservar orcamento contra um registro autoritativo.
+3. **Artefatos:**
+   - reservas com resultado incerto ficam presas, sem ferramenta de reconciliacao;
+   - nao ha exclusao nem retencao, entao ao atingir 9e9 bytes toda gravacao e recusada;
+   - a migration `0022_v3_artifact_quota.sql` divide o numero 0022 com `0022_learning_draft_source.sql`.
+4. **Lock Python sem conferencia de drift:** nada no CI verifica se `requirements.lock` corresponde ao `pyproject.toml`.
+5. **Memoria desatualizada no devflow-cloud:** o ADR da memoria 85 diz que os artefatos iriam para Workers KV porque o R2 nao estava habilitado. O codigo usa R2, e o bucket foi criado pelo operador em 2026-12-18. Vale registrar um ADR novo que substitua a memoria 85, para nenhum agente seguir a decisao antiga.
+6. **Retencao de checkpoints:** o checkpointer guarda historico por thread sem poda. O Supabase free tem cerca de 500 MB (README do orchestrator).
+
+Conclusao: typecheck, Vitest, testes Node e pytest passam sem regressao, e cada requisito da SPEC tem evidencia acima, o que atende aos criterios de aceite da tarefa 9. Os itens 1 a 6 sao trabalho novo, fora desta SPEC.
