@@ -11,8 +11,13 @@ const artifactSchema = collect.response.shape.artifacts.element;
 const PAGE_SIZE = 100;
 export const MAX_ARTIFACT_BYTES = 10 * 1024 * 1024;
 export const MAX_ARTIFACT_STORAGE_BYTES = 9_000_000_000;
-/** A reservation younger than this may belong to an RPC still in flight, so reconcile leaves it. */
+/**
+ * A reservation younger than this may belong to an RPC still in flight, so reconcile leaves it.
+ * R2 offers no conditional delete and no way to cancel a put already sent, so this age is the
+ * only fence against a stale mutation: an R2 RPC delayed by more than this can still land.
+ */
 export const RECONCILE_GRACE_MS = 60 * 60 * 1000;
+const DELETE_RESERVATION = "delete:";
 
 type ArtifactScope = ReturnType<typeof scopeSchema.parse>;
 type Artifact = ReturnType<typeof artifactSchema.parse>;
@@ -46,7 +51,7 @@ function describeObject(object: R2Object, keyPrefix: string): Artifact {
 
 type StoreOptions = { now?: () => number };
 type ReconcileResult =
-  | { outcome: "none" | "pending" | "removed" }
+  | { outcome: "none" | "pending" | "removed" | "unmatched" }
   | { outcome: "settled"; storedBytes: number };
 type DeleteRunResult = {
   deletedCount: number;
@@ -107,7 +112,7 @@ async function reserveDelete(db: D1Database, key: string, reservationId: string,
 }
 
 async function deleteKey(bucket: ArtifactBucket, db: D1Database, key: string, now: () => number): Promise<number> {
-  const reservationId = crypto.randomUUID();
+  const reservationId = DELETE_RESERVATION + crypto.randomUUID();
   await reserveDelete(db, key, reservationId, now());
   try {
     await bucket.delete(key);
@@ -120,6 +125,17 @@ async function deleteKey(bucket: ArtifactBucket, db: D1Database, key: string, no
     .bind(key, reservationId).first<{ stored_bytes: number }>();
   if (removed === null) throw new ServiceError("conflict", "artifact delete reservation could not be finalized");
   return removed.stored_bytes;
+}
+
+function reservationChanged(): ServiceError {
+  return new ServiceError("conflict", "artifact reservation changed during reconciliation");
+}
+
+/** Deletes the row of a reservation; the delete trigger releases its stored and reserved bytes. */
+async function removeReservedRow(db: D1Database, key: string, reservationId: string): Promise<void> {
+  const removed = await db.prepare("DELETE FROM v3_artifact_usage WHERE object_key = ?1 AND reservation_id = ?2 RETURNING object_key")
+    .bind(key, reservationId).first();
+  if (removed === null) throw reservationChanged();
 }
 
 async function runKeys(bucket: ArtifactBucket, db: D1Database, keyPrefix: string): Promise<string[]> {
@@ -214,33 +230,55 @@ export function createArtifactStore(bucket: ArtifactBucket, db: D1Database, opti
     },
 
     /**
-     * Makes the accounting for one key match R2 when a write or delete left its outcome unknown.
-     * Only reservations older than RECONCILE_GRACE_MS are touched, so an RPC still in flight
-     * cannot land after its reservation was released.
+     * Resolves a write or delete whose outcome was left unknown, once its reservation is older
+     * than RECONCILE_GRACE_MS. A delete is completed, never undone, so the key is not unlocked while
+     * an old delete could still remove a newer object. A write is settled only against an object
+     * that is either that write or the version already accounted; any other object is not adopted.
      */
     async reconcile(scope: ArtifactScope, artifactId: string): Promise<ReconcileResult> {
       const key = prefix(validateScope(scope)) + validateArtifactId(artifactId);
       const row = await db.prepare(
-        "SELECT reservation_id, reserved_at FROM v3_artifact_usage WHERE object_key = ?1 AND reservation_id IS NOT NULL",
-      ).bind(key).first<{ reservation_id: string; reserved_at: number | null }>();
+        "SELECT etag, reservation_id, reserved_at FROM v3_artifact_usage WHERE object_key = ?1 AND reservation_id IS NOT NULL",
+      ).bind(key).first<{ etag: string | null; reservation_id: string; reserved_at: number | null }>();
       if (row === null) return { outcome: "none" };
-      if (row.reserved_at !== null && now() - row.reserved_at < RECONCILE_GRACE_MS) return { outcome: "pending" };
+      if (row.reserved_at === null) {
+        // Reserved before migration 0023, possibly by an isolate still running: start the clock now.
+        await db.prepare("UPDATE v3_artifact_usage SET reserved_at = ?3 WHERE object_key = ?1 AND reservation_id = ?2 AND reserved_at IS NULL")
+          .bind(key, row.reservation_id, now()).run();
+        return { outcome: "pending" };
+      }
+      if (now() - row.reserved_at < RECONCILE_GRACE_MS) return { outcome: "pending" };
+
+      if (row.reservation_id.startsWith(DELETE_RESERVATION)) {
+        // A failed delete propagates and keeps the lock for a later attempt.
+        await bucket.delete(key);
+        await removeReservedRow(db, key, row.reservation_id);
+        return { outcome: "removed" };
+      }
 
       // A failed read leaves the outcome unknown, so it propagates and nothing changes.
       const object = await bucket.head(key);
       if (object === null) {
-        const removed = await db.prepare("DELETE FROM v3_artifact_usage WHERE object_key = ?1 AND reservation_id = ?2 RETURNING object_key")
-          .bind(key, row.reservation_id).first();
-        if (removed === null) throw new ServiceError("conflict", "artifact reservation changed during reconciliation");
+        await removeReservedRow(db, key, row.reservation_id);
         return { outcome: "removed" };
       }
-      // Whatever R2 holds now, landed write or untouched previous object, is what the quota charges.
-      const settled = await db.prepare(`
-        UPDATE v3_artifact_usage SET stored_bytes = ?3, etag = ?4, reserved_bytes = 0, reservation_id = NULL, reserved_at = NULL
-        WHERE object_key = ?1 AND reservation_id = ?2 RETURNING object_key
-      `).bind(key, row.reservation_id, object.size, object.etag).first();
-      if (settled === null) throw new ServiceError("conflict", "artifact reservation changed during reconciliation");
-      return { outcome: "settled", storedBytes: object.size };
+      if (object.customMetadata?.v3WriteId === row.reservation_id || (row.etag !== null && object.etag === row.etag)) {
+        // The reserved write landed, or the accounted version is untouched. Either fits the reservation.
+        const settled = await db.prepare(`
+          UPDATE v3_artifact_usage SET stored_bytes = ?3, etag = ?4, reserved_bytes = 0, reservation_id = NULL, reserved_at = NULL
+          WHERE object_key = ?1 AND reservation_id = ?2 RETURNING object_key
+        `).bind(key, row.reservation_id, object.size, object.etag).first();
+        if (settled === null) throw reservationChanged();
+        return { outcome: "settled", storedBytes: object.size };
+      }
+      // An object written outside the service. Release the reservation without adopting its bytes;
+      // the key stays deletable, and delete removes the object.
+      await db.batch([
+        db.prepare("DELETE FROM v3_artifact_usage WHERE object_key = ?1 AND reservation_id = ?2 AND etag IS NULL").bind(key, row.reservation_id),
+        db.prepare("UPDATE v3_artifact_usage SET reserved_bytes = 0, reservation_id = NULL, reserved_at = NULL WHERE object_key = ?1 AND reservation_id = ?2")
+          .bind(key, row.reservation_id),
+      ]);
+      return { outcome: "unmatched" };
     },
 
     /** Removes one artifact and releases its accounted bytes. Deleting a missing artifact releases 0. */

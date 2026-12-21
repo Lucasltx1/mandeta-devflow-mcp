@@ -321,10 +321,75 @@ describe("V3 artifact reconciliation and deletion", () => {
     }, env.DB, { now });
     await expect(failingDelete.delete(pendingScope, "result")).rejects.toMatchObject({ details: { reason: "delete_unconfirmed" } });
     await expect(store.put(pendingScope, "result", mediaType, body)).rejects.toMatchObject({ details: { reason: "write_pending" } });
+  });
 
-    await expect(late.reconcile(pendingScope, "result")).resolves.toEqual({ outcome: "settled", storedBytes: 5 });
+  it("completes an unconfirmed delete instead of unlocking the key while the object still exists", async () => {
+    const deleteScope = { ...scope, runId: "reconcile-delete" };
+    await store.put(deleteScope, "result", mediaType, body);
+    const before = await accountedBytes();
+    const failingDelete = createArtifactStore({
+      ...bucketMethods,
+      delete: async () => { throw new Error("interrupted RPC"); },
+    }, env.DB, { now });
+    await expect(failingDelete.delete(deleteScope, "result")).rejects.toMatchObject({ details: { reason: "delete_unconfirmed" } });
+    expect(await text(deleteScope, "result")).toBe("hello");
+
+    const early = createArtifactStore(env.V3_ARTIFACTS, env.DB, { now });
+    await expect(early.reconcile(deleteScope, "result")).resolves.toEqual({ outcome: "pending" });
+    await expect(store.put(deleteScope, "result", mediaType, body)).rejects.toMatchObject({ details: { reason: "write_pending" } });
+
+    const late = createArtifactStore(env.V3_ARTIFACTS, env.DB, { now: later });
+    await expect(late.reconcile(deleteScope, "result")).resolves.toEqual({ outcome: "removed" });
+    await expect(store.get(deleteScope, "result")).resolves.toBeNull();
+    expect(await accountedBytes()).toBe(before - 5);
+  });
+
+  it("recovers a key locked by an unconfirmed delete of an outside object while the quota is full", async () => {
+    const outsideScope = { ...scope, runId: "reconcile-outside-delete" };
+    await env.V3_ARTIFACTS.put("v3/project-a/reconcile-outside-delete/result", "outside", { httpMetadata: { contentType: mediaType } });
+    const failingDelete = createArtifactStore({
+      ...bucketMethods,
+      delete: async () => { throw new Error("interrupted RPC"); },
+    }, env.DB, { now });
+    await withFreeBytes(0, async () => {
+      await expect(failingDelete.delete(outsideScope, "result")).rejects.toMatchObject({ details: { reason: "delete_unconfirmed" } });
+      const late = createArtifactStore(env.V3_ARTIFACTS, env.DB, { now: later });
+      await expect(late.reconcile(outsideScope, "result")).resolves.toEqual({ outcome: "removed" });
+      expect(await accountedBytes()).toBe(MAX_ARTIFACT_STORAGE_BYTES);
+    });
+    await expect(store.get(outsideScope, "result")).resolves.toBeNull();
+  });
+
+  it("does not adopt an outside object found by reconcile, and keeps the key deletable", async () => {
+    const outsideScope = { ...scope, runId: "reconcile-unmatched" };
+    await store.put(outsideScope, "result", mediaType, body);
+    const before = await accountedBytes();
+    await expect(unconfirmedStore(false).put(outsideScope, "result", mediaType, new Uint8Array(9)))
+      .rejects.toMatchObject({ details: { reason: "write_unconfirmed" } });
+    await env.V3_ARTIFACTS.put("v3/project-a/reconcile-unmatched/result", "outside object", { httpMetadata: { contentType: mediaType } });
+
+    const late = createArtifactStore(env.V3_ARTIFACTS, env.DB, { now: later });
+    await expect(late.reconcile(outsideScope, "result")).resolves.toEqual({ outcome: "unmatched" });
     expect(await accountedBytes()).toBe(before);
-    expect(await text(pendingScope, "result")).toBe("hello");
+    await expect(store.delete(outsideScope, "result")).resolves.toEqual({ artifactId: "result", releasedBytes: 5 });
+    expect(await accountedBytes()).toBe(before - 5);
+    await expect(store.get(outsideScope, "result")).resolves.toBeNull();
+  });
+
+  it("starts the grace period for a reservation made before reserved_at existed", async () => {
+    const legacyScope = { ...scope, runId: "reconcile-legacy" };
+    const key = "v3/project-a/reconcile-legacy/result";
+    const before = await accountedBytes();
+    await env.DB.prepare(
+      "INSERT INTO v3_artifact_usage (object_key, stored_bytes, etag, reserved_bytes, reservation_id) VALUES (?1, 0, NULL, 5, 'legacy')",
+    ).bind(key).run();
+
+    const early = createArtifactStore(env.V3_ARTIFACTS, env.DB, { now });
+    await expect(early.reconcile(legacyScope, "result")).resolves.toEqual({ outcome: "pending" });
+    await expect(early.reconcile(legacyScope, "result")).resolves.toEqual({ outcome: "pending" });
+    const late = createArtifactStore(env.V3_ARTIFACTS, env.DB, { now: later });
+    await expect(late.reconcile(legacyScope, "result")).resolves.toEqual({ outcome: "removed" });
+    expect(await accountedBytes()).toBe(before);
   });
 
   it("deletes a whole run without touching runs or projects that share its prefix", async () => {
