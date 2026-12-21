@@ -10,6 +10,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { z } from "zod";
 import { configuredBearers } from "../auth";
+import { AgentProfileSchema, BudgetPolicySchema } from "../contracts/v3";
 import { ConfigError, type AppEnv } from "../env";
 import { GitHubClient, MAX_PR_PAGE, assertNoReviewVerdict } from "../github/client";
 import { GitHubApiError, GitHubInputError, GitHubRateLimitError, ProtectedBranchError, type FileChange } from "../github/types";
@@ -18,10 +19,12 @@ import { GOLDEN_QUERIES_PATH, vectorEval } from "../indexing/eval";
 import { getIndexStatus, SearchInputError, semanticSearch } from "../indexing/search";
 import { parseTargetName } from "../indexing/targets";
 import { logger } from "../logger";
+import { MAX_DISCOVERY_LIMIT, TRUST_LEVELS } from "../services/agent-registry";
+import { AgentRouter } from "../services/agent-router";
 import { executeCommand } from "../services/command-interpreter";
 import { getContextPack } from "../services/context-pack";
 import { ServiceError } from "../services/errors";
-import { ACTING_AGENT_ARGS, ON_BEHALF_ARGS, accessDenial, actingAgent, isGuardedTool, operatorDenial } from "./access";
+import { ACTING_AGENT_ARGS, ON_BEHALF_ARGS, accessDenial, actingAgent, isGuardedTool, operatorDenial, resolveRoutingContext } from "./access";
 import { agentWriteDenial } from "./agent-guards";
 import { backfillMemoryVectors, queryMemory, saveMemory } from "../services/memory";
 import {
@@ -660,6 +663,38 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
       annotations: READ,
     },
     (a) => run(() => recommendAgents(env, a)),
+  );
+  tools.registerTool(
+    "route_agent",
+    {
+      description: "Seleciona uma rota V3 sem iniciar execução. O operador informa project_slug. Para agentes, o projeto e as capacidades vêm do escopo da credencial. A resposta tem status selected, blocked (kill switch) ou no_route.",
+      inputSchema: z.strictObject({
+        project_slug: project.optional(),
+        required_capabilities: AgentProfileSchema.shape.capabilities.min(1),
+        autonomy_level: BudgetPolicySchema.shape.maxAutonomyLevel.default(0),
+        min_trust_level: z.enum(TRUST_LEVELS).optional(),
+        exclude_agent_ids: z.array(AgentProfileSchema.shape.agentId).max(MAX_DISCOVERY_LIMIT).optional(),
+      }),
+      annotations: WRITE,
+    },
+    (a) => run(async () => {
+      const context = resolveRoutingContext(env, boundAgent, a.project_slug, a.required_capabilities);
+      const { slug: projectId } = await workflow.getProject(env, context.permissions.projectId);
+      if (context.policy.killSwitchEnabled) return { status: "blocked", reason: "kill_switch_enabled", projectId };
+      const route = await new AgentRouter().route(env, {
+        projectId,
+        requiredCapabilities: a.required_capabilities,
+        autonomyLevel: a.autonomy_level,
+        minTrustLevel: a.min_trust_level,
+        excludeAgentIds: a.exclude_agent_ids,
+      }, context);
+      if (!route) return { status: "no_route", projectId };
+
+      // This tool only selects a route, so any circuit attempt is released without a provider outcome.
+      await route.finish("cancelled");
+      const { agentId, runtimeId, workerId, providerId, modelId } = route.agent.profile;
+      return { status: "selected", projectId, agentId, runtimeId, workerId, providerId, modelId, estimate: route.estimate };
+    }),
   );
   tools.registerTool(
     "rebalance_tasks",

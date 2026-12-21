@@ -12,7 +12,12 @@
  * `on_behalf_reason`; the call is then recorded (src/services/operator-actions.ts). Agent
  * credentials cannot use on_behalf at all (ADRs #46/#47 of devflow-agent-identity).
  */
-import { ServiceError } from "../services/errors";
+import { z } from "zod";
+import { AgentProfileSchema, BudgetPolicySchema, CONTRACT_VERSION } from "../contracts/v3";
+import { ConfigError, type AppEnv } from "../env";
+import { MAX_DISCOVERY_LIMIT } from "../services/agent-registry";
+import type { RoutingContext } from "../services/agent-router";
+import { invalid, projectSlug, ServiceError } from "../services/errors";
 import { BRANCH_ARGS } from "./agent-guards";
 import { normalizeReason } from "../services/operator-actions";
 import { agentFamily } from "../services/tiers";
@@ -107,4 +112,72 @@ export function accessDenial(tool: string, args: Readonly<Record<string, unknown
     }
   }
   return null;
+}
+
+const routingProjectSlug = z.string().regex(/^[a-z0-9][a-z0-9-]{0,99}$/);
+const routingPolicy = BudgetPolicySchema.omit({ version: true, projectId: true });
+const routingBudget = z.strictObject({
+  tokens: BudgetPolicySchema.shape.maxTokensPerRun,
+  costUsdMicros: BudgetPolicySchema.shape.maxCostUsdMicrosPerRun,
+});
+const { agentId, capabilities } = AgentProfileSchema.shape;
+
+const routingConfig = z.strictObject({
+  agentGrants: z.record(agentId, z.strictObject({ projectId: routingProjectSlug, capabilities })),
+  projects: z.record(routingProjectSlug, z.strictObject({
+    capabilities,
+    policy: routingPolicy,
+    remainingBudget: routingBudget,
+    estimates: z.array(routingBudget.extend({ agentId, latencyMs: z.int().nonnegative() })).max(MAX_DISCOVERY_LIMIT),
+  })),
+});
+
+/** Operator-managed Worker binding. Routing requires an explicit grant and project policy. */
+function readRoutingConfig(env: AppEnv): z.output<typeof routingConfig> {
+  const raw = "V3_ROUTING_CONFIG" in env ? env.V3_ROUTING_CONFIG : undefined;
+  let value: unknown = raw;
+  if (typeof raw === "string") {
+    try {
+      value = JSON.parse(raw);
+    } catch {
+      throw new ConfigError("V3_ROUTING_CONFIG must be valid JSON");
+    }
+  }
+  const config = routingConfig.safeParse(value);
+  if (!config.success) throw new ConfigError("V3_ROUTING_CONFIG is missing or invalid");
+  return config.data;
+}
+
+export function resolveRoutingContext(
+  env: AppEnv,
+  family: string | undefined,
+  requestedProject: string | undefined,
+  requiredCapabilities: readonly string[],
+): RoutingContext {
+  const config = readRoutingConfig(env);
+  const grant = family !== undefined && Object.hasOwn(config.agentGrants, family)
+    ? config.agentGrants[family] : undefined;
+  if (family !== undefined && (!grant || (requestedProject !== undefined && requestedProject !== grant.projectId))) {
+    throw new ServiceError("forbidden", "Routing is outside this credential's project scope");
+  }
+  const projectId = grant?.projectId ?? (requestedProject === undefined ? undefined : projectSlug(requestedProject));
+  if (projectId === undefined) throw invalid("project_slug is required for operator routing");
+  if (grant && requiredCapabilities.some((capability) => !grant.capabilities.includes(capability))) {
+    throw new ServiceError("forbidden", "Routing capability is outside this credential's scope");
+  }
+
+  const settings = Object.hasOwn(config.projects, projectId) ? config.projects[projectId] : undefined;
+  if (!settings) throw new ServiceError("not_found", "No routing policy configured for this project");
+  const allowed = grant
+    ? grant.capabilities.filter((capability) => settings.capabilities.includes(capability))
+    : settings.capabilities;
+  if (requiredCapabilities.some((capability) => !allowed.includes(capability))) {
+    throw new ServiceError("forbidden", "Routing capability is outside the project's configured scope");
+  }
+  return {
+    permissions: { projectId, capabilities: allowed },
+    policy: { version: CONTRACT_VERSION, projectId, ...settings.policy },
+    remainingBudget: settings.remainingBudget,
+    estimates: settings.estimates,
+  };
 }
