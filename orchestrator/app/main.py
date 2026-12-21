@@ -1,4 +1,5 @@
-from asyncio import AbstractEventLoop, SelectorEventLoop
+import logging
+from asyncio import AbstractEventLoop, SelectorEventLoop, get_running_loop, sleep
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from os import getenv
@@ -13,6 +14,10 @@ from psycopg_pool import AsyncConnectionPool, PoolTimeout
 
 from .graphs.dev_graph import build_dev_graph
 
+logger = logging.getLogger(__name__)
+CHECKPOINT_LOCK_POLL_INTERVAL_SECONDS = 0.1
+CHECKPOINT_LOCK_TIMEOUT_SECONDS = 30
+
 
 def selector_loop_factory(*, use_subprocess: bool = False) -> Callable[[], AbstractEventLoop]:
     """Provide a Uvicorn loop compatible with psycopg on Windows."""
@@ -25,8 +30,20 @@ async def configure_connection(connection: AsyncConnection) -> None:
 
 async def setup_checkpoints(pool: AsyncConnectionPool) -> None:
     async with pool.connection() as connection:
-        # Serialize migrations when two service instances start during a rollout.
-        await connection.execute("SELECT pg_advisory_lock(hashtext('mandeta-devflow-checkpoints'))")
+        loop = get_running_loop()
+        deadline = loop.time() + CHECKPOINT_LOCK_TIMEOUT_SECONDS
+        # An advisory lock waiter with an open snapshot can deadlock a concurrent index build.
+        while loop.time() < deadline:
+            cursor = await connection.execute(
+                "SELECT pg_try_advisory_lock(hashtext('mandeta-devflow-checkpoints')) AS acquired"
+            )
+            result = await cursor.fetchone()
+            if result and result["acquired"]:
+                break
+            await sleep(min(CHECKPOINT_LOCK_POLL_INTERVAL_SECONDS, max(0, deadline - loop.time())))
+        else:
+            raise RuntimeError("Timed out waiting for the PostgreSQL checkpoint migration lock")
+
         try:
             await connection.execute("CREATE SCHEMA IF NOT EXISTS orchestrator_checkpoints")
             await AsyncPostgresSaver(connection).setup()
@@ -62,7 +79,12 @@ async def lifespan(service: FastAPI) -> AsyncIterator[None]:
     ) as pool:
         try:
             await setup_checkpoints(pool)
-        except (PostgresError, PoolTimeout):
+        except (PostgresError, PoolTimeout) as exc:
+            logger.error(
+                "PostgreSQL checkpoint initialization failed: %s (sqlstate=%s)",
+                type(exc).__name__,
+                getattr(exc, "sqlstate", None),
+            )
             raise RuntimeError("Could not initialize PostgreSQL checkpoints. Check the database connection and schema permissions.") from None
 
         service.state.dev_graph = build_dev_graph(AsyncPostgresSaver(pool))

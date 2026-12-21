@@ -1,12 +1,18 @@
 import asyncio
+import logging
 import subprocess
 from collections.abc import Iterator
 from time import monotonic, sleep
+from uuid import uuid4
 
 import pytest
 from psycopg import OperationalError, connect
+from psycopg.conninfo import make_conninfo
+from psycopg.rows import dict_row
+from psycopg.sql import SQL, Identifier
+from psycopg_pool import AsyncConnectionPool
 
-from app.main import app, selector_loop_factory
+from app.main import app, configure_connection, selector_loop_factory, setup_checkpoints
 
 POSTGRES_IMAGE = "postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325"
 
@@ -62,6 +68,48 @@ def test_invalid_database_url_is_reported_without_echoing_its_value(monkeypatch:
     with pytest.raises(RuntimeError, match="not a valid PostgreSQL DSN") as caught:
         asyncio.run(start())
     assert invalid_dsn not in str(caught.value)
+
+
+def test_connection_failure_does_not_expose_password(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    password = uuid4().hex
+    monkeypatch.setenv(
+        "ORCHESTRATOR_DATABASE_URL",
+        f"postgresql://svc:{password}@127.0.0.1:1/postgres?sslmode=disable",
+    )
+    caplog.set_level(logging.DEBUG)
+
+    with pytest.raises(RuntimeError, match="Could not initialize PostgreSQL checkpoints") as caught:
+        asyncio.run(start(), loop_factory=selector_loop_factory())
+
+    assert password not in str(caught.value)
+    assert password not in caplog.text
+    assert "PoolTimeout (sqlstate=None)" in caplog.text
+
+
+def test_concurrent_startup_on_fresh_database(postgres_dsn: str) -> None:
+    database = f"concurrent_setup_{uuid4().hex}"
+    with connect(postgres_dsn, autocommit=True) as connection:
+        connection.execute(SQL("CREATE DATABASE {}").format(Identifier(database)))
+    dsn = make_conninfo(postgres_dsn, dbname=database)
+
+    async def start_both() -> None:
+        async with AsyncConnectionPool(
+            dsn,
+            open=False,
+            min_size=2,
+            max_size=2,
+            configure=configure_connection,
+            kwargs={"autocommit": True, "row_factory": dict_row, "prepare_threshold": None},
+        ) as pool:
+            await pool.wait()
+            results = await asyncio.gather(
+                setup_checkpoints(pool), setup_checkpoints(pool), return_exceptions=True
+            )
+            assert results == [None, None]
+
+    asyncio.run(start_both(), loop_factory=selector_loop_factory())
 
 
 def test_checkpoint_survives_service_restart(monkeypatch: pytest.MonkeyPatch, postgres_dsn: str) -> None:
