@@ -33,6 +33,7 @@ import { foreignVersion } from "./repo-facts";
 import { NEAR_DUPLICATE_SCORE, closest, embedOrNull } from "./similarity";
 
 export const DEFAULT_LEARNER = "hermes";
+export const NOOP_SUMMARY = "noop: no new material";
 /** Cosine score at or above which a learning repeats an existing memory. */
 export const DUPLICATE_SCORE = 0.9;
 export const MAX_LEARNINGS_PER_CYCLE = 5;
@@ -89,6 +90,11 @@ export interface IdleLearningInput {
   readonly projectSlug: unknown;
   readonly agentId?: unknown;
   readonly material: unknown;
+  /**
+   * What a cycle with no material records, for example why the Scout produced none. Optional;
+   * blank falls back to NOOP_SUMMARY and the text is cut to the column's limit.
+   */
+  readonly noopSummary?: unknown;
 }
 
 export interface IdleLearningDeps {
@@ -348,6 +354,13 @@ function validSkill(skill: SkillProposal, agent: string): SkillProposal | null {
   }
 }
 
+function parseNoopSummary(value: unknown): string {
+  if (value === undefined) return NOOP_SUMMARY;
+  if (typeof value !== "string") throw invalid("noopSummary must be a string");
+  const text = value.trim();
+  return text === "" ? NOOP_SUMMARY : text.slice(0, MAX_SUMMARY);
+}
+
 /** Runs one Idle Learning cycle. Failures are recorded in learning_cycles and re-thrown. */
 export async function runIdleLearning(deps: IdleLearningDeps, input: IdleLearningInput): Promise<IdleLearningResult> {
   const now = deps.now ?? Date.now;
@@ -358,11 +371,12 @@ export async function runIdleLearning(deps: IdleLearningDeps, input: IdleLearnin
   if (fitMaterial(material).deferred.length > 0) {
     throw invalid(`material exceeds ${MATERIAL_PROMPT_BUDGET} characters for one prompt; split it with fitMaterial`);
   }
+  const noopSummary = parseNoopSummary(input.noopSummary);
   const db = deps.env.DB;
 
   if (material.length === 0) {
     const cycleId = await startCycle(db, agent, "noop", now());
-    await finishCycle(db, cycleId, { finishedAt: now(), provider: null, tokensUsed: 0, summary: "noop: no new material" });
+    await finishCycle(db, cycleId, { finishedAt: now(), provider: null, tokensUsed: 0, summary: noopSummary });
     return { cycleId, mode: "noop", heldForReview: [], skippedDuplicates: 0, rejectedLearnings: 0, skillReviewLoop: null, tokensUsed: 0, provider: null };
   }
 
