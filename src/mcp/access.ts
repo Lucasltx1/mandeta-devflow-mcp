@@ -148,6 +148,24 @@ function readRoutingConfig(env: AppEnv): z.output<typeof routingConfig> {
   return config.data;
 }
 
+export function resolveArtifactProject(
+  env: AppEnv,
+  family: string | undefined,
+  requestedProject: string | undefined,
+): string {
+  if (family === undefined) {
+    if (requestedProject === undefined) throw invalid("project_slug is required for operator artifact collection");
+    return projectSlug(requestedProject);
+  }
+
+  const { agentGrants } = readRoutingConfig(env);
+  const grant = Object.hasOwn(agentGrants, family) ? agentGrants[family] : undefined;
+  if (!grant || (requestedProject !== undefined && requestedProject !== grant.projectId)) {
+    throw new ServiceError("forbidden", "Artifact collection is outside this credential's project scope");
+  }
+  return grant.projectId;
+}
+
 export function resolveRoutingContext(
   env: AppEnv,
   family: string | undefined,
