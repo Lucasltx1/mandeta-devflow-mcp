@@ -1,65 +1,67 @@
-# Orchestration Plane
+# Orchestrator deployment
 
-Run OpenTofu from a cloud management environment and run Compose on the VPS.
-The PostgreSQL and LiteLLM ports are internal to Compose. The orchestrator port
-binds to loopback by default. Its firewall rule permits only the operator's
-source CIDRs. For remote access use a private encrypted link with a fixed
-allowlisted source, or a TLS proxy on the allowlisted port with Compose bound
-to loopback on a separate port. Keep administrative access on the provider
-console or a private management channel.
+The Docker web service runs on Render Free in Ohio. Its PostgreSQL checkpoints
+live on Supabase Free in East US (Ohio, `us-east-2`). Model requests use the
+existing Model Gateway in the Worker.
 
-## Provision
+## Supabase
 
-1. Select a VPS adapter. The current implementation supports
-   `vps_provider = "hcloud"`. Specify the location, server type, name, public
-   SSH key IDs, allowed source CIDRs and volume size in private variables.
-2. Create an S3 backend outside this stack with encryption, versioning and
-   restricted access. Keep backend settings in a private `*.backend.hcl`
-   file. Use the cloud management environment's credential store for the
-   backend and the VPS API. Run `tofu -chdir=infra/tofu init -backend-config=/secure/orchestration.backend.hcl`,
-   then `tofu -chdir=infra/tofu plan -out=/secure/orchestration.tfplan`.
-   Review the ingress and storage changes before applying the plan in an
-   authorized deployment.
-3. On the VPS, mount the device from the `postgres_volume_device` output
-   at `/mnt/orchestration-data`. Add a persistent mount by UUID and verify
-   it with `findmnt --mountpoint /mnt/orchestration-data`. Only after mounting,
-   create its `postgres` directory with owner `999:999` and mode `0700`.
-   Keep the mount point empty when the disk is absent so Compose fails if
-   the persistent storage is unavailable.
+1. Create a Free project in East US (Ohio), or use the existing
+   `mandeta-devflow-orchestrator` project in that region.
+2. Open **Connect**, select **Session pooler**, and copy the PostgreSQL URI
+   for port `5432`. Use the pooler username shown in the dashboard, including
+   its project suffix. Percent-encode special characters in the database
+   password and add `sslmode=require` to the URI query string. For certificate
+   verification, use `sslmode=verify-full` with the appropriate CA certificate.
+   The checkpointer uses a session advisory lock during startup, so it needs
+   a session connection.
+3. Use a database role that can create and update objects in
+   `orchestrator_checkpoints`. Keep that schema outside the schemas exposed
+   through the Supabase Data API.
 
-## Deploy
+Free projects can pause after about seven days of low database activity. In
+the Supabase dashboard, open the paused project, choose **Resume project**,
+and wait for it to become available. If the orchestrator failed to start
+while the database was paused, restart it after the pooler is available.
+[Supabase connection modes](https://supabase.com/docs/guides/database/connecting-to-postgres)
+· [Project pausing and recovery](https://supabase.com/docs/guides/platform/free-project-pausing)
 
-1. Check out the approved Git revision on the VPS. Set
-   `ORCHESTRATOR_VERSION` to its commit SHA. Populate a private
-   `/secure/orchestration.env` using the names in `.env.example` and the cloud
-   secret store. Set a PostgreSQL database, user and password, and set
-   `ORCHESTRATOR_DATABASE_URL` to the matching PostgreSQL DSN using the host
-   `postgres` on port 5432. Percent-encode credentials in the DSN. Set the
-   orchestrator bearer token to match the control plane.
-2. Place a LiteLLM YAML configuration outside the checkout and make it
-   readable by UID 10001. Set `LITELLM_CONFIG_PATH` to that location. Define
-   the authorized model routes and set `general_settings.master_key` to
-   `os.environ/LITELLM_MASTER_KEY`. Inject upstream credentials through the
-   protected configuration or the cloud secret store.
-3. Check the persistent mount, then run:
+## Render
 
-   ```sh
-   docker compose -f infra/docker-compose.yml --env-file /secure/orchestration.env config -q
-   docker compose -f infra/docker-compose.yml --env-file /secure/orchestration.env up -d --build --wait
-   ```
+1. After CI passes for the intended `main` revision, open **New > Blueprint**
+   in Render and connect the repository through the GitHub integration.
+   Select `main` and confirm the detected root `render.yaml`, the Free plan
+   and the Ohio region before applying the Blueprint.
+2. Supply the Session pooler URI as `ORCHESTRATOR_DATABASE_URL` and a bearer
+   token of at least 32 characters as `ORCHESTRATOR_AUTH_TOKEN` in Render's
+   secret prompts. Store the same bearer token as a secret in the calling
+   Worker. The Supabase dashboard manages the database password. The Worker
+   needs the bearer token and the Render service URL.
+3. Confirm the service becomes healthy at its HTTPS `/health` endpoint.
+   Render forwards traffic to port `8000`, where the Dockerfile starts
+   Uvicorn on `0.0.0.0`. API routes require the bearer token.
 
-   Check `GET /health` through the intended orchestrator endpoint and confirm
-   an authenticated request reaches the orchestrator over the encrypted
-   route. LiteLLM is reachable from the application network at
-   `http://litellm:4000`.
+The Blueprint uses `autoDeployTrigger: checksPass`. A push or merge to
+`main` can trigger an automatic deploy after Render detects passing checks
+for the new commit. With zero detected checks or a failing check, Render
+does not auto-deploy. Confirm green CI for the exact commit before initial
+setup or any manual deploy.
+[Blueprint reference](https://render.com/docs/blueprint-spec)
+· [Render deploy behavior](https://render.com/docs/deploys)
 
-## Roll back
+Free web services spin down after 15 minutes without inbound traffic.
+Allow about a minute for the first request after idle.
+[Render Free limits](https://render.com/docs/free)
 
-Record each deployed revision and take a PostgreSQL backup before upgrading.
-Check out the previous approved revision, set `ORCHESTRATOR_VERSION` to
-that revision, and repeat deployment using its configuration. Keep the
-database volume attached throughout the application rollback. If database
-changes are incompatible, stop writes and restore the pre-upgrade backup in
-a separate recovery location before switching traffic. For infrastructure
-rollback, plan against the previous revision and inspect the plan for
-resource replacement before applying it.
+## Rollback
+
+In Render, open the service's **Deploys** page and choose **Rollback** next
+to a previous successful deploy. Free services offer rollback to the two
+most recent previous deploys. Dashboard rollback disables auto-deploy.
+Restore **After CI Checks Pass** once the fix is ready.
+
+Supabase retains the live checkpoint data and schema. Render rollback
+reuses an application build, so confirm that build can read the current
+checkpoint schema. If a database change is incompatible, stop writes and
+recover from a compatible backup before resuming traffic.
+[Render rollbacks](https://render.com/docs/rollbacks)

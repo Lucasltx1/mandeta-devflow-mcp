@@ -18,11 +18,3 @@ dist/
 secrets/
 coverage/
 .claude/settings.local.json
-
-# OpenTofu working directory, state and private operator configuration
-.terraform/
-*.tfstate*
-*.tfvars
-*.tfvars.json
-*.tfplan
-*.backend.hcl
