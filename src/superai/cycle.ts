@@ -169,6 +169,7 @@ export async function runSuperAiCycle(deps: CycleDeps, agent = DEFAULT_LEARNER):
       projectSlug: deps.env.SUPER_AI_PROJECT_SLUG?.trim() || DEFAULT_LEARNING_PROJECT,
       agentId: agent,
       material: fits,
+      ...(scout === null ? {} : { noopSummary: scoutNoopSummary(scout, pre.changes.length) }),
     },
   );
   const deferredUrls = new Set(deferred.map((item) => item.sourceUrl));
@@ -184,6 +185,15 @@ export async function runSuperAiCycle(deps: CycleDeps, agent = DEFAULT_LEARNER):
     tokens: (scout?.tokensUsed ?? 0) + learning.tokensUsed,
   });
   return { action: pre.action, scout, learning, review, sourceFailures: pre.failures.length };
+}
+
+/**
+ * Why a cycle with changed sources still gave Hermes no material. A noop cycle must record
+ * tokens_used = 0 (schema), so the Scout's spend, which is charged to the agent's budget, goes here;
+ * without it "nothing changed" and "the Scout discarded every change" look the same.
+ */
+export function scoutNoopSummary(scout: ScoutResult, changed: number): string {
+  return `noop: scout found no relevant change (changed ${changed}, irrelevant ${scout.irrelevant}, failed ${scout.failed.length}, scout tokens ${scout.tokensUsed})`;
 }
 
 /** Entry for the scheduled handler: runs only on the super-ai cron, logs and re-throws failures. */

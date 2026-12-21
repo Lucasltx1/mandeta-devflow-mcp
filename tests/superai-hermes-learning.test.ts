@@ -81,6 +81,29 @@ describe("runIdleLearning", () => {
     expect(await cycleRow(result.cycleId)).toMatchObject({ mode: "noop", tokens_used: 0, agent_id: agent, finished_at: NOW });
   });
 
+  it("records the caller's noop summary, bounded, when there is no material", async () => {
+    const { h, slug, agent } = await setup();
+    const llm = fakeComplete({ learnings: [] });
+    const deps = { env: h.env, complete: llm.complete, now: () => NOW };
+    const result = await runIdleLearning(deps, { projectSlug: slug, agentId: agent, material: [], noopSummary: "noop: scout found no relevant change" });
+    expect(await cycleRow(result.cycleId)).toMatchObject({ mode: "noop", tokens_used: 0, result_summary: "noop: scout found no relevant change" });
+
+    const long = await runIdleLearning(deps, { projectSlug: slug, agentId: agent, material: [], noopSummary: "x".repeat(5_000) });
+    expect(String((await cycleRow(long.cycleId))?.result_summary)).toHaveLength(4_000);
+
+    const blank = await runIdleLearning(deps, { projectSlug: slug, agentId: agent, material: [], noopSummary: "   " });
+    expect(await cycleRow(blank.cycleId)).toMatchObject({ result_summary: "noop: no new material" });
+    expect(llm.calls).toHaveLength(0);
+  });
+
+  it("rejects a noop summary that is not a string", async () => {
+    const { h, slug, agent } = await setup();
+    const llm = fakeComplete({ learnings: [] });
+    await expect(
+      runIdleLearning({ env: h.env, complete: llm.complete, now: () => NOW }, { projectSlug: slug, agentId: agent, material: [], noopSummary: 42 }),
+    ).rejects.toThrow(/noopSummary/);
+  });
+
   it("holds new learnings for cross-review instead of saving them, and records the cycle", async () => {
     const { h, slug, agent } = await setup();
     const llm = fakeComplete({ learnings: [learning("Workers AI usage field", "Read usage.total_tokens to charge budgets.")] });

@@ -149,7 +149,31 @@ describe("runSuperAiCycle", () => {
     const result = await runSuperAiCycle({ env, providers: [llm.provider], now: () => NOW }, agent);
     expect(result).toMatchObject({ action: "noop", scout: null, learning: { mode: "noop", tokensUsed: 0 } });
     expect(llm.calls).toHaveLength(0);
-    expect((await cycles(agent)).results).toMatchObject([{ mode: "noop", tokens_used: 0, finished_at: NOW }]);
+    expect((await cycles(agent)).results).toMatchObject([{ mode: "noop", tokens_used: 0, finished_at: NOW, result_summary: "noop: no new material" }]);
+  });
+
+  it("records what the Scout spent when every changed source was irrelevant", async () => {
+    const { env, agent } = await setup();
+    const source = await addExternalSource(db, { name: "Feed", url: `https://${uniqueSlug("irr")}.example.com/f`, kind: "rss" });
+    const web = fakeWeb({ [source.url]: () => new Response("marketing post") });
+    const calls: string[] = [];
+    const provider: LlmProvider = {
+      name: "workers-ai",
+      model: "fake",
+      complete: async (request) => {
+        calls.push(request.messages[0]?.content.startsWith("You are Scout") === true ? "scout" : "other");
+        return { text: JSON.stringify({ title: "Launch week", summary: "Marketing only.", relevant: false }), totalTokens: 140 };
+      },
+    };
+
+    const result = await runSuperAiCycle({ env, providers: [provider], fetcher: web.fetcher, now: () => NOW }, agent);
+
+    expect(result).toMatchObject({ action: "learn", learning: { mode: "noop", tokensUsed: 0 }, scout: { irrelevant: 1, tokensUsed: 140 } });
+    expect(calls).toEqual(["scout"]);
+    // tokens_used stays 0 (a noop cycle never calls Hermes' model); the Scout's spend is in the summary.
+    expect((await cycles(agent)).results).toMatchObject([
+      { mode: "noop", tokens_used: 0, result_summary: "noop: scout found no relevant change (changed 1, irrelevant 1, failed 0, scout tokens 140)" },
+    ]);
   });
 
   it("records a task cycle and leaves ready tasks to the executors without calling the LLM", async () => {
@@ -252,6 +276,19 @@ describe("runSuperAiCycle", () => {
     expect(web.calls).toHaveLength(2);
   });
 
+  it("counts every changed source in the noop summary when the budget stops the Scout early", async () => {
+    const { env, agent } = await setup({ SUPER_AI_DAILY_TOKEN_LIMIT: "0" });
+    const first = await addExternalSource(db, { name: "Docs A", url: `https://${uniqueSlug("a")}.example.com/d`, kind: "docs" });
+    const second = await addExternalSource(db, { name: "Docs B", url: `https://${uniqueSlug("b")}.example.com/d`, kind: "docs" });
+    const web = fakeWeb({ [first.url]: () => new Response("new a"), [second.url]: () => new Response("new b") });
+    const llm = fakeProvider();
+    await runSuperAiCycle({ env, providers: [llm.provider], fetcher: web.fetcher, now: () => NOW }, agent);
+    expect((await cycles(agent)).results.at(-1)).toMatchObject({
+      mode: "noop",
+      result_summary: "noop: scout found no relevant change (changed 2, irrelevant 0, failed 1, scout tokens 0)",
+    });
+  });
+
   it("pauses an agent the operator paused, before fetching any source", async () => {
     const { env, agent } = await setup();
     await db.prepare("INSERT INTO agent_budgets (agent_id, daily_token_limit, reset_at, paused) VALUES (?1, 1000, ?2, 1)").bind(agent, NOW + 1).run();
@@ -276,6 +313,11 @@ describe("runSuperAiCycle", () => {
     const result = await runSuperAiCycle({ env, providers: [llm.provider], fetcher: web.fetcher, now: () => NOW }, agent);
     expect(result).toMatchObject({ action: "learn", learning: { mode: "noop" }, scout: { failed: [{ reason: "LlmUnavailableError" }] } });
     expect(llm.calls).toEqual(["scout"]);
+    expect((await cycles(agent)).results.at(-1)).toMatchObject({
+      mode: "noop",
+      tokens_used: 0,
+      result_summary: "noop: scout found no relevant change (changed 1, irrelevant 0, failed 1, scout tokens 0)",
+    });
     expect((await db.prepare("SELECT last_hash FROM external_sources WHERE id = ?1").bind(source.id).first())?.last_hash).toBeNull();
   });
 
