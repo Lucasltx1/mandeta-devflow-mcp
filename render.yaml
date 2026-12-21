@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: mandeta-devflow-orchestrator
+    runtime: docker
+    branch: main
+    plan: free
+    region: ohio
+    dockerfilePath: ./orchestrator/Dockerfile
+    dockerContext: ./orchestrator
+    healthCheckPath: /health
+    autoDeployTrigger: checksPass
+    envVars:
+      - key: PORT
+        value: "8000"
+      - key: ORCHESTRATOR_DATABASE_URL
+        sync: false
+      - key: ORCHESTRATOR_AUTH_TOKEN
+        sync: false
