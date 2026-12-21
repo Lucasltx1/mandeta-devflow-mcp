@@ -12,6 +12,7 @@ from psycopg.conninfo import conninfo_to_dict
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool, PoolTimeout
 
+from .auth import BearerAuthMiddleware, load_auth_token
 from .graphs.dev_graph import build_dev_graph
 
 logger = logging.getLogger(__name__)
@@ -53,6 +54,7 @@ async def setup_checkpoints(pool: AsyncConnectionPool) -> None:
 
 @asynccontextmanager
 async def lifespan(service: FastAPI) -> AsyncIterator[None]:
+    auth_token = load_auth_token()
     dsn = getenv("ORCHESTRATOR_DATABASE_URL", "").strip()
     if not dsn:
         raise RuntimeError("ORCHESTRATOR_DATABASE_URL is required for PostgreSQL checkpoints")
@@ -88,9 +90,11 @@ async def lifespan(service: FastAPI) -> AsyncIterator[None]:
             raise RuntimeError("Could not initialize PostgreSQL checkpoints. Check the database connection and schema permissions.") from None
 
         service.state.dev_graph = build_dev_graph(AsyncPostgresSaver(pool))
+        service.state.auth_token = auth_token
         try:
             yield
         finally:
+            del service.state.auth_token
             del service.state.dev_graph
 
 
@@ -101,6 +105,7 @@ app = FastAPI(
     redoc_url=None,
     openapi_url=None,
 )
+app.add_middleware(BearerAuthMiddleware)
 
 
 @app.get("/health")
