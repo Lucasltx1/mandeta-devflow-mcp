@@ -309,6 +309,16 @@ Uma pré-condição de escrita rejeitada libera a reserva, a menos que o objeto 
 
 O operador faz tudo isso pela ferramenta MCP `manage_artifacts` (`delete_artifact` e `delete_run` exigem `confirm=true`). De hora em hora, um cron próprio continua `release` e `reconcile` sozinho, em lotes. Nenhum artefato ativo é excluído por idade, a menos que `V3_ARTIFACT_RETENTION_DAYS` esteja definido; veja a [ADR-007](docs/adr/ADR-007-artifact-retention.md).
 
+### Ativar os runs V3
+
+O fluxo nasce desligado e só funciona depois que o orchestrator também tiver a rota `POST /v3/runs/start` ([ADR-006](docs/adr/ADR-006-first-v3-run.md)). Para ativar:
+
+1. O `ORCHESTRATOR_URL` já está em `wrangler.jsonc`. No Worker, grave dois segredos diferentes entre si e de todos os outros tokens, com 32 caracteres ou mais: `npx wrangler secret put ORCHESTRATOR_AUTH_TOKEN` (o mesmo valor do Render; também liga a verificação diária do orchestrator) e `npx wrangler secret put V3_ORCHESTRATOR_TOKEN` (grave o mesmo valor no Render).
+2. Por PR, defina `"V3_RUNS_ENABLED": "true"` em `vars` do `wrangler.jsonc`.
+3. Registre no projeto um agente com a capacidade `text-generation`, provedor `workers-ai` e modelo `granite-4.0-h-micro`, e configure o projeto em `V3_ROUTING_CONFIG` ([guia](docs/V3_ROUTING_CONFIG.md)). **Ainda não há ferramenta para esse registro**: hoje só o código o faz, em `src/services/agent-registry.ts`.
+
+Use `start_run`, `run_status` e `cancel_run`. O motivo de uma falha fica em `v3_runs.failure_code` e no log `v3.run.finished`. Para impedir novos runs, desligue `V3_RUNS_ENABLED` ou ative o kill switch do projeto; os que já começaram terminam. Para parar tudo, apague o segredo `V3_ORCHESTRATOR_TOKEN`: nenhuma etapa avança e o cron encerra os runs em até 2 horas e meia após a admissão.
+
 ### Blue/green do Vectorize
 Mudanças que afetam o banco vetorial (modelo de embedding, dimensões, metadados) nunca alteram o índice ativo no lugar. O índice ativo (`VECTORIZE`) continua servindo todas as buscas enquanto um índice candidato (`VECTORIZE_NEXT`) é preenchido e avaliado.
 

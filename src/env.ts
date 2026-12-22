@@ -11,6 +11,8 @@ export interface AppSecrets {
   readonly MCP_READ_ONLY_TOKEN?: string;
   /** JSON object `{ "<family>": "<token>" }`: one bearer per agent family (see src/auth.ts). */
   readonly MCP_AGENT_TOKENS?: string;
+  /** Bearer of the orchestrator on /v3/orchestrator/* only (src/run-routes.ts). */
+  readonly V3_ORCHESTRATOR_TOKEN?: string;
   readonly GITHUB_TOKEN?: string;
   readonly GITHUB_WEBHOOK_SECRET?: string;
 }
@@ -19,6 +21,7 @@ type ConfigVarName =
   | "ALLOWED_USER_EMAIL"
   | "CF_ACCESS_TEAM_DOMAIN"
   | "CF_ACCESS_AUD"
+  | "ORCHESTRATOR_URL"
   | "GITHUB_REPO_OWNER"
   | "GITHUB_REPO_NAME"
   | "GITHUB_DEFAULT_BRANCH";
@@ -35,8 +38,10 @@ export type AppEnv = Omit<Env, ConfigVarName | "COORDINATOR_DO" | "PROVIDER_CIRC
     /** Optional Service Binding to the extensao-mcp router; absent until that Worker is deployed. */
     readonly ROUTER?: Fetcher;
     readonly ROUTER_ADMIN_TOKEN?: string;
-    /** Same bearer as in Render; without it the daily check is off (src/services/orchestrator-watch.ts). */
+    /** Same bearer as in Render; without it the daily check and the V3 runs are off (src/services/orchestrator-client.ts). */
     readonly ORCHESTRATOR_AUTH_TOKEN?: string;
+    /** Only "true" lets new V3 runs start (docs/adr/ADR-006-first-v3-run.md). */
+    readonly V3_RUNS_ENABLED?: string;
     /** Days to keep V3 artifacts; unset keeps them forever (docs/adr/ADR-007-artifact-retention.md). */
     readonly V3_ARTIFACT_RETENTION_DAYS?: string;
   };

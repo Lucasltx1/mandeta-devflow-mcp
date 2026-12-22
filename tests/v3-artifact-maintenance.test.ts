@@ -5,7 +5,7 @@ import { CONTRACT_VERSION } from "../src/contracts/v3";
 import type { AppEnv } from "../src/env";
 import worker from "../src/index";
 import {
-  ARTIFACT_MAINTENANCE_CRON, artifactRetentionMs, maintainArtifacts, MAINTENANCE_LEASE_MS, type MaintenanceEnv,
+  artifactRetentionMs, maintainArtifacts, MAINTENANCE_LEASE_MS, V3_MAINTENANCE_CRON, type MaintenanceEnv,
 } from "../src/services/artifact-maintenance";
 import { createArtifactStore, RECONCILE_GRACE_MS } from "../src/services/artifacts";
 import { harness } from "./fakes";
@@ -185,7 +185,7 @@ describe("V3 artifact maintenance", () => {
     await store.put(scope, "result", mediaType, body);
     await expect(failingCleanup.delete(scope, "result")).rejects.toThrow();
     const ctx = createExecutionContext();
-    await worker.scheduled(createScheduledController({ cron: ARTIFACT_MAINTENANCE_CRON }), harness().env as never, ctx);
+    await worker.scheduled(createScheduledController({ cron: V3_MAINTENANCE_CRON, scheduledTime: new Date("2026-12-22T10:17:00Z") }), harness().env as never, ctx);
     await waitOnExecutionContext(ctx);
     expect(await accounted()).toBe(0);
   });

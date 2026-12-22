@@ -1,0 +1,631 @@
+/** V3 runs end to end inside the Worker (ADR-006), with real D1, R2 and circuit objects. */
+import { createExecutionContext, createScheduledController, waitOnExecutionContext } from "cloudflare:test";
+import { env } from "cloudflare:workers";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { CONTRACT_VERSION } from "../src/contracts/v3";
+import type { AppEnv } from "../src/env";
+import worker from "../src/index";
+import {
+  registerAgentProfile, registerModel, registerProvider, registerRuntime, registerWorker,
+} from "../src/services/agent-registry";
+import { V3_MAINTENANCE_CRON } from "../src/services/artifact-maintenance";
+import { createArtifactStore } from "../src/services/artifacts";
+import { remainingBudget } from "../src/services/run-budget";
+import { ADMISSION_TIMEOUT_MS, deliverRun, IDLE_MS, sweepRuns, type DeliveryFetcher } from "../src/services/run-delivery";
+import { resumeRun, runCheckpoint, STEP_LEASE_MS } from "../src/services/run-steps";
+import {
+  cancelRun, findRun, GENERATION_LIMIT, MAX_PROMPT_BYTES, RUN_DEADLINE_MS, RUN_MODELS, RUN_RESERVATION, runStatus, startRun, type RunRow,
+} from "../src/services/runs";
+import { harness } from "./fakes";
+import { seedProject, testSecrets, uniqueSlug } from "./helpers";
+
+const MODEL = "granite-4.0-h-micro";
+const CLAUDE = "test-runs-claude-bearer-00000000000000001";
+const CODEX = "test-runs-codex-bearer-000000000000000002";
+const READER = "test-runs-reader-bearer-00000000000000003";
+const ORCHESTRATOR = "test-runs-orchestrator-inbound-0000000004";
+const OUTBOUND = "test-runs-orchestrator-outbound-000000005";
+const LIMIT = { tokens: 200_000, costUsdMicros: 5_000 };
+const USAGE = { prompt_tokens: 100, completion_tokens: 50 };
+const REAL_SPEND = { tokens: 150, costUsdMicros: 8 };
+
+type Ai = (model: string, input: { messages: { role: string; content: string }[]; max_tokens: number }) => Promise<unknown>;
+const answer: Ai = async () => ({ response: "# Result", usage: USAGE });
+
+let project: string;
+let infra: string;
+let base: AppEnv;
+
+function envWith(ai: Ai = answer, overrides: Record<string, unknown> = {}): AppEnv {
+  return { ...base, AI: { run: ai }, ...overrides } as unknown as AppEnv;
+}
+
+function context(killSwitchEnabled = false, limit = LIMIT) {
+  return {
+    permissions: { projectId: project, capabilities: ["text-generation"] },
+    policy: {
+      version: CONTRACT_VERSION, projectId: project, maxAutonomyLevel: 0 as const,
+      maxTokensPerRun: RUN_RESERVATION.tokens, maxCostUsdMicrosPerRun: RUN_RESERVATION.costUsdMicros, killSwitchEnabled,
+    },
+    remainingBudget: limit,
+    estimates: [{ agentId: "writer", ...GENERATION_LIMIT, latencyMs: 1_000 }],
+  };
+}
+
+const input = (runId = "run-1", overrides: Record<string, string> = {}) => ({
+  version: CONTRACT_VERSION, projectId: project, runId, requestId: `${runId}-request`,
+  taskId: "1", agentId: "writer", runtimeId: infra, workerId: infra, ...overrides,
+});
+const start = (e: AppEnv, runId = "run-1", now = Date.now()) => startRun(e, input(runId), { context: context(), startedBy: "claude" }, now);
+const key = (runId = "run-1") => ({ projectId: project, runId });
+const row = async (runId = "run-1"): Promise<RunRow> => {
+  const run = await findRun(env.DB, key(runId));
+  if (run === null) throw new Error("run missing");
+  return run;
+};
+const artifacts = async (runId = "run-1") =>
+  (await createArtifactStore(env.V3_ARTIFACTS, env.DB).list({ version: CONTRACT_VERSION, ...key(runId), requestId: "list" })).artifacts;
+const spent = async () => {
+  const left = await remainingBudget(env.DB, project, LIMIT);
+  return { tokens: LIMIT.tokens - left.tokens, costUsdMicros: LIMIT.costUsdMicros - left.costUsdMicros };
+};
+/** What the orchestrator does: ask for the checkpoint and resume it, until the run ends. */
+async function drive(e: AppEnv, runId = "run-1", clock = Date.now): Promise<string> {
+  for (let i = 0; i < 12; i += 1) {
+    const { checkpointId } = await runCheckpoint(e, key(runId));
+    const { state } = await resumeRun(e, key(runId), checkpointId, clock);
+    if (["succeeded", "failed", "cancelled"].includes(state)) return state;
+  }
+  throw new Error("the run did not end");
+}
+
+beforeEach(async () => {
+  await env.DB.batch(["v3_runs", "v3_budget_runs"].map((table) => env.DB.prepare(`DELETE FROM ${table}`)));
+  base = {
+    ...harness().env, MCP_AGENT_TOKENS: JSON.stringify({ claude: CLAUDE, codex: CODEX }), MCP_READ_ONLY_TOKEN: READER,
+    V3_ORCHESTRATOR_TOKEN: ORCHESTRATOR, ORCHESTRATOR_AUTH_TOKEN: OUTBOUND, ORCHESTRATOR_URL: "https://orchestrator.test", V3_RUNS_ENABLED: "true",
+  } as AppEnv;
+  project = (await seedProject([{ title: "Write the guide" }])).slug;
+  await env.DB.prepare(`UPDATE tasks SET description = 'Explain the flow', acceptance_json = '["Has a title"]'
+    WHERE project_id = (SELECT id FROM projects WHERE slug = ?1)`).bind(project).run();
+  infra = uniqueSlug("infra");
+  await registerProvider(base, { providerId: "workers-ai", displayName: "Workers AI" });
+  await Promise.all([
+    registerModel(base, { providerId: "workers-ai", modelId: MODEL, displayName: "Granite" }),
+    registerRuntime(base, { runtimeId: infra, displayName: "Runtime" }),
+  ]);
+  await registerWorker(base, { runtimeId: infra, workerId: infra, displayName: "Worker" });
+  await registerAgentProfile(base, {
+    version: CONTRACT_VERSION, projectId: project, agentId: "writer", displayName: "Writer", capabilities: ["text-generation"],
+    runtimeId: infra, workerId: infra, providerId: "workers-ai", modelId: MODEL, enabled: true,
+  });
+});
+
+describe("a V3 run", () => {
+  it("ends in succeeded, with one artifact and the budget settled by the real usage", async () => {
+    const ai = vi.fn(answer);
+    const e = envWith(ai);
+    expect((await start(e)).status.state).toBe("queued");
+    expect(await spent()).toEqual(RUN_RESERVATION);
+
+    expect(await drive(e)).toBe("succeeded");
+    expect(ai).toHaveBeenCalledTimes(1);
+    const [model, request] = ai.mock.calls[0] ?? [];
+    expect(model).toBe("@cf/ibm-granite/granite-4.0-h-micro");
+    expect(request?.messages.at(-1)?.content).toBe("# Write the guide\n\nExplain the flow\n\n## Acceptance criteria\n- Has a title");
+    expect(await artifacts()).toEqual([{ artifactId: "output", mediaType: "text/markdown", sizeBytes: 8 }]);
+    expect(await spent()).toEqual(REAL_SPEND);
+    expect(await row()).toMatchObject({ outcome: "succeeded", prompt_json: null, output_text: null, step_token: null, generations: 1, writes: 1 });
+    expect(await runStatus(e, key())).toEqual({ version: CONTRACT_VERSION, ...key(), state: "succeeded" });
+  });
+
+  it("reserves exactly the worst case of a generation, by the prices in use", () => {
+    const price = RUN_MODELS[MODEL]?.price;
+    const inputTokens = MAX_PROMPT_BYTES + 32;
+    expect(GENERATION_LIMIT.tokens).toBe(inputTokens + 2_048);
+    expect(GENERATION_LIMIT.costUsdMicros).toBe(Math.ceil(
+      (inputTokens * (price?.inputUsdMicrosPerMillionTokens ?? 0) + 2_048 * (price?.outputUsdMicrosPerMillionTokens ?? 0)) / 1_000_000,
+    ));
+  });
+
+  it("returns the same run for a repeated request, without generating again", async () => {
+    const ai = vi.fn(answer);
+    const e = envWith(ai);
+    const both = await Promise.all([start(e), start(e)]);
+    expect(both.map((result) => result.status.runId)).toEqual(["run-1", "run-1"]);
+    await drive(e);
+    const again = await start(envWith(ai, { V3_RUNS_ENABLED: undefined }));
+    expect(again).toMatchObject({ status: { state: "succeeded" }, deliver: null });
+    expect(ai).toHaveBeenCalledTimes(1);
+    expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM v3_runs").first<{ n: number }>())?.n).toBe(1);
+
+    for (const other of [input("run-1", { requestId: "other" }), input("run-2", { requestId: "run-1-request" }), input("run-1", { taskId: "2" })]) {
+      await expect(startRun(e, other, { context: context(), startedBy: "claude" })).rejects.toMatchObject({ details: { reason: "request_mismatch" } });
+    }
+  });
+
+  it("runs a step once when two orchestrators resume it together", async () => {
+    const ai = vi.fn(answer);
+    const e = envWith(ai);
+    await start(e);
+    await Promise.all([resumeRun(e, key(), "admitted"), resumeRun(e, key(), "admitted")]);
+    expect(ai).toHaveBeenCalledTimes(1);
+    await Promise.all([resumeRun(e, key(), "generated"), resumeRun(e, key(), "generated")]);
+    expect((await row()).writes).toBe(1);
+    expect(await resumeRun(e, key(), "admitted")).toMatchObject({ state: "checkpointed" });
+    expect(ai).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("starting a run", () => {
+  const refusals: [string, () => Promise<unknown>, object][] = [
+    ["is off by default", () => start(envWith(answer, { V3_RUNS_ENABLED: undefined })), { details: { reason: "runs_disabled" } }],
+    ["needs exactly \"true\"", () => start(envWith(answer, { V3_RUNS_ENABLED: "1" })), { details: { reason: "runs_disabled" } }],
+    ["respects the kill switch", () => startRun(envWith(), input(), { context: context(true), startedBy: null }), { details: { reason: "kill_switch_enabled" } }],
+    ["refuses another project", () => startRun(envWith(), { ...input(), projectId: "other" }, { context: context(), startedBy: null }), { code: "forbidden" }],
+    ["refuses an unknown task", () => startRun(envWith(), input("run-1", { taskId: "99" }), { context: context(), startedBy: null }), { code: "not_found" }],
+    ["refuses a task ID that is not a number", () => startRun(envWith(), input("run-1", { taskId: "one" }), { context: context(), startedBy: null }), { code: "invalid_input" }],
+    ["refuses an unknown agent", () => startRun(envWith(), input("run-1", { agentId: "ghost" }), { context: context(), startedBy: null }), { code: "not_found" }],
+    ["refuses a worker that is not the agent's", () => startRun(envWith(), input("run-1", { workerId: "other" }), { context: context(), startedBy: null }), { code: "invalid_input" }],
+    ["refuses a run ID above 64 characters", () => startRun(envWith(), input("r".repeat(65)), { context: context(), startedBy: null }), { code: "invalid_input" }],
+    ["refuses an agent without an estimate", () => startRun(envWith(), input(), { context: { ...context(), estimates: [] }, startedBy: null }), { details: { reason: "no_route" } }],
+  ];
+  it.each(refusals)("%s and creates nothing", async (_name, attempt, error) => {
+    await expect(attempt()).rejects.toMatchObject(error);
+    expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM v3_runs").first<{ n: number }>())?.n).toBe(0);
+    expect(await spent()).toEqual({ tokens: 0, costUsdMicros: 0 });
+  });
+
+  it("refuses a prompt above the limit instead of cutting it", async () => {
+    await env.DB.prepare("UPDATE tasks SET description = ?1 WHERE project_id = (SELECT id FROM projects WHERE slug = ?2)").bind("é".repeat(MAX_PROMPT_BYTES / 2), project).run();
+    await expect(start(envWith())).rejects.toThrow(/limit is 24000/);
+  });
+
+  it("allows one active run per project and ten a day", async () => {
+    const e = envWith();
+    await start(e, "run-0");
+    await expect(start(e, "run-x")).rejects.toMatchObject({ details: { reason: "run_active" } });
+    await cancelRun(e, key("run-0"), null);
+    for (let i = 1; i < 10; i += 1) {
+      await start(e, `run-${i}`);
+      await cancelRun(e, key(`run-${i}`), null);
+    }
+    await expect(start(e, "run-10")).rejects.toMatchObject({ details: { reason: "daily_limit" } });
+    expect(await spent()).toEqual({ tokens: 0, costUsdMicros: 0 });
+    expect((await start(e, "run-10", Date.now() + 86_400_000)).status.state).toBe("queued");
+  });
+
+  it("fails the run when the project budget does not cover it", async () => {
+    // Enough for the route's estimate, not for both generations.
+    const tight = context(false, GENERATION_LIMIT);
+    const { status, deliver } = await startRun(envWith(), input(), { context: tight, startedBy: null });
+    expect(status.state).toBe("failed");
+    expect(deliver).toBeNull();
+    expect((await row()).failure_code).toBe("budget_exceeded");
+    expect(await spent()).toEqual({ tokens: 0, costUsdMicros: 0 });
+  });
+
+  it("continues an admission that was cut short, before or after the reservation", async () => {
+    const e = envWith();
+    await start(e);
+    await env.DB.prepare("UPDATE v3_runs SET checkpoint = NULL, deadline_at = NULL").run();
+    expect((await start(e)).status.state).toBe("queued");
+    await env.DB.batch([env.DB.prepare("UPDATE v3_runs SET checkpoint = NULL, deadline_at = NULL"), env.DB.prepare("DELETE FROM v3_budget_runs")]);
+    expect((await start(e)).status.state).toBe("queued");
+    expect(await drive(e)).toBe("succeeded");
+    expect(await spent()).toEqual(REAL_SPEND);
+  });
+});
+
+describe("a start that is repeated after the project was blocked", () => {
+  it.each<[string, boolean, Record<string, unknown>]>([
+    ["kill_switch_enabled", true, {}],
+    ["runs_disabled", false, { V3_RUNS_ENABLED: undefined }],
+  ])("ends the run that was not admitted yet: %s", async (reason, killSwitch, overrides) => {
+    await start(envWith());
+    await env.DB.prepare("UPDATE v3_runs SET checkpoint = NULL, deadline_at = NULL").run();
+    const { status } = await startRun(envWith(answer, overrides), input(), { context: context(killSwitch), startedBy: "claude" });
+    expect(status.state).toBe("failed");
+    expect((await row()).failure_code).toBe(reason);
+    expect(await spent()).toEqual({ tokens: 0, costUsdMicros: 0 });
+  });
+});
+
+describe("failures", () => {
+  it("generates again after a provider failure, and charges the worst case of the lost attempt", async () => {
+    let calls = 0;
+    const e = envWith(async (...args) => {
+      calls += 1;
+      if (calls === 1) throw new Error("capacity");
+      return answer(...args);
+    });
+    await start(e);
+    expect(await drive(e)).toBe("succeeded");
+    expect(await spent()).toEqual({
+      tokens: GENERATION_LIMIT.tokens + REAL_SPEND.tokens, costUsdMicros: GENERATION_LIMIT.costUsdMicros + REAL_SPEND.costUsdMicros,
+    });
+  });
+
+  it.each<[string, Ai]>([
+    ["the provider fails", async () => { throw new Error("capacity"); }],
+    ["the model answers nothing", async () => ({ response: "  ", usage: USAGE })],
+  ])("fails after two generations when %s", async (_name, ai) => {
+    const calls = vi.fn(ai);
+    const e = envWith(calls);
+    await start(e);
+    expect(await drive(e)).toBe("failed");
+    expect(calls).toHaveBeenCalledTimes(2);
+    expect((await row()).failure_code).toBe("generation_failed");
+    expect(await spent()).toEqual(RUN_RESERVATION);
+    expect(await artifacts()).toEqual([]);
+  });
+
+  it("charges the worst case when the Worker dies while generating, and refuses the late text", async () => {
+    let release: (value: unknown) => void = () => undefined;
+    const e = envWith(() => new Promise((resolve) => { release = resolve; }));
+    await start(e);
+    let now = Date.now();
+    const slow = resumeRun(e, key(), "admitted", () => now);
+    await vi.waitFor(async () => expect((await row()).step_token).not.toBeNull());
+    await vi.waitFor(async () => {
+      const budget = await env.DB.prepare("SELECT spent_tokens AS n FROM v3_budget_runs").first<{ n: number }>();
+      expect(budget?.n).toBe(GENERATION_LIMIT.tokens);
+    });
+    expect(await runStatus(e, key(), now)).toMatchObject({ state: "running" });
+
+    now += STEP_LEASE_MS;
+    expect(await runStatus(e, key(), now)).toMatchObject({ state: "checkpointed" });
+    const retry = envWith();
+    expect(await resumeRun(retry, key(), "admitted", () => now)).toMatchObject({ state: "checkpointed" });
+    release({ response: "late", usage: USAGE });
+    await slow;
+    expect((await row()).output_text).toBe("# Result");
+    expect(await drive(retry)).toBe("succeeded");
+    expect(await spent()).toMatchObject({ tokens: GENERATION_LIMIT.tokens + REAL_SPEND.tokens });
+  });
+
+  it("calls nothing and keeps the attempt when the agent cannot run now", async () => {
+    const ai = vi.fn(answer);
+    const e = envWith(ai);
+    await start(e);
+    const enable = (value: number) => env.DB.prepare("UPDATE v3_agent_profiles SET enabled = ?1 WHERE project_slug = ?2").bind(value, project).run();
+    await enable(0);
+    await resumeRun(e, key(), "admitted");
+    expect(await row()).toMatchObject({ checkpoint: "admitted", generations: 0, spent_tokens: 0, step_token: null });
+    expect(ai).not.toHaveBeenCalled();
+    await enable(1);
+    expect(await drive(e)).toBe("succeeded");
+  });
+
+  it("stores the text again without generating when R2 fails, and lists one artifact", async () => {
+    let failures = 2;
+    const ai = vi.fn(answer);
+    const bucket = new Proxy(env.V3_ARTIFACTS, {
+      get(target, property) {
+        const value: unknown = Reflect.get(target, property, target);
+        if (property === "put" && failures > 0) return async () => { failures -= 1; throw new Error("R2 down"); };
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const e = envWith(ai, { V3_ARTIFACTS: bucket });
+    await start(e);
+    expect(await drive(e)).toBe("succeeded");
+    expect(ai).toHaveBeenCalledTimes(1);
+    expect(await artifacts()).toHaveLength(1);
+  });
+
+  it("fails after three writes that R2 refuses, charging the real usage", async () => {
+    const down = { head: env.V3_ARTIFACTS.head.bind(env.V3_ARTIFACTS), get: env.V3_ARTIFACTS.get.bind(env.V3_ARTIFACTS), put: async () => { throw new Error("R2 down"); } };
+    const e = envWith(answer, { V3_ARTIFACTS: down });
+    await start(e);
+    expect(await drive(e)).toBe("failed");
+    expect(await row()).toMatchObject({ failure_code: "artifact_write_failed", writes: 3 });
+    expect(await spent()).toEqual(REAL_SPEND);
+    expect(await artifacts()).toEqual([]);
+  });
+
+  it("stores again when the Worker died after the write", async () => {
+    const e = envWith();
+    await start(e);
+    await resumeRun(e, key(), "admitted");
+    await resumeRun(e, key(), "generated");
+    await env.DB.prepare("UPDATE v3_runs SET checkpoint = 'generated', outcome = NULL").run();
+    expect(await drive(e)).toBe("succeeded");
+    expect(await artifacts()).toHaveLength(1);
+  });
+
+  it("stays in closing while the budget cannot be settled, and ends later", async () => {
+    const e = envWith();
+    await start(e);
+    await resumeRun(e, key(), "admitted");
+    await resumeRun(e, key(), "generated");
+    const broken = { ...e, DB: new Proxy(env.DB, {
+      get(target, property) {
+        if (property === "batch") return async () => { throw new Error("D1 down"); };
+        const value: unknown = Reflect.get(target, property, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }) };
+    await expect(resumeRun(broken, key(), "closing")).rejects.toThrow("D1 down");
+    expect(await row()).toMatchObject({ checkpoint: "closing", finished_at: null });
+    await sweepRuns(e, { now: () => Date.now() + RUN_DEADLINE_MS + IDLE_MS });
+    expect(await row()).toMatchObject({ outcome: "succeeded", failure_code: null });
+    expect(await spent()).toEqual(REAL_SPEND);
+  });
+});
+
+describe("cancelling", () => {
+  it.each(["admitted", "generated"])("ends an idle run at %s and frees what was not used", async (checkpoint) => {
+    const e = envWith();
+    await start(e);
+    if (checkpoint === "generated") await resumeRun(e, key(), "admitted");
+    expect(await cancelRun(e, key(), "claude")).toMatchObject({ state: "cancelled" });
+    expect(await cancelRun(e, key(), "claude")).toMatchObject({ state: "cancelled" });
+    expect(await spent()).toEqual(checkpoint === "generated" ? REAL_SPEND : { tokens: 0, costUsdMicros: 0 });
+    expect(await artifacts()).toEqual([]);
+  });
+
+  it("applies when the generation in progress ends, keeping its real usage", async () => {
+    let e = envWith();
+    e = envWith(async (...args) => {
+      expect(await cancelRun(e, key(), null)).toMatchObject({ state: "running" });
+      return answer(...args);
+    });
+    await start(e);
+    await resumeRun(e, key(), "admitted");
+    expect(await row()).toMatchObject({ checkpoint: "closing", outcome: "cancelled", output_text: null });
+    expect(await drive(e)).toBe("cancelled");
+    expect(await spent()).toEqual(REAL_SPEND);
+  });
+
+  it("is too late during the write and after the result", async () => {
+    const e = envWith();
+    await start(e);
+    await resumeRun(e, key(), "admitted");
+    const bucket = { head: env.V3_ARTIFACTS.head.bind(env.V3_ARTIFACTS), get: env.V3_ARTIFACTS.get.bind(env.V3_ARTIFACTS),
+      put: async (...args: Parameters<R2Bucket["put"]>) => { await cancelRun(e, key(), null); return env.V3_ARTIFACTS.put(...args); } };
+    await resumeRun(envWith(answer, { V3_ARTIFACTS: bucket }), key(), "generated");
+    expect(await cancelRun(e, key(), null)).toMatchObject({ state: "checkpointed" });
+    expect(await drive(e)).toBe("succeeded");
+  });
+
+  it("removes an artifact that a cut short write left behind", async () => {
+    const e = envWith();
+    await start(e);
+    await resumeRun(e, key(), "admitted");
+    await resumeRun(e, key(), "generated");
+    await env.DB.prepare("UPDATE v3_runs SET checkpoint = 'generated', outcome = NULL").run();
+    expect(await artifacts()).toHaveLength(1);
+    expect(await cancelRun(e, key(), null)).toMatchObject({ state: "cancelled" });
+    expect(await artifacts()).toEqual([]);
+  });
+
+  it("is refused to another family", async () => {
+    const e = envWith();
+    await start(e);
+    await expect(cancelRun(e, key(), "codex")).rejects.toMatchObject({ code: "forbidden" });
+    expect((await row()).cancel_requested).toBe(0);
+  });
+});
+
+describe("delivery and sweep", () => {
+  const accepted = () => new Response(JSON.stringify({ version: CONTRACT_VERSION, ...key(), state: "queued" }), { status: 202 });
+
+  it("sends the contract request with the outbound token, and follows no redirect", async () => {
+    const e = envWith();
+    await start(e);
+    const fetcher = vi.fn<DeliveryFetcher>(async () => accepted());
+    expect(await deliverRun(e, await row(), 1_000, fetcher)).toBe(true);
+    const [url, init] = fetcher.mock.calls[0] ?? [];
+    expect(url).toBe("https://orchestrator.test/v3/runs/start");
+    expect(init).toMatchObject({ method: "POST", redirect: "manual", headers: { authorization: `Bearer ${OUTBOUND}` } });
+    expect(JSON.parse(String(init?.body))).toEqual(input());
+  });
+
+  it.each<[string, () => Response | Promise<Response>]>([
+    ["another status", () => new Response("{}", { status: 200 })],
+    ["a page instead of JSON", () => new Response("<html>starting</html>", { status: 202 })],
+    ["another run", () => new Response(JSON.stringify({ version: 3, projectId: project, runId: "other", state: "queued" }), { status: 202 })],
+    ["a redirect", () => new Response(null, { status: 302, headers: { location: "https://evil.test" } })],
+    ["no connection", () => Promise.reject(new Error("refused"))],
+  ])("does not count %s as delivered", async (_name, respond) => {
+    const e = envWith();
+    await start(e);
+    expect(await deliverRun(e, await row(), 1_000, async () => respond())).toBe(false);
+    expect((await row()).finished_at).toBeNull();
+  });
+
+  it("delivers an idle run again, but not a recent or a running one", async () => {
+    const e = envWith();
+    await start(e);
+    const fetcher = vi.fn<DeliveryFetcher>(async () => accepted());
+    expect(await sweepRuns(e, { fetcher })).toBe(0);
+    const later = Date.now() + IDLE_MS + 1_000;
+    await env.DB.prepare("UPDATE v3_runs SET step_token = 't', step_expires_at = ?1").bind(later + 1).run();
+    expect(await sweepRuns(e, { fetcher, now: () => later })).toBe(0);
+    expect(await sweepRuns(e, { fetcher, now: () => later + 1 })).toBe(1);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it("ends runs past the deadline or stuck in admission, without the orchestrator", async () => {
+    const e = envWith();
+    const fetcher = vi.fn<DeliveryFetcher>(async () => accepted());
+    await start(e);
+    await sweepRuns(e, { fetcher, now: () => Date.now() + RUN_DEADLINE_MS + 1 });
+    expect(await row()).toMatchObject({ outcome: "failed", failure_code: "deadline_exceeded" });
+
+    await start(e, "run-2");
+    await env.DB.prepare("UPDATE v3_runs SET checkpoint = NULL, deadline_at = NULL WHERE run_id = 'run-2'").run();
+    await sweepRuns(e, { fetcher, now: () => Date.now() + ADMISSION_TIMEOUT_MS + 1 });
+    expect(await row("run-2")).toMatchObject({ outcome: "failed", failure_code: "admission_interrupted" });
+    expect(await spent()).toEqual({ tokens: 0, costUsdMicros: 0 });
+    expect(fetcher).not.toHaveBeenCalled();
+    // The reservation of an ended run is closed, so a late start cannot leave one behind.
+    expect((await start(e, "run-2")).status.state).toBe("failed");
+  });
+
+  it("cancels a run stuck in admission when that was requested", async () => {
+    const e = envWith();
+    await start(e);
+    await env.DB.prepare("UPDATE v3_runs SET checkpoint = NULL, deadline_at = NULL, cancel_requested = 1").run();
+    await sweepRuns(e, { now: () => Date.now() + ADMISSION_TIMEOUT_MS + 1 });
+    expect((await row()).outcome).toBe("cancelled");
+  });
+
+  it("moves a run that always fails to the end of the queue", async () => {
+    const e = envWith();
+    await start(e);
+    await env.DB.prepare("UPDATE v3_runs SET checkpoint = 'closing', outcome = 'failed', spent_tokens = 5").run();
+    // Closed with another usage: the settlement is refused every time.
+    await env.DB.prepare("UPDATE v3_budget_runs SET outcome = 'settled', closed_at = 1, spent_tokens = 9").run();
+    const now = Date.now() + IDLE_MS + 1;
+    expect(await sweepRuns(e, { now: () => now })).toBe(1);
+    expect(await row()).toMatchObject({ finished_at: null, updated_at: now });
+    expect(await sweepRuns(e, { now: () => now })).toBe(0);
+  });
+
+  it("runs from the maintenance Cron Trigger", async () => {
+    const e = envWith();
+    await start(e, "run-1", Date.now() - RUN_DEADLINE_MS - 1);
+    for (const [minute, finished] of [["17", false], ["37", true]] as const) {
+      const ctx = createExecutionContext();
+      await worker.scheduled(createScheduledController({ cron: V3_MAINTENANCE_CRON, scheduledTime: new Date(`2026-12-22T10:${minute}:00Z`) }), e as never, ctx);
+      await waitOnExecutionContext(ctx);
+      expect((await row()).finished_at !== null).toBe(finished);
+    }
+  });
+
+  it("stays within D1 Free's 50 queries when it ends three runs that had stored something", async () => {
+    for (let i = 0; i < 3; i += 1) {
+      const slug = (await seedProject([])).slug;
+      await env.DB.prepare(`INSERT INTO v3_runs (project_id, run_id, request_id, task_id, agent_id, runtime_id, worker_id, provider_id, model_id, policy_json,
+        checkpoint, writes, created_at, updated_at, deadline_at) VALUES (?1, 'r', 'q', '1', 'a', 'a', 'a', 'a', 'a', '{}', 'generated', 1, 1, 1, 1)`).bind(slug).run();
+      await env.DB.prepare(`INSERT INTO v3_budget_runs (project_id, run_id, reserved_tokens, reserved_cost_usd_micros, created_at, expires_at)
+        VALUES (?1, 'r', 10, 10, 1, ?2)`).bind(slug, Date.now() * 2).run();
+      await createArtifactStore(env.V3_ARTIFACTS, env.DB).put({ version: CONTRACT_VERSION, projectId: slug, runId: "r" }, "output", "text/markdown", new Uint8Array(4));
+    }
+    let queries = 0;
+    const db = new Proxy(env.DB, {
+      get(target, property) {
+        if (property === "prepare") return (sql: string) => { queries += 1; return target.prepare(sql); };
+        const value: unknown = Reflect.get(target, property, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    expect(await sweepRuns(envWith(answer, { DB: db }))).toBe(3);
+    expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM v3_runs WHERE finished_at IS NULL").first<{ n: number }>())?.n).toBe(0);
+    expect(queries).toBeLessThanOrEqual(50);
+  });
+});
+
+describe("credentials", () => {
+  async function send(e: AppEnv, path: string, bearer: string | null, body: unknown, method = "POST"): Promise<Response> {
+    const ctx = createExecutionContext();
+    const response = await worker.fetch(new Request(`https://devflow.test${path}`, {
+      method,
+      headers: {
+        ...(bearer === null ? {} : { Authorization: `Bearer ${bearer}` }), "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream", "MCP-Protocol-Version": "2025-06-18",
+      },
+      ...(method === "POST" ? { body: typeof body === "string" ? body : JSON.stringify(body) } : {}),
+    }) as Parameters<typeof worker.fetch>[0], e, ctx);
+    await waitOnExecutionContext(ctx);
+    return response;
+  }
+  async function tool(e: AppEnv, bearer: string, name: string, args: Record<string, unknown>): Promise<string> {
+    const response = await send(e, "/mcp", bearer, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } });
+    const reply = await response.json<{ result?: { content: { text: string }[] }; error?: { message: string } }>();
+    return reply.result?.content[0]?.text ?? reply.error?.message ?? "";
+  }
+  const scope = (runId = "run-1") => ({ version: CONTRACT_VERSION, ...key(runId), requestId: "o-1" });
+  function mcpEnv(overrides: Record<string, unknown> = {}): AppEnv {
+    const { policy, remainingBudget: limit, estimates } = context();
+    const { version: _version, projectId: _projectId, ...settings } = policy;
+    return envWith(answer, {
+      V3_ROUTING_CONFIG: JSON.stringify({
+        agentGrants: { claude: { projectId: project, capabilities: ["text-generation"] } },
+        projects: { [project]: { capabilities: ["text-generation"], policy: settings, remainingBudget: limit, estimates } },
+      }),
+      ...overrides,
+    });
+  }
+  const args = () => {
+    const { projectId: _projectId, ...rest } = input();
+    return rest;
+  };
+
+  it("runs from start_run to collect_artifacts over the real routes", async () => {
+    const outbound = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(JSON.stringify({ version: 3, ...key(), state: "queued" }), { status: 202 }));
+    try {
+      const e = mcpEnv();
+      expect(JSON.parse(await tool(e, CLAUDE, "start_run", args()))).toMatchObject({ projectId: project, state: "queued" });
+      expect(outbound).toHaveBeenCalledTimes(1);
+      for (const expected of ["checkpointed", "checkpointed", "succeeded"]) {
+        const checkpoint = await (await send(e, "/v3/orchestrator/checkpoint", ORCHESTRATOR, scope())).json<{ checkpointId: string }>();
+        const resumed = await send(e, "/v3/orchestrator/resume", ORCHESTRATOR, { ...scope(), checkpointId: checkpoint.checkpointId });
+        expect(await resumed.json()).toEqual({ version: CONTRACT_VERSION, ...key(), state: expected });
+      }
+      const read = { version: CONTRACT_VERSION, runId: "run-1", requestId: "c-1" };
+      expect(JSON.parse(await tool(e, CLAUDE, "run_status", read))).toMatchObject({ state: "succeeded" });
+      expect(JSON.parse(await tool(e, CLAUDE, "collect_artifacts", read))).toMatchObject({ artifacts: [{ artifactId: "output" }] });
+    } finally {
+      outbound.mockRestore();
+    }
+  });
+
+  it("limits agents to their grant and hides the tools from the read-only credential", async () => {
+    const e = mcpEnv();
+    await startRun(e, input(), { context: context(), startedBy: null });
+    const read = { version: CONTRACT_VERSION, runId: "run-1", requestId: "c-1" };
+    for (const [name, extra] of [["start_run", args()], ["run_status", read], ["cancel_run", read]] as const) {
+      expect(await tool(e, CODEX, name, { ...extra, project_slug: project })).toMatch(/^forbidden:/);
+      expect(await tool(e, CLAUDE, name, { ...extra, project_slug: "another" })).toMatch(/^forbidden:/);
+      expect(await tool(e, READER, name, extra)).toMatch(/not found/i);
+    }
+    expect(await tool(e, CLAUDE, "cancel_run", read)).toMatch(/^forbidden:/);
+    expect(JSON.parse(await tool(e, testSecrets.MCP_AUTH_TOKEN, "cancel_run", { ...read, project_slug: project }))).toMatchObject({ state: "cancelled" });
+  });
+
+  it("creates nothing while the orchestrator is not configured", async () => {
+    for (const missing of [{ ORCHESTRATOR_AUTH_TOKEN: undefined }, { ORCHESTRATOR_AUTH_TOKEN: testSecrets.MCP_AUTH_TOKEN }, { ORCHESTRATOR_AUTH_TOKEN: CLAUDE }, { ORCHESTRATOR_URL: "http://orchestrator.test" }]) {
+      expect(await tool(mcpEnv(missing), CLAUDE, "start_run", args())).toMatch(/^not_configured:/);
+    }
+    expect(await findRun(env.DB, key())).toBeNull();
+  });
+
+  it("accepts only the orchestrator token on its routes, and that token nowhere else", async () => {
+    const e = mcpEnv();
+    await start(e);
+    for (const bearer of [null, testSecrets.MCP_AUTH_TOKEN, CLAUDE, READER, OUTBOUND]) {
+      expect((await send(e, "/v3/orchestrator/checkpoint", bearer, scope())).status).toBe(401);
+    }
+    expect((await send(e, "/mcp", ORCHESTRATOR, { jsonrpc: "2.0", id: 1, method: "tools/list" })).status).toBe(401);
+    expect((await send(e, "/superai/status", ORCHESTRATOR, {})).status).toBe(401);
+  });
+
+  it.each([undefined, "short", CLAUDE, OUTBOUND, testSecrets.MCP_AUTH_TOKEN, testSecrets.GITHUB_WEBHOOK_SECRET])("closes the routes when the token is missing, short or reused", async (token) => {
+    const e = mcpEnv({ V3_ORCHESTRATOR_TOKEN: token });
+    const response = await send(e, "/v3/orchestrator/checkpoint", token ?? ORCHESTRATOR, scope());
+    expect(response.status).toBe(500);
+    expect(await response.json()).toMatchObject({ error: "auth_not_configured" });
+  });
+
+  it("answers the same 404 for a finished and an unknown run, and validates the request", async () => {
+    const e = mcpEnv();
+    await start(e);
+    await cancelRun(e, key(), null);
+    const answers = await Promise.all(["run-1", "unknown"].flatMap((runId) => [
+      send(e, "/v3/orchestrator/checkpoint", ORCHESTRATOR, scope(runId)),
+      send(e, "/v3/orchestrator/resume", ORCHESTRATOR, { ...scope(runId), checkpointId: "admitted" }),
+    ]));
+    for (const response of answers) {
+      expect(response.status).toBe(404);
+      expect(await response.json()).toEqual({ success: false, data: null, error: "not_found" });
+    }
+    expect((await send(e, "/v3/orchestrator/resume", ORCHESTRATOR, scope())).status).toBe(400);
+    expect((await send(e, "/v3/orchestrator/checkpoint", ORCHESTRATOR, "{")).status).toBe(400);
+    expect((await send(e, "/v3/orchestrator/checkpoint", ORCHESTRATOR, "x".repeat(70_000))).status).toBe(413);
+    expect((await send(e, "/v3/orchestrator/start", ORCHESTRATOR, scope())).status).toBe(404);
+    expect((await send(e, "/v3/orchestrator/checkpoint", ORCHESTRATOR, null, "GET")).status).toBe(405);
+  });
+});

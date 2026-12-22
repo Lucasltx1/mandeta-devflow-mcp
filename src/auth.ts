@@ -30,7 +30,7 @@ export interface AuthOptions {
   readonly fetcher?: typeof fetch;
 }
 
-type AuthEnv = Pick<AppEnv, "ALLOWED_USER_EMAIL" | "CF_ACCESS_TEAM_DOMAIN" | "CF_ACCESS_AUD" | "MCP_AUTH_TOKEN" | "MCP_READ_ONLY_TOKEN" | "MCP_AGENT_TOKENS">;
+type AuthEnv = Pick<AppEnv, "ALLOWED_USER_EMAIL" | "CF_ACCESS_TEAM_DOMAIN" | "CF_ACCESS_AUD" | "MCP_AUTH_TOKEN" | "MCP_READ_ONLY_TOKEN" | "MCP_AGENT_TOKENS" | "V3_ORCHESTRATOR_TOKEN">;
 
 export const ACCESS_JWT_HEADER = "Cf-Access-Jwt-Assertion";
 const CLOCK_SKEW_SEC = 60;
@@ -319,7 +319,7 @@ interface BearerSecrets {
 }
 
 /**
- * Every bearer value that is set (operator, read-only, agents), so free text can be checked for a
+ * Every bearer value that is set (operator, read-only, agents, orchestrator), so free text can be checked for a
  * pasted token. Unlike loadBearerSecrets it never throws: an Access-only install (no
  * MCP_AUTH_TOKEN) or a malformed MCP_AGENT_TOKENS must not break operator calls authenticated
  * another way. Callers must never log or echo the values.
@@ -328,7 +328,7 @@ export function configuredBearers(env: AuthEnv): readonly string[] {
   // Only values that could ever authenticate (requireSecret / parseAgentTokens rules): a blank or
   // short entry would otherwise refuse every reason containing a space or a short word.
   const usable = (value: unknown): value is string => typeof value === "string" && value.length >= MIN_SECRET_LENGTH && !/\s/.test(value);
-  const found = [env.MCP_AUTH_TOKEN, env.MCP_READ_ONLY_TOKEN].filter(usable);
+  const found = [env.MCP_AUTH_TOKEN, env.MCP_READ_ONLY_TOKEN, env.V3_ORCHESTRATOR_TOKEN].filter(usable);
   if (typeof env.MCP_AGENT_TOKENS === "string") {
     try {
       const parsed: unknown = JSON.parse(env.MCP_AGENT_TOKENS);
@@ -340,6 +340,12 @@ export function configuredBearers(env: AuthEnv): readonly string[] {
     }
   }
   return found;
+}
+
+/** True when the value of `name` is also another variable, secret or agent token of this Worker. */
+export function isReusedSecret(env: AuthEnv, name: string): boolean {
+  const { [name]: value, ...others } = env as Readonly<Record<string, unknown>>;
+  return Object.values(others).includes(value) || (typeof value === "string" && configuredBearers(others as AuthEnv).includes(value));
 }
 
 /** Loads every bearer secret and fails closed unless all of them are distinct. */

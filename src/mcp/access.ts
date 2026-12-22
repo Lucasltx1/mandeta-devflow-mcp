@@ -162,7 +162,7 @@ export function resolveArtifactProject(
   const { agentGrants } = readRoutingConfig(env);
   const grant = Object.hasOwn(agentGrants, family) ? agentGrants[family] : undefined;
   if (!grant || (requestedProject !== undefined && requestedProject !== grant.projectId)) {
-    throw new ServiceError("forbidden", "Artifact collection is outside this credential's project scope");
+    throw new ServiceError("forbidden", "Artifacts and runs are outside this credential's project scope");
   }
   return grant.projectId;
 }

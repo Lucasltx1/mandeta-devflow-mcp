@@ -41,8 +41,8 @@
 
   // super-ai 24/7 cycle (src/superai/cycle.ts SUPER_AI_CRON must match). Optional fallback provider
   // keys go through `wrangler secret put GROQ_API_KEY` / `OPENROUTER_API_KEY`, never this file.
-  // The hourly one is the artifact maintenance (src/services/artifact-maintenance.ts must match).
-  "triggers": { "crons": ["*/30 * * * *", "17 * * * *"] },
+  // The other one is the V3 maintenance (V3_MAINTENANCE_CRON in src/services/artifact-maintenance.ts must match).
+  "triggers": { "crons": ["*/30 * * * *", "7,17,37 * * * *"] },
 
   // Create once: npx wrangler queues create mandeta-devflow-index-queue
   "queues": {

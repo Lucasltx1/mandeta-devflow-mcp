@@ -6,8 +6,8 @@
 
 ## Decisão
 
-1. **Retomada automática:** um Cron Trigger próprio (`17 * * * *`) executa `maintainArtifacts`. Cada execução resolve até 10 gravações incertas com mais de 1 hora e libera até 100 versões já excluídas ou substituídas. O que sobrar fica para a hora seguinte. A liberação é registrada no D1 a cada 25 versões, para que uma execução cortada pelo limite de CPU do plano Free (10 ms por cron) ainda avance.
-2. **Cron separado:** cada disparo é uma invocação com seu próprio limite de 50 consultas D1 do plano Free. Assim, a manutenção não disputa consultas com o ciclo do super-ai.
+1. **Retomada automática:** o Cron Trigger `7,17,37 * * * *` executa `maintainArtifacts` no minuto 17. Os outros dois minutos são da retomada dos runs (ADR-006). Cada execução resolve até 10 gravações incertas com mais de 1 hora e libera até 100 versões já excluídas ou substituídas. O que sobrar fica para a hora seguinte. A liberação é registrada no D1 a cada 25 versões, para que uma execução cortada pelo limite de CPU do plano Free (10 ms por cron) ainda avance.
+2. **Cron separado:** cada disparo é uma invocação com seu próprio limite de 50 consultas D1 do plano Free. Assim, a manutenção não disputa consultas com o ciclo do super-ai nem com os runs.
 3. **Uma execução por vez:** a tabela `job_leases` guarda uma reserva de 20 minutos, mais que os 15 minutos que um cron pode durar. Se a execução morrer, a reserva vence antes da próxima hora.
 4. **Exclusão manual só do operador:** `manage_artifacts` exige projeto, run e `confirm=true`. Credenciais de agente e de leitura não têm acesso.
 5. **Retenção por idade desligada por padrão:** excluir não tem volta, então nenhum artefato ativo sai por idade sem configuração. Com `V3_ARTIFACT_RETENTION_DAYS` (1 a 3650), cada execução retira até 100 artefatos gravados há mais tempo que o prazo, contado da gravação da versão ativa. Um valor inválido interrompe a manutenção com erro, em vez de assumir um prazo. Defina a variável em `vars` no `wrangler.jsonc`, por PR: se for criada no painel, o próximo deploy a remove e a retenção desliga.

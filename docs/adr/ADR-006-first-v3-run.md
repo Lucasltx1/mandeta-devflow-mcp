@@ -225,6 +225,15 @@ As páginas consultadas do Render não informam um tempo máximo de resposta HTT
 - CPU por etapa no Worker implantado, contra os 10 ms do plano gratuito.
 - Total de consultas D1 do cron somando o ciclo do SuperAI, a vigilância diária (tarefa 2) e a manutenção de artefatos (tarefa 4).
 
+## Decisões da implementação no Worker (tarefa 7)
+
+- **Cron:** a retomada roda nos minutos 7 e 37, no mesmo Cron Trigger da manutenção de artefatos (`7,17,37 * * * *`). Cada disparo é uma invocação própria, com 50 consultas D1 só para ele, e não ocupa mais um dos 5 crons do plano Free.
+- **Redirecionamentos:** a entrega usa `redirect: "manual"` e recusa o 3xx. O runtime dos Workers rejeita `"error"`.
+- **Valor lançado:** a linha do run guarda o valor oficial, lançado no mesmo `UPDATE` que toma a etapa. Uma cópia vai para `v3_budget_runs` antes de chamar o modelo, e a liquidação usa o valor do run.
+- **Identificadores do registro:** provedor `workers-ai`, modelo `granite-4.0-h-micro`, agente com a capacidade `text-generation`.
+- **Texto vazio** conta como falha de geração.
+- **Ainda não conferido:** CPU por etapa, resposta real do modelo pelo binding e o tempo para acordar o Render. Dependem do primeiro run em produção.
+
 ## Alternativas rejeitadas
 
 - **O Worker conduzir tudo pelo cron.** Dispensaria o orchestrator, mas contraria o ADR-001, não prova a integração e avança só a cada 30 minutos.

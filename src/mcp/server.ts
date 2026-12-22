@@ -21,6 +21,8 @@ import { parseTargetName } from "../indexing/targets";
 import { logger } from "../logger";
 import { MAX_DISCOVERY_LIMIT, TRUST_LEVELS } from "../services/agent-registry";
 import { remainingBudget } from "../services/run-budget";
+import { deliverRun, deliveryTarget, START_DELIVERY_TIMEOUT_MS } from "../services/run-delivery";
+import { cancelRun, RUN_CAPABILITY, runStatus, startRun } from "../services/runs";
 import { AgentRouter } from "../services/agent-router";
 import { createArtifactStore } from "../services/artifacts";
 import { executeCommand } from "../services/command-interpreter";
@@ -58,6 +60,8 @@ export interface McpDeps {
   readonly env: AppEnv;
   readonly coord: workflow.CoordinatorApi;
   readonly readOnly?: boolean;
+  /** Keeps work running after the response (ExecutionContext.waitUntil). */
+  readonly waitUntil?: (work: Promise<unknown>) => void;
   /** Agent family of an agent-bound credential; undefined for operator credentials. */
   readonly agent?: string;
 }
@@ -291,7 +295,7 @@ async function manageArtifacts(
   return { ...target, ...(deletes ? await store.delete(scope, artifactId) : await store.reconcile(scope, artifactId)) };
 }
 
-export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpDeps): McpServer {
+export function buildMcpServer({ env, coord, readOnly, waitUntil, agent: boundAgent }: McpDeps): McpServer {
   const server = new McpServer({ name: MCP_SERVER_NAME, version: MCP_SERVER_VERSION }, {
     instructions: `Ao delegar uma análise curta a um especialista DevFlow, use run_specialist_local se o cliente oferecer essa ferramenta. Sem executor local, route_specialist informa a rota com base nas famílias disponíveis. Se a rota for native, use a delegação do próprio cliente. Não envie o conteúdo da análise a route_specialist. Antes de agir num projeto devflow, carregue a skill ${PROTOCOL_SKILL} com get_skill; get_context_pack e list_skills listam as skills ACTIVE.`,
   });
@@ -717,6 +721,51 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
       await route.finish("cancelled");
       const { agentId, runtimeId, workerId, providerId, modelId } = route.agent.profile;
       return { status: "selected", projectId, agentId, runtimeId, workerId, providerId, modelId, estimate: route.estimate };
+    }),
+  );
+  // V3 runs (docs/adr/ADR-006-first-v3-run.md). The agent's project comes from its grant.
+  tools.registerTool(
+    "start_run",
+    {
+      description: "Inicia um run V3: um modelo escreve um documento a partir de uma tarefa do DevFlow, gravado como artefato 'output'. Desligado até o operador ativar V3_RUNS_ENABLED. taskId é o número da tarefa; agentId, runtimeId e workerId são os do registro. Repetir com o mesmo requestId continua o mesmo run. Acompanhe com run_status e liste o resultado com collect_artifacts.",
+      inputSchema: ExecutionGatewaySchemas.start.request.omit({ projectId: true }).extend({ project_slug: project.optional() }),
+      annotations: WRITE,
+    },
+    ({ project_slug, ...request }) => run(async () => {
+      const context = resolveRoutingContext(env, boundAgent, project_slug, [RUN_CAPABILITY]);
+      const { slug: projectId } = await workflow.getProject(env, context.permissions.projectId);
+      deliveryTarget(env); // Refuses before creating a run that nobody could advance.
+      const { status, deliver } = await startRun(env, { ...request, projectId }, { context, startedBy: boundAgent ?? null });
+      if (deliver !== null) {
+        const delivery = deliverRun(env, deliver, START_DELIVERY_TIMEOUT_MS);
+        if (waitUntil === undefined) await delivery;
+        else waitUntil(delivery);
+      }
+      return status;
+    }),
+  );
+  tools.registerTool(
+    "run_status",
+    {
+      description: "Estado de um run V3: queued, running, checkpointed, succeeded, failed ou cancelled.",
+      inputSchema: ExecutionGatewaySchemas.status.request.omit({ projectId: true }).extend({ project_slug: project.optional() }),
+      annotations: READ,
+    },
+    ({ project_slug, runId }) => run(async () => {
+      const { slug: projectId } = await workflow.getProject(env, resolveArtifactProject(env, boundAgent, project_slug));
+      return runStatus(env, { projectId, runId });
+    }),
+  );
+  tools.registerTool(
+    "cancel_run",
+    {
+      description: "Cancela um run V3. Com uma etapa em andamento, vale quando ela terminar; depois que o resultado foi decidido, não muda nada. Um agente cancela só os runs que a própria família iniciou.",
+      inputSchema: ExecutionGatewaySchemas.cancel.request.omit({ projectId: true }).extend({ project_slug: project.optional() }),
+      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+    },
+    ({ project_slug, runId }) => run(async () => {
+      const { slug: projectId } = await workflow.getProject(env, resolveArtifactProject(env, boundAgent, project_slug));
+      return cancelRun(env, { projectId, runId }, boundAgent ?? null);
     }),
   );
   // Artifact metadata is scoped to an agent grant or the operator. The status-only

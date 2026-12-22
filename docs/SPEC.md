@@ -81,7 +81,7 @@ Estado transacional no **Durable Object (`AgentCoordinatorDO`)**:
 - `ALL /mcp` (autenticado via `Authorization: Bearer <MCP_AUTH_TOKEN>`): expõe as ferramentas MCP e Prompts:
   - Linguagem Padrão: `command` (roteador em linguagem natural) + MCP Prompts (`resumo-projeto`, `executar-pedido`, `redistribuir-ia`, `handoff-subagente`, `buscar-contexto`)
   - Fluxo: `create_project`, `project_status`, `claim_task`, `heartbeat_task`, `handoff_task`, `complete_task`, `update_task`, `review_task`, `split_task`
-  - Coordenação & Contexto: `acquire_file_lock`, `release_file_lock`, `set_agent_quota`, `set_agent_tier`, `agent_stats`, `rebalance_tasks`, `get_context_pack`, `list_operator_actions`, `manage_artifacts`
+  - Coordenação & Contexto: `acquire_file_lock`, `release_file_lock`, `set_agent_quota`, `set_agent_tier`, `agent_stats`, `rebalance_tasks`, `get_context_pack`, `list_operator_actions`, `manage_artifacts`, `start_run`, `run_status`, `cancel_run`
   - Memória: `save_memory`, `query_memory`
   - GitHub & Vectorize: `semantic_search`, `get_tree`, `get_file`, `search_code`, `recent_commits`, `list_pull_requests`, `get_pr_diff`, `trigger_reindex` (`target`: `active`|`next`, backfill de memórias com `memory_after_id`), `index_status`, `vector_eval`
   - Escrita GitHub: `create_branch`, `commit_files`, `open_pull_request`, `comment_pr`
