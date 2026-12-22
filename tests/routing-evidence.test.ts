@@ -3,9 +3,19 @@ import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { configureAgentProfile, pollExecutor, rebalanceTasks, recommendAgents, setAgentQuota, type AgentRecommendation } from "../src/services/rebalancer";
 import { recoverExpiredLeases } from "../src/services/lease-recovery";
+import { reviewTask, type PullRequestPort } from "../src/services/review";
 import * as wf from "../src/services/workflow";
 import { harness } from "./fakes";
 import { uniqueSlug } from "./helpers";
+
+const noPulls: PullRequestPort = {
+  getPullRequestHead: async () => {
+    throw new Error("no PR expected");
+  },
+  commentPr: async () => {
+    throw new Error("no PR expected");
+  },
+};
 
 const IDLE = "aaa-idle";
 const LIVE = "zzz-live";
@@ -67,6 +77,28 @@ describe("routing by evidence", () => {
     await antigravityWithHistory();
     await setAgentQuota(env, { agent_id: "antigravity", quota_status: "exhausted" });
     expect(await docsRanking()).toEqual([IDLE]);
+  });
+
+  it("does not count work waiting for review as load, until changes are requested", async () => {
+    const project_slug = uniqueSlug("review-load");
+    await wf.createProject(env, { slug: project_slug, name: "Load", tasks: [{ title: "T", assignee: "codex" }] });
+    const openTasks = async () =>
+      ((await recommendAgents(env, { capability: "build", weight: "heavy", limit: 10 })) as AgentRecommendation[]).find((r) => r.agentId === "codex")?.openTasks ?? 0;
+    const setStatus = (status: string) =>
+      env.DB.prepare("UPDATE tasks SET status = ?2 WHERE project_id = (SELECT id FROM projects WHERE slug = ?1)").bind(project_slug, status).run();
+    await setStatus("COMPLETE");
+    const others = await openTasks();
+
+    const added: Record<string, number> = {};
+    for (const status of ["PENDING", "IN_PROGRESS", "BLOCKED", "REVIEW"]) {
+      await setStatus(status);
+      added[status] = (await openTasks()) - others;
+    }
+    expect(added).toEqual({ PENDING: 1, IN_PROGRESS: 1, BLOCKED: 1, REVIEW: 0 });
+
+    const h = harness();
+    await reviewTask(h.env, noPulls, { project_slug, task: 1, agent: "claude", verdict: "CHANGES_REQUESTED", feedback: "Add the test." });
+    expect((await openTasks()) - others).toBe(1);
   });
 
   it("rebalances to a family with completed work", async () => {
