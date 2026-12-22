@@ -71,6 +71,7 @@ Tabelas no **Cloudflare D1** (`migrations/0001_init.sql`):
 - `indexed_files_next` (`migrations/0003_indexed_files_next.sql`): mesma forma, controle do índice candidato (`VECTORIZE_NEXT`); copiado para `indexed_files` no PR de promoção.
 - `sync_runs`: `id`, `trigger` (`manual|webhook`), `commit_sha`, `status` (`queued|running|done|error`), `files_total`, `files_processed`, `error_message`, `started_at`, `finished_at`.
 - `operator_actions` (`migrations/0021_operator_actions.sql`): `id`, `project_id` (opcional), `task_seq` (opcional), `tool`, `acting_agent`, `recorded_by` (`operator`), `reason`, `succeeded` (nulo = desfecho desconhecido, ex.: o Worker parou), `created_at`; chamadas de credencial de operador com `on_behalf`. Excluir um projeto mantém as linhas (`ON DELETE SET NULL`).
+- `operator_notices` (`migrations/0028_operator_notices.sql`): `kind` (PK), `message`, `opened_at`, `updated_at`, `resolved_at` (nulo = em aberto); avisos ao operador abertos e encerrados pelas verificações agendadas, uma linha por tipo. `list_operator_actions` os devolve em `notices`.
 
 Estado transacional no **Durable Object (`AgentCoordinatorDO`)**:
 - `file_locks` (SQLite interno do DO): `path` (PK), `holder_agent`, `task_id`, `expires_at`.

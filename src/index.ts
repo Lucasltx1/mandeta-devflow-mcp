@@ -14,8 +14,9 @@ import { logger } from "./logger";
 import { handleMcpRequest } from "./mcp/server";
 import { enforceRateLimit } from "./rate-limit";
 import { ARTIFACT_MAINTENANCE_CRON, maintainArtifacts } from "./services/artifact-maintenance";
+import { isWatchTime, watchOrchestrator } from "./services/orchestrator-watch";
 import type { CoordinatorApi } from "./services/workflow";
-import { handleScheduled } from "./superai/cycle";
+import { handleScheduled, SUPER_AI_CRON } from "./superai/cycle";
 import { githubSkillProposer } from "./superai/learning-drafts";
 import { handleSuperAiRoute } from "./superai/routes";
 
@@ -103,12 +104,14 @@ export default {
     await handleIndexBatch(batch, env);
   },
 
-  /** Cron Triggers (wrangler.jsonc `triggers.crons`): hourly artifact maintenance and the 24/7 super-ai cycle. */
+  /** Cron Triggers (wrangler.jsonc `triggers.crons`): hourly artifact maintenance, the daily orchestrator check and the 24/7 super-ai cycle. */
   async scheduled(controller, env, ctx): Promise<void> {
     if (controller.cron === ARTIFACT_MAINTENANCE_CRON) {
       ctx.waitUntil(maintainArtifacts(env).then(() => undefined));
       return;
     }
+    // Apart from the cycle: neither waits for the other nor hides its failure.
+    if (controller.cron === SUPER_AI_CRON && isWatchTime(controller.scheduledTime)) ctx.waitUntil(watchOrchestrator(env).then(() => undefined));
     ctx.waitUntil(handleScheduled(controller.cron, { env, proposeSkill: githubSkillProposer(env), healthGitHub: () => new GitHubClient(env) }).then(() => undefined));
   },
 } satisfies ExportedHandler<AppEnv>;

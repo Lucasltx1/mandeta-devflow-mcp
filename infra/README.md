@@ -53,6 +53,32 @@ Free web services spin down after 15 minutes without inbound traffic.
 Allow about a minute for the first request after idle.
 [Render Free limits](https://render.com/docs/free)
 
+## Daily check
+
+The Worker calls `GET /status` once per UTC day, at 09:00, from its 30-minute cron
+(`src/services/orchestrator-watch.ts`). `ORCHESTRATOR_URL` is a variable in the
+Worker configuration. The check stays off, with an `orchestrator.watch.disabled`
+log line, until the Worker has the same bearer token as Render. Paste it at the prompt:
+
+```bash
+npx wrangler secret put ORCHESTRATOR_AUTH_TOKEN
+```
+
+Notices appear under `notices` in the operator tool `list_operator_actions`.
+Each one is updated while the condition lasts and gets `resolvedAt` at the
+first daily check that finds it gone.
+
+| Notice | Meaning | What to check |
+|---|---|---|
+| `orchestrator_unavailable` | No valid answer after up to 5 attempts, or the token was refused | Open `/health`. If it fails, read the deploy and logs in Render. In both cases look for a paused project in the Supabase dashboard and resume it as described above. If the token was refused, store the same value in Render and in the Worker |
+| `orchestrator_sweep_failed` | The latest retention sweep failed, entirely or for some threads | Find the retention error in the Render logs. A restart runs a new sweep |
+| `orchestrator_database_size` | The database is above 80% of the 500 MB of the Free plan | Compare `checkpoint_schema_size_bytes` with the total from `/status`, then review the retention period before the limit is reached |
+
+The other two notices keep their state while the service is unavailable. The
+sweep notice also keeps it when the first sweep after a cold start has not
+finished within the attempts. The check queries the database, which counts as
+activity, but it does not guarantee that Supabase keeps the project running.
+
 ## Rollback
 
 In Render, open the service's **Deploys** page and choose **Rollback** next
