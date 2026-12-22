@@ -727,7 +727,7 @@ export function buildMcpServer({ env, coord, readOnly, waitUntil, agent: boundAg
   tools.registerTool(
     "start_run",
     {
-      description: "Inicia um run V3: um modelo escreve um documento a partir de uma tarefa do DevFlow, gravado como artefato 'output'. Desligado até o operador ativar V3_RUNS_ENABLED. taskId é o número da tarefa; agentId, runtimeId e workerId são os do registro. Repetir com o mesmo requestId continua o mesmo run. Acompanhe com run_status e liste o resultado com collect_artifacts.",
+      description: "Inicia um run V3: um modelo escreve um documento a partir de uma tarefa do DevFlow, gravado como artefato 'output'. Só inicia com V3_RUNS_ENABLED ligado pelo operador. taskId é o número da tarefa; agentId, runtimeId e workerId são os do registro. Repetir com o mesmo requestId continua o mesmo run. Acompanhe com run_status e liste o resultado com collect_artifacts.",
       inputSchema: ExecutionGatewaySchemas.start.request.omit({ projectId: true }).extend({ project_slug: project.optional() }),
       annotations: WRITE,
     },
