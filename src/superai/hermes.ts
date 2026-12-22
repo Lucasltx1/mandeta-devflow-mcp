@@ -150,7 +150,7 @@ export function parseMaterial(value: unknown): MaterialItem[] {
 }
 
 /** Longest query the memory search accepts (MAX_QUERY_CHARS in indexing/search.ts). */
-const MAX_CONTEXT_QUERY_CHARS = 2_000;
+const MAX_MEMORY_QUERY_CHARS = 2_000;
 /** Tag, attributes and newlines around one material block in buildPrompt (rounded up). */
 const MATERIAL_BLOCK_OVERHEAD = 100;
 /**
@@ -322,7 +322,7 @@ function hasCredential(learning: Learning): boolean {
 
 async function isDuplicate(env: MemoryEnv, slug: string, learning: Learning): Promise<boolean> {
   if (await hasOpenDraft(env.DB, slug, "memory", learning.title)) return true;
-  const hits = await queryMemory(env, { project_slug: slug, query: `${learning.title}\n${learning.content}`, limit: 1 });
+  const hits = await queryMemory(env, { project_slug: slug, query: `${learning.title}\n${learning.content}`.slice(0, MAX_MEMORY_QUERY_CHARS), limit: 1 });
   return (hits[0]?.score ?? 0) >= DUPLICATE_SCORE;
 }
 
@@ -387,8 +387,8 @@ export async function runIdleLearning(deps: IdleLearningDeps, input: IdleLearnin
   let tokensUsed = 0;
   let provider: string | null = null;
   try {
-    // The memory search refuses queries over MAX_CONTEXT_QUERY_CHARS; many long titles must not fail the cycle.
-    const query = material.map((m) => m.title).join("\n").slice(0, MAX_CONTEXT_QUERY_CHARS);
+    // The memory search refuses queries over MAX_MEMORY_QUERY_CHARS; many long titles must not fail the cycle.
+    const query = material.map((m) => m.title).join("\n").slice(0, MAX_MEMORY_QUERY_CHARS);
     const recentTitles = await listRecentDraftTitles(db, slug, "memory", now() - RECENT_DRAFTS_WINDOW_MS, MAX_RECENT_DRAFTS);
     const memories = compactContext(await queryMemory(deps.env, { project_slug: slug, query, limit: MAX_CONTEXT_MEMORIES }));
     const context = knownContext(memories, recentTitles);

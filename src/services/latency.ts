@@ -31,14 +31,18 @@ function median(values: readonly number[]): number {
   return sorted.length % 2 === 1 ? upper : Math.round(((sorted[middle - 1] ?? 0) + upper) / 2);
 }
 
-/** Records the run of the UPDATE that precedes it in the same batch; nothing if that write matched no task. */
+/**
+ * Records a delivery. Runs in the same batch as the UPDATE that finishes the task and before it, while
+ * the lease is still on the row: time without a live lease is not work time.
+ */
 export function recordRunStatement(db: D1Database, taskId: number, agent: string, now: number): D1PreparedStatement {
   return db
     .prepare(
       `INSERT INTO task_runs (task_id, agent_family, weight, started_at, finished_at)
-       SELECT id, ?2, weight, claimed_at, max(claimed_at, ?3) FROM tasks WHERE id = ?1 AND claimed_at IS NOT NULL AND changes() > 0`,
+       SELECT id, ?2, weight, claimed_at, max(claimed_at, ?3) FROM tasks
+        WHERE id = ?1 AND status = 'IN_PROGRESS' AND claimed_by = ?4 AND claimed_at IS NOT NULL AND lease_expires_at > ?3`,
     )
-    .bind(taskId, agentFamily(agent), now);
+    .bind(taskId, agentFamily(agent), now, agent);
 }
 
 export async function workTimes(db: D1Database): Promise<Map<string, FamilyWorkTime>> {

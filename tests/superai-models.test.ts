@@ -292,3 +292,9 @@ describe("super-ai config", () => {
     expect(() => requireProviderKey({ GROQ_API_KEY: FAKE_KEY }, "openrouter")).toThrow(/OPENROUTER_API_KEY is not set/);
   });
 });
+
+describe("https URLs the database also accepts", () => {
+  it.each(["https:example.com", "https:/example.com/feed"])("refuses %s, which the CHECK constraint rejects", (url) => {
+    expect(() => parseExternalSource({ name: "Feed", url, kind: "rss" })).toThrow(/https/);
+  });
+});

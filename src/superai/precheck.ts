@@ -183,7 +183,11 @@ async function conditionalGet(fetcher: Fetcher, url: string, etag: string | null
       await response.body?.cancel();
       const location = response.headers.get("location");
       if (location === null) throw new SourceFetchError("redirect without location");
-      current = new URL(location, current).toString();
+      try {
+        current = new URL(location, current).toString();
+      } catch {
+        throw new SourceFetchError("redirect to a malformed url");
+      }
       continue;
     }
     return response;

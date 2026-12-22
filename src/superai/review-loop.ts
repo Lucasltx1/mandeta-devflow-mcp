@@ -39,7 +39,12 @@ export interface SubmitReviewInput {
   readonly loopId: unknown;
   readonly reviewer: unknown;
   readonly verdict: unknown;
+  /** The loop's `round` when the reviewer read the material; a verdict on an older round is refused. */
+  readonly round: unknown;
 }
+
+/** Writes that belong to the verdict, in the same transaction; each must be conditional on changes() > 0. */
+export type VerdictWrites = (outcome: { readonly round: number; readonly status: ReviewLoop["status"] }) => D1PreparedStatement[];
 
 async function requireRegistered(db: D1Database, agent: string, field: string): Promise<void> {
   const row = await db.prepare("SELECT 1 FROM agent_profiles WHERE agent_id = ?1").bind(agentFamily(agent)).first();
@@ -98,13 +103,17 @@ export function nextStatus(verdict: ReviewVerdict, round: number, maxRounds: num
  * Throws forbidden for a same-family reviewer, conflict when the loop is closed or another verdict
  * for the same round landed first.
  */
-export async function submitReview(db: D1Database, input: SubmitReviewInput, logger?: Logger): Promise<ReviewLoop> {
+export async function submitReview(db: D1Database, input: SubmitReviewInput, logger?: Logger, writes?: VerdictWrites): Promise<ReviewLoop> {
   const loopId = reqInt(input.loopId, "loopId", 1, Number.MAX_SAFE_INTEGER);
   const reviewer = validAgentId(input.reviewer, "reviewer");
   const verdict = oneOf(input.verdict, "verdict", REVIEW_VERDICTS);
+  const seenRound = reqInt(input.round, "round", 0, MAX_REVIEW_ROUNDS);
   const loop = await loadLoop(db, loopId);
 
   if (loop.status !== "pending") throw new ServiceError("conflict", `review loop ${loopId} is already ${loop.status}`);
+  if (seenRound !== loop.round) {
+    throw new ServiceError("conflict", `review loop ${loopId} moved from round ${seenRound} to ${loop.round}; read the draft again`);
+  }
   if (loop.authorAgent === null) {
     throw new ServiceError("conflict", `review loop ${loopId} has no recorded author; open a new loop`);
   }
@@ -120,16 +129,17 @@ export async function submitReview(db: D1Database, input: SubmitReviewInput, log
   const round = loop.round + 1;
   const status = nextStatus(verdict, round, loop.maxRounds);
   const reviewers = loop.reviewers.includes(reviewer) ? loop.reviewers : [...loop.reviewers, reviewer];
-  const row = await db
+  const update = db
     .prepare(
       `UPDATE review_loops
        SET round = ?3, status = ?4, reviewers_json = ?5, updated_at = CAST(unixepoch('subsec') * 1000 AS INTEGER)
        WHERE id = ?1 AND status = 'pending' AND round = ?2
        RETURNING *`,
     )
-    .bind(loopId, loop.round, round, status, JSON.stringify(reviewers))
-    .first();
-  if (row === null) throw new ServiceError("conflict", `review loop ${loopId} changed concurrently; read it again`);
+    .bind(loopId, loop.round, round, status, JSON.stringify(reviewers));
+  const [updatedRows] = await db.batch<Record<string, unknown>>([update, ...(writes?.({ round, status }) ?? [])]);
+  const row = updatedRows?.results[0];
+  if (row === undefined) throw new ServiceError("conflict", `review loop ${loopId} changed concurrently; read it again`);
 
   const updated = reviewLoopFromRow(row);
   if (updated.status === "escalated") {

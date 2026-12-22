@@ -297,6 +297,8 @@ export interface PendingReview {
   readonly maxRounds: number;
   readonly reviewers: readonly string[];
   readonly draft: LearningDraft;
+  /** When this round opened (epoch ms). */
+  readonly waitingSince: number;
   /** Earlier verdicts and reasons, so the next reviewer can check they were addressed. */
   readonly feedback: readonly DraftFeedback[];
 }
@@ -311,13 +313,14 @@ export async function listPendingReviews(db: D1Database, options: { reviewer?: s
   const { results } = await db
     .prepare(
       `SELECT d.*, l.id AS loop_id, l.target_type, l.target_id, l.round, l.max_rounds, l.status AS loop_status,
-              l.reviewers_json, l.author_agent AS loop_author
+              l.reviewers_json, l.author_agent AS loop_author,
+              max(l.updated_at, d.updated_at) AS waiting_since
        FROM learning_drafts d JOIN review_loops l ON l.id = d.review_loop_id
        WHERE d.status = 'pending' AND d.awaiting_revision = 0 AND l.status = 'pending'
-       ORDER BY l.updated_at, l.id LIMIT ?1`,
+       ORDER BY waiting_since, l.id LIMIT ?1`,
     )
     .bind(MAX_LIST)
-    .all<DraftRow & Record<string, unknown>>();
+    .all<DraftRow & Record<string, unknown> & { waiting_since: number }>();
   const family = options.reviewer === undefined ? null : agentFamily(options.reviewer);
   const rows = results.filter((row) => family === null || agentFamily(row.author_agent) !== family).slice(0, limit);
   const pending: PendingReview[] = [];
@@ -330,7 +333,7 @@ export async function listPendingReviews(db: D1Database, options: { reviewer?: s
     });
     const feedback = loop.round === 0 ? [] : await listFeedback(db, row.id);
     pending.push(
-      Object.freeze({ loopId: loop.id as number, round: loop.round, maxRounds: loop.maxRounds, reviewers: loop.reviewers, draft: draftFromRow(row), feedback }),
+      Object.freeze({ loopId: loop.id as number, round: loop.round, maxRounds: loop.maxRounds, reviewers: loop.reviewers, draft: draftFromRow(row), waitingSince: row.waiting_since, feedback }),
     );
   }
   return pending;
@@ -519,6 +522,8 @@ export async function settleDrafts(deps: SettleDeps, limit = 20): Promise<{ prom
 
 export interface ReviewLearningInput {
   readonly loopId: unknown;
+  /** `round` from listPendingReviews: refuses a verdict on a version that is no longer the current one. */
+  readonly round: unknown;
   /** Authenticated reviewer identity (from the credential, never from a request body). */
   readonly reviewer: string;
   readonly verdict: unknown;
@@ -549,22 +554,21 @@ export async function reviewLearning(deps: SettleDeps, input: ReviewLearningInpu
   if (waiting?.awaiting_revision === 1) {
     throw new ServiceError("conflict", `learning draft ${draftId} is waiting for its author's revision`);
   }
-  const loop = await submitReview(db, { loopId: current.id, reviewer, verdict: input.verdict as ReviewVerdict }, deps.logger);
   const verdict = input.verdict as ReviewVerdict;
-  const statements = [
+  // One transaction with the round: a second reviewer never sees the new round before awaiting_revision.
+  const loop = await submitReview(db, { loopId: current.id, round: input.round, reviewer, verdict }, deps.logger, ({ round, status }) => [
     db
-      .prepare("INSERT INTO learning_draft_feedback (draft_id, round, reviewer, verdict, feedback) VALUES (?1, ?2, ?3, ?4, ?5)")
-      .bind(draftId, loop.round, reviewer, verdict, feedback),
-  ];
-  // Only a loop that stays open goes back to the author; an escalated one waits for the operator.
-  if (verdict === "changes_requested" && loop.status === "pending") {
-    statements.push(
-      db
-        .prepare("UPDATE learning_drafts SET awaiting_revision = 1, updated_at = ?2 WHERE id = ?1 AND status = 'pending'")
-        .bind(draftId, (deps.now ?? Date.now)()),
-    );
-  }
-  await db.batch(statements);
+      .prepare("INSERT INTO learning_draft_feedback (draft_id, round, reviewer, verdict, feedback) SELECT ?1, ?2, ?3, ?4, ?5 WHERE changes() > 0")
+      .bind(draftId, round, reviewer, verdict, feedback),
+    // Only a loop that stays open goes back to the author; an escalated one waits for the operator.
+    ...(verdict === "changes_requested" && status === "pending"
+      ? [
+          db
+            .prepare("UPDATE learning_drafts SET awaiting_revision = 1, updated_at = ?2 WHERE id = ?1 AND status = 'pending' AND changes() > 0")
+            .bind(draftId, (deps.now ?? Date.now)()),
+        ]
+      : []),
+  ]);
   try {
     return { loop, draftId, settle: await settleDraft(deps, loop) };
   } catch {

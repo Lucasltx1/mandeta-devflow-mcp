@@ -38,6 +38,8 @@ export class BudgetExceededError extends ServiceError {
 export interface Reservation {
   readonly agentId: string;
   readonly tokens: number;
+  /** The budget day it belongs to (its reset_at): a settlement after midnight must not touch the new day. */
+  readonly resetAt: number;
 }
 
 /**
@@ -92,12 +94,13 @@ export async function reserveTokens(
       .prepare(
         `UPDATE agent_budgets SET tokens_used_today = tokens_used_today + ?2
          WHERE agent_id = ?1 AND paused = 0 AND tokens_used_today + ?2 <= daily_token_limit
-         RETURNING agent_id`,
+         RETURNING reset_at`,
       )
       .bind(id, amount),
     db.prepare("SELECT paused FROM agent_budgets WHERE agent_id = ?1").bind(id),
   ]);
-  if ((results[2]?.results.length ?? 0) === 1) return Object.freeze({ agentId: id, tokens: amount });
+  const reserved = results[2]?.results[0] as { reset_at: number } | undefined;
+  if (reserved !== undefined) return Object.freeze({ agentId: id, tokens: amount, resetAt: reserved.reset_at });
   const paused = (results[3]?.results[0] as { paused?: unknown } | undefined)?.paused === 1;
   if (paused) throw new BudgetExceededError(id, "paused");
   // Marks the day as exhausted; only the caller that sets the mark reports the first exhaustion.
@@ -120,14 +123,15 @@ export async function budgetBlock(db: D1Database, agent: unknown, now: number, d
 
 /**
  * Replaces a reservation with what was really used (0 when no provider answered). Real usage may
- * exceed the reservation; it is still counted, so the next reservation sees the true total.
+ * exceed the reservation; it is still counted, so the next reservation sees the true total. Once the
+ * day of the reservation is over its usage was already reset, so there is nothing left to replace.
  */
 export async function settleReservation(db: D1Database, reservation: Reservation, usedTokens: number): Promise<void> {
   const used = reqInt(usedTokens, "usedTokens", 0, Number.MAX_SAFE_INTEGER);
   await db
     .prepare(
-      "UPDATE agent_budgets SET tokens_used_today = MAX(tokens_used_today - ?2 + ?3, 0) WHERE agent_id = ?1",
+      "UPDATE agent_budgets SET tokens_used_today = MAX(tokens_used_today - ?2 + ?3, 0) WHERE agent_id = ?1 AND reset_at = ?4",
     )
-    .bind(reservation.agentId, reservation.tokens, used)
+    .bind(reservation.agentId, reservation.tokens, used, reservation.resetAt)
     .run();
 }

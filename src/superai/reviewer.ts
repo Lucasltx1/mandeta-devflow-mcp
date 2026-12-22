@@ -128,7 +128,7 @@ export async function runLearningReview(deps: ReviewerDeps, reviewer = DEFAULT_R
     }
     const { verdict } = review;
     try {
-      const outcome = await reviewLearning(deps, { loopId: item.loopId, reviewer, verdict, feedback: review.reason });
+      const outcome = await reviewLearning(deps, { loopId: item.loopId, round: item.round, reviewer, verdict, feedback: review.reason });
       result.reviewed += 1;
       if (verdict === "approved") result.approved += 1;
       else result.changesRequested += 1;

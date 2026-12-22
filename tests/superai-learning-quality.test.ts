@@ -3,13 +3,13 @@ import { env as workerEnv } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import type { ChatRequest, Completer } from "../src/superai/hermes";
 import { buildPrompt, parseMaterial, parseReply } from "../src/superai/hermes";
-import { holdForReview, listPendingReviews, reviewLearning, withdrawDraft } from "../src/superai/learning-drafts";
+import { holdForReview, listPendingReviews, withdrawDraft } from "../src/superai/learning-drafts";
 import { LEARNING_RULES, TEAM_CONTEXT, isGenericTitle } from "../src/superai/quality";
 import { buildReviewPrompt } from "../src/superai/reviewer";
 import { buildRevisionPrompt, parseRevision, reviseDrafts, WITHDRAW } from "../src/superai/revision";
 import { buildSummaryPrompt } from "../src/superai/scout";
 import { harness } from "./fakes";
-import { seedProject, uniqueSlug } from "./helpers";
+import { reviewNow, seedProject, uniqueSlug } from "./helpers";
 
 const db = workerEnv.DB;
 const NOW = Date.UTC(2026, 11, 17, 18);
@@ -33,7 +33,7 @@ async function sentBack() {
     title: `Vectorize news ${uniqueSlug("t")}`,
     payload: { category: "convention", content: "Vectorize added range queries.", tags: ["idle-learning"] },
   });
-  await reviewLearning({ env: h.env }, { loopId: held.loopId, reviewer, verdict: "changes_requested", feedback: "No action for the team." });
+  await reviewNow({ env: h.env }, { loopId: held.loopId, reviewer, verdict: "changes_requested", feedback: "No action for the team." });
   return { env: h.env, author, ...held };
 }
 

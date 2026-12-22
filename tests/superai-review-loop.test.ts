@@ -7,9 +7,8 @@ import {
   listEscalated,
   nextStatus,
   openReviewLoop,
-  submitReview,
 } from "../src/superai/review-loop";
-import { uniqueSlug } from "./helpers";
+import { submitNow, uniqueSlug } from "./helpers";
 
 const db = env.DB;
 
@@ -71,7 +70,7 @@ describe("openReviewLoop", () => {
     const { author, reviewerA, loop } = await setup();
     const again = { targetType: loop.targetType, targetId: loop.targetId, authorAgent: author };
     await expect(openReviewLoop(db, again)).rejects.toMatchObject({ code: "conflict" });
-    await submitReview(db, { loopId: loop.id, reviewer: reviewerA, verdict: "approved" });
+    await submitNow(db, { loopId: loop.id, reviewer: reviewerA, verdict: "approved" });
     expect((await openReviewLoop(db, again)).status).toBe("pending");
   });
 
@@ -89,17 +88,17 @@ describe("openReviewLoop", () => {
 describe("submitReview", () => {
   it("closes as approved on an approving verdict", async () => {
     const { reviewerA, loop } = await setup();
-    const updated = await submitReview(db, { loopId: loop.id, reviewer: reviewerA, verdict: "approved" });
+    const updated = await submitNow(db, { loopId: loop.id, reviewer: reviewerA, verdict: "approved" });
     expect(updated).toMatchObject({ status: "approved", round: 1, reviewers: [reviewerA] });
   });
 
   it("escalates to the operator after 3 rounds of requested changes and logs it", async () => {
     const { reviewerA, reviewerB, loop } = await setup();
     const { logger, events } = recordingLogger();
-    await submitReview(db, { loopId: loop.id, reviewer: reviewerA, verdict: "changes_requested" }, logger);
-    await submitReview(db, { loopId: loop.id, reviewer: reviewerB, verdict: "changes_requested" }, logger);
+    await submitNow(db, { loopId: loop.id, reviewer: reviewerA, verdict: "changes_requested" }, logger);
+    await submitNow(db, { loopId: loop.id, reviewer: reviewerB, verdict: "changes_requested" }, logger);
     expect(events).toHaveLength(0);
-    const last = await submitReview(db, { loopId: loop.id, reviewer: reviewerA, verdict: "changes_requested" }, logger);
+    const last = await submitNow(db, { loopId: loop.id, reviewer: reviewerA, verdict: "changes_requested" }, logger);
     expect(last).toMatchObject({ status: "escalated", round: 3, reviewers: [reviewerA, reviewerB] });
     expect(events).toEqual([
       { level: "warn", event: "superai.review.escalated", fields: { loopId: loop.id, targetType: "skill", targetId: loop.targetId, rounds: 3 } },
@@ -109,21 +108,21 @@ describe("submitReview", () => {
 
   it("approves in the last round instead of escalating", async () => {
     const { reviewerA, loop } = await setup(2);
-    await submitReview(db, { loopId: loop.id, reviewer: reviewerA, verdict: "changes_requested" });
-    expect((await submitReview(db, { loopId: loop.id, reviewer: reviewerA, verdict: "approved" })).status).toBe("approved");
+    await submitNow(db, { loopId: loop.id, reviewer: reviewerA, verdict: "changes_requested" });
+    expect((await submitNow(db, { loopId: loop.id, reviewer: reviewerA, verdict: "approved" })).status).toBe("approved");
   });
 
   it("never accepts a verdict after the loop closed (circuit breaker)", async () => {
     const { reviewerA, loop } = await setup(1);
-    expect((await submitReview(db, { loopId: loop.id, reviewer: reviewerA, verdict: "changes_requested" })).status).toBe("escalated");
-    await expect(submitReview(db, { loopId: loop.id, reviewer: reviewerA, verdict: "approved" })).rejects.toMatchObject({ code: "conflict" });
+    expect((await submitNow(db, { loopId: loop.id, reviewer: reviewerA, verdict: "changes_requested" })).status).toBe("escalated");
+    await expect(submitNow(db, { loopId: loop.id, reviewer: reviewerA, verdict: "approved" })).rejects.toMatchObject({ code: "conflict" });
     expect((await getReviewLoop(db, loop.id)).round).toBe(1);
   });
 
   it("refuses a reviewer from the author's family, including subagents", async () => {
     const { author, loop } = await setup();
-    await expect(submitReview(db, { loopId: loop.id, reviewer: author, verdict: "approved" })).rejects.toMatchObject({ code: "forbidden" });
-    await expect(submitReview(db, { loopId: loop.id, reviewer: `${author}:tests`, verdict: "approved" })).rejects.toMatchObject({
+    await expect(submitNow(db, { loopId: loop.id, reviewer: author, verdict: "approved" })).rejects.toMatchObject({ code: "forbidden" });
+    await expect(submitNow(db, { loopId: loop.id, reviewer: `${author}:tests`, verdict: "approved" })).rejects.toMatchObject({
       code: "forbidden",
     });
     expect((await getReviewLoop(db, loop.id)).round).toBe(0);
@@ -131,33 +130,33 @@ describe("submitReview", () => {
 
   it("accepts a subagent of another registered family", async () => {
     const { reviewerA, loop } = await setup();
-    expect((await submitReview(db, { loopId: loop.id, reviewer: `${reviewerA}:review`, verdict: "approved" })).reviewers).toEqual([
+    expect((await submitNow(db, { loopId: loop.id, reviewer: `${reviewerA}:review`, verdict: "approved" })).reviewers).toEqual([
       `${reviewerA}:review`,
     ]);
   });
 
   it("refuses unregistered reviewers and unknown loops", async () => {
     const { loop } = await setup();
-    await expect(submitReview(db, { loopId: loop.id, reviewer: uniqueSlug("ghost"), verdict: "approved" })).rejects.toMatchObject({
+    await expect(submitNow(db, { loopId: loop.id, reviewer: uniqueSlug("ghost"), verdict: "approved" })).rejects.toMatchObject({
       code: "not_found",
     });
-    await expect(submitReview(db, { loopId: 999_999_999, reviewer: "claude", verdict: "approved" })).rejects.toMatchObject({
+    await expect(submitNow(db, { loopId: 999_999_999, reviewer: "claude", verdict: "approved" })).rejects.toMatchObject({
       code: "not_found",
     });
   });
 
   it("validates verdict, reviewer and loop id", async () => {
     const { reviewerA, loop } = await setup();
-    await expect(submitReview(db, { loopId: loop.id, reviewer: reviewerA, verdict: "lgtm" })).rejects.toThrow(/verdict/);
-    await expect(submitReview(db, { loopId: loop.id, reviewer: "bad agent", verdict: "approved" })).rejects.toThrow(/reviewer/);
-    await expect(submitReview(db, { loopId: 0, reviewer: reviewerA, verdict: "approved" })).rejects.toThrow(/loopId/);
+    await expect(submitNow(db, { loopId: loop.id, reviewer: reviewerA, verdict: "lgtm" })).rejects.toThrow(/verdict/);
+    await expect(submitNow(db, { loopId: loop.id, reviewer: "bad agent", verdict: "approved" })).rejects.toThrow(/reviewer/);
+    await expect(submitNow(db, { loopId: 0, reviewer: reviewerA, verdict: "approved" })).rejects.toThrow(/loopId/);
   });
 
   it("counts only one of two concurrent verdicts for the same round", async () => {
     const { reviewerA, reviewerB, loop } = await setup();
     const results = await Promise.allSettled([
-      submitReview(db, { loopId: loop.id, reviewer: reviewerA, verdict: "changes_requested" }),
-      submitReview(db, { loopId: loop.id, reviewer: reviewerB, verdict: "changes_requested" }),
+      submitNow(db, { loopId: loop.id, reviewer: reviewerA, verdict: "changes_requested" }),
+      submitNow(db, { loopId: loop.id, reviewer: reviewerB, verdict: "changes_requested" }),
     ]);
     const fulfilled = results.filter((r) => r.status === "fulfilled");
     const rejected = results.filter((r): r is PromiseRejectedResult => r.status === "rejected");
@@ -173,17 +172,17 @@ describe("submitReview", () => {
       .prepare("INSERT INTO review_loops (target_type, target_id) VALUES ('memory', ?1) RETURNING id")
       .bind(uniqueSlug("legacy"))
       .first<{ id: number }>();
-    await expect(submitReview(db, { loopId: row?.id, reviewer, verdict: "approved" })).rejects.toThrow(/no recorded author/);
+    await expect(submitNow(db, { loopId: row?.id, reviewer, verdict: "approved" })).rejects.toThrow(/no recorded author/);
   });
 });
 
 describe("migration 0016 (rejected status)", () => {
   it("stores and reads a rejected loop, and keeps it closed to verdicts", async () => {
     const { reviewerA, loop } = await setup(1);
-    await submitReview(db, { loopId: loop.id, reviewer: reviewerA, verdict: "changes_requested" });
+    await submitNow(db, { loopId: loop.id, reviewer: reviewerA, verdict: "changes_requested" });
     await db.prepare("UPDATE review_loops SET status = 'rejected' WHERE id = ?1").bind(loop.id).run();
     expect((await getReviewLoop(db, loop.id)).status).toBe("rejected");
-    await expect(submitReview(db, { loopId: loop.id, reviewer: reviewerA, verdict: "approved" })).rejects.toMatchObject({ code: "conflict" });
+    await expect(submitNow(db, { loopId: loop.id, reviewer: reviewerA, verdict: "approved" })).rejects.toMatchObject({ code: "conflict" });
     expect((await listEscalated(db, 200)).map((l) => l.id)).not.toContain(loop.id);
   });
 

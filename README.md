@@ -285,7 +285,8 @@ Rodar o gate localmente (ex.: conferir um intervalo): `GITHUB_TOKEN=$(gh auth to
 O workflow **MCP health** (`.github/workflows/mcp-health.yml`) roda todo dia às 09:17 UTC, sem LLM. Ele mantém uma única issue aberta enquanto algum limite de `scripts/mcp-health.mjs` estiver ultrapassado e a fecha quando a situação normaliza:
 - família com menos de 50% de aprovação na 1ª rodada, a partir de 5 revisões;
 - workflow com mais de 30% de falhas em 7 dias, a partir de 3 execuções e 2 falhas, sem contar as de PR;
-- PR aberto há mais de 3 dias sem atividade.
+- PR aberto há mais de 3 dias sem atividade;
+- rascunho de aprendizado há mais de 3 dias sem veredito.
 
 O ciclo do Hermes lê essa issue (`src/superai/health.ts`) e aprende com os achados que têm causa registrada: o feedback de revisão nos PRs da família ou o passo que falhou no workflow. Achado sem causa fica só na issue. Cada rascunho passa pela revisão do `argus` antes de virar memória, e o mesmo achado só volta ao Hermes com uma causa nova. Com o repositório privado, nada é enviado, porque os modelos são externos.
 

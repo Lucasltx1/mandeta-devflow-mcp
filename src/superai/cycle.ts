@@ -188,9 +188,12 @@ export async function runSuperAiCycle(deps: CycleDeps, agent = DEFAULT_LEARNER):
       ...(scout === null ? {} : { noopSummary: scoutNoopSummary(scout, pre.changes.length) }),
     },
   );
-  const deferredUrls = new Set(deferred.map((item) => item.sourceUrl));
+  // An off-schema reply consumed nothing, so its sources stay unmarked like the deferred ones.
+  const unread = learning.usableReply ? deferred : [...deferred, ...fits];
+  const summaries = new Set(scout?.material ?? []);
+  const unreadUrls = new Set(unread.filter((item) => summaries.has(item)).map((item) => item.sourceUrl));
   for (const change of scout?.seen ?? []) {
-    if (!deferredUrls.has(change.source.url)) await markSourceSeen(db, change, now());
+    if (!unreadUrls.has(change.source.url)) await markSourceSeen(db, change, now());
   }
   if (learning.usableReply) await markFindingsLearned(db, diagnosis.filter((finding) => fits.includes(finding.material)), now());
   const action = diagnosis.length > 0 ? "learn" : pre.action;

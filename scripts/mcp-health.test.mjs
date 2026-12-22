@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { diagnose, failedSteps, githubApi, ISSUE_TITLE, readAgentStats, readRuns, syncIssue } from "./mcp-health.mjs";
+import { diagnose, failedSteps, githubApi, ISSUE_TITLE, readAgentStats, readLearningDrafts, readRuns, safeMessage, syncIssue } from "./mcp-health.mjs";
 
 const now = Date.parse("2026-12-22T12:00:00Z");
 const daysAgo = (n) => new Date(now - n * 86_400_000).toISOString();
@@ -107,4 +107,25 @@ test("an MCP error or an empty answer is a failure, not a healthy result", async
   await assert.rejects(readAgentStats(client({ content: [{ type: "text", text: JSON.stringify([family("a", 5, 1.2)]) }] })));
   const valid = JSON.stringify([family("a", 0, null), family("b", 5, 0.4)]);
   assert.equal((await readAgentStats(client({ content: [{ type: "text", text: valid }] }))).length, 2);
+});
+
+test("learning drafts are reported only after waiting too long for a reviewer", async () => {
+  const waiting = (days) => ({ waitingSince: now - days * 86_400_000 });
+  assert.deepEqual(check({ drafts: [waiting(3), waiting(0)] }), []);
+  assert.deepEqual(check({ drafts: [waiting(4), waiting(5), waiting(1)] }), ["rascunhos de aprendizado: 2 sem veredito há mais de 3 dias"]);
+
+  const calls = [];
+  const client = (result) => ({ callTool: async (call) => { calls.push(call); return result; } });
+  assert.equal((await readLearningDrafts(client({ content: [{ type: "text", text: JSON.stringify([waiting(1)]) }] }))).length, 1);
+  assert.deepEqual(calls[0], { name: "list_learning_reviews", arguments: { limit: 100, include_own: true } });
+  await assert.rejects(readLearningDrafts(client({ isError: true, content: [{ type: "text", text: "[]" }] })));
+  await assert.rejects(readLearningDrafts(client({ content: [{ type: "text", text: '[{"loopId":1}]' }] })));
+});
+
+test("only messages written by the script reach the log", async () => {
+  const leak = Object.assign(new Error("Error POSTing to endpoint: secret-value"), { name: "StreamableHTTPError", code: 500 });
+  assert.equal(safeMessage(leak), "StreamableHTTPError (500)");
+  assert.equal(safeMessage("secret-value"), "unknown error");
+  const own = await readAgentStats({ callTool: async () => ({ isError: true }) }).catch((error) => error);
+  assert.equal(safeMessage(own), "agent_stats failed");
 });

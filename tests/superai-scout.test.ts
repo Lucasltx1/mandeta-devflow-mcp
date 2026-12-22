@@ -360,3 +360,17 @@ describe("parsing helpers", () => {
     expect(plainText("x".repeat(20_000))).toHaveLength(12_000);
   });
 });
+
+describe("a malformed redirect", () => {
+  it("is a failure of that source, and the others are still checked", async () => {
+    const [bad, good] = [await source(), await source()];
+    const web = fakeWeb({
+      [bad.url]: () => new Response(null, { status: 302, headers: { location: "https://[bad" } }),
+      [good.url]: () => new Response("news"),
+    });
+    await expect(checkSource(web.fetcher, { ...bad, id: bad.id as number })).rejects.toThrow(/redirect/);
+    const result = await precheck({ db: env.DB, fetcher: web.fetcher }, uniqueSlug("nobody"));
+    expect(result.failures.map((f) => f.sourceId)).toContain(bad.id);
+    expect(result.changes.map((c) => c.source.id)).toContain(good.id);
+  });
+});

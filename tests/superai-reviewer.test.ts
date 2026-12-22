@@ -120,7 +120,7 @@ describe("prompt and parsing", () => {
   it("wraps the draft in a random untrusted-data tag and asks for a fixed JSON verdict", () => {
     const request = buildReviewPrompt(
       {
-        loopId: 1,
+        waitingSince: 0, loopId: 1,
         round: 1,
         maxRounds: 3,
         reviewers: [],

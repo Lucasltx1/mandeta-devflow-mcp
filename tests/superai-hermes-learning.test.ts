@@ -309,3 +309,12 @@ describe("prompt and parsing", () => {
     expect(parseReply("{not json").learnings).toEqual([]);
   });
 });
+
+describe("a long learning", () => {
+  it("is checked for duplicates and held, instead of failing the cycle", async () => {
+    const { h, slug, agent } = await setup();
+    const llm = fakeComplete({ learnings: [learning("Long but valid lesson about budgets", "Reserve before calling. ".repeat(100))] });
+    const result = await runIdleLearning({ env: h.env, complete: llm.complete, now: () => NOW }, { projectSlug: slug, agentId: agent, material: MATERIAL });
+    expect(result.heldForReview).toHaveLength(1);
+  });
+});

@@ -6,7 +6,7 @@
  * A finding with no recorded cause is dropped, because Hermes could only invent a lesson from a rate.
  *
  * The material goes to external LLM providers, so it carries only what is already public: nothing is
- * read while the configured repository is private, and tasks of other repositories are skipped. D1's review_feedback is not used:
+ * read while the configured repository is private (checked again after reading), and tasks of other repositories are skipped. D1's review_feedback is not used:
  * the approval that closes a task overwrites it.
  */
 import type { GitHubClient } from "../github/client";
@@ -94,7 +94,8 @@ export async function unlearnedFindings(db: D1Database, github: HealthGitHub): P
     findings.push(Object.freeze({ key, causeHash, material: Object.freeze({ title: `MCP self-diagnosis: ${key}`.slice(0, 200), content, sourceUrl: issue.url }) }));
     if (findings.length === MAX_FINDINGS_PER_CYCLE) break;
   }
-  return findings;
+  // Comments written after a switch to private must not leave: drop everything if it happened meanwhile.
+  return findings.length === 0 || (await github.isPublic()) ? findings : [];
 }
 
 export async function markFindingsLearned(db: D1Database, findings: readonly HealthFinding[], now: number): Promise<void> {

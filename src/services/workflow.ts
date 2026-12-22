@@ -668,15 +668,17 @@ export async function completeTask(
   const now = Date.now();
   const leaseClause = options.requireLiveLease === true ? " AND lease_expires_at IS NOT NULL AND lease_expires_at > ?5" : "";
   const resumesParent = status === "COMPLETE" && task.parentTaskId !== null;
-  const [updated, ...followUps] = await env.DB.batch<{ id: number }>([
+  const runs = status === "BLOCKED" ? [] : [recordRunStatement(env.DB, task.id, agent, now)];
+  const results = await env.DB.batch<{ id: number }>([
+    ...runs,
     env.DB.prepare(
       `UPDATE tasks SET status = ?1, report = ?2, pr_url = COALESCE(?3, pr_url), branch_name = COALESCE(?4, branch_name),
                         updated_at = ?5, implemented_by = ?7, claimed_by = NULL, lease_expires_at = NULL
         WHERE id = ?6 AND status = 'IN_PROGRESS' AND claimed_by = ?7${leaseClause} RETURNING id`,
     ).bind(status, report, prUrl, branch, now, task.id, agent),
-    ...(status === "BLOCKED" ? [] : [recordRunStatement(env.DB, task.id, agent, now)]),
     ...(resumesParent ? [resumeParentStatement(env, task.parentTaskId, now)] : []),
   ]);
+  const [updated, ...followUps] = results.slice(runs.length);
   if ((updated?.results.length ?? 0) === 0) {
     const current = await getTaskById(env, task.id);
     const lease = current.leaseExpiresAt === null ? "none" : current.leaseExpiresAt > now ? "live" : "expired";

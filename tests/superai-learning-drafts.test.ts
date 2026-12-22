@@ -9,14 +9,13 @@ import {
   finishRevision,
   holdForReview,
   listPendingReviews,
-  reviewLearning,
   settleDraft,
   settleDrafts,
 } from "../src/superai/learning-drafts";
 import { getReviewLoop } from "../src/superai/review-loop";
 import { handleSuperAiRoute } from "../src/superai/routes";
 import { harness } from "./fakes";
-import { seedProject, uniqueSlug } from "./helpers";
+import { reviewNow, seedProject, uniqueSlug } from "./helpers";
 
 const db = workerEnv.DB;
 const OPERATOR: Principal = { kind: "bearer" };
@@ -88,7 +87,7 @@ describe("reviewLearning", () => {
   it("promotes the memory (D1 + Vectorize) when another family approves", async () => {
     const { h, slug, author, reviewer } = await setup();
     const held = await holdMemory(slug, author);
-    const result = await reviewLearning({ env: h.env }, { loopId: held.loopId, reviewer, verdict: "approved" });
+    const result = await reviewNow({ env: h.env }, { loopId: held.loopId, reviewer, verdict: "approved" });
 
     expect(result.loop).toMatchObject({ status: "approved", round: 1, reviewers: [reviewer] });
     expect(result.settle).toMatchObject({ outcome: "promoted", ref: expect.stringMatching(/^memory:\d+$/) });
@@ -101,7 +100,7 @@ describe("reviewLearning", () => {
   it("refuses a reviewer of the author's family (subagents included) and keeps the draft pending", async () => {
     const { h, slug, author } = await setup();
     const held = await holdMemory(slug, author);
-    await expect(reviewLearning({ env: h.env }, { loopId: held.loopId, reviewer: `${author}:tests`, verdict: "approved" })).rejects.toMatchObject({ code: "forbidden" });
+    await expect(reviewNow({ env: h.env }, { loopId: held.loopId, reviewer: `${author}:tests`, verdict: "approved" })).rejects.toMatchObject({ code: "forbidden" });
     expect(await draft(held.draftId)).toMatchObject({ status: "pending" });
     expect(await memoriesTitled(held.title)).toHaveLength(0);
   });
@@ -112,14 +111,14 @@ describe("reviewLearning", () => {
       .prepare("INSERT INTO review_loops (target_type, target_id, author_agent) VALUES ('skill', ?1, ?2) RETURNING id")
       .bind(uniqueSlug("plain"), author)
       .first<{ id: number }>();
-    await expect(reviewLearning({ env: h.env }, { loopId: row?.id, reviewer, verdict: "approved" })).rejects.toMatchObject({ code: "not_found" });
+    await expect(reviewNow({ env: h.env }, { loopId: row?.id, reviewer, verdict: "approved" })).rejects.toMatchObject({ code: "not_found" });
   });
 
   it("escalates after max_rounds of changes_requested; the operator's approval promotes the draft", async () => {
     const { h, slug, author, reviewer, other } = await setup();
     const held = await holdMemory(slug, author);
     for (const [i, who] of [reviewer, other, reviewer].entries()) {
-      const result = await reviewLearning({ env: h.env }, { loopId: held.loopId, reviewer: who, verdict: "changes_requested" });
+      const result = await reviewNow({ env: h.env }, { loopId: held.loopId, reviewer: who, verdict: "changes_requested" });
       expect(result.loop).toMatchObject({ round: i + 1, status: i < 2 ? "pending" : "escalated" });
       expect(result.settle).toMatchObject({ outcome: "waiting" });
       // Between rounds the draft goes back to its author; here the author keeps it unchanged.
@@ -127,7 +126,7 @@ describe("reviewLearning", () => {
     }
     expect(await memoriesTitled(held.title)).toHaveLength(0);
     expect((await listPendingReviews(db, { limit: 100 })).some((p) => p.loopId === held.loopId)).toBe(false);
-    await expect(reviewLearning({ env: h.env }, { loopId: held.loopId, reviewer, verdict: "approved" })).rejects.toMatchObject({ code: "conflict" });
+    await expect(reviewNow({ env: h.env }, { loopId: held.loopId, reviewer, verdict: "approved" })).rejects.toMatchObject({ code: "conflict" });
 
     const res = await decide(held.loopId, "approved", h.env);
     expect(res.status).toBe(200);
@@ -140,7 +139,7 @@ describe("reviewLearning", () => {
   it("discards the draft when the operator rejects the escalation", async () => {
     const { h, slug, author, reviewer } = await setup();
     const held = await holdMemory(slug, author, undefined, 1);
-    expect((await reviewLearning({ env: h.env }, { loopId: held.loopId, reviewer, verdict: "changes_requested" })).loop.status).toBe("escalated");
+    expect((await reviewNow({ env: h.env }, { loopId: held.loopId, reviewer, verdict: "changes_requested" })).loop.status).toBe("escalated");
     const res = await decide(held.loopId, "rejected", h.env);
     expect(((await res.json()) as { data: { settle: { outcome: string } } }).data.settle.outcome).toBe("discarded");
     expect(await draft(held.draftId)).toMatchObject({ status: "discarded" });
@@ -150,7 +149,7 @@ describe("reviewLearning", () => {
   it("keeps the verdict when promotion fails, and the next settle promotes the draft", async () => {
     const broken = await setup({ vectorizeDown: true });
     const held = await holdMemory(broken.slug, broken.author);
-    const result = await reviewLearning({ env: broken.h.env }, { loopId: held.loopId, reviewer: broken.reviewer, verdict: "approved" });
+    const result = await reviewNow({ env: broken.h.env }, { loopId: held.loopId, reviewer: broken.reviewer, verdict: "approved" });
     expect(result.loop.status).toBe("approved");
     expect(result.settle).toMatchObject({ outcome: "deferred" });
     expect(await draft(held.draftId)).toMatchObject({ status: "pending" });
@@ -192,7 +191,7 @@ describe("skill drafts", () => {
     const name = uniqueSlug("skill");
     const held = await holdForReview(db, { kind: "skill", projectSlug: slug, authorAgent: author, title: name, payload: skill(name, author) });
 
-    const result = await reviewLearning({ env: h.env }, { loopId: held.loopId, reviewer, verdict: "approved" });
+    const result = await reviewNow({ env: h.env }, { loopId: held.loopId, reviewer, verdict: "approved" });
     expect(result.settle).toMatchObject({ outcome: "waiting", reason: "no skill proposer wired" });
     expect(await draft(held.draftId)).toMatchObject({ status: "pending" });
 
@@ -207,7 +206,7 @@ describe("skill drafts", () => {
     const name = uniqueSlug("skill");
     const held = await holdForReview(db, { kind: "skill", projectSlug: slug, authorAgent: author, title: name, payload: skill(name, author) });
     const proposer = fakeProposer({ fail: true });
-    const result = await reviewLearning({ env: h.env, proposeSkill: proposer.proposeSkill }, { loopId: held.loopId, reviewer, verdict: "approved" });
+    const result = await reviewNow({ env: h.env, proposeSkill: proposer.proposeSkill }, { loopId: held.loopId, reviewer, verdict: "approved" });
     expect(result.settle).toMatchObject({ outcome: "deferred" });
     expect(await draft(held.draftId)).toMatchObject({ status: "pending" });
   });

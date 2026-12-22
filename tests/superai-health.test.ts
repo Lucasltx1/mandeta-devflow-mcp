@@ -232,3 +232,11 @@ describe("runSuperAiCycle with a diagnosis", () => {
     expect(source.id).not.toBeNull();
   });
 });
+
+describe("a repository that turns private while it is read", () => {
+  it("gives no material", async () => {
+    const { github } = fakeGitHub([DEPLOY]);
+    const answers = [true, false];
+    expect(await unlearnedFindings(db, { ...github, isPublic: async () => answers.shift() ?? false })).toEqual([]);
+  });
+});

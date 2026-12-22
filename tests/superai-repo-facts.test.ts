@@ -6,13 +6,13 @@ import hermesWrangler from "../cloud-agents/hermes/wrangler.jsonc?raw";
 import extensionWrangler from "../extensao-mcp/wrangler.jsonc?raw";
 import rootWrangler from "../wrangler.jsonc?raw";
 import { parseReply, runIdleLearning, sourceExcerptFor, type ChatRequest, type Completer, type MaterialItem } from "../src/superai/hermes";
-import { MAX_SOURCE_EXCERPT, holdForReview, listPendingReviews, reviewLearning } from "../src/superai/learning-drafts";
+import { MAX_SOURCE_EXCERPT, holdForReview, listPendingReviews } from "../src/superai/learning-drafts";
 import { TEAM_CONTEXT } from "../src/superai/quality";
 import { CONFIG_FACTS, DECLARED, REPO_FACTS, foreignVersion, majorOf } from "../src/superai/repo-facts";
 import { buildReviewPrompt } from "../src/superai/reviewer";
 import { buildRevisionPrompt } from "../src/superai/revision";
 import { harness } from "./fakes";
-import { seedProject, uniqueSlug } from "./helpers";
+import { reviewNow, seedProject, uniqueSlug } from "./helpers";
 
 const db = workerEnv.DB;
 const NOW = Date.UTC(2026, 11, 18, 15);
@@ -152,7 +152,7 @@ describe("source excerpt", () => {
     const { slug } = await seedProject([]);
     const author = await family("author");
     const held = await holdForReview(db, { kind: "memory", projectSlug: slug, authorAgent: author, title: `L ${uniqueSlug("t")}`, payload: { category: "pitfall", content: "c", tags: [] } });
-    await reviewLearning({ env: harness().env }, { loopId: held.loopId, reviewer: await family("rev"), verdict: "changes_requested", feedback: "x" });
+    await reviewNow({ env: harness().env }, { loopId: held.loopId, reviewer: await family("rev"), verdict: "changes_requested", feedback: "x" });
     const row = await db.prepare("SELECT source_excerpt FROM learning_drafts WHERE id = ?1").bind(held.draftId).first();
     expect(row).toEqual({ source_excerpt: null });
   });
