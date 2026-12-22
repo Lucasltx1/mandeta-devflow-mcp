@@ -157,6 +157,8 @@ qwen mcp add --transport http devflow-cloud https://mandeta-devflow-mcp.mandetal
 
 ## Setup na Cloudflare (instalação própria)
 
+> Para configurar o roteamento V3 (`V3_ROUTING_CONFIG`), consulte [docs/V3_ROUTING_CONFIG.md](docs/V3_ROUTING_CONFIG.md).
+
 ### 1. Instalar dependências
 ```bash
 npm install
