@@ -3,13 +3,13 @@
  * task 18). An agent that runs out of tokens cannot write its own handoff, so when its lease
  * expires the server does it: the task returns to PENDING, a `lease_expired` handoff is built from
  * the last checkpoint, the holder's family is marked throttled, and the task is reassigned to the
- * best compatible agent (tier x weight, capability, load) or left without an owner.
+ * best compatible agent (tier x weight, capability, evidence of execution, load) or left without an owner.
  *
  * Called from AgentCoordinatorDO (alarm and the sweep that runs before each claim).
  */
 import { logger } from "../logger";
 import { describeCheckpoint, latestCheckpoints, type StoredCheckpoint } from "./checkpoints";
-import { agentLoad, rotationProfiles, pickTarget, type AgentProfile } from "./rebalancer";
+import { agentLoad, rotationProfiles, pickTarget, withEvidence, type AgentProfile } from "./rebalancer";
 import { agentFamily } from "./tiers";
 import { toTask, type Task, type TaskRow, type WorkflowEnv } from "./workflow";
 
@@ -66,7 +66,7 @@ export interface RecoveryContext {
 export async function loadRecoveryContext(env: WorkflowEnv, leases: readonly ExpiredLease[]): Promise<RecoveryContext> {
   const ids = JSON.stringify(leases.map((l) => l.taskId));
   const [profiles, open, checkpoints, presence] = await Promise.all([
-    rotationProfiles(env),
+    rotationProfiles(env).then((loaded) => withEvidence(env, loaded)),
     env.DB.prepare(
       `SELECT * FROM tasks WHERE status <> 'COMPLETE'
           AND project_id IN (SELECT project_id FROM tasks WHERE id IN (SELECT value FROM json_each(?1)))

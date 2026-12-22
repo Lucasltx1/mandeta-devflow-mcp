@@ -279,6 +279,14 @@ Secrets do repositório (Settings → Secrets and variables → Actions, ou `gh 
 
 Rodar o gate localmente (ex.: conferir um intervalo): `GITHUB_TOKEN=$(gh auth token) GITHUB_REPOSITORY=<owner>/<repo> GATE_BRANCH=main GATE_REQUIRE_REVIEW=false BEFORE_SHA=<último deploy> GITHUB_SHA=<sha> node scripts/release-gate.mjs`. No CI, `BEFORE_SHA` é a tag `deployed/production` (movida a cada deploy).
 
+### Autodiagnóstico do MCP
+O workflow **MCP health** (`.github/workflows/mcp-health.yml`) roda todo dia às 09:17 UTC, sem LLM. Ele mantém uma única issue aberta enquanto algum limite de `scripts/mcp-health.mjs` estiver ultrapassado e a fecha quando a situação normaliza:
+- família com menos de 50% de aprovação na 1ª rodada, a partir de 5 revisões;
+- workflow com mais de 30% de falhas em 7 dias, a partir de 3 execuções e 2 falhas, sem contar as de PR;
+- PR aberto há mais de 3 dias sem atividade.
+
+Para ver o diagnóstico sem mexer na issue: `gh workflow run mcp-health.yml --ref main -f dry_run=true`. Se o MCP ou a API do GitHub não responder, o job falha.
+
 ### Provisionar o bucket R2 de artefatos V3
 
 Antes de incorporar o PR que adiciona `V3_ARTIFACTS`, o operador deve habilitar R2 na conta usada pelo deploy e criar o bucket privado com o nome fixado em `wrangler.jsonc`. Se o bucket já existir, confirme o nome e a conta com o comando de listagem.
@@ -290,9 +298,9 @@ npx wrangler r2 bucket list
 
 Use uma credencial da conta com **Workers R2 Storage: Edit** para o provisionamento. Configure também essa permissão no token do Actions da mesma conta para o deploy do binding. Confirme a existência do bucket antes do merge, pois o deploy automático passa a usar o binding nomeado.
 
-Crie o bucket vazio e dedique-o ao serviço de artefatos. A migração D1 `0022_v3_artifact_quota.sql` contabiliza os bytes armazenados e as reservas de gravação para todos os projetos e runs, com teto de **9.000.000.000 bytes**. Cada artefato continua limitado a 10 MiB. Escritas e exclusões diretas pelo painel, Wrangler ou API ficam fora da contabilidade do serviço.
+Crie o bucket vazio e dedique-o ao serviço de artefatos. A migração D1 `0022_v3_artifact_quota.sql` contabiliza os bytes armazenados e as reservas de gravação para todos os projetos e runs, com teto de **9.000.000.000 bytes**. Cada artefato continua limitado a 10 MiB. Escritas e exclusões diretas pelo painel, Wrangler ou API ficam fora da contabilidade do serviço. Cada gravação usa uma chave R2 própria, nunca reutilizada, e o D1 (migração `0023_v3_artifact_versions.sql`) indica qual versão está ativa; assim, uma gravação atrasada ou repetida só atinge a própria versão. Essa migração exige `v3_artifact_usage` vazia e falha se houver linhas da `0022`. Substituir um artefato exige espaço livre para a versão nova inteira, porque a antiga só é removida depois. Para liberar espaço, use `delete` (um artefato) ou `deleteRun` (um run): os artefatos deixam de ser servidos na hora, e a chamada libera até 100 versões. Se ela devolver `more: true` ou falhar com `release_unconfirmed`, continue com `release`, que só libera o que já foi excluído ou substituído; repetir a exclusão apagaria também o que foi gravado depois. Uma gravação com resultado incerto também continua cobrada: depois de uma hora (`RECONCILE_GRACE_MS`), `reconcile` ativa a que chegou ao R2 e descarta a que não chegou. Toda versão removida ou descartada deixa na sua chave um marcador vazio e permanente, que barra uma gravação atrasada ou repetida. Não apague esses marcadores nem crie regras de ciclo de vida que expirem objetos neste bucket.
 
-Uma sobrescrita reserva apenas o aumento de tamanho e libera espaço de uma redução depois que o R2 confirma a gravação. Uma pré-condição de escrita rejeitada libera a reserva. Uma falha com resultado incerto mantém a reserva no D1 até que o objeto correspondente seja confirmado ou o operador reconcilie o estado. Antes de alterar uma reserva pendente, confirme o resultado da escrita no R2 e a ausência de uma operação ainda em andamento. O campo `v3WriteId` nos metadados do objeto identifica a reserva que o gravou.
+Uma pré-condição de escrita rejeitada libera a reserva, a menos que o objeto na chave seja da própria gravação, repetida; nesse caso ela é confirmada. O campo `v3WriteId` nos metadados do objeto identifica a reserva que o gravou. Não altere reservas pendentes diretamente no D1: use `reconcile`.
 
 ### Blue/green do Vectorize
 Mudanças que afetam o banco vetorial (modelo de embedding, dimensões, metadados) nunca alteram o índice ativo no lugar. O índice ativo (`VECTORIZE`) continua servindo todas as buscas enquanto um índice candidato (`VECTORIZE_NEXT`) é preenchido e avaliado.

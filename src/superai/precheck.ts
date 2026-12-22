@@ -10,7 +10,8 @@
  * summary is retried on the next cycle instead of being lost.
  *
  * Fetch safety: https only, public host names only (no IP literals, localhost or internal
- * suffixes), redirects followed by hand and re-validated at every hop, bounded time and size.
+ * suffixes), redirects followed by hand and re-validated at every hop, bounded time and size
+ * (a feed over the size limit keeps only its newest complete entries, see readBounded).
  */
 import { invalid } from "../services/errors";
 import { externalSourceFromRow, httpsUrl, type ExternalSource } from "./models";
@@ -99,10 +100,21 @@ async function sha256Hex(text: string): Promise<string> {
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-/** Reads at most MAX_BODY_BYTES; a larger body is refused instead of truncated (its hash would lie). */
-async function readBounded(response: Response): Promise<string> {
+/** Source kinds that are feeds: newest entry first, so their first entries carry the news. */
+const FEED_KINDS: ReadonlySet<ExternalSource["kind"]> = new Set(["rss", "github_release"]);
+const ENTRY_END_RE = /<\/(?:item|entry)>/g;
+
+/**
+ * Reads the body within MAX_BODY_BYTES. A larger `docs` body is refused instead of truncated (its
+ * hash would lie). A larger feed keeps only its first bytes, cut after the last complete entry:
+ * feeds list the newest entry first, so a new entry still changes the hash, while old entries past
+ * the limit are ignored. The cut is made on the same first bytes every time, whatever the chunking,
+ * so an unchanged feed keeps its hash. A feed with no complete entry in those bytes is refused.
+ */
+async function readBounded(response: Response, kind: ExternalSource["kind"]): Promise<string> {
+  const isFeed = FEED_KINDS.has(kind);
   const declared = Number(response.headers.get("content-length") ?? "0");
-  if (declared > MAX_BODY_BYTES) {
+  if (!isFeed && declared > MAX_BODY_BYTES) {
     await response.body?.cancel();
     throw new SourceFetchError("body too large");
   }
@@ -110,14 +122,19 @@ async function readBounded(response: Response): Promise<string> {
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
+  let truncated = false;
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
-    total += value.byteLength;
-    if (total > MAX_BODY_BYTES) {
+    if (total + value.byteLength > MAX_BODY_BYTES) {
       await reader.cancel();
-      throw new SourceFetchError("body too large");
+      if (!isFeed) throw new SourceFetchError("body too large");
+      chunks.push(value.subarray(0, MAX_BODY_BYTES - total));
+      total = MAX_BODY_BYTES;
+      truncated = true;
+      break;
     }
+    total += value.byteLength;
     chunks.push(value);
   }
   const bytes = new Uint8Array(total);
@@ -126,7 +143,16 @@ async function readBounded(response: Response): Promise<string> {
     bytes.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return new TextDecoder().decode(bytes);
+  const text = new TextDecoder().decode(bytes);
+  return truncated ? lastCompleteEntries(text) : text;
+}
+
+/** The text up to the end of its last complete `<item>` or `<entry>`. */
+function lastCompleteEntries(text: string): string {
+  let end = -1;
+  for (const match of text.matchAll(ENTRY_END_RE)) end = match.index + match[0].length;
+  if (end === -1) throw new SourceFetchError("body too large");
+  return text.slice(0, end);
 }
 
 /** Conditional GET with hand-followed redirects; each hop must pass assertPublicHttpsUrl. */
@@ -179,7 +205,7 @@ export async function checkSource(fetcher: Fetcher, source: ExternalSource & { r
     await response.body?.cancel();
     throw new SourceFetchError(`answered ${response.status}`);
   }
-  const content = await readBounded(response);
+  const content = await readBounded(response, source.kind);
   const hash = await sha256Hex(content);
   if (hash === source.lastHash) return null;
   const etag = response.headers.get("etag");
