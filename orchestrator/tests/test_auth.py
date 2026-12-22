@@ -13,7 +13,7 @@ Header = tuple[bytes, bytes]
 
 
 async def request(
-    asgi, path: str, headers: Iterable[Header] = (), method: str = "GET"
+    asgi, path: str, headers: Iterable[Header] = (), method: str = "GET", content: bytes = b""
 ) -> tuple[int, dict[bytes, bytes], bytes]:
     """Drive an ASGI app with one HTTP request, without a client library."""
     scope = {
@@ -33,7 +33,7 @@ async def request(
     messages: list[dict] = []
 
     async def receive() -> dict:
-        return {"type": "http.request", "body": b"", "more_body": False}
+        return {"type": "http.request", "body": content, "more_body": False}
 
     async def send(message: dict) -> None:
         messages.append(message)

@@ -12,10 +12,14 @@ from psycopg import AsyncConnection, Error as PostgresError
 from psycopg.conninfo import conninfo_to_dict
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool, PoolTimeout
+from pydantic import ValidationError
 
 from .auth import BearerAuthMiddleware, load_auth_token
+from .contract import CONTRACT_VERSION, MAX_BODY_BYTES, RunStatus, StartRequest
+from .deliveries import RunDeliveries, TooManyDeliveries
 from .graphs.dev_graph import build_dev_graph
 from .retention import RETENTION_DAYS_VARIABLE, RetentionState, load_retention, log_failure, run_retention
+from .worker_client import WORKER_TOKEN_ENV, WORKER_URL_ENV, WorkerClient, load_worker_config, open_http_client
 
 logger = logging.getLogger(__name__)
 CHECKPOINT_LOCK_POLL_INTERVAL_SECONDS = 0.1
@@ -68,6 +72,7 @@ async def setup_checkpoints(pool: AsyncConnectionPool) -> None:
 @asynccontextmanager
 async def lifespan(service: FastAPI) -> AsyncIterator[None]:
     auth_token = load_auth_token()
+    worker = load_worker_config(auth_token)
     retention = load_retention()
     dsn = getenv("ORCHESTRATOR_DATABASE_URL", "").strip()
     if not dsn:
@@ -94,7 +99,7 @@ async def lifespan(service: FastAPI) -> AsyncIterator[None]:
             raise
         return connection
 
-    async with AsyncConnectionPool(
+    async with open_http_client() as http, AsyncConnectionPool(
         dsn,
         open=False,
         min_size=1,
@@ -114,7 +119,11 @@ async def lifespan(service: FastAPI) -> AsyncIterator[None]:
             )
             raise RuntimeError("Could not initialize PostgreSQL checkpoints. Check the database connection and schema permissions.") from None
 
-        service.state.dev_graph = build_dev_graph(AsyncPostgresSaver(pool))
+        service.state.deliveries = None
+        if worker is None:
+            logger.warning("V3 runs are off: %s and %s are not both set", WORKER_URL_ENV, WORKER_TOKEN_ENV)
+        else:
+            service.state.deliveries = RunDeliveries(build_dev_graph(AsyncPostgresSaver(pool), WorkerClient(worker, http)))
         service.state.auth_token = auth_token
         service.state.database_pool = pool
         service.state.database_status_lock = Lock()
@@ -130,8 +139,10 @@ async def lifespan(service: FastAPI) -> AsyncIterator[None]:
             for task in background:
                 task.cancel()
             await gather(*background, return_exceptions=True)
+            if service.state.deliveries is not None:
+                await service.state.deliveries.close()
             del service.state.auth_token
-            del service.state.dev_graph
+            del service.state.deliveries
             del service.state.database_pool
             del service.state.database_status_lock
             del service.state.retention
@@ -150,6 +161,38 @@ app.add_middleware(BearerAuthMiddleware)
 @app.get("/health")
 async def health() -> dict[str, Literal["ok"]]:
     return {"status": "ok"}
+
+
+async def read_body(request: Request) -> bytes | None:
+    """The body, or None when it is above the limit, whatever its Content-Length says."""
+    body = bytearray()
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > MAX_BODY_BYTES:
+            return None
+    return bytes(body)
+
+
+@app.post("/v3/runs/start")
+async def start_run(request: Request) -> JSONResponse:
+    """Take a run over from the Worker. 202 means that it is being worked on, not that it will succeed."""
+    headers = {"Cache-Control": "no-store"}
+    body = await read_body(request)
+    if body is None:
+        return JSONResponse({"error": "payload_too_large"}, status_code=413, headers=headers)
+    try:
+        run = StartRequest.model_validate_json(body)
+    except ValidationError:
+        return JSONResponse({"error": "invalid_input"}, status_code=400, headers=headers)
+    deliveries: RunDeliveries | None = request.app.state.deliveries
+    if deliveries is None:
+        return JSONResponse({"error": "not_configured"}, status_code=503, headers=headers)
+    try:
+        state = deliveries.accept(run.projectId, run.runId)
+    except TooManyDeliveries:
+        return JSONResponse({"error": "busy"}, status_code=503, headers=headers)
+    status = RunStatus(version=CONTRACT_VERSION, projectId=run.projectId, runId=run.runId, state=state)
+    return JSONResponse(status.model_dump(), status_code=202, headers=headers)
 
 
 @app.get("/status")

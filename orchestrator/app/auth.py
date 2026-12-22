@@ -22,10 +22,15 @@ def load_auth_token() -> bytes:
     token = getenv(AUTH_TOKEN_ENV, "").strip()
     if not token:
         raise RuntimeError(f"{AUTH_TOKEN_ENV} is required to authenticate the control plane")
+    return parse_token(AUTH_TOKEN_ENV, token)
+
+
+def parse_token(name: str, token: str) -> bytes:
+    """Refuse a weak or malformed token, without echoing it."""
     if len(token) < MIN_AUTH_TOKEN_LENGTH:
-        raise RuntimeError(f"{AUTH_TOKEN_ENV} must have at least {MIN_AUTH_TOKEN_LENGTH} characters")
+        raise RuntimeError(f"{name} must have at least {MIN_AUTH_TOKEN_LENGTH} characters")
     if not _B64TOKEN.fullmatch(token):
-        raise RuntimeError(f"{AUTH_TOKEN_ENV} must use only RFC 6750 token characters: A-Z a-z 0-9 - . _ ~ + / and trailing =")
+        raise RuntimeError(f"{name} must use only RFC 6750 token characters: A-Z a-z 0-9 - . _ ~ + / and trailing =")
     return token.encode("ascii")
 
 
