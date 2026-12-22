@@ -192,7 +192,7 @@ export async function runSuperAiCycle(deps: CycleDeps, agent = DEFAULT_LEARNER):
   for (const change of scout?.seen ?? []) {
     if (!deferredUrls.has(change.source.url)) await markSourceSeen(db, change, now());
   }
-  await markFindingsLearned(db, diagnosis.filter((finding) => fits.includes(finding.material)), now());
+  if (learning.usableReply) await markFindingsLearned(db, diagnosis.filter((finding) => fits.includes(finding.material)), now());
   const action = diagnosis.length > 0 ? "learn" : pre.action;
   log.info("superai.cycle.done", {
     agent,

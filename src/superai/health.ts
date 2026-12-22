@@ -5,8 +5,8 @@
  *   - a failing workflow: the failed step, which the script writes under the finding.
  * A finding with no recorded cause is dropped, because Hermes could only invent a lesson from a rate.
  *
- * Everything read here is already public in the configured repository. Tasks of other repositories
- * are skipped, since the material goes to external LLM providers. D1's review_feedback is not used:
+ * The material goes to external LLM providers, so it carries only what is already public: nothing is
+ * read while the configured repository is private, and tasks of other repositories are skipped. D1's review_feedback is not used:
  * the approval that closes a task overwrites it.
  */
 import type { GitHubClient } from "../github/client";
@@ -27,7 +27,7 @@ const CAUSE_LINE = /^ {2}- causa: (.+)$/;
 const CHANGES_REQUESTED = /^devflow-(?:postmerge-)?review: CHANGES_REQUESTED /;
 const FEEDBACK_HEADING = "Feedback do revisor:\n";
 
-export type HealthGitHub = Pick<GitHubClient, "fullName" | "findOpenIssue" | "listPrComments">;
+export type HealthGitHub = Pick<GitHubClient, "fullName" | "isPublic" | "findOpenIssue" | "listPrComments">;
 
 export interface HealthFinding {
   /** Stable name of the finding, without its numbers: `codex`, `workflow "Deploy"`. */
@@ -42,7 +42,7 @@ async function reworkedPulls(db: D1Database, repo: string, family: string): Prom
   const { results } = await db
     .prepare(
       `SELECT CAST(substr(pr_url, length(?1) + 1) AS INTEGER) AS number, max(reviewed_at) AS reviewed FROM tasks
-       WHERE substr(pr_url, 1, length(?1)) = ?1 AND review_rounds > 0 AND reviewed_at IS NOT NULL
+       WHERE lower(substr(pr_url, 1, length(?1))) = lower(?1) AND review_rounds > 0 AND reviewed_at IS NOT NULL
          AND (COALESCE(implemented_by, assignee) = ?2
               OR substr(COALESCE(implemented_by, assignee), 1, length(?2) + 1) IN (?2 || ':', ?2 || '.'))
        GROUP BY number HAVING number > 0 ORDER BY reviewed DESC LIMIT ?3`,
@@ -74,9 +74,9 @@ async function familyCauses(db: D1Database, github: HealthGitHub, family: string
 /** Findings of the open diagnosis whose cause Hermes has not learned from yet. */
 export async function unlearnedFindings(db: D1Database, github: HealthGitHub): Promise<HealthFinding[]> {
   const issue = await github.findOpenIssue(HEALTH_ISSUE_TITLE, HEALTH_ISSUE_AUTHOR);
-  if (issue === null) return [];
+  if (issue === null || !(await github.isPublic())) return [];
   const { results } = await db.prepare("SELECT finding, cause_hash FROM health_learning").all<{ finding: string; cause_hash: string }>();
-  const learned = new Map(results.map((row) => [row.finding, row.cause_hash]));
+  const learned = new Set(results.map((row) => `${row.cause_hash} ${row.finding}`));
 
   const findings: HealthFinding[] = [];
   const lines = issue.body.split(/\r?\n/);
@@ -88,7 +88,7 @@ export async function unlearnedFindings(db: D1Database, github: HealthGitHub): P
     const causes = family !== undefined ? await familyCauses(db, github, family) : step === undefined ? [] : [step];
     if (causes.length === 0) continue;
     const causeHash = await sha256Hex(causes.join("\n"));
-    if (learned.get(key) === causeHash) continue;
+    if (learned.has(`${causeHash} ${key}`)) continue;
     const content = `Measured: ${line.slice(2)}\nRecorded causes:\n${causes.map((cause) => `- ${cause}`).join("\n")}`;
     findings.push(Object.freeze({ key, causeHash, material: Object.freeze({ title: `MCP self-diagnosis: ${key}`.slice(0, 200), content, sourceUrl: issue.url }) }));
     if (findings.length === MAX_FINDINGS_PER_CYCLE) break;
@@ -98,9 +98,6 @@ export async function unlearnedFindings(db: D1Database, github: HealthGitHub): P
 
 export async function markFindingsLearned(db: D1Database, findings: readonly HealthFinding[], now: number): Promise<void> {
   if (findings.length === 0) return;
-  const upsert = db.prepare(
-    `INSERT INTO health_learning (finding, cause_hash, learned_at) VALUES (?1, ?2, ?3)
-     ON CONFLICT (finding) DO UPDATE SET cause_hash = excluded.cause_hash, learned_at = excluded.learned_at`,
-  );
-  await db.batch(findings.map((finding) => upsert.bind(finding.key, finding.causeHash, now)));
+  const insert = db.prepare("INSERT OR IGNORE INTO health_learning (finding, cause_hash, learned_at) VALUES (?1, ?2, ?3)");
+  await db.batch(findings.map((finding) => insert.bind(finding.key, finding.causeHash, now)));
 }

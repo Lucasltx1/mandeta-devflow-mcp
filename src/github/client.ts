@@ -596,6 +596,12 @@ export class GitHubClient {
     throw new GitHubInputError(`PR #${number} has more than ${MAX_COMMENT_PAGES * COMMENTS_PER_PAGE} comments; cannot list them all`);
   }
 
+  /** Whether anyone can read the repository. Asked every time: the visibility can change. */
+  async isPublic(): Promise<boolean> {
+    const repo = await this.request<{ private: boolean }>("GET", this.repoPath(""));
+    return repo.private === false;
+  }
+
   /** The open issue with this exact title and author, or null. The author is checked: anyone can open an issue. */
   async findOpenIssue(title: string, author: string): Promise<{ readonly url: string; readonly body: string } | null> {
     const issues = await this.request<{ title: string; body: string | null; html_url: string; user: { login: string } | null; pull_request?: unknown }[]>(

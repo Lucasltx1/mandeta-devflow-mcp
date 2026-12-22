@@ -113,6 +113,8 @@ export interface IdleLearningResult {
   readonly heldForReview: readonly number[];
   readonly skippedDuplicates: number;
   readonly rejectedLearnings: number;
+  /** False when the model's reply was not the expected JSON: the material was not really considered. */
+  readonly usableReply: boolean;
   /** Review loop opened for the skill draft, if any. */
   readonly skillReviewLoop: number | null;
   readonly tokensUsed: number;
@@ -231,6 +233,7 @@ export function buildPrompt(material: readonly MaterialItem[], context: string, 
 }
 
 interface ParsedReply {
+  readonly usable: boolean;
   readonly learnings: Learning[];
   readonly rejected: number;
   readonly skill: SkillProposal | null;
@@ -292,18 +295,18 @@ export function parseSkill(value: unknown): SkillProposal | null {
 /** Schema-checks the model's JSON; anything off-schema is dropped, never acted on. */
 export function parseReply(text: string): ParsedReply {
   const json = /\{[\s\S]*\}/.exec(text)?.[0];
-  if (json === undefined) return { learnings: [], rejected: 0, skill: null };
+  if (json === undefined) return { usable: false, learnings: [], rejected: 0, skill: null };
   let body: unknown;
   try {
     body = JSON.parse(json);
   } catch {
-    return { learnings: [], rejected: 0, skill: null };
+    return { usable: false, learnings: [], rejected: 0, skill: null };
   }
   const record = (typeof body === "object" && body !== null ? body : {}) as Record<string, unknown>;
   const raw = Array.isArray(record.learnings) ? record.learnings : [];
   const parsed = raw.map(parseLearning);
   const learnings = parsed.filter((l): l is Learning => l !== null).slice(0, MAX_LEARNINGS_PER_CYCLE);
-  return { learnings, rejected: raw.length - learnings.length, skill: parseSkill(record.skill) };
+  return { usable: Array.isArray(record.learnings), learnings, rejected: raw.length - learnings.length, skill: parseSkill(record.skill) };
 }
 
 function hasCredential(learning: Learning): boolean {
@@ -377,7 +380,7 @@ export async function runIdleLearning(deps: IdleLearningDeps, input: IdleLearnin
   if (material.length === 0) {
     const cycleId = await startCycle(db, agent, "noop", now());
     await finishCycle(db, cycleId, { finishedAt: now(), provider: null, tokensUsed: 0, summary: noopSummary });
-    return { cycleId, mode: "noop", heldForReview: [], skippedDuplicates: 0, rejectedLearnings: 0, skillReviewLoop: null, tokensUsed: 0, provider: null };
+    return { cycleId, mode: "noop", heldForReview: [], skippedDuplicates: 0, rejectedLearnings: 0, usableReply: true, skillReviewLoop: null, tokensUsed: 0, provider: null };
   }
 
   const cycleId = await startCycle(db, agent, "idle_learning", now());
@@ -450,6 +453,7 @@ export async function runIdleLearning(deps: IdleLearningDeps, input: IdleLearnin
       heldForReview: Object.freeze(held),
       skippedDuplicates: duplicates,
       rejectedLearnings: rejected,
+      usableReply: parsed.usable,
       skillReviewLoop,
       tokensUsed,
       provider,

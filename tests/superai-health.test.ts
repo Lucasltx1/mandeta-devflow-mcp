@@ -24,10 +24,11 @@ const verdict = (feedback: string, extra: Partial<PrComment> = {}): PrComment =>
   ...extra,
 });
 
-function fakeGitHub(findings: readonly string[] | null, comments: Record<number, PrComment[]> = {}) {
+function fakeGitHub(findings: readonly string[] | null, comments: Record<number, PrComment[]> = {}, isPublic = true) {
   const read: number[] = [];
   const github: HealthGitHub = {
     fullName: "acme/app",
+    isPublic: async () => isPublic,
     findOpenIssue: async () => (findings === null ? null : { url: ISSUE_URL, body: findings.map((f) => `- ${f}`).join("\n") }),
     listPrComments: async (number) => {
       read.push(number);
@@ -60,6 +61,16 @@ describe("unlearnedFindings", () => {
 
   it("returns nothing without an open diagnosis", async () => {
     expect(await unlearnedFindings(db, fakeGitHub(null).github)).toEqual([]);
+  });
+
+  it("sends nothing while the repository is private", async () => {
+    expect(await unlearnedFindings(db, fakeGitHub([DEPLOY], {}, false).github)).toEqual([]);
+  });
+
+  it("matches the repository whatever its letter case, as review_task does", async () => {
+    const family = uniqueSlug("fam");
+    await reviewedTask(family, "https://github.com/Acme/App/pull/7");
+    expect(await unlearnedFindings(db, fakeGitHub([rateOf(family)], { 7: [verdict("x")] }).github)).toHaveLength(1);
   });
 
   it("pairs a family's rate with the reviewers' feedback on its pull requests", async () => {
@@ -105,6 +116,12 @@ describe("unlearnedFindings", () => {
     expect(await unlearnedFindings(db, fakeGitHub([DEPLOY.replace("2 de 4", "3 de 5")]).github)).toEqual([]);
     expect(await unlearnedFindings(db, fakeGitHub([DEPLOY.replace("Apply migrations", "Upload")]).github)).toHaveLength(1);
   });
+
+  it("does not return to a cause already learned after another one", async () => {
+    const upload = DEPLOY.replace("Apply migrations", "Upload");
+    for (const finding of [DEPLOY, upload]) await markFindingsLearned(db, await unlearnedFindings(db, fakeGitHub([finding]).github), NOW);
+    expect(await unlearnedFindings(db, fakeGitHub([DEPLOY]).github)).toEqual([]);
+  });
 });
 
 describe("GitHubClient.findOpenIssue", () => {
@@ -132,7 +149,7 @@ describe("GitHubClient.findOpenIssue", () => {
 describe("runSuperAiCycle with a diagnosis", () => {
   const LEARNING = { category: "pitfall", title: "Check migrations before a deploy", content: "The Apply migrations step failed; run them locally first.", tags: [], source: 0 };
 
-  function provider(options: { fail?: boolean } = {}) {
+  function provider(options: { fail?: boolean; reply?: string } = {}) {
     const prompts: string[] = [];
     const llm: LlmProvider = {
       name: "workers-ai",
@@ -143,7 +160,7 @@ describe("runSuperAiCycle with a diagnosis", () => {
         if (system.startsWith("You are Scout")) return { text: JSON.stringify({ title: "Feed", summary: "Something changed.", relevant: true }), totalTokens: 10 };
         prompts.push(request.messages[1]?.content ?? "");
         if (options.fail === true) throw new ProviderError("workers-ai", false, 400, "bad request");
-        return { text: JSON.stringify({ learnings: [LEARNING], skill: null }), totalTokens: 10 };
+        return { text: options.reply ?? JSON.stringify({ learnings: [LEARNING], skill: null }), totalTokens: 10 };
       },
     };
     return { llm, prompts };
@@ -176,6 +193,17 @@ describe("runSuperAiCycle with a diagnosis", () => {
     const { github } = fakeGitHub([DEPLOY]);
     await expect(runSuperAiCycle({ env, providers: [provider({ fail: true }).llm], healthGitHub: () => github, now: () => NOW }, agent)).rejects.toThrow();
     expect(await unlearnedFindings(db, github)).toHaveLength(1);
+  });
+
+  it("retries after an unusable reply, but not after a valid one with no learning", async () => {
+    const { agent, env } = await setup();
+    const { github } = fakeGitHub([DEPLOY]);
+    const run = (reply: string, now: number) => runSuperAiCycle({ env, providers: [provider({ reply }).llm], healthGitHub: () => github, now: () => now }, agent);
+
+    await run('{"learnings":[{"category":', NOW);
+    expect(await unlearnedFindings(db, github)).toHaveLength(1);
+    await run('{"learnings":[],"skill":null}', NOW + 31 * 60_000);
+    expect(await unlearnedFindings(db, github)).toEqual([]);
   });
 
   it("keeps learning from external sources when GitHub fails", async () => {
