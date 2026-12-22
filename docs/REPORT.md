@@ -357,7 +357,7 @@ Escopo: tarefas 1 a 5 do projeto devflow-cloud `mandeta-devflow-v3-runtime-follo
 | 4 Retencao de checkpoints | #209 | claude | codex (2 rodadas) |
 | 5 `V3_ROUTING_CONFIG` e ADR-005 | #214 | antigravity | claude (2 rodadas) |
 
-Base validada: main em `5c5f62e`. O PR desta tarefa acrescenta, alem do relatorio, um teste em `tests/v3-artifacts.test.ts` (ver Revisao de seguranca).
+Base validada: main em `5c5f62e`. O PR desta tarefa acrescenta, alem do relatorio, um teste em `tests/v3-artifacts.test.ts` (ver Revisao de seguranca). A tarefa previa so este arquivo; o operador aprovou incluir o teste no escopo em 2026-12-22.
 
 ### Verificacao executada
 - `npm run typecheck`: passou.
@@ -373,17 +373,17 @@ Base validada: main em `5c5f62e`. O PR desta tarefa acrescenta, alem do relatori
 ### Requisitos da SPEC
 | Requisito | Estado | Evidencia e lacuna |
 |---|---|---|
-| RF1 Coleta de artefatos exposta | Atendido | `collect_artifacts` em `src/mcp/server.ts` lista os metadados de um run pelo contrato V3, com cursor. Para agente, o projeto vem da concessao em `V3_ROUTING_CONFIG` (`resolveArtifactProject`, `src/mcp/access.ts`); o operador informa `project_slug` de um projeto existente. O `projectId` do contrato nao e aceito no corpo. So leitura; gravacao, exclusao e conteudo nao sao expostos. 6 testes em `tests/v3-collect-artifacts.test.ts`. **Observacao:** a SPEC cita list e get de metadados. O contrato so define a listagem, que ja traz todos os metadados, entao nao ha consulta de um artefato isolado. |
-| RF2 Cota de artefatos recuperavel | Atendido como biblioteca | `reconcile`, `delete`, `deleteRun` e `release` em `src/services/artifacts.ts`, com uma chave R2 por gravacao (migration 0023, memoria 106). A reserva so e liquidada quando o `v3WriteId` confere; os bytes so saem do contador depois que o conteudo e esvaziado no R2. Teto de 9e9 bytes mantido. 46 casos em `tests/v3-artifacts.test.ts`. **Lacuna:** nenhum codigo de `src/` chama essas operacoes, nem `put`. Hoje isso nao retem bytes, porque nada grava artefatos. |
-| RF3 Lock Python sem drift | Atendido | O job `verify-orchestrator` instala o uv 0.14.0 com hash fixo, regenera o lock e falha em qualquer diferenca (#212). **Limite conhecido:** a regeneracao parte dos pins atuais, entao um hash apagado a mao de uma versao mantida nao e acusado (memoria 108). |
-| RF4 Retencao de checkpoints | Atendido | `orchestrator/app/retention.py`: threads paradas ha mais de `ORCHESTRATOR_CHECKPOINT_RETENTION_DAYS` dias ficam so com o checkpoint mais recente, ao subir e a cada 6 horas. O `render.yaml` define 7, e o operador confirmou esse valor no painel. Sem a variavel nada e apagado. **Limites:** a poda e por idade, nao por tamanho, e nunca remove o ultimo checkpoint de cada thread, entao nao garante sozinha o teto de cerca de 500 MB. Nenhuma varredura foi observada no log do Render. |
+| RF1 Coleta de artefatos exposta | Parcial | `collect_artifacts` em `src/mcp/server.ts` lista os metadados de um run pelo contrato V3, com cursor. Para agente, o projeto vem da concessao em `V3_ROUTING_CONFIG` (`resolveArtifactProject`, `src/mcp/access.ts`); o operador informa `project_slug` de um projeto existente. O `projectId` do contrato nao e aceito no corpo. So leitura; gravacao, exclusao e conteudo nao sao expostos. 6 testes em `tests/v3-collect-artifacts.test.ts`. **Lacuna:** a SPEC pede list e get de metadados, e so ha list. O contrato V3 nao define o get. A listagem traz os mesmos metadados, mas quem ja tem o `artifactId` precisa paginar o run. |
+| RF2 Cota de artefatos recuperavel | Atendido como biblioteca | `reconcile`, `delete`, `deleteRun` e `release` em `src/services/artifacts.ts`, com uma chave R2 por gravacao (migration 0023, memoria 106). A reserva so e liquidada quando o `v3WriteId` confere; os bytes so saem do contador depois que o conteudo e esvaziado no R2. Teto de 9e9 bytes mantido. 46 casos em `tests/v3-artifacts.test.ts`. **Lacuna:** nenhum codigo de `src/` chama essas operacoes, nem `put`. Hoje isso nao retem bytes, porque nada grava artefatos. **Condicoes de operacao (memoria 106):** cada chamada esvazia ate 100 versoes; um run com 101 so devolve o saldo depois de chamar `release`. Cada versao descartada deixa um objeto vazio permanente no R2. Esses objetos nao podem ser apagados nem expirar por regra de ciclo de vida, senao uma gravacao atrasada pode ocupar bytes fora do contador. O teto limita bytes, nao o numero mensal de operacoes no R2. |
+| RF3 Lock Python sem drift | Atendido | O job `verify-orchestrator` instala o uv 0.14.0 com hash fixo, regenera o lock e falha se o corpo regenerado for diferente do versionado (#212). **Limites:** as tres linhas de cabecalho, com o comando documentado, e diferencas de CRLF ficam fora da comparacao; a regeneracao parte dos pins atuais, entao um hash apagado a mao de uma versao mantida nao e acusado (memoria 108). |
+| RF4 Retencao de checkpoints | Parcial | `orchestrator/app/retention.py`: threads paradas ha mais de `ORCHESTRATOR_CHECKPOINT_RETENTION_DAYS` dias ficam so com o checkpoint mais recente de cada namespace, ao subir e a cada 6 horas. O `render.yaml` define 7, e o operador confirmou esse valor no painel. Sem a variavel nada e apagado. **Lacuna:** a politica configuravel existe, mas a compatibilidade com o limite de cerca de 500 MB nao foi demonstrada. A poda e por idade, nao por tamanho: uma thread sempre ativa cresce sem ser podada, e o ultimo checkpoint nunca sai. **Limites:** a thread e pulada, com erro no log, se a ordenacao do banco nao seguir a ordem dos IDs; o checkpoint mantido perde o vinculo com o pai podado, o que o operador aceitou no #209. Nenhuma varredura em producao foi verificada; o `/health` nao a confirma. |
 | RF5 Documentacao de roteamento | Atendido | `docs/V3_ROUTING_CONFIG.md`, com formato, regras, erros e exemplo conferido contra as funcoes reais na revisao do #214, e `docs/adr/ADR-005-authoritative-budget.md`. |
 | RNF Contratos versionados | Atendido | `src/contracts/v3.ts` nao mudou neste projeto; `CONTRACT_VERSION` continua 3. |
 | RNF Sem segredo versionado | Atendido | GitGuardian passou nos cinco PRs. |
 | RNF Migration aplicada nunca renomeada | Atendido | Desde a validacao anterior so ha arquivos novos em `migrations/`; o par `0022_*` ficou como estava. |
 | RNF Branch + PR e revisao por outra familia | Atendido | Os cinco PRs tiveram base main, sem empilhamento, e foram aprovados por outra familia. |
 | RNF Testes | Atendido | Vitest cobre o codigo do Worker e pytest cobre a retencao. |
-| RNF Planos gratuitos | Atendido no codigo | `render.yaml` usa `plan: free`. Os metodos de artefatos tem trabalho limitado por chamada, com testes para o limite de 50 consultas do D1 Free. A conta da Cloudflare nao foi inspecionada. |
+| RNF Planos gratuitos | Verificado em parte | **Render:** o `render.yaml` declara `plan: free`; o plano em uso no painel nao foi conferido. **Cloudflare:** testes mantem os metodos de artefatos dentro de 50 consultas D1 por chamada, o limite do plano gratuito; o plano da conta nao foi conferido. **Supabase:** nada foi verificado sobre o plano. |
 
 ### Revisao de seguranca
 Nesta validacao, protecoes de `collect_artifacts` e do servico de artefatos foram desligadas uma a uma, em copias, com um controle sem alteracao que passou:
@@ -394,11 +394,16 @@ Nesta validacao, protecoes de `collect_artifacts` e do servico de artefatos fora
 - **uv no CI:** versao e SHA-256 do wheel fixos, instalado com `--require-hashes` so do PyPI; o hash foi conferido com o PyPI na revisao do #212.
 
 ### Riscos e pendencias
-Dos riscos da validacao anterior, os itens 4, 5 e 6 estao resolvidos. No item 3, a reconciliacao e a exclusao existem como biblioteca, e o par `0022_*` fica como esta por decisao da SPEC. Continua em aberto:
-1. **O V3 ainda nao opera de ponta a ponta.** Model Gateway e gravacao de artefatos nao tem chamador, e o grafo do orchestrator tem um so no e nenhum chamador. Para agentes, `route_agent` e `collect_artifacts` dependem de `V3_ROUTING_CONFIG`; esta validacao nao conferiu se ele esta configurado em producao.
-2. **Manutencao de artefatos sem acionador:** antes de algo gravar artefatos em producao, e preciso definir quem chama `reconcile`, `delete` e `release`, e uma politica de retencao.
-3. **Orcamento estatico:** o ADR-005 registra a decisao de reservar contra estado autoritativo; falta implementar junto com o despacho.
-4. **Tamanho do banco de checkpoints:** falta acompanhar o uso do Supabase, porque a poda nao limita o tamanho.
-5. **Planos gratuitos do orchestrator:** o risco 7 da validacao anterior (pausa do Supabase por inatividade) continua valendo.
+Dos riscos da validacao anterior, os itens 4 (drift do lock) e 5 (memoria desatualizada) estao resolvidos. O item 6 (checkpoints) esta parcialmente resolvido. No item 3, a reconciliacao e a exclusao existem como biblioteca, e o par `0022_*` fica como esta por decisao da SPEC.
 
-Conclusao: typecheck, Vitest, testes Node e pytest passam sem regressao, e cada requisito da SPEC foi conferido com a evidencia acima. As lacunas do projeto anterior tratadas aqui estao fechadas no codigo; os itens 1 a 5 sao trabalho novo.
+Riscos que ja existiam e continuam abertos:
+1. **O V3 ainda nao opera de ponta a ponta** (item 1 anterior). Model Gateway e gravacao de artefatos nao tem chamador, e o grafo do orchestrator tem um so no e nenhum chamador. Para agentes, `route_agent` e `collect_artifacts` dependem de `V3_ROUTING_CONFIG`; esta validacao nao conferiu se ele esta configurado em producao.
+2. **Orcamento estatico** (item 2 anterior): o ADR-005 registra a decisao de reservar contra estado autoritativo; falta implementar junto com o despacho.
+3. **Tamanho do banco de checkpoints** (item 6 anterior): falta medir o uso do Supabase contra o limite de cerca de 500 MB e confirmar uma varredura em producao.
+4. **Pausa do Supabase por inatividade** (item 7 anterior): sem mudanca.
+
+Riscos identificados nesta etapa:
+5. **Manutencao de artefatos sem acionador:** antes de algo gravar artefatos em producao, e preciso definir quem chama `reconcile`, `delete` e `release`, uma politica de retencao e o acompanhamento das operacoes mensais do R2.
+6. **Consulta de um artefato isolado:** falta o get de metadados da SPEC (RF1), que exige acrescentar a operacao ao contrato V3, ou uma decisao de que a listagem basta.
+
+Conclusao: typecheck, Vitest, testes Node e pytest passam sem regressao, e cada requisito da SPEC foi conferido com a evidencia acima, o que atende aos criterios de aceite da tarefa 6. Isso nao significa que todos os requisitos estejam completos: RF1 e RF4 ficam Parciais, o RF2 so existe como biblioteca, e os itens 1 a 6 seguem abertos.
