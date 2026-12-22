@@ -85,9 +85,26 @@ function describe(row: ArtifactRow): Artifact {
   return artifactSchema.parse({ artifactId: row.artifact_id, mediaType: row.media_type, sizeBytes: row.stored_bytes });
 }
 
-/** Charges the whole write before it starts: the version it replaces is still in R2 until the purge. */
-async function reserveWrite(db: D1Database, ref: ArtifactRef, objectKey: string, writeId: string, mediaType: string, bytes: number, at: number)
-  : Promise<void> {
+/** The step of a V3 run (v3_runs) that a write belongs to. */
+export interface StepHold {
+  readonly projectId: string;
+  readonly runId: string;
+  readonly token: string;
+}
+
+async function holdsStep(db: D1Database, { projectId, runId, token }: StepHold, at: number): Promise<boolean> {
+  return (await db.prepare(`
+    SELECT 1 AS held FROM v3_runs WHERE project_id = ?1 AND run_id = ?2 AND step_token = ?3 AND step_expires_at > ?4
+  `).bind(projectId, runId, token, at).first()) !== null;
+}
+
+/**
+ * Charges the whole write before it starts: the version it replaces is still in R2 until the purge.
+ * With `step`, reserves only while the run's step is held. What ends the run later retires the version.
+ */
+async function reserveWrite(
+  db: D1Database, ref: ArtifactRef, objectKey: string, writeId: string, mediaType: string, bytes: number, at: number, step: StepHold | null,
+): Promise<void> {
   // Capacity check and insert are one statement, and the triggers update the total with it.
   const reserved = await db.prepare(`
     INSERT INTO v3_artifact_usage
@@ -95,9 +112,16 @@ async function reserveWrite(db: D1Database, ref: ArtifactRef, objectKey: string,
     SELECT ?1, 0, NULL, ?2, ?3, ?4, ?5, ?6,
       (SELECT COALESCE(MAX(write_seq), 0) + 1 FROM v3_artifact_usage WHERE run_key = ?4 AND artifact_id = ?5), ?7
     FROM v3_artifact_quota WHERE singleton = 1 AND accounted_bytes + ?2 <= ?8
+      AND (?11 IS NULL OR EXISTS (SELECT 1 FROM v3_runs WHERE project_id = ?9 AND run_id = ?10 AND step_token = ?11 AND step_expires_at > ?7))
     RETURNING object_key
-  `).bind(objectKey, bytes, writeId, ref.runKey, ref.artifactId, mediaType, at, MAX_ARTIFACT_STORAGE_BYTES).first();
+  `).bind(
+    objectKey, bytes, writeId, ref.runKey, ref.artifactId, mediaType, at, MAX_ARTIFACT_STORAGE_BYTES,
+    step?.projectId ?? null, step?.runId ?? null, step?.token ?? null,
+  ).first();
   if (reserved === null) {
+    if (step !== null && !await holdsStep(db, step, at)) {
+      throw new ServiceError("conflict", "the run's step is no longer held by this write", { reason: "step_lost" });
+    }
     throw new ServiceError("conflict", "artifact storage quota exceeded", { reason: "quota_exceeded", limitBytes: MAX_ARTIFACT_STORAGE_BYTES });
   }
 }
@@ -204,8 +228,13 @@ export function createArtifactStore(bucket: ArtifactBucket, db: D1Database, opti
   }
 
   return {
-    /** Replaces the artifact with the same ID in this project and run. Needs free quota for the whole new version. */
-    async put(scope: ArtifactScope, artifactId: string, mediaType: string, body: ArrayBuffer | Uint8Array<ArrayBuffer>): Promise<Artifact> {
+    /**
+     * Replaces the artifact with the same ID in this project and run. Needs free quota for the whole
+     * new version. A step of a run passes its `step`, so that a late attempt writes nothing.
+     */
+    async put(
+      scope: ArtifactScope, artifactId: string, mediaType: string, body: ArrayBuffer | Uint8Array<ArrayBuffer>, step: StepHold | null = null,
+    ): Promise<Artifact> {
       const runKey = runKeyOf(scope);
       const parsed = artifactSchema.safeParse({ artifactId, mediaType, sizeBytes: body.byteLength });
       if (!parsed.success) throw invalid("invalid artifact ID, media type or size");
@@ -215,7 +244,7 @@ export function createArtifactStore(bucket: ArtifactBucket, db: D1Database, opti
       const payload = body.slice(0); // Keep the reserved length stable while the RPCs run.
       const writeId = crypto.randomUUID();
       const objectKey = `${runKey}${ref.artifactId}/${writeId}`;
-      await reserveWrite(db, ref, objectKey, writeId, parsed.data.mediaType, payload.byteLength, now());
+      await reserveWrite(db, ref, objectKey, writeId, parsed.data.mediaType, payload.byteLength, now(), step);
       let object: R2Object | null = null;
       let refused = false;
       try {

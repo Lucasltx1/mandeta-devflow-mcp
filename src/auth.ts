@@ -348,13 +348,17 @@ export function isReusedSecret(env: AuthEnv, name: string): boolean {
   return Object.values(others).includes(value) || (typeof value === "string" && configuredBearers(others as AuthEnv).includes(value));
 }
 
-/** Loads every bearer secret and fails closed unless all of them are distinct. */
+/**
+ * Loads every bearer secret and fails closed unless all of them are distinct, also from the
+ * orchestrator's: its holder must not get the permissions of a bearer.
+ */
 function loadBearerSecrets(env: AuthEnv): BearerSecrets {
   const operator = requireSecret(env, "MCP_AUTH_TOKEN");
   const readOnly = env.MCP_READ_ONLY_TOKEN === undefined ? null : requireSecret(env, "MCP_READ_ONLY_TOKEN");
   const agents = env.MCP_AGENT_TOKENS === undefined ? new Map<string, string>() : parseAgentTokens(env.MCP_AGENT_TOKENS);
-  const all = [operator, ...(readOnly === null ? [] : [readOnly]), ...agents.values()];
-  if (new Set(all).size !== all.length) throw new ConfigError("MCP bearer tokens must be distinct");
+  const orchestrator = env.V3_ORCHESTRATOR_TOKEN ? [env.V3_ORCHESTRATOR_TOKEN] : [];
+  const all = [operator, ...(readOnly === null ? [] : [readOnly]), ...agents.values(), ...orchestrator];
+  if (new Set(all).size !== all.length) throw new ConfigError("MCP bearer and orchestrator tokens must be distinct");
   return { operator, readOnly, agents };
 }
 

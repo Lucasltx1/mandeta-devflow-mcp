@@ -189,18 +189,20 @@ async function report(run: RunRow, route: AgentRoute, outcome: CircuitOutcome): 
 
 async function store(env: RunsEnv, before: RunRow, clock: Clock): Promise<RunRow> {
   const now = clock();
+  const token = crypto.randomUUID();
   const run = await env.DB.prepare(`
     UPDATE v3_runs SET step_token = ?3, step_expires_at = ?4, updated_at = ?5, writes = writes + 1
     WHERE project_id = ?1 AND run_id = ?2 AND checkpoint = 'generated' AND cancel_requested = 0
       AND writes < ?6 AND (step_expires_at IS NULL OR step_expires_at <= ?5)
     RETURNING *
-  `).bind(before.project_id, before.run_id, crypto.randomUUID(), now + STEP_LEASE_MS, now, MAX_WRITES).first<RunRow>();
+  `).bind(before.project_id, before.run_id, token, now + STEP_LEASE_MS, now, MAX_WRITES).first<RunRow>();
   if (run === null) return loadRun(env.DB, keyOf(before));
 
   try {
     // A repeated write replaces the previous version, so the run lists one artifact at most.
     await createArtifactStore(env.V3_ARTIFACTS, env.DB, { now: clock }).put(
       { version: CONTRACT_VERSION, ...keyOf(run) }, OUTPUT_ARTIFACT_ID, "text/markdown", new TextEncoder().encode(run.output_text ?? ""),
+      { ...keyOf(run), token },
     );
   } catch (error) {
     const reason = error instanceof ServiceError ? error.details?.reason : undefined;

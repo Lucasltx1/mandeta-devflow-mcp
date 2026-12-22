@@ -487,6 +487,85 @@ describe("cancelling", () => {
   });
 });
 
+describe("a write that lost its step before reserving the version", () => {
+  /** Runs `then` right before (or after) the first statement that contains `sql`. */
+  function interrupt(sql: string, when: "before" | "after", then: () => Promise<void>): D1Database {
+    let pending = true;
+    return new Proxy(env.DB, {
+      get(target, property) {
+        if (property === "prepare") {
+          return (text: string) => {
+            const statement = target.prepare(text);
+            if (!pending || !text.includes(sql)) return statement;
+            return { bind: (...values: unknown[]) => ({
+              first: async () => {
+                pending = false;
+                if (when === "before") await then();
+                const result = await statement.bind(...values).first();
+                if (when === "after") await then();
+                return result;
+              },
+            }) };
+          };
+        }
+        const value: unknown = Reflect.get(target, property, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+  }
+  const RESERVE = "INSERT INTO v3_artifact_usage";
+  const versions = async () =>
+    (await env.DB.prepare("SELECT COUNT(*) AS n FROM v3_artifact_usage WHERE run_key = ?1").bind(`v3/${project}/run-1/`).first<{ n: number }>())?.n;
+  let now: number;
+  const clock = () => now;
+  beforeEach(async () => {
+    now = Date.now();
+    await start(envWith(), "run-1", now);
+    await resumeRun(envWith(), key(), "admitted", clock);
+  });
+
+  it("publishes nothing after the run was cancelled", async () => {
+    const db = interrupt(RESERVE, "before", async () => {
+      now += STEP_LEASE_MS + 1;
+      expect(await cancelRun(envWith(), key(), null, now)).toMatchObject({ state: "cancelled" });
+    });
+    expect(await resumeRun(envWith(answer, { DB: db }), key(), "generated", clock)).toMatchObject({ state: "cancelled" });
+    expect(await artifacts()).toEqual([]);
+    expect(await versions()).toBe(0);
+  });
+
+  it("leaves the version of the attempt that took the step over", async () => {
+    let kept: unknown;
+    const stored = () => env.DB.prepare("SELECT object_key FROM v3_artifact_usage WHERE run_key = ?1").bind(`v3/${project}/run-1/`).first("object_key");
+    const db = interrupt(RESERVE, "before", async () => {
+      now += STEP_LEASE_MS + 1;
+      expect(await drive(envWith(), "run-1", clock)).toBe("succeeded");
+      kept = await stored();
+    });
+    expect(await resumeRun(envWith(answer, { DB: db }), key(), "generated", clock)).toMatchObject({ state: "succeeded" });
+    expect(await artifacts()).toHaveLength(1);
+    expect(await stored()).toBe(kept);
+  });
+
+  it("reserves nothing once its time is over, and the next attempt stores the text", async () => {
+    const db = interrupt("writes = writes + 1", "after", async () => { now += STEP_LEASE_MS; });
+    expect(await resumeRun(envWith(answer, { DB: db }), key(), "generated", clock)).toMatchObject({ state: "checkpointed" });
+    expect(await row()).toMatchObject({ checkpoint: "generated", step_token: null, writes: 1 });
+    expect(await versions()).toBe(0);
+    expect(await drive(envWith(), "run-1", clock)).toBe("succeeded");
+    expect(await artifacts()).toHaveLength(1);
+  });
+
+  it("still removes a version reserved in time when the run is cancelled before it is published", async () => {
+    const db = interrupt(RESERVE, "after", async () => {
+      now += STEP_LEASE_MS + 1;
+      expect(await cancelRun(envWith(), key(), null, now)).toMatchObject({ state: "cancelled" });
+    });
+    expect(await resumeRun(envWith(answer, { DB: db }), key(), "generated", clock)).toMatchObject({ state: "cancelled" });
+    expect(await artifacts()).toEqual([]);
+  });
+});
+
 describe("delivery and sweep", () => {
   const accepted = () => new Response(JSON.stringify({ version: CONTRACT_VERSION, ...key(), state: "queued" }), { status: 202 });
 
@@ -742,6 +821,21 @@ describe("credentials", () => {
     const response = await send(e, "/v3/orchestrator/checkpoint", token ?? ORCHESTRATOR, scope());
     expect(response.status).toBe(500);
     expect(await response.json()).toMatchObject({ error: "auth_not_configured" });
+  });
+
+  it.each([testSecrets.MCP_AUTH_TOKEN, READER, CLAUDE])("closes its routes and /mcp while the token repeats an MCP bearer (%#)", async (reused) => {
+    const e = mcpEnv({ V3_ORCHESTRATOR_TOKEN: reused });
+    const list = { jsonrpc: "2.0", id: 1, method: "tools/list" };
+    for (const [path, bearer, body] of [["/mcp", reused, list], ["/mcp", CODEX, list], ["/v3/orchestrator/checkpoint", reused, scope()]] as const) {
+      const response = await send(e, path, bearer, body);
+      expect(response.status).toBe(500);
+      expect(await response.json()).toMatchObject({ error: "auth_not_configured" });
+    }
+  });
+
+  it.each([undefined, ""])("keeps /mcp open while the orchestrator token is %j", async (value) => {
+    const e = mcpEnv({ V3_ORCHESTRATOR_TOKEN: value });
+    expect((await send(e, "/mcp", CLAUDE, { jsonrpc: "2.0", id: 1, method: "tools/list" })).status).toBe(200);
   });
 
   it("answers the same 404 for a finished and an unknown run, and validates the request", async () => {
