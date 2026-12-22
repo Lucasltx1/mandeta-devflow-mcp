@@ -204,6 +204,20 @@ describe("V3 artifact store with local R2", () => {
     expect(stored && await new Response(stored.body).text()).toBe("hello");
   });
 
+  // Codex round 4: an empty artifact has the same etag as its tombstone.
+  it("does not serve the tombstone of an empty artifact deleted mid-read", async () => {
+    const target = { ...scope, runId: "read-race-empty" };
+    await store.put(target, "result", mediaType, new Uint8Array(0));
+    await expect(store.get(target, "result")).resolves.toMatchObject({ artifact: { sizeBytes: 0 } });
+    const racing = storeWith({
+      get: (async (key: string) => {
+        await store.delete(target, "result");
+        return bucketMethods.get(key);
+      }) as unknown as Bucket["get"],
+    });
+    await expect(racing.get(target, "result")).resolves.toBeNull();
+  });
+
   it("reserves the global quota before concurrent writes from different projects", async () => {
     const first = { ...scope, runId: "quota-race" };
     const other = { ...first, projectId: "project-b" };

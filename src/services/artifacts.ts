@@ -224,12 +224,14 @@ export function createArtifactStore(bucket: ArtifactBucket, db: D1Database, opti
       const ref = refOf(scope, artifactId);
       for (let attempt = 0; attempt < READ_ATTEMPTS; attempt += 1) {
         const row = await db.prepare(`
-          SELECT object_key, artifact_id, media_type, stored_bytes, etag FROM v3_artifact_usage
+          SELECT object_key, artifact_id, media_type, stored_bytes FROM v3_artifact_usage
           WHERE run_key = ?1 AND artifact_id = ?2 AND reservation_id IS NULL AND retired_at IS NULL
-        `).bind(ref.runKey, ref.artifactId).first<ArtifactRow & { object_key: string; etag: string }>();
+        `).bind(ref.runKey, ref.artifactId).first<ArtifactRow & { object_key: string }>();
         if (row === null) return null;
         const object = await bucket.get(row.object_key);
-        if (object?.etag === row.etag) return { artifact: describe(row), body: object.body };
+        // Tombstones carry no write ID. The etag would not tell one from an empty artifact.
+        const writeId = object?.customMetadata?.v3WriteId;
+        if (object && writeId !== undefined && row.object_key.endsWith(`/${writeId}`)) return { artifact: describe(row), body: object.body };
         // A concurrent write or delete can empty the version between the two reads: look again.
         await object?.body.cancel();
       }
