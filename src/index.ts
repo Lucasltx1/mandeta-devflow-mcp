@@ -13,6 +13,7 @@ import { enqueueReindex, handleIndexBatch } from "./indexing/queue-consumer";
 import { logger } from "./logger";
 import { handleMcpRequest } from "./mcp/server";
 import { enforceRateLimit } from "./rate-limit";
+import { ARTIFACT_MAINTENANCE_CRON, maintainArtifacts } from "./services/artifact-maintenance";
 import type { CoordinatorApi } from "./services/workflow";
 import { handleScheduled } from "./superai/cycle";
 import { githubSkillProposer } from "./superai/learning-drafts";
@@ -102,8 +103,12 @@ export default {
     await handleIndexBatch(batch, env);
   },
 
-  /** Cron Trigger (wrangler.jsonc `triggers.crons`): the 24/7 super-ai cycle. */
+  /** Cron Triggers (wrangler.jsonc `triggers.crons`): hourly artifact maintenance and the 24/7 super-ai cycle. */
   async scheduled(controller, env, ctx): Promise<void> {
+    if (controller.cron === ARTIFACT_MAINTENANCE_CRON) {
+      ctx.waitUntil(maintainArtifacts(env).then(() => undefined));
+      return;
+    }
     ctx.waitUntil(handleScheduled(controller.cron, { env, proposeSkill: githubSkillProposer(env), healthGitHub: () => new GitHubClient(env) }).then(() => undefined));
   },
 } satisfies ExportedHandler<AppEnv>;

@@ -10,7 +10,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { z } from "zod";
 import { configuredBearers } from "../auth";
-import { AgentProfileSchema, BudgetPolicySchema, ExecutionGatewaySchemas } from "../contracts/v3";
+import { CONTRACT_VERSION, AgentProfileSchema, BudgetPolicySchema, ExecutionGatewaySchemas } from "../contracts/v3";
 import { ConfigError, type AppEnv } from "../env";
 import { GitHubClient, MAX_PR_PAGE, assertNoReviewVerdict } from "../github/client";
 import { GitHubApiError, GitHubInputError, GitHubRateLimitError, ProtectedBranchError, type FileChange } from "../github/types";
@@ -25,7 +25,7 @@ import { AgentRouter } from "../services/agent-router";
 import { createArtifactStore } from "../services/artifacts";
 import { executeCommand } from "../services/command-interpreter";
 import { getContextPack } from "../services/context-pack";
-import { ServiceError } from "../services/errors";
+import { invalid, ServiceError } from "../services/errors";
 import { ACTING_AGENT_ARGS, ON_BEHALF_ARGS, accessDenial, actingAgent, isGuardedTool, operatorDenial, resolveArtifactProject, resolveRoutingContext } from "./access";
 import { agentWriteDenial } from "./agent-guards";
 import { backfillMemoryVectors, queryMemory, saveMemory } from "../services/memory";
@@ -273,6 +273,22 @@ async function loadGoldenQueries(client: GitHubClient): Promise<unknown> {
 const READ = { readOnlyHint: true, openWorldHint: false } as const;
 const WRITE = { readOnlyHint: false, destructiveHint: false } as const;
 const GITHUB_WRITE = { readOnlyHint: false, destructiveHint: false, openWorldHint: true } as const;
+
+type ArtifactAction = { action: "delete_artifact" | "delete_run" | "release" | "reconcile"; artifact_id?: string | undefined; confirm?: boolean | undefined };
+
+/** Checks the whole request before touching anything: a deletion cannot be undone. */
+async function manageArtifacts(
+  store: ReturnType<typeof createArtifactStore>, scope: Parameters<typeof store.release>[0], { action, artifact_id: artifactId, confirm }: ArtifactAction,
+) {
+  const deletes = action === "delete_artifact" || action === "delete_run";
+  const single = action === "delete_artifact" || action === "reconcile";
+  if (single !== (artifactId !== undefined)) throw invalid(`artifact_id is ${single ? "required" : "not allowed"} for ${action}`);
+  if (deletes && confirm !== true) throw invalid(`${action} cannot be undone: send confirm=true`);
+  if (deletes) log.info("mcp.artifacts_delete", { projectId: scope.projectId, runId: scope.runId, artifactId, action });
+  const target = { projectId: scope.projectId, runId: scope.runId, action };
+  if (artifactId === undefined) return { ...target, ...(deletes ? await store.deleteRun(scope) : await store.release(scope)) };
+  return { ...target, ...(deletes ? await store.delete(scope, artifactId) : await store.reconcile(scope, artifactId)) };
+}
 
 export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpDeps): McpServer {
   const server = new McpServer({ name: MCP_SERVER_NAME, version: MCP_SERVER_VERSION }, {
@@ -716,6 +732,24 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
       const slug = resolveArtifactProject(env, boundAgent, project_slug);
       const { slug: projectId } = await workflow.getProject(env, slug);
       return createArtifactStore(env.V3_ARTIFACTS, env.DB).list({ ...request, projectId });
+    }),
+  );
+  tools.registerTool(
+    "manage_artifacts",
+    {
+      description: "Operador: manutenção dos artefatos V3 de um run. delete_artifact e delete_run excluem sem volta e exigem confirm=true. Se a resposta trouxer more=true ou o erro release_unconfirmed, continue com release; repetir a exclusão apagaria também o que foi gravado depois. reconcile resolve gravações incertas de um artefato com mais de 1 hora. O cron faz release e reconcile sozinho a cada hora.",
+      inputSchema: {
+        project_slug: project,
+        run_id: ExecutionGatewaySchemas.status.request.shape.runId,
+        action: z.enum(["delete_artifact", "delete_run", "release", "reconcile"]),
+        artifact_id: AgentProfileSchema.shape.agentId.optional().describe("Obrigatório em delete_artifact e reconcile; recusado nas outras ações"),
+        confirm: z.boolean().optional().describe("true para excluir"),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+    },
+    (a) => run(async () => {
+      const { slug: projectId } = await workflow.getProject(env, a.project_slug);
+      return manageArtifacts(createArtifactStore(env.V3_ARTIFACTS, env.DB), { version: CONTRACT_VERSION, projectId, runId: a.run_id }, a);
     }),
   );
   tools.registerTool(

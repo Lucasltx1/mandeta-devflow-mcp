@@ -35,6 +35,8 @@ export type AppEnv = Omit<Env, ConfigVarName | "COORDINATOR_DO" | "PROVIDER_CIRC
     /** Optional Service Binding to the extensao-mcp router; absent until that Worker is deployed. */
     readonly ROUTER?: Fetcher;
     readonly ROUTER_ADMIN_TOKEN?: string;
+    /** Days to keep V3 artifacts; unset keeps them forever (docs/adr/ADR-007-artifact-retention.md). */
+    readonly V3_ARTIFACT_RETENTION_DAYS?: string;
   };
 
 export type SecretName = keyof AppSecrets;

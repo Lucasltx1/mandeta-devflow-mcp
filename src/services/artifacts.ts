@@ -3,7 +3,10 @@ import {
   type ExecutionRequest,
   type ExecutionResponse,
 } from "../contracts/v3";
+import { logger as rootLogger } from "../logger";
 import { invalid, ServiceError } from "./errors";
+
+const log = rootLogger.child({ component: "v3_artifacts" });
 
 /*
  * Every write gets its own R2 key, which is never reused; D1 says which version is live. A put that
@@ -18,6 +21,8 @@ const artifactSchema = collect.response.shape.artifacts.element;
 const PAGE_SIZE = 100;
 /** Versions one call cleans up. Keeps every method far below D1 Free's 50 queries per invocation. */
 const PURGE_BATCH = 100;
+/** The sweep records its progress in D1 this often, so a run cut short by a Worker limit still advances. */
+const SWEEP_CHUNK = 25;
 const RECONCILE_BATCH = 10;
 const READ_ATTEMPTS = 3;
 export const MAX_ARTIFACT_BYTES = 10 * 1024 * 1024;
@@ -49,6 +54,19 @@ type ReconcileResult = {
   released: number;
   /** Unconfirmed writes that may still be running. Try again after the grace period. */
   pending: number;
+};
+
+export type SweepResult = {
+  /** Live artifacts retired for age. Always 0 without a retention period. */
+  expired: number;
+  /** Unconfirmed writes found in R2 and made live. */
+  settled: number;
+  /** Versions no longer charged. */
+  released: number;
+  /** Versions left for the next sweep because R2 or D1 failed. */
+  failed: number;
+  /** There may be more to do than one sweep handles. */
+  more: boolean;
 };
 
 function runKeyOf(input: ArtifactScope): string {
@@ -142,6 +160,18 @@ async function release(bucket: ArtifactBucket, db: D1Database, runKey: string, a
   } catch {
     throw new ServiceError("conflict", "artifacts are deleted but their storage was not released yet", { reason: "release_unconfirmed" });
   }
+}
+
+/** Retires the oldest live artifacts written before `cutoff`, up to PURGE_BATCH. */
+async function retireOlderThan(db: D1Database, cutoff: number, at: number): Promise<number> {
+  const retired = await db.prepare(`
+    UPDATE v3_artifact_usage SET retired_at = ?2 WHERE object_key IN (
+      SELECT object_key FROM v3_artifact_usage
+      WHERE reservation_id IS NULL AND retired_at IS NULL AND reserved_at < ?1
+      ORDER BY reserved_at LIMIT ?3
+    ) RETURNING object_key
+  `).bind(cutoff, at, PURGE_BATCH).all();
+  return retired.results.length;
 }
 
 /** Hides one artifact, or a whole run, in one statement, then frees the first batch of its versions. */
@@ -298,6 +328,59 @@ export function createArtifactStore(bucket: ArtifactBucket, db: D1Database, opti
     /** Frees storage that deletes and replacements in this run left behind. Call again while `more` is true. */
     async release(scope: ArtifactScope): Promise<ReleaseResult> {
       return release(bucket, db, runKeyOf(scope), null);
+    },
+
+    /**
+     * Continues, across every run, what `release` and `reconcile` do for one: up to RECONCILE_BATCH
+     * unconfirmed writes older than RECONCILE_GRACE_MS and up to PURGE_BATCH retired versions. One
+     * that fails stays charged and does not stop the others. With `retentionMs`, it first retires
+     * up to PURGE_BATCH live artifacts written longer ago than that.
+     */
+    async sweep(retentionMs: number | null): Promise<SweepResult> {
+      const at = now();
+      const expired = retentionMs === null ? 0 : await retireOlderThan(db, at - retentionMs, at);
+      const result = { expired, settled: 0, released: 0, failed: 0 };
+
+      const uncertain = await db.prepare(`
+        SELECT object_key, reservation_id, reserved_at, run_key, artifact_id FROM v3_artifact_usage
+        WHERE reservation_id IS NOT NULL AND retired_at IS NULL AND reserved_at <= ?1
+        ORDER BY reserved_at LIMIT ?2
+      `).bind(at - RECONCILE_GRACE_MS, RECONCILE_BATCH).all<VersionRow & { run_key: string; artifact_id: string }>();
+      for (const row of uncertain.results) {
+        if (row.reservation_id === null) continue;
+        try {
+          const outcome = await resolveWrite({ runKey: row.run_key, artifactId: row.artifact_id }, row.object_key, row.reservation_id);
+          if (outcome !== "pending") result[outcome] += 1;
+        } catch (error) {
+          if (result.failed === 0) log.warn("v3.artifacts.settle_failed", { objectKey: row.object_key, error });
+          result.failed += 1;
+        }
+      }
+
+      const retired = await db.prepare(`
+        SELECT object_key FROM v3_artifact_usage WHERE retired_at IS NOT NULL ORDER BY retired_at LIMIT ?1
+      `).bind(PURGE_BATCH + 1).all<{ object_key: string }>();
+      const batch = retired.results.slice(0, PURGE_BATCH).map((row) => row.object_key);
+      let releaseError: { objectKey: string; error: unknown } | null = null;
+      for (let start = 0; start < batch.length; start += SWEEP_CHUNK) {
+        const emptied: string[] = [];
+        // Never delete the objects: see purge.
+        await Promise.all(batch.slice(start, start + SWEEP_CHUNK).map(async (objectKey) => {
+          try {
+            await bucket.put(objectKey, new Uint8Array(0));
+            emptied.push(objectKey);
+          } catch (error) {
+            result.failed += 1;
+            releaseError ??= { objectKey, error };
+          }
+        }));
+        if (emptied.length > 0) result.released += (await forgetVersions(db, emptied)).count;
+      }
+      // One is enough to find the cause; the count goes in the result.
+      if (releaseError !== null) log.warn("v3.artifacts.release_failed", releaseError);
+
+      const more = expired === PURGE_BATCH || uncertain.results.length === RECONCILE_BATCH || retired.results.length > PURGE_BATCH;
+      return { ...result, more };
     },
   };
 }
