@@ -78,7 +78,7 @@ Estado transacional no **Durable Object (`AgentCoordinatorDO`)**:
 
 ## Endpoints
 ### Endpoint MCP
-- `ALL /mcp` (autenticado via `Authorization: Bearer <MCP_AUTH_TOKEN>`): expõe as ferramentas MCP e Prompts:
+- `POST /mcp` (autenticado via `Authorization: Bearer <MCP_AUTH_TOKEN>`; outros métodos recebem 405, porque o servidor não mantém canal de eventos): expõe as ferramentas MCP e Prompts:
   - Linguagem Padrão: `command` (roteador em linguagem natural) + MCP Prompts (`resumo-projeto`, `executar-pedido`, `redistribuir-ia`, `handoff-subagente`, `buscar-contexto`)
   - Fluxo: `create_project`, `project_status`, `claim_task`, `heartbeat_task`, `handoff_task`, `complete_task`, `update_task`, `review_task`, `split_task`
   - Coordenação & Contexto: `acquire_file_lock`, `release_file_lock`, `set_agent_quota`, `set_agent_tier`, `agent_stats`, `rebalance_tasks`, `get_context_pack`, `list_operator_actions`, `manage_artifacts`, `register_v3_agent`, `start_run`, `run_status`, `cancel_run`

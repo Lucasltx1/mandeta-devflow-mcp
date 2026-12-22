@@ -48,6 +48,15 @@ async function route(request: Request, env: AppEnv, ctx: ExecutionContext): Prom
   if (pathname === "/mcp") {
     const auth = await authenticate(request, env);
     if (!auth.ok) return authErrorResponse(auth);
+    // This stateless server has no event stream to offer. A GET answered with a stream that ends at
+    // once makes clients reconnect without pause; 405 tells them to stop. Checked before the rate
+    // limit so that those requests do not use up the credential's budget.
+    if (request.method !== "POST") {
+      return new Response(JSON.stringify({ success: false, data: null, error: "method_not_allowed" }), {
+        status: 405,
+        headers: { Allow: "POST", "Content-Type": "application/json", "Cache-Control": "no-store" },
+      });
+    }
     const { principal } = auth;
     const limited = await enforceRateLimit(env.MCP_RATE_LIMITER, principal);
     if (limited !== null) return limited;

@@ -6,6 +6,8 @@ import { createExecutionContext, waitOnExecutionContext } from "cloudflare:test"
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import worker from "../src/index";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { ACTING_AGENT_ARGS } from "../src/mcp/access";
 import { setAgentQuota } from "../src/services/rebalancer";
 import { fakeGitHub, harness, PR_HEAD_SHA, type Harness } from "./fakes";
@@ -133,6 +135,37 @@ describe("/mcp authentication", () => {
     const res = await send(mcpRequest({ jsonrpc: "2.0", id: 1, method: "tools/list" }, "wrong-token"), limited.env);
     expect(res.status).toBe(401);
     expect(calls).toBe(0);
+  });
+});
+
+describe("/mcp without an event stream", () => {
+  const withMethod = (method: string, token: string = testSecrets.MCP_AUTH_TOKEN) =>
+    new Request(`${ORIGIN}/mcp`, { method, headers: { Authorization: `Bearer ${token}`, Accept: "text/event-stream" } });
+
+  it.each(["GET", "DELETE", "PUT"])("answers 405 to %s, without spending the credential's budget", async (method) => {
+    const limited = harness({ rateLimiter: { limit: async () => ({ success: false }) } });
+    const res = await send(withMethod(method), limited.env);
+    expect(res.status).toBe(405);
+    expect(res.headers.get("Allow")).toBe("POST");
+    expect((await send(withMethod(method, "wrong-token"))).status).toBe(401);
+  });
+
+  it("asks for the stream once and then leaves a real MCP client connected and quiet", async () => {
+    const methods: string[] = [];
+    const transport = new StreamableHTTPClientTransport(new URL(`${ORIGIN}/mcp`), {
+      requestInit: { headers: { Authorization: `Bearer ${testSecrets.MCP_AUTH_TOKEN}` } },
+      reconnectionOptions: { initialReconnectionDelay: 5, maxReconnectionDelay: 5, reconnectionDelayGrowFactor: 1, maxRetries: 5 },
+      fetch: async (url, init) => {
+        methods.push(init?.method ?? "GET");
+        return send(new Request(url, init));
+      },
+    });
+    const client = new Client({ name: "vitest", version: "1" });
+    await client.connect(transport);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(methods.filter((method) => method === "GET")).toHaveLength(1);
+    expect((await client.listTools()).tools.length).toBeGreaterThan(0);
+    await client.close();
   });
 });
 
