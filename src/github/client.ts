@@ -174,21 +174,24 @@ function decodeBase64(b64: string): Uint8Array {
   return bytes;
 }
 
-/** Splits text into lines and returns the inclusive 1-based slice, capped at MAX_SLICE_LINES. */
+/**
+ * Returns the inclusive 1-based slice of lines, capped at MAX_SLICE_LINES. Each line keeps its own
+ * terminator, so the content is the exact text and consecutive slices join without loss: agents
+ * send it back through commit_files, which replaces the whole file.
+ */
 export function sliceLines(
   text: string,
   startLine?: number,
   endLine?: number,
 ): { start: number; end: number; total: number; content: string } {
-  const lines = text.split(/\r?\n/);
-  if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
+  const lines = text.split(/(?<=\n)/);
   const total = lines.length;
   const start = startLine === undefined ? 1 : validatePositiveInt(startLine, "startLine");
   const requestedEnd = endLine === undefined ? total : validatePositiveInt(endLine, "endLine");
   if (requestedEnd < start) throw new GitHubInputError("endLine must be >= startLine");
   if (start > total) throw new GitHubInputError(`startLine ${start} is beyond the end of the file (${total} lines)`);
   const end = Math.min(requestedEnd, total, start + MAX_SLICE_LINES - 1);
-  return { start, end, total, content: lines.slice(start - 1, end).join("\n") };
+  return { start, end, total, content: lines.slice(start - 1, end).join("") };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -434,7 +437,7 @@ export class GitHubClient {
     const file = await this.getRawFile(rawPath, ref);
     if (file === null) throw new GitHubInputError(`'${validateRepoPath(rawPath)}' not found at ${ref}`);
     if (file.bytes.includes(0)) throw new GitHubInputError(`'${file.path}' looks like a binary file`);
-    const slice = sliceLines(new TextDecoder().decode(file.bytes), options.startLine, options.endLine);
+    const slice = sliceLines(new TextDecoder("utf-8", { fatal: false, ignoreBOM: true }).decode(file.bytes), options.startLine, options.endLine);
     return {
       path: file.path,
       ref,
