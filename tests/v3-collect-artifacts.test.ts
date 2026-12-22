@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { CONTRACT_VERSION, ExecutionGatewaySchemas } from "../src/contracts/v3";
 import type { AppEnv } from "../src/env";
 import worker from "../src/index";
+import { createArtifactStore } from "../src/services/artifacts";
 import { harness } from "./fakes";
 import { seedProject, testSecrets, uniqueSlug } from "./helpers";
 
@@ -57,10 +58,12 @@ describe("collect_artifacts via authenticated MCP", () => {
   let otherProject: string;
 
   function put(project: string, run: string, id: string) {
-    return baseEnv.V3_ARTIFACTS.put(`v3/${project}/${run}/${id}`, payload, {
-      httpMetadata: { contentType: mediaType },
-      customMetadata: { internalField: "test internal value" },
-    });
+    return createArtifactStore(baseEnv.V3_ARTIFACTS, baseEnv.DB).put(
+      { version: CONTRACT_VERSION, projectId: project, runId: run },
+      id,
+      mediaType,
+      new TextEncoder().encode(payload),
+    );
   }
 
   beforeEach(async () => {
