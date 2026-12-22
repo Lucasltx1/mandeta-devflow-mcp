@@ -2,6 +2,7 @@
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { configureAgentProfile, pollExecutor, rebalanceTasks, recommendAgents, setAgentQuota, type AgentRecommendation } from "../src/services/rebalancer";
+import { recoverExpiredLeases } from "../src/services/lease-recovery";
 import * as wf from "../src/services/workflow";
 import { harness } from "./fakes";
 import { uniqueSlug } from "./helpers";
@@ -39,7 +40,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  for (const agent_id of ["codex", "antigravity"]) await setAgentQuota(env, { agent_id, quota_status: "available" });
+  for (const agent_id of ["claude", "codex", "antigravity"]) await setAgentQuota(env, { agent_id, quota_status: "available" });
   await env.DB.batch([
     env.DB.prepare("DELETE FROM executor_presence"),
     env.DB.prepare("DELETE FROM agent_profiles WHERE agent_id IN (?1, ?2)").bind(IDLE, LIVE),
@@ -74,5 +75,31 @@ describe("routing by evidence", () => {
     await setAgentQuota(env, { agent_id: "codex", quota_status: "exhausted" });
     const { moved } = await rebalanceTasks(h.env, { project_slug: slug });
     expect(moved.map((m) => [m.seq, m.to])).toEqual([[3, "antigravity"]]);
+  });
+
+  it("hands an expired lease to a family with completed work", async () => {
+    const h = harness();
+    const slug = await antigravityWithHistory();
+    await wf.claimTask(h.env, h.coord, { project_slug: slug, task: 3, agent: "codex" });
+    await env.DB.prepare("UPDATE tasks SET lease_expires_at = 1 WHERE claimed_by = 'codex'").run();
+    const { recoveries } = await recoverExpiredLeases(h.env, Date.now());
+    expect(recoveries.map((r) => r.to)).toEqual(["antigravity"]);
+  });
+
+  it("prefers a proven builder to an idle docs family for a documentation-only task", async () => {
+    const h = harness();
+    const slug = uniqueSlug("evidence-docs");
+    await wf.createProject(env, {
+      slug,
+      name: "Docs",
+      tasks: [
+        { title: "Done", assignee: "claude" },
+        { title: "Readme", assignee: "codex", weight: "light", files: ["README.md"] },
+      ],
+    });
+    await env.DB.prepare("UPDATE tasks SET status = 'COMPLETE' WHERE seq_num = 1 AND project_id = (SELECT id FROM projects WHERE slug = ?1)").bind(slug).run();
+    for (const agent_id of ["codex", "antigravity"]) await setAgentQuota(env, { agent_id, quota_status: "exhausted" });
+    const { moved } = await rebalanceTasks(h.env, { project_slug: slug });
+    expect(moved.map((m) => [m.seq, m.to])).toEqual([[2, "claude"]]);
   });
 });

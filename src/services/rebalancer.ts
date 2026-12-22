@@ -164,7 +164,9 @@ export function pickTarget(
   );
   const eligible = (p: AgentProfile) => p.agentId !== from && (toAgent === undefined || p.agentId === toAgent);
   const docs = docsOnly ? rankAgents(profiles, load, "docs", task.weight).find(eligible) : undefined;
-  return docs ?? rankAgents(profiles, load, task.kind, task.weight).find(eligible);
+  if (docs?.proven) return docs;
+  const general = rankAgents(profiles, load, task.kind, task.weight).find(eligible);
+  return general?.proven ? general : docs ?? general;
 }
 
 export const PRESENCE_MS = 90_000;
@@ -184,7 +186,7 @@ export async function rotationProfiles(env: Pick<WorkflowEnv, "DB">): Promise<Ag
  * Marks families that have shown they can run work. A registration alone has zero load, so without
  * this it would outrank every family that is actually working.
  */
-async function withEvidence(env: Pick<WorkflowEnv, "DB">, profiles: readonly AgentProfile[], now = Date.now()): Promise<AgentProfile[]> {
+export async function withEvidence(env: Pick<WorkflowEnv, "DB">, profiles: readonly AgentProfile[], now = Date.now()): Promise<AgentProfile[]> {
   const { results } = await env.DB.prepare(
     `SELECT COALESCE(implemented_by, assignee) AS agent FROM tasks
       WHERE status = 'COMPLETE' AND COALESCE(implemented_by, assignee) IS NOT NULL
