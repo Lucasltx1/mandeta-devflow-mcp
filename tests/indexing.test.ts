@@ -632,6 +632,29 @@ describe("indexing pipeline", () => {
     expect(hits).toMatchObject([{ path: "src/a.ts", snippet: "" }, { path: "src/b.ts", snippet: "" }]);
   });
 
+  it("semanticSearch reranks a wider pool of code, and leaves memories in the index order", async () => {
+    const h = harness({});
+    const asked: number[] = [];
+    const matches = [
+      ...Array.from({ length: 6 }, (_, i) => ({ id: `d${i}`, score: 0.65 - i / 1000, metadata: { path: `docs/D${i}.md`, title: `docs/D${i}.md` } })),
+      { id: "s", score: 0.62, metadata: { path: "src/a.ts", title: "src/a.ts" } },
+    ];
+    const VECTORIZE = {
+      query: async (_v: number[], o: { topK: number }) => {
+        asked.push(o.topK);
+        return { count: matches.length, matches: matches.slice(0, o.topK) };
+      },
+    } as unknown as VectorizeIndex;
+    const searchEnv = { ...h.env, VECTORIZE };
+
+    const code = await semanticSearch(searchEnv, { query: "lock", scope: "repo-code", topK: 3 });
+    expect(code.map((c) => c.id)).toEqual(["s", "d0", "d1"]);
+    expect(code[0]?.score).toBe(0.62);
+    const memories = await semanticSearch(searchEnv, { query: "lock", scope: "agent-memory", topK: 3 });
+    expect(memories.map((c) => c.id)).toEqual(["d0", "d1", "d2"]);
+    expect(asked).toEqual([50, 3]);
+  });
+
   it("semanticSearch returns path, line range and blob_sha, and validates input", async () => {
     const h = harness({ "src/a.ts": bigTs });
     await enqueueReindex(h.env, "full", h.github);

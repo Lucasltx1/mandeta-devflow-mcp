@@ -14,6 +14,8 @@
     { "query": "release gate que bloqueia deploy sem PR aprovado", "expected_paths": ["scripts/release-gate-core.ts", "scripts/release-gate.mjs"] },
     { "query": "salvar decisão arquitetural na memória compartilhada", "expected_paths": ["src/services/memory.ts"] },
     { "query": "consumidor da fila de indexação com retry", "expected_paths": ["src/indexing/queue-consumer.ts"] },
-    { "query": "índice candidato blue/green e modelo de embedding", "expected_paths": ["src/indexing/targets.ts"] }
+    { "query": "índice candidato blue/green e modelo de embedding", "expected_paths": ["src/indexing/targets.ts"] },
+    { "query": "circuit breaker por provedor de modelo", "expected_paths": ["src/do/provider-circuit.ts"] },
+    { "query": "recuperar tarefas com lease expirado", "expected_paths": ["src/services/lease-recovery.ts"] }
   ]
 }
