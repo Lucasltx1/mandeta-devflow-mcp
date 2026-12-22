@@ -17,6 +17,7 @@ import {
   discoverAgents,
   getAgentProfile,
   registerAgentProfile,
+  registerAgentWithComponents,
   registerModel,
   registerProvider,
   registerRuntime,
@@ -312,6 +313,75 @@ describe("Agent Registry v3", () => {
     const { slug } = await seedRegistry();
 
     await expect(setAgentTrustLevel(env, { projectId: slug, agentId: "ghost", trustLevel: "light" }, OPERATOR)).rejects.toThrow(withCode("not_found"));
+  });
+});
+
+describe("registering an agent with its components", () => {
+  const counts = async () => {
+    const tables = ["v3_providers", "v3_models", "v3_runtimes", "v3_workers"];
+    const results = await env.DB.batch<{ n: number }>(tables.map((table) => env.DB.prepare(`SELECT COUNT(*) AS n FROM ${table}`)));
+    return results.map(({ results: [row] }) => row?.n ?? -1);
+  };
+
+  it("creates what is missing and leaves an agent the router can discover", async () => {
+    const { slug, profile } = await seedRegistry();
+    const suffix = uniqueSlug("new");
+    const fresh = { runtimeId: `rt-${suffix}`, workerId: `w-${suffix}`, providerId: `pv-${suffix}`, modelId: `m-${suffix}` };
+    const saved = await registerAgentWithComponents(env, profile("writer", fresh));
+    expect(saved).toMatchObject({ profile: { projectId: slug, agentId: "writer", ...fresh }, trustLevel: "probation", revision: 1 });
+    expect(agentIds(await discoverAgents(env, slug))).toEqual(["writer"]);
+  });
+
+  it("leaves existing components unchanged, even a disabled one", async () => {
+    const { slug, ids, profile } = await seedRegistry();
+    await registerProvider(env, { providerId: ids.provider, displayName: "vLLM", enabled: false });
+    const before = await counts();
+    await registerAgentWithComponents(env, profile("writer"));
+    expect(await counts()).toEqual(before);
+    expect(await env.DB.prepare("SELECT display_name, enabled FROM v3_providers WHERE provider_id = ?1").bind(ids.provider).first())
+      .toEqual({ display_name: "vLLM", enabled: 0 });
+    expect(await discoverAgents(env, slug)).toEqual([]);
+  });
+
+  it("creates nothing when the worker or the model belongs elsewhere, or an ID holds a credential", async () => {
+    const { ids, profile } = await seedRegistry();
+    const before = await counts();
+    const fresh = uniqueSlug("orphan");
+    for (const overrides of [
+      { runtimeId: fresh, workerId: ids.worker },
+      { providerId: fresh, modelId: ids.model },
+      { providerId: fresh, modelId: fresh, workerId: ids.otherWorker },
+      { providerId: fresh, modelId: `ghp_${"a1B2".repeat(9)}` },
+    ]) await expect(registerAgentWithComponents(env, profile("writer", overrides))).rejects.toEqual(withCode("invalid_input"));
+    expect(await counts()).toEqual(before);
+  });
+
+  it("creates nothing when the profile itself is refused", async () => {
+    const { profile } = await seedRegistry();
+    await registerAgentWithComponents(env, profile("known"));
+    const before = await counts();
+    const fresh = uniqueSlug("orphan");
+    const components = { runtimeId: fresh, workerId: fresh, providerId: fresh, modelId: fresh };
+    const refusals: [AgentProfile, number | undefined, string][] = [
+      [profile("writer", { ...components, displayName: `ghp_${"a1B2".repeat(9)}` }), undefined, "invalid_input"],
+      [profile("writer", { ...components, capabilities: ["review"] }), undefined, "forbidden"],
+      [profile("writer", components), 1, "not_found"],
+      [profile("known", components), undefined, "conflict"],
+      [profile("known", components), 7, "conflict"],
+      [profile("known", components), 0, "invalid_input"],
+    ];
+    for (const [input, expectedRevision, code] of refusals) {
+      await expect(registerAgentWithComponents(env, input, expectedRevision === undefined ? {} : { expectedRevision })).rejects.toEqual(withCode(code));
+    }
+    expect(await counts()).toEqual(before);
+  });
+
+  it("updates only with the current revision, and can disable the agent", async () => {
+    const { slug, profile } = await seedRegistry();
+    await registerAgentWithComponents(env, profile("writer"));
+    await expect(registerAgentWithComponents(env, profile("writer", { enabled: false }))).rejects.toMatchObject({ code: "conflict", details: { revision: 1 } });
+    expect(await registerAgentWithComponents(env, profile("writer", { enabled: false }), { expectedRevision: 1 })).toMatchObject({ revision: 2 });
+    expect(await discoverAgents(env, slug)).toEqual([]);
   });
 });
 

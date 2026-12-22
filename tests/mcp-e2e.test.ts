@@ -202,6 +202,7 @@ describe("/mcp protocol surface", () => {
         "update_task",
         "list_operator_actions",
         "manage_artifacts",
+        "register_v3_agent",
         "start_run",
         "run_status",
         "cancel_run",
@@ -957,6 +958,9 @@ describe("/mcp agent-bound credentials (MCP_AGENT_TOKENS)", () => {
   it.each<[string, Record<string, unknown>]>([
     ["list_operator_actions", {}],
     ["manage_artifacts", { project_slug: "any", run_id: "run-1", action: "delete_run", confirm: true }],
+    ["register_v3_agent", {
+      project_slug: "any", agentId: "writer", displayName: "Writer", capabilities: [], runtimeId: "r", workerId: "w", providerId: "p", modelId: "m", enabled: true,
+    }],
     ["set_agent_tier", { agent_id: "claude", tier: "heavy" }],
     ["set_agent_quota", { agent_id: "codex", quota_status: "exhausted" }],
     ["configure_agent_profile", { agent_id: "claude", display_name: "Claude", capabilities: ["build"] }],
