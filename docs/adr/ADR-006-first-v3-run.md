@@ -48,7 +48,7 @@ O contrato só devolve o estado. O motivo de uma falha, as tentativas e um cance
 ### Admissão (`start`)
 
 1. Projeto e permissões vêm da credencial, como em `resolveRoutingContext`. O operador informa o projeto.
-2. `taskId` é o número da tarefa no projeto. O `start` do contrato não leva prompt, então o Worker monta o texto com título, descrição e critérios da tarefa e guarda essa cópia no run. Editar a tarefa depois não muda o run.
+2. `taskId` é o número da tarefa no projeto. O `start` do contrato não leva prompt, então o Worker monta o texto com título, descrição e critérios da tarefa, mais os arquivos do repositório que ela aponta ([abaixo](#arquivos-no-prompt)), e guarda essa cópia no run. Editar a tarefa ou os arquivos depois não muda o run.
 3. O contrato também não leva capacidade nem autonomia. Este fluxo usa valores fixos: capacidade `text-generation` e autonomia `0`. A concessão da credencial, o projeto e o agente no registro precisam ter essa capacidade. O `AgentRouter` recebe só a estimativa do `agentId` pedido. Se ele não puder ser escolhido, ou se `runtimeId` e `workerId` não forem os do registro, o pedido é recusado. A tentativa de circuito é devolvida com `finish("cancelled")`, como já faz `route_agent`.
 4. O run é criado por um único `INSERT` condicional, que confere junto os limites de runs ativos e por dia. Um índice único parcial garante um run ativo por projeto. A linha guarda a família que iniciou, o agente, o modelo e a política.
 5. O orçamento é reservado pelo `runId` (tarefa 6) e um `UPDATE` condicional passa o run para `admitted`. Se o run já tiver sido encerrado nesse intervalo, o próprio `start` libera a reserva. A tarefa 6 deve recusar uma reserva para um `runId` já liquidado ou liberado, para cobrir também a queda nesse ponto.
@@ -57,6 +57,18 @@ O contrato só devolve o estado. O motivo de uma falha, as tentativas e um cance
 O `agentId` do `start` diz quem executa o run, não quem faz o pedido. Quem pede vem da credencial, por isso o operador não precisa de `on_behalf`. O orçamento é do projeto, não do agente.
 
 Se a queda ocorrer entre criar o run e reservar, repetir o `start` continua de onde parou. O cron encerra como `failed` um run parado nesse ponto há mais de 10 minutos.
+
+### Arquivos no prompt
+
+O primeiro run recebeu só o texto da tarefa e o modelo inventou os comandos. Agora o `start` também envia arquivos (`src/services/run-context.ts`):
+
+- **Quais:** os de `files` da tarefa e depois os caminhos citados no texto dela, lidos da branch padrão. São até 6 arquivos e 40 chamadas ao GitHub. Para dar contexto ao modelo, cite o arquivo na descrição.
+- **Quanto:** o que sobra dos 24.000 bytes depois do texto da tarefa, dividido entre eles. O que um arquivo pequeno não usa vai para os maiores. Um arquivo que não cabe entra só com o começo. Por isso a reserva por run não muda.
+- **O que o modelo vê:** cada arquivo em um bloco com marcador aleatório. O corte, o arquivo que ainda não existe e o que ficou de fora vêm anotados. A instrução é usar só esses fatos e declarar o que falta, sem adivinhar.
+- **O que nunca entra:** o que o filtro do índice semântico recusa, como `.env`, chaves, binários e texto com credencial.
+- **Falhas:** se o GitHub não responder, o `start` falha e nada é criado nem cobrado. Se o projeto for de outro repositório, os arquivos aparecem como indisponíveis.
+
+Isso reduz a invenção, mas não a impede: o documento continua precisando de revisão.
 
 ### Geração
 
@@ -155,7 +167,7 @@ sequenceDiagram
 
 | Item | Valor |
 |---|---|
-| Prompt | 24.000 bytes UTF-8, em 2 mensagens. Acima disso, `start` recusa; não corta. |
+| Prompt | 24.000 bytes UTF-8, em 2 mensagens. Acima disso, `start` recusa o texto da tarefa, sem cortar. Só os arquivos são cortados. |
 | Saída | 2.048 tokens |
 | Gerações por run | 2 |
 | Gravações por run | 3 |

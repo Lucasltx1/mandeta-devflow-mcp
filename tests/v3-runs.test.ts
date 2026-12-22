@@ -218,6 +218,84 @@ describe("starting a run", () => {
   });
 });
 
+describe("the files of the task", () => {
+  const content = "Use `start_run`.\n";
+  /** GitHub with docs/GUIDE.md only. */
+  function github(status = 200) {
+    return vi.spyOn(globalThis, "fetch").mockImplementation(async (request) => {
+      const { hostname, pathname } = new URL(request instanceof Request ? request.url : String(request));
+      if (hostname !== "api.github.com") throw new Error(`unexpected request to ${hostname}`);
+      const json = (body: unknown) => new Response(JSON.stringify(status === 200 ? body : { message: "down" }), { status });
+      if (pathname.endsWith("/git/trees/main")) return json({ truncated: false, tree: [{ path: "docs", type: "tree", mode: "040000", sha: "d1" }] });
+      if (pathname.endsWith("/git/trees/d1")) return json({ truncated: false, tree: [{ path: "GUIDE.md", type: "blob", mode: "100644", sha: "b1", size: content.length }] });
+      if (pathname.endsWith("/git/blobs/b1")) return json({ content: btoa(content), encoding: "base64" });
+      throw new Error(`unexpected request to ${pathname}`);
+    });
+  }
+  const point = (owner: string) => env.DB.batch([
+    env.DB.prepare("UPDATE projects SET repo_owner = ?1, repo_name = 'app' WHERE slug = ?2").bind(owner, project),
+    env.DB.prepare(`UPDATE tasks SET files_json = '["docs/NEW.md"]', description = 'Check docs/GUIDE.md'
+      WHERE project_id = (SELECT id FROM projects WHERE slug = ?1)`).bind(project),
+  ]);
+
+  it("reach the model with the task, and a later change does not", async () => {
+    await point("acme");
+    const ai = vi.fn(answer);
+    const fetched = github();
+    try {
+      await start(envWith(ai));
+      const calls = fetched.mock.calls.length;
+      expect(await drive(envWith(ai))).toBe("succeeded");
+      expect(fetched).toHaveBeenCalledTimes(calls);
+    } finally {
+      fetched.mockRestore();
+    }
+    const [system, user] = ai.mock.calls[0]?.[1].messages ?? [];
+    expect(system?.content).toContain("Never invent a command");
+    expect(user?.content).toMatch(/^# Write the guide\n\nCheck docs\/GUIDE\.md\n\n## Acceptance criteria\n- Has a title\n\n## Files of the repository\n\n/);
+    expect(user?.content).toContain('path="docs/NEW.md" note="does not exist yet" />');
+    expect(user?.content).toContain(`path="docs/GUIDE.md">\n${content}</file-`);
+  });
+
+  it("stop the start when GitHub is down, and nothing is created or charged", async () => {
+    await point("acme");
+    const fetched = github(503);
+    try {
+      await expect(start(envWith())).rejects.toMatchObject({ status: 503 });
+    } finally {
+      fetched.mockRestore();
+    }
+    expect(await findRun(env.DB, key())).toBeNull();
+    expect(await spent()).toEqual({ tokens: 0, costUsdMicros: 0 });
+  });
+
+  it("are not read for a project of another repository", async () => {
+    await point("someone-else");
+    const fetched = github();
+    try {
+      await start(envWith());
+      expect(fetched).not.toHaveBeenCalled();
+    } finally {
+      fetched.mockRestore();
+    }
+    expect((await row()).prompt_json).toContain("not available");
+  });
+
+  it("never take the prompt above the limit", async () => {
+    await point("acme");
+    await env.DB.prepare("UPDATE tasks SET description = ?1 WHERE project_id = (SELECT id FROM projects WHERE slug = ?2)")
+      .bind(`docs/GUIDE.md ${"x".repeat(MAX_PROMPT_BYTES - 900)}`, project).run();
+    const fetched = github();
+    try {
+      await start(envWith());
+    } finally {
+      fetched.mockRestore();
+    }
+    const messages = JSON.parse((await row()).prompt_json ?? "[]") as { content: string }[];
+    expect(messages.reduce((total, message) => total + new TextEncoder().encode(message.content).byteLength, 0)).toBeLessThanOrEqual(MAX_PROMPT_BYTES);
+  });
+});
+
 describe("a start that is repeated after the project was blocked", () => {
   it.each<[string, boolean, Record<string, unknown>]>([
     ["kill_switch_enabled", true, {}],
