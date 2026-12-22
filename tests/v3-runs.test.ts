@@ -545,7 +545,8 @@ describe("the V3_ROUTING_CONFIG of production", () => {
       runtimeId: infra, workerId: infra, providerId: "workers-ai", modelId: MODEL, enabled: true,
     });
     const routing = resolveRoutingContext(deployed(), "claude", undefined, [RUN_CAPABILITY]);
-    await startRun(envWith(), input(), { context: routing, startedBy: "claude" });
+    // With the V3_RUNS_ENABLED of production, not the one of these tests.
+    await startRun(envWith(answer, { V3_RUNS_ENABLED: (env as AppEnv).V3_RUNS_ENABLED }), input(), { context: routing, startedBy: "claude" });
     expect(await drive(envWith())).toBe("succeeded");
   });
 });

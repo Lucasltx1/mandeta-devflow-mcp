@@ -93,7 +93,9 @@
     "GITHUB_DEFAULT_BRANCH": "main",
     // Daily check of the orchestrator (infra/README.md); off until the ORCHESTRATOR_AUTH_TOKEN secret exists.
     "ORCHESTRATOR_URL": "https://mandeta-devflow-orchestrator.onrender.com",
-    // V3 permissions and budget, not secret (docs/V3_ROUTING_CONFIG.md). Runs also need V3_RUNS_ENABLED.
+    // New V3 runs (README.md, "Ativar os runs V3"). Any value but "true" stops them; runs already started finish.
+    "V3_RUNS_ENABLED": "true",
+    // V3 permissions and budget, not secret (docs/V3_ROUTING_CONFIG.md).
     "V3_ROUTING_CONFIG": {
       "agentGrants": {
         "claude": { "projectId": "mandeta-devflow-v3-operation", "capabilities": ["text-generation"] }
