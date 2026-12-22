@@ -1,0 +1,78 @@
+/** Outside the live queue, families that have shown they can run work are suggested before idle registrations. */
+import { env } from "cloudflare:workers";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { configureAgentProfile, pollExecutor, rebalanceTasks, recommendAgents, setAgentQuota, type AgentRecommendation } from "../src/services/rebalancer";
+import * as wf from "../src/services/workflow";
+import { harness } from "./fakes";
+import { uniqueSlug } from "./helpers";
+
+const IDLE = "aaa-idle";
+const LIVE = "zzz-live";
+
+const register = (agent_id: string) =>
+  configureAgentProfile(env, { agent_id, display_name: agent_id, capabilities: ["ui", "docs"], routing_enabled: true, priority_order: 1 });
+
+const docsRanking = async (): Promise<string[]> =>
+  ((await recommendAgents(env, { capability: "docs", weight: "light", limit: 10 })) as AgentRecommendation[]).map((r) => r.agentId);
+
+/** antigravity delivered one task and still has another open, so load alone would rank it last. */
+async function antigravityWithHistory(): Promise<string> {
+  const slug = uniqueSlug("evidence");
+  await wf.createProject(env, {
+    slug,
+    name: "Evidence",
+    tasks: [
+      { title: "Done", assignee: "antigravity", weight: "light" },
+      { title: "Open", assignee: "antigravity", weight: "light" },
+      { title: "Screen", assignee: "codex", weight: "light", kind: "ui" },
+    ],
+  });
+  await env.DB.prepare(
+    `UPDATE tasks SET status = 'COMPLETE', implemented_by = 'antigravity:docs'
+      WHERE seq_num = 1 AND project_id = (SELECT id FROM projects WHERE slug = ?1)`,
+  ).bind(slug).run();
+  return slug;
+}
+
+beforeEach(async () => {
+  await register(IDLE);
+});
+
+afterEach(async () => {
+  for (const agent_id of ["codex", "antigravity"]) await setAgentQuota(env, { agent_id, quota_status: "available" });
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM executor_presence"),
+    env.DB.prepare("DELETE FROM agent_profiles WHERE agent_id IN (?1, ?2)").bind(IDLE, LIVE),
+  ]);
+});
+
+describe("routing by evidence", () => {
+  it("recommends a family with completed work before one that never ran", async () => {
+    await antigravityWithHistory();
+    expect(await docsRanking()).toEqual(["antigravity", IDLE]);
+  });
+
+  it("counts a live executor as evidence, and stops when its presence expires", async () => {
+    await register(LIVE);
+    const slug = await antigravityWithHistory();
+    await pollExecutor(env, slug, LIVE, true);
+    expect(await docsRanking()).toEqual([LIVE, "antigravity", IDLE]);
+
+    await env.DB.prepare("UPDATE executor_presence SET expires_at = 1").run();
+    expect(await docsRanking()).toEqual(["antigravity", IDLE, LIVE]);
+  });
+
+  it("still offers a family without evidence when nobody else can take the work", async () => {
+    await antigravityWithHistory();
+    await setAgentQuota(env, { agent_id: "antigravity", quota_status: "exhausted" });
+    expect(await docsRanking()).toEqual([IDLE]);
+  });
+
+  it("rebalances to a family with completed work", async () => {
+    const h = harness();
+    const slug = await antigravityWithHistory();
+    await setAgentQuota(env, { agent_id: "codex", quota_status: "exhausted" });
+    const { moved } = await rebalanceTasks(h.env, { project_slug: slug });
+    expect(moved.map((m) => [m.seq, m.to])).toEqual([[3, "antigravity"]]);
+  });
+});

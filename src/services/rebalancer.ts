@@ -3,9 +3,10 @@
  *
  * rebalance_tasks moves PENDING/BLOCKED, unclaimed tasks away from agents that are not
  * `available` (or from an explicit `from_agent`) to the available agent whose capabilities include
- * the task kind, preferring the lowest open-task load, then the lowest priority_order. IN_PROGRESS
- * tasks are never moved: their lease must expire (or be handed off) first. A heavy task only goes
- * to a heavy agent (docs/SPEC.md "Camadas de agentes, checkpoints e skills (v2)").
+ * the task kind, preferring families with evidence of execution, then the lowest open-task load,
+ * then the lowest priority_order. IN_PROGRESS tasks are never moved: their lease must
+ * expire (or be handed off) first. A heavy task only goes to a heavy agent
+ * (docs/SPEC.md "Camadas de agentes, checkpoints e skills (v2)").
  */
 import { logger } from "../logger";
 import { ServiceError, agentId, invalid, oneOf, parseJsonArray, reqInt, reqString, stringArray } from "./errors";
@@ -22,6 +23,8 @@ export type QuotaStatus = (typeof QUOTA_STATUSES)[number];
 export interface AgentProfile {
   readonly agentId: string;
   readonly lastUsed?: number;
+  /** Completed a task or has a live executor. Unset in the live queue, where every family is present. */
+  readonly proven?: boolean;
   readonly displayName: string;
   readonly capabilities: string[];
   readonly quotaStatus: QuotaStatus;
@@ -143,7 +146,7 @@ function rankAgents(
 ): AgentProfile[] {
   return profiles
     .filter((p) => routingAvailable(p) && p.capabilities.includes(capability) && canTake(p.tier, weight))
-    .sort((a, b) => (load.get(a.agentId) ?? 0) - (load.get(b.agentId) ?? 0) || (a.lastUsed ?? 0) - (b.lastUsed ?? 0) || a.priorityOrder - b.priorityOrder || a.agentId.localeCompare(b.agentId));
+    .sort((a, b) => Number(b.proven ?? false) - Number(a.proven ?? false) || (load.get(a.agentId) ?? 0) - (load.get(b.agentId) ?? 0) || (a.lastUsed ?? 0) - (b.lastUsed ?? 0) || a.priorityOrder - b.priorityOrder || a.agentId.localeCompare(b.agentId));
 }
 
 /** Best available agent for `task`: has the capability and the tier for its weight, is not the current owner, lowest load then priority. */
@@ -175,6 +178,20 @@ export async function rotationProfiles(env: Pick<WorkflowEnv, "DB">): Promise<Ag
   ]);
   const last = new Map(history.results.map(row => [row.assignee, row.last_used]));
   return profiles.map(p => ({ ...p, lastUsed: last.get(p.agentId) ?? 0 }));
+}
+
+/**
+ * Marks families that have shown they can run work. A registration alone has zero load, so without
+ * this it would outrank every family that is actually working.
+ */
+async function withEvidence(env: Pick<WorkflowEnv, "DB">, profiles: readonly AgentProfile[], now = Date.now()): Promise<AgentProfile[]> {
+  const { results } = await env.DB.prepare(
+    `SELECT COALESCE(implemented_by, assignee) AS agent FROM tasks
+      WHERE status = 'COMPLETE' AND COALESCE(implemented_by, assignee) IS NOT NULL
+     UNION SELECT agent_id FROM executor_presence WHERE expires_at > ?1`,
+  ).bind(now).all<{ agent: string }>();
+  const proven = new Set(results.map((row) => rootAgent(row.agent)));
+  return profiles.map((p) => ({ ...p, proven: proven.has(p.agentId) }));
 }
 
 export async function liveProfiles(env: WorkflowEnv, projectId: number, now = Date.now()) {
@@ -320,7 +337,7 @@ export async function rebalanceTasks(
   const fromAgent = input.from_agent === undefined ? undefined : rootAgent(agentId(input.from_agent, "from_agent"));
   const toAgent = input.to_agent === undefined ? undefined : agentId(input.to_agent, "to_agent");
   const projectId = input.project_slug === undefined ? null : (await getProject(env, input.project_slug)).id;
-  const profiles = await listAgentProfiles(env);
+  const profiles = await withEvidence(env, await listAgentProfiles(env));
   if (toAgent !== undefined) {
     const target = profiles.find((p) => p.agentId === toAgent);
     if (target === undefined) throw new ServiceError("not_found", `agent '${toAgent}' has no profile`);
@@ -346,7 +363,7 @@ export async function rebalanceTask(env: WorkflowEnv, input: { task_id: unknown;
     throw new ServiceError("conflict", `task ${task.seq} is ${task.status}${task.claimedBy === null ? "" : ` (claimed by ${task.claimedBy})`}`);
   }
   const toAgent = input.to_agent === undefined ? undefined : agentId(input.to_agent, "to_agent");
-  const profiles = task.autoRouted && !toAgent ? await liveProfiles(env, task.projectId) : await listAgentProfiles(env);
+  const profiles = task.autoRouted && !toAgent ? await liveProfiles(env, task.projectId) : await withEvidence(env, await listAgentProfiles(env));
   const target = pickTarget(task, profiles, agentLoad(await loadOpenTasks(env, task.projectId), profiles), toAgent);
   if (target === undefined) {
     throw new ServiceError(
@@ -454,7 +471,7 @@ export async function recommendAgents(
   const weight = capability === "review" ? "heavy" : requestedWeight;
   const limit = input.limit === undefined ? 3 : reqInt(input.limit, "limit", 1, 10);
   const projectId = input.project_slug === undefined ? null : (await getProject(env, input.project_slug)).id;
-  const profiles = projectId === null ? await rotationProfiles(env) : await liveProfiles(env, projectId);
+  const profiles = projectId === null ? await withEvidence(env, await rotationProfiles(env)) : await liveProfiles(env, projectId);
   const load = agentLoad(await loadOpenTasks(env, projectId), profiles);
   const candidates = rankAgents(profiles, load, capability, weight).slice(0, limit).map((profile) => ({
     agentId: profile.agentId, tier: profile.tier, openTasks: load.get(profile.agentId) ?? 0, maxContextTokens: profile.maxContextTokens,
