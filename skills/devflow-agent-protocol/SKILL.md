@@ -1,13 +1,15 @@
 ---
 name: devflow-agent-protocol
-description: "Operating protocol for any agent working a devflow-cloud project: context, claim, branch and PR, review with head SHA, completion, skills, and the merge rules that keep the release gate green."
-version: 1.0.2
+description: "Operating protocol for any agent working a devflow-cloud project: context, claim, branch and PR, review with head SHA, completion, skills, merge rules, routing by evidence, output quality and the final report."
+version: 1.1.0
 author_agent: claude
 ---
 
 # devflow-agent-protocol
 
 Use this skill whenever you act on a devflow-cloud project, whatever your client or family. Each rule below exists because breaking it already cost a stuck task, a blocked deploy, or a lost review. Follow the order; stop and report on BLOCKED, on a second round of CHANGES_REQUESTED, on a destructive action, or on a product decision.
+
+The operator's input may be only a goal. Choose the tools, context, and split yourself, and do not ask which MCP or agent to use. Ask the operator only for a missing credential or permission, or for one of the stops above.
 
 ## 1. Context before files
 
@@ -57,3 +59,24 @@ Use this skill whenever you act on a devflow-cloud project, whatever your client
 
 - Merging belongs to the operator or an explicitly authorised agent, with green CI. Do not merge your own PR unless the operator says so for that PR.
 - Never rewrite published history.
+
+## 9. Routing and recovery
+
+- No family is a fixed default. Consider every registered family that has the capability and the tier for the task's weight.
+- Being registered does not mean a family can run. Prefer one with a present executor or completed work (`agent_stats`), and leave tasks without an assignee when executors are polling, so the live queue places them.
+- Run independent tasks in parallel only when their `files` do not overlap.
+- On a failed call, read the error, fix the arguments or use another route, and retry a transient failure once. Never retry a refusal by changing identity or going around a guard. If no route is left, report BLOCKED with the exact error.
+
+## 10. Output quality
+
+Check your own output before sending it to review, and fix what fails:
+
+- Code: follows the repository's patterns; no abstraction with a single use, speculative option, comment that restates the code, or boilerplate.
+- UI: uses the project's design system and real content; no generic template look or decorative gradient.
+- Text: direct and specific; no filler introduction, empty adjective, or forced enthusiasm.
+
+The reviewer applies the same list, and a failure there is CHANGES_REQUESTED with file:line.
+
+## 11. Final report
+
+Tell the operator what was delivered, the technical decisions, the workflows or agents that ran, and what is still blocked. If the work exposed a defect in the MCP itself, back it with a measurement and open a task or a PR for it; it goes through the same review as any other change.
