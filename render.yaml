@@ -16,3 +16,5 @@ services:
         sync: false
       - key: ORCHESTRATOR_AUTH_TOKEN
         sync: false
+      - key: ORCHESTRATOR_CHECKPOINT_RETENTION_DAYS
+        value: "7"

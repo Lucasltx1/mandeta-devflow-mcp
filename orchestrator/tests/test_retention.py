@@ -56,6 +56,13 @@ class Database:
                 await graph.ainvoke({"notes": [note]}, thread(thread_id))
             return (await graph.aget_state(thread(thread_id))).values
 
+    async def latest(self, thread_id: str) -> dict[str, Any]:
+        async with await self.open() as connection:
+            cursor = await connection.execute(
+                "SELECT * FROM checkpoints WHERE thread_id = %s ORDER BY checkpoint_id DESC LIMIT 1", (thread_id,)
+            )
+            return await cursor.fetchone()
+
     async def read(self, thread_id: str) -> dict[str, Any]:
         return await self.write(thread_id)
 
@@ -96,6 +103,8 @@ def test_prunes_idle_history_and_keeps_the_latest_checkpoint(database: Database)
         expected = await database.write("idle", "one", "two", "three")
         before = await database.rows("idle")
         assert before["checkpoints"] > 1
+        newest = await database.latest("idle")
+        assert newest["parent_checkpoint_id"] is not None
 
         pruned = await prune_idle_threads(database.open, WEEK, datetime.now(UTC) + WEEK)
 
@@ -104,6 +113,8 @@ def test_prunes_idle_history_and_keeps_the_latest_checkpoint(database: Database)
         assert after["checkpoints"] == 1
         assert all(after[table] < before[table] for table in TABLES)
         assert await database.read("idle") == expected
+        kept = await database.latest("idle")
+        assert kept == {**newest, "parent_checkpoint_id": None}
         # The thread still works, and a second sweep finds nothing to do.
         assert (await database.write("idle", "four"))["notes"] == [*expected["notes"], "four", "echo four"]
         await prune_idle_threads(database.open, WEEK, datetime.now(UTC) + WEEK)
@@ -129,6 +140,72 @@ def test_leaves_recently_active_threads_alone(database: Database) -> None:
         assert {name: await database.rows(name) for name in untouched} == untouched
 
     run(scenario)
+
+
+def test_keeps_the_history_of_a_thread_resumed_after_the_selection(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prune_if_idle = retention.prune_if_idle
+    resumed = {}
+
+    async def resume_first(connection, saver, thread_id, cutoff) -> bool:
+        await database.write(thread_id, "three")
+        resumed.update(await database.rows(thread_id))
+        return await prune_if_idle(connection, saver, thread_id, cutoff)
+
+    monkeypatch.setattr(retention, "prune_if_idle", resume_first)
+
+    async def scenario() -> None:
+        await database.write("idle", "one", "two")
+        now = datetime.now(UTC) + WEEK
+        await asyncio.sleep(0.01)
+        assert await prune_idle_threads(database.open, WEEK, now) == 0
+        assert resumed and await database.rows("idle") == resumed
+
+    run(scenario)
+
+
+def test_keeps_checkpoints_saved_while_the_thread_is_pruned(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prune = AsyncPostgresSaver.aprune
+
+    async def save_first(self, thread_ids, *, strategy) -> None:
+        await database.write(thread_ids[0], "three")
+        await prune(self, thread_ids, strategy=strategy)
+
+    monkeypatch.setattr(AsyncPostgresSaver, "aprune", save_first)
+
+    async def scenario() -> None:
+        await database.write("single", "one")
+        one_run = (await database.rows("single"))["checkpoints"]
+        await database.write("idle", "one", "two")
+        now = datetime.now(UTC) + WEEK
+        await asyncio.sleep(0.01)
+        assert await prune_idle_threads(database.open, WEEK, now) == 2
+        assert (await database.rows("idle"))["checkpoints"] == 1 + one_run
+        assert (await database.read("idle"))["notes"][-2:] == ["three", "echo three"]
+
+    run(scenario)
+
+
+def test_refuses_a_collation_that_does_not_sort_ids_by_time(
+    database: Database, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def scenario() -> None:
+        async with await database.open() as connection:
+            await connection.execute("CREATE COLLATION numbers (provider = icu, locale = 'en-u-kn-true')")
+            await connection.execute("ALTER TABLE checkpoints ALTER COLUMN checkpoint_id TYPE text COLLATE numbers")
+            for middle in ("1690", "2a00"):
+                await connection.execute(
+                    "INSERT INTO checkpoints (thread_id, checkpoint_id, checkpoint) VALUES (%s, %s, %s)",
+                    ("idle", f"1f000000-{middle}-6000-8000-000000000000", '{"v": 4, "channel_versions": {}}'),
+                )
+        assert await prune_idle_threads(database.open, WEEK) == 0
+        assert (await database.rows("idle"))["checkpoints"] == 2
+
+    run(scenario)
+    assert "Could not prune a checkpoint thread: NotImplementedError" in caplog.text
 
 
 def test_concurrent_instances_prune_each_thread_once_and_keep_its_state(database: Database) -> None:
@@ -220,6 +297,23 @@ def test_service_sweeps_at_startup_without_delaying_requests(
     assert received == [("orchestrator_checkpoints", timedelta(days=3))]
 
 
+def test_service_without_retention_never_prunes(
+    database: Database, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("ORCHESTRATOR_DATABASE_URL", database.dsn)
+    monkeypatch.delenv("ORCHESTRATOR_CHECKPOINT_RETENTION_DAYS", raising=False)
+    sweeps = []
+    monkeypatch.setattr(main, "run_retention", lambda *args: sweeps.append(args))
+
+    async def scenario() -> None:
+        async with app.router.lifespan_context(app):
+            await asyncio.sleep(0)
+
+    run(scenario)
+    assert sweeps == []
+    assert "Checkpoint history is never pruned: ORCHESTRATOR_CHECKPOINT_RETENTION_DAYS is not set" in caplog.text
+
+
 def test_failed_sweep_is_logged_without_details_and_retried(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -240,15 +334,13 @@ def test_failed_sweep_is_logged_without_details_and_retried(
     assert "private detail" not in caplog.text
 
 
-@pytest.mark.parametrize(("value", "days"), [(None, 7), ("  ", 7), ("1", 1), (" 30 ", 30), ("3650", 3650)])
-def test_retention_accepts_whole_days(monkeypatch: pytest.MonkeyPatch, value: str | None, days: int) -> None:
-    monkeypatch.delenv("ORCHESTRATOR_CHECKPOINT_RETENTION_DAYS", raising=False)
-    if value is not None:
-        monkeypatch.setenv("ORCHESTRATOR_CHECKPOINT_RETENTION_DAYS", value)
+@pytest.mark.parametrize(("value", "days"), [("1", 1), (" 30 ", 30), ("3650", 3650)])
+def test_retention_accepts_whole_days(monkeypatch: pytest.MonkeyPatch, value: str, days: int) -> None:
+    monkeypatch.setenv("ORCHESTRATOR_CHECKPOINT_RETENTION_DAYS", value)
     assert load_retention() == timedelta(days=days)
 
 
-@pytest.mark.parametrize("value", ["0", "-1", "3651", "1.5", "7d", "1e2", "99999", "\u0667"])
+@pytest.mark.parametrize("value", ["", "  ", "0", "-1", "3651", "1.5", "7d", "1e2", "99999", "\u0667"])
 def test_invalid_retention_prevents_startup(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
     monkeypatch.setenv("ORCHESTRATOR_CHECKPOINT_RETENTION_DAYS", value)
 

@@ -14,7 +14,7 @@ from psycopg_pool import AsyncConnectionPool, PoolTimeout
 
 from .auth import BearerAuthMiddleware, load_auth_token
 from .graphs.dev_graph import build_dev_graph
-from .retention import load_retention, run_retention
+from .retention import RETENTION_DAYS_VARIABLE, load_retention, run_retention
 
 logger = logging.getLogger(__name__)
 CHECKPOINT_LOCK_POLL_INTERVAL_SECONDS = 0.1
@@ -104,12 +104,17 @@ async def lifespan(service: FastAPI) -> AsyncIterator[None]:
 
         service.state.dev_graph = build_dev_graph(AsyncPostgresSaver(pool))
         service.state.auth_token = auth_token
-        retention_task = create_task(run_retention(open_connection, retention))
+        background = []
+        if retention is None:
+            logger.warning("Checkpoint history is never pruned: %s is not set", RETENTION_DAYS_VARIABLE)
+        else:
+            background.append(create_task(run_retention(open_connection, retention)))
         try:
             yield
         finally:
-            retention_task.cancel()
-            await gather(retention_task, return_exceptions=True)
+            for task in background:
+                task.cancel()
+            await gather(*background, return_exceptions=True)
             del service.state.auth_token
             del service.state.dev_graph
 

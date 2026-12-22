@@ -10,7 +10,6 @@ from psycopg import AsyncConnection, Error as PostgresError
 
 logger = logging.getLogger(__name__)
 RETENTION_DAYS_VARIABLE = "ORCHESTRATOR_CHECKPOINT_RETENTION_DAYS"
-DEFAULT_RETENTION_DAYS = 7
 MAX_RETENTION_DAYS = 3650
 SWEEP_INTERVAL_SECONDS = 6 * 60 * 60
 SWEEP_TIMEOUT_SECONDS = 30 * 60
@@ -20,17 +19,29 @@ UUID_EPOCH_OFFSET = 0x01B21DD213814000
 OpenConnection = Callable[[], Awaitable[AsyncConnection]]
 
 # Threads with more than one checkpoint in some namespace, whose newest one is before the cutoff.
+# COLLATE "C" compares bytes, which is chronological for these IDs whatever the database locale.
 IDLE_THREADS_SQL = """
 SELECT thread_id FROM checkpoints
 GROUP BY thread_id
-HAVING max(checkpoint_id) < %s AND count(*) > count(DISTINCT checkpoint_ns)
+HAVING max(checkpoint_id COLLATE "C") < %s AND count(*) > count(DISTINCT checkpoint_ns)
+"""
+
+# The saver picks the latest checkpoint in the column's own collation, so check that both orders agree.
+THREAD_STATE_SQL = """
+SELECT max(newest) < %s AS idle, bool_and(newest = kept COLLATE "C") AS chronological
+FROM (
+    SELECT max(checkpoint_id COLLATE "C") AS newest, max(checkpoint_id) AS kept
+    FROM checkpoints WHERE thread_id = %s GROUP BY checkpoint_ns
+) AS namespaces
 """
 
 
-def load_retention() -> timedelta:
-    value = getenv(RETENTION_DAYS_VARIABLE, "").strip()
-    if not value:
-        return timedelta(days=DEFAULT_RETENTION_DAYS)
+def load_retention() -> timedelta | None:
+    """The retention period, or None when unset: pruning cannot be undone, so it needs an explicit choice."""
+    value = getenv(RETENTION_DAYS_VARIABLE)
+    if value is None:
+        return None
+    value = value.strip()
     if not re.fullmatch(r"[0-9]{1,4}", value) or not 1 <= int(value) <= MAX_RETENTION_DAYS:
         raise RuntimeError(f"{RETENTION_DAYS_VARIABLE} must be a whole number of days from 1 to {MAX_RETENTION_DAYS}")
     return timedelta(days=int(value))
@@ -40,6 +51,23 @@ def first_checkpoint_id_at(moment: datetime) -> str:
     """The lowest checkpoint ID created at a moment. LangGraph IDs are UUIDv6, so they sort by time."""
     ticks = (moment - datetime(1970, 1, 1, tzinfo=UTC)) // timedelta(microseconds=1) * 10 + UUID_EPOCH_OFFSET
     return f"{ticks >> 28:08x}-{ticks >> 12 & 0xFFFF:04x}-6{ticks & 0xFFF:03x}-8000-000000000000"
+
+
+async def prune_if_idle(connection: AsyncConnection, saver: AsyncPostgresSaver, thread_id: str, cutoff: str) -> bool:
+    """Prune one thread, unless it was resumed since it was selected.
+
+    The check and the deletion read the same snapshot, so checkpoints saved meanwhile are kept.
+    """
+    async with connection.transaction():
+        await connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        cursor = await connection.execute(THREAD_STATE_SQL, (cutoff, thread_id))
+        state = await cursor.fetchone()
+        if not state or not state["idle"]:
+            return False
+        if not state["chronological"]:
+            raise NotImplementedError("The database collation does not sort checkpoint IDs by time")
+        await saver.aprune([thread_id], strategy="keep_latest")
+        return True
 
 
 async def prune_idle_threads(open_connection: OpenConnection, retention: timedelta, now: datetime | None = None) -> int:
@@ -67,8 +95,7 @@ async def prune_idle_threads(open_connection: OpenConnection, retention: timedel
         pruned = 0
         for thread_id in thread_ids:
             try:
-                await saver.aprune([thread_id], strategy="keep_latest")
-                pruned += 1
+                pruned += await prune_if_idle(connection, saver, thread_id, cutoff)
             except (PostgresError, NotImplementedError) as exc:
                 if connection.closed:
                     raise
