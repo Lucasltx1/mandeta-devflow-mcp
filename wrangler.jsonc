@@ -51,9 +51,9 @@
     "consumers": [
       {
         "queue": "mandeta-devflow-index-queue",
-        // Each message carries up to 25 files (~8 subrequests each with a candidate, ~400 per invocation): keep one invocation well under
-        // the Workers subrequest limit.
-        "max_batch_size": 2,
+        // Keep at 1: each message is planned to fit one invocation's subrequest limit on Workers Free
+        // (50). See GITHUB_CALLS_PER_MESSAGE in src/github/webhook.ts.
+        "max_batch_size": 1,
         "max_batch_timeout": 5,
         "max_retries": 3
       }
