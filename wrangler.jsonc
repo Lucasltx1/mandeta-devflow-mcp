@@ -92,6 +92,23 @@
     "GITHUB_REPO_NAME": "mandeta-devflow-mcp",
     "GITHUB_DEFAULT_BRANCH": "main",
     // Daily check of the orchestrator (infra/README.md); off until the ORCHESTRATOR_AUTH_TOKEN secret exists.
-    "ORCHESTRATOR_URL": "https://mandeta-devflow-orchestrator.onrender.com"
+    "ORCHESTRATOR_URL": "https://mandeta-devflow-orchestrator.onrender.com",
+    // V3 permissions and budget, not secret (docs/V3_ROUTING_CONFIG.md). Runs also need V3_RUNS_ENABLED.
+    "V3_ROUTING_CONFIG": {
+      "agentGrants": {
+        "claude": { "projectId": "mandeta-devflow-v3-operation", "capabilities": ["text-generation"] }
+      },
+      "projects": {
+        "mandeta-devflow-v3-operation": {
+          "capabilities": ["text-generation"],
+          // One run at its worst case (RUN_RESERVATION in src/services/runs.ts).
+          "policy": { "maxAutonomyLevel": 0, "maxTokensPerRun": 52160, "maxCostUsdMicrosPerRun": 1276, "killSwitchEnabled": false },
+          // Total for the project, never renewed: five runs at their worst case, US$ 0.00638.
+          "remainingBudget": { "tokens": 260800, "costUsdMicros": 6380 },
+          // One generation at its worst case (GENERATION_LIMIT).
+          "estimates": [{ "agentId": "writer", "tokens": 26080, "costUsdMicros": 638, "latencyMs": 60000 }]
+        }
+      }
+    }
   }
 }

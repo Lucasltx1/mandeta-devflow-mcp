@@ -74,12 +74,9 @@ O objeto raiz é estrito (`z.strictObject`): qualquer campo extra não declarado
 A variável `V3_ROUTING_CONFIG` aceita tanto **texto JSON** quanto um **objeto** já parseado no ambiente. Ela não contém segredos, mas define permissões de acesso por família e projeto.
 
 - **Produção (Cloudflare Worker)**:
-  - O workflow de deploy (`.github/workflows/deploy.yml`) executa `npx wrangler deploy` sem `--keep-vars`. Por isso, variáveis definidas apenas no painel da Cloudflare podem ser sobrescritas pelo `wrangler.jsonc` a cada deploy, enquanto segredos gravados com `wrangler secret put` são preservados entre deploys.
-  - Para configurar em produção preservando o valor entre deploys sem versionar permissões no repositório, use:
-    ```bash
-    npx wrangler secret put V3_ROUTING_CONFIG
-    ```
-    e cole o JSON em uma linha.
+  - A configuração fica em `vars` no `wrangler.jsonc`, e cada mudança de permissão ou de orçamento passa por PR. O repositório é público: não inclua nada confidencial.
+  - Não crie também um segredo ou uma variável no painel com este nome. O deploy (`.github/workflows/deploy.yml`) publica o que está no `wrangler.jsonc`.
+  - `tests/v3-runs.test.ts` confere os valores publicados contra o custo máximo de um run. Ao mudar o orçamento, atualize o teste.
 - **Localmente (desenvolvimento / `wrangler dev`)**:
   - Seguindo o padrão do `wrangler.jsonc`, adicione `V3_ROUTING_CONFIG='<json>'` no arquivo `.dev.vars` (que não é versionado).
 

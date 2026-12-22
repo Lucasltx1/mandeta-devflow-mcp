@@ -162,7 +162,7 @@ describe("route_agent via authenticated MCP", () => {
       ...requests, permissions: { projectId: otherProject, capabilities: ["build", "test"] },
     });
     expect(injected.isError).toBe(true);
-    for (const env of [baseEnv, Object.assign({}, baseEnv, { V3_ROUTING_CONFIG: "{invalid" })]) {
+    for (const env of [Object.assign({}, baseEnv, { V3_ROUTING_CONFIG: undefined }), Object.assign({}, baseEnv, { V3_ROUTING_CONFIG: "{invalid" })]) {
       const result = await call(env, AGENT_FIXTURE, requests);
       expect(result.isError).toBe(true);
       expect(result.content[0]?.text).toMatch(/^not_configured:/);

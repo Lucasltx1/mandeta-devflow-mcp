@@ -5,8 +5,9 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { CONTRACT_VERSION } from "../src/contracts/v3";
 import type { AppEnv } from "../src/env";
 import worker from "../src/index";
+import { resolveRoutingContext } from "../src/mcp/access";
 import {
-  registerAgentProfile, registerModel, registerProvider, registerRuntime, registerWorker,
+  registerAgentProfile, registerAgentWithComponents, registerModel, registerProvider, registerRuntime, registerWorker,
 } from "../src/services/agent-registry";
 import { V3_MAINTENANCE_CRON } from "../src/services/artifact-maintenance";
 import { createArtifactStore } from "../src/services/artifacts";
@@ -14,7 +15,7 @@ import { remainingBudget } from "../src/services/run-budget";
 import { ADMISSION_TIMEOUT_MS, deliverRun, IDLE_MS, sweepRuns, type DeliveryFetcher } from "../src/services/run-delivery";
 import { resumeRun, runCheckpoint, STEP_LEASE_MS } from "../src/services/run-steps";
 import {
-  cancelRun, findRun, GENERATION_LIMIT, MAX_PROMPT_BYTES, RUN_DEADLINE_MS, RUN_MODELS, RUN_RESERVATION, runStatus, startRun, type RunRow,
+  cancelRun, findRun, GENERATION_LIMIT, MAX_PROMPT_BYTES, RUN_CAPABILITY, RUN_DEADLINE_MS, RUN_MODELS, RUN_RESERVATION, runStatus, startRun, type RunRow,
 } from "../src/services/runs";
 import { harness } from "./fakes";
 import { seedProject, testSecrets, uniqueSlug } from "./helpers";
@@ -515,6 +516,37 @@ describe("delivery and sweep", () => {
     expect(await sweepRuns(envWith(answer, { DB: db }))).toBe(3);
     expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM v3_runs WHERE finished_at IS NULL").first<{ n: number }>())?.n).toBe(0);
     expect(queries).toBeLessThanOrEqual(50);
+  });
+});
+
+describe("the V3_ROUTING_CONFIG of production", () => {
+  const PROJECT = "mandeta-devflow-v3-operation";
+  // The tests load the variables of wrangler.jsonc.
+  const deployed = () => ({ ...base, V3_ROUTING_CONFIG: (env as unknown as { V3_ROUTING_CONFIG: unknown }).V3_ROUTING_CONFIG }) as AppEnv;
+
+  it("covers five runs of the writer at their worst case", () => {
+    const routing = resolveRoutingContext(deployed(), "claude", PROJECT, [RUN_CAPABILITY]);
+    expect(routing.policy).toMatchObject({ maxTokensPerRun: RUN_RESERVATION.tokens, maxCostUsdMicrosPerRun: RUN_RESERVATION.costUsdMicros });
+    expect(routing.remainingBudget).toEqual({ tokens: RUN_RESERVATION.tokens * 5, costUsdMicros: RUN_RESERVATION.costUsdMicros * 5 });
+    expect(routing.estimates).toEqual([expect.objectContaining({ agentId: "writer", ...GENERATION_LIMIT })]);
+  });
+
+  it("grants only text generation, only to claude and only in that project", () => {
+    const refused = expect.objectContaining({ code: "forbidden" });
+    expect(() => resolveRoutingContext(deployed(), "codex", undefined, [RUN_CAPABILITY])).toThrow(refused);
+    expect(() => resolveRoutingContext(deployed(), "claude", "mandeta-devflow-mcp", [RUN_CAPABILITY])).toThrow(refused);
+    expect(() => resolveRoutingContext(deployed(), "claude", undefined, ["review"])).toThrow(refused);
+  });
+
+  it("lets a run of the registered writer end in succeeded", async () => {
+    project = (await seedProject([{ title: "Write the guide" }], { slug: PROJECT })).slug;
+    await registerAgentWithComponents(env, {
+      version: CONTRACT_VERSION, projectId: project, agentId: "writer", displayName: "Writer", capabilities: [RUN_CAPABILITY],
+      runtimeId: infra, workerId: infra, providerId: "workers-ai", modelId: MODEL, enabled: true,
+    });
+    const routing = resolveRoutingContext(deployed(), "claude", undefined, [RUN_CAPABILITY]);
+    await startRun(envWith(), input(), { context: routing, startedBy: "claude" });
+    expect(await drive(envWith())).toBe("succeeded");
   });
 });
 
