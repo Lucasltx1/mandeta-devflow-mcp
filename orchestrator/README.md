@@ -19,7 +19,50 @@ python -m pip install ".[test]"
 python -m pytest
 ```
 
-O teste de persistência usa um PostgreSQL descartável em Docker, com porta local aleatória.
+Os testes de persistência, retenção e estado usam um PostgreSQL descartável em Docker, com porta local aleatória.
+
+## Estado do banco e da retenção
+
+`GET /status` exige o mesmo Bearer token do control plane e devolve `200`:
+
+```json
+{
+  "database_size_bytes": 8192000,
+  "checkpoint_schema_size_bytes": 196608,
+  "retention": {
+    "days": 7,
+    "last_sweep": {
+      "status": "succeeded",
+      "started_at": "2026-12-22T14:00:00Z",
+      "finished_at": "2026-12-22T14:00:01Z",
+      "threads_pruned": 4,
+      "thread_failures": 0,
+      "error_code": null
+    }
+  }
+}
+```
+
+`database_size_bytes` mede o banco inteiro e é o valor a comparar com o limite de armazenamento do Supabase.
+`checkpoint_schema_size_bytes` mede o espaço do schema `orchestrator_checkpoints`, incluindo índices e TOAST.
+O papel da aplicação precisa de `CONNECT` no banco atual para consultar o tamanho. [Funções de tamanho do PostgreSQL](https://www.postgresql.org/docs/17/functions-admin.html#FUNCTIONS-ADMIN-DBSIZE)
+
+`days: null` indica retenção desligada. `last_sweep` contém a última tentativa concluída nesta instância,
+com datas ISO 8601 em UTC. O valor é `null` até a primeira tentativa terminar desde a inicialização,
+inclusive enquanto a primeira estiver em execução. O estado em memória é reiniciado a cada subida do processo.
+
+- `succeeded` indica conclusão sem falhas, inclusive quando havia zero threads para podar.
+- `partial_failure` indica conclusão com pelo menos uma thread podada e pelo menos uma falha por thread.
+- `failed` indica que a tentativa foi interrompida ou que houve falhas por thread sem podas concluídas. Uma
+  interrupção traz `error_code` igual a `sweep_failed` ou `sweep_timeout`. `threads_pruned` conta as podas
+  confirmadas antes da interrupção e `thread_failures` conta os erros observados por thread.
+- `skipped_locked` indica que a instância pulou a tentativa porque outra detinha o lock de retenção.
+
+A consulta de tamanho permite uma requisição por vez, espera até 3 segundos por uma conexão do pool
+e aplica um `statement_timeout` de 5 segundos restrito à transação. O prazo da operação no aplicativo é de 9 segundos.
+A rota responde `503` com `{"error":"database_unavailable"}` se a consulta falhar ou exceder o prazo, e com
+`{"error":"status_busy"}` se outra requisição já estiver consultando. `GET /health` continua público e
+responde sem consultar o banco.
 
 ## Regenerar o lock de dependências
 
