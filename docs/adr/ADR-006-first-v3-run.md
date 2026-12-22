@@ -39,27 +39,32 @@ A geração usa `ModelGatewaySchemas.generate` dentro do Worker, em `createModel
 | `generated` | Texto e uso real no D1 | Grava o artefato no R2 |
 | `closing` | Resultado final decidido | Liquida o orçamento e encerra o run |
 
-O estado do contrato é derivado disso: `queued` (nenhuma etapa iniciada), `running` (etapa em execução), `checkpointed` (entre etapas) e, no fim, `succeeded`, `failed` ou `cancelled`. **O estado final só é gravado depois da liquidação**, portanto um run encerrado não tem reserva presa.
+O estado do contrato é derivado disso: `queued` (nenhuma etapa foi tomada ainda), `running` (etapa tomada, com prazo válido), `checkpointed` (entre etapas, ou com o prazo da etapa vencido) e, no fim, `succeeded`, `failed` ou `cancelled`. **O estado final só é gravado depois da liquidação**, portanto um run encerrado não tem reserva presa.
 
 Um `resume` com um `checkpointId` que já ficou para trás não executa nada e devolve o estado atual.
+
+O contrato só devolve o estado. O motivo de uma falha, as tentativas e um cancelamento pendente ficam na linha do run no D1 e no log, para o operador.
 
 ### Admissão (`start`)
 
 1. Projeto e permissões vêm da credencial, como em `resolveRoutingContext`. O operador informa o projeto.
 2. `taskId` é o número da tarefa no projeto. O `start` do contrato não leva prompt, então o Worker monta o texto com título, descrição e critérios da tarefa e guarda essa cópia no run. Editar a tarefa depois não muda o run.
-3. O `AgentRouter` recebe só a estimativa do `agentId` pedido. Se ele não puder ser escolhido, ou se `runtimeId` e `workerId` não forem os do registro, o pedido é recusado. A tentativa de circuito é devolvida com `finish("cancelled")`, como já faz `route_agent`.
-4. O orçamento é reservado pelo `runId` (tarefa 6) e o run passa para `admitted`.
-5. O Worker responde ao cliente e entrega o run ao orchestrator em `ctx.waitUntil`.
+3. O contrato também não leva capacidade nem autonomia. Este fluxo usa valores fixos: capacidade `text-generation` e autonomia `0`. A concessão da credencial, o projeto e o agente no registro precisam ter essa capacidade. O `AgentRouter` recebe só a estimativa do `agentId` pedido. Se ele não puder ser escolhido, ou se `runtimeId` e `workerId` não forem os do registro, o pedido é recusado. A tentativa de circuito é devolvida com `finish("cancelled")`, como já faz `route_agent`.
+4. O run é criado por um único `INSERT` condicional, que confere junto os limites de runs ativos e por dia. Um índice único parcial garante um run ativo por projeto. A linha guarda a família que iniciou, o agente, o modelo e a política.
+5. O orçamento é reservado pelo `runId` (tarefa 6) e um `UPDATE` condicional passa o run para `admitted`. Se o run já tiver sido encerrado nesse intervalo, o próprio `start` libera a reserva. A tarefa 6 deve recusar uma reserva para um `runId` já liquidado ou liberado, para cobrir também a queda nesse ponto.
+6. O Worker responde ao cliente e entrega o run ao orchestrator em `ctx.waitUntil`.
+
+O `agentId` do `start` diz quem executa o run, não quem faz o pedido. Quem pede vem da credencial, por isso o operador não precisa de `on_behalf`. O orçamento é do projeto, não do agente.
 
 Se a queda ocorrer entre criar o run e reservar, repetir o `start` continua de onde parou. O cron encerra como `failed` um run parado nesse ponto há mais de 10 minutos.
 
 ### Geração
 
 1. O Worker toma a etapa com um `UPDATE` condicional: grava um token de posse, um prazo de 120 s, soma uma tentativa e **já lança o custo máximo dessa tentativa**.
-2. Pede uma rota nova ao `AgentRouter`, porque o `finish` da rota só existe em memória e o circuito pode ter mudado. O saldo informado ao roteador é o valor **reservado para este run**; usar o saldo do projeto descontaria a reserva duas vezes.
+2. Pede uma rota nova ao `AgentRouter`, porque o `finish` da rota só existe em memória e o circuito pode ter mudado. O saldo informado ao roteador é o valor **reservado para este run**; usar o saldo do projeto descontaria a reserva duas vezes. Agente, capacidade e política vêm da linha do run, não da credencial do orchestrator. O roteador deste fluxo usa `probeTimeoutMs` de 90 s, maior que os 60 s do modelo; com o padrão de 30 s, uma geração lenta e bem-sucedida reabriria o circuito.
 3. Sem rota (circuito aberto, agente desligado), desfaz a tentativa e o lançamento, porque nada foi chamado.
 4. Com o texto, grava em um só `UPDATE`, condicionado ao token de posse: texto, uso real no lugar do custo máximo e `generated`.
-5. Só então chama `finish` com o resultado do provedor. Se `finish` falhar, registra no log e segue: o texto já está salvo.
+5. Só então chama `finish("success")`. Se a chamada ao modelo falhar, libera a etapa e chama `finish("provider_failure")`, para o circuito contar a falha. Se o próprio `finish` falhar, registra no log e segue.
 
 Se a chamada ao modelo falhar ou o Worker cair no meio, o custo máximo continua lançado. Não há como saber se o provedor consumiu, e o ADR-005 proíbe liberar gasto que pode ter ocorrido.
 
@@ -75,8 +80,8 @@ Se a chamada ao modelo falhar ou o Worker cair no meio, o custo máximo continua
 | Cliente → Worker | `/mcp`: `start`, `status`, `cancel` | Operador ou agente com concessão no projeto. A credencial somente leitura não acessa. | O do cliente | O cliente repete com o mesmo `requestId` |
 | Worker → orchestrator | `POST /v3/runs/start` | `ORCHESTRATOR_AUTH_TOKEN`, igual nos dois lados | 25 s no `start`; 90 s no cron | Repetir o `start` ou o cron de 30 min, até o prazo do run |
 | Orchestrator → Worker | `POST /v3/orchestrator/checkpoint` | `V3_ORCHESTRATOR_TOKEN`, diferente de todas as outras | 15 s | 3 tentativas, com espera de 2 s e 8 s |
-| Orchestrator → Worker | `POST /v3/orchestrator/resume` | `V3_ORCHESTRATOR_TOKEN` | 90 s | 3 tentativas, com espera de 2 s e 8 s; em `running`, espera 15 s e consulta de novo, até 8 vezes |
-| Worker → Workers AI | binding `AI`, pelo Model Gateway | Binding | 60 s | Até 2 gerações por run, cada uma em um `resume` |
+| Orchestrator → Worker | `POST /v3/orchestrator/resume` | `V3_ORCHESTRATOR_TOKEN` | 90 s | 3 tentativas, com espera de 2 s e 8 s; se o estado for `running` ou a etapa não avançar, espera 15 s e tenta de novo, até 12 vezes por entrega |
+| Worker → Workers AI | binding `AI`, pelo Model Gateway | Binding | 60 s, passado em `timeoutMs` (o padrão é 30 s) | Até 2 gerações por run, cada uma em um `resume` |
 | Worker → R2 | binding `V3_ARTIFACTS` | Binding | Prazo da etapa (120 s) | Até 3 gravações por run, cada uma em um `resume` |
 
 Regras comuns:
@@ -123,8 +128,9 @@ sequenceDiagram
 ## Retomada
 
 - **O grafo começa sempre perguntando** `checkpoint` ao Worker e depois alterna `resume` e `checkpoint` até o estado final ou `404`. O `thread_id` é `projectId:runId`. Perder o Supabase não perde o run: uma thread nova recomeça pela pergunta.
+- **Sem avanço, o grafo espera.** Se o `checkpointId` for o mesmo depois de um `resume` (circuito aberto, por exemplo), ele espera 15 s, como em `running`. São até 12 esperas por entrega: 3 minutos, mais que os 120 s de posse da etapa. Depois disso, a entrega termina e o cron assume.
 - O orchestrator responde `202` e trabalha em segundo plano por no máximo 10 minutos por entrega, abaixo dos 15 minutos sem tráfego de entrada que fazem o Render dormir.
-- **O cron de 30 minutos** entrega de novo os runs ativos sem etapa em execução e parados há mais de 5 minutos, até 3 por execução. Repetir o `start` com o mesmo `requestId` faz o mesmo na hora.
+- **O cron de 30 minutos** entrega de novo os runs ativos sem etapa em execução (ou com o prazo da etapa vencido) e parados há mais de 5 minutos, até 3 por execução. Repetir o `start` com o mesmo `requestId` faz o mesmo na hora.
 - Duas instâncias do orchestrator ao mesmo tempo (troca de versão) não duplicam trabalho: só uma toma a etapa no D1.
 - **Prazo:** 2 horas após a admissão. Depois disso o próprio cron encerra o run como `failed`, sem depender do orchestrator. A reserva da tarefa 6 deve expirar em 24 horas ou mais, para nunca vencer com o run vivo.
 
@@ -137,9 +143,10 @@ sequenceDiagram
 
 ## Cancelamento e kill switch
 
-- Sem etapa em execução, o Worker vai direto para `closing` com resultado `cancelled`: libera o que não foi usado e descarta o texto.
+- Depois que o resultado foi decidido (`closing`), o cancelamento não muda nada: `cancel` devolve o estado atual.
+- Em `admitted` ou `generated`, sem etapa em execução, o Worker vai direto para `closing` com resultado `cancelled`: libera o que não foi usado e descarta o texto. Se alguma gravação já tiver sido tentada, exclui o `output` antes de encerrar. Um run cancelado nunca lista artefato.
 - Com uma **geração** em andamento, o pedido fica registrado. A chamada ao modelo não é interrompida. Quando ela termina, o uso é registrado, o texto é descartado e o run é cancelado.
-- Com uma **gravação** em andamento, ela termina e o run acaba em `succeeded`. Se a gravação cair, o run é cancelado e o artefato `output` é excluído.
+- Com uma **gravação** em andamento, ela termina e o run acaba em `succeeded`. Se a gravação cair, vale a regra anterior quando o prazo da etapa vencer.
 - O operador cancela qualquer run. Um agente cancela só os que a própria família iniciou.
 - **Kill switch (ADR-004):** impede novos runs e não interrompe os já admitidos. Por isso a rota pedida na geração usa a política gravada na admissão. Para parar um run ativo, o operador o cancela.
 - `V3_RUNS_ENABLED` desligado também só impede novos runs; os ativos terminam. Para uma parada total, remover `V3_ORCHESTRATOR_TOKEN` do Worker: nenhuma etapa avança e o cron encerra os runs no prazo.
@@ -213,6 +220,7 @@ As páginas consultadas do Render não informam um tempo máximo de resposta HTT
 
 ## A conferir na implementação
 
+- A tarefa 6 ainda não existe. Este fluxo depende dela para reservar, liquidar e liberar por `runId` de forma idempotente, e para expirar reservas só depois de 24 horas.
 - Se a requisição abortada em 25 s basta para acordar o Render. Se não bastar, o cron cobre.
 - CPU por etapa no Worker implantado, contra os 10 ms do plano gratuito.
 - Total de consultas D1 do cron somando o ciclo do SuperAI, a vigilância diária (tarefa 2) e a manutenção de artefatos (tarefa 4).
