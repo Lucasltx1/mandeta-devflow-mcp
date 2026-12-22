@@ -12,7 +12,7 @@ import { z } from "zod";
 import { configuredBearers } from "../auth";
 import { CONTRACT_VERSION, AgentProfileSchema, BudgetPolicySchema, ExecutionGatewaySchemas } from "../contracts/v3";
 import { ConfigError, type AppEnv } from "../env";
-import { GitHubClient, MAX_PR_PAGE, assertNoReviewVerdict } from "../github/client";
+import { GitHubClient, MAX_PR_PAGE, MAX_SLICE_LINES, assertNoReviewVerdict } from "../github/client";
 import { GitHubApiError, GitHubInputError, GitHubRateLimitError, ProtectedBranchError, type FileChange } from "../github/types";
 import { enqueueReindex } from "../indexing/queue-consumer";
 import { GOLDEN_QUERIES_PATH, vectorEval } from "../indexing/eval";
@@ -904,7 +904,7 @@ export function buildMcpServer({ env, coord, readOnly, waitUntil, agent: boundAg
   tools.registerTool(
     "get_file",
     {
-      description: "Lê um arquivo exato, opcionalmente só o intervalo de linhas (1-based, inclusivo).",
+      description: `Lê um arquivo exato, opcionalmente só o intervalo de linhas (1-based, inclusivo). content é o texto literal, com as quebras de linha originais, inclusive a final: ao editar, preserve-as em commit_files. Devolve no máximo ${MAX_SLICE_LINES} linhas por chamada; se endLine < totalLines, leia o resto a partir de endLine + 1.`,
       inputSchema: { path: text(PATH_MAX), ref: text(REF_MAX).optional(), start_line: z.number().int().positive().optional(), end_line: z.number().int().positive().optional() },
       annotations: READ,
     },
