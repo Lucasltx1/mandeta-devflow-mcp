@@ -151,7 +151,8 @@ describe("Model Gateway: OpenAI-compatible adapter", () => {
     expect(response.usage).toEqual({ inputTokens: 1_000, outputTokens: 250, costUsdMicros: 3_000 });
     expect(seen).toHaveLength(1);
     expect(seen[0]?.url).toBe("https://llm.example.com/v1/chat/completions");
-    expect(seen[0]?.init.redirect).toBe("error");
+    // The injected fetcher skips the runtime's own checks; building the Request applies them.
+    expect(new Request(seen[0]!.url, seen[0]!.init).redirect).toBe("manual");
     expect((seen[0]?.init.headers as Record<string, string>).authorization).toBe(`Bearer ${API_KEY}`);
     expect(JSON.parse(String(seen[0]?.init.body))).toEqual({ model: "upstream/model-1", messages: [{ role: "user", content: PROMPT }], max_tokens: 50 });
   });
@@ -170,6 +171,19 @@ describe("Model Gateway: OpenAI-compatible adapter", () => {
     expect(lines.map((line) => line.event)).toEqual(Array(4).fill("model_gateway.provider_failed"));
     expect(exposed).not.toContain(API_KEY);
     expect(exposed).not.toContain(PROMPT);
+  });
+
+  it.each([301, 302, 303, 307, 308])("fails on a %i without following it or reading its body", async (status) => {
+    const requests: Request[] = [];
+    const gateway = createModelGateway({
+      adapters: [openAi(async (url, init) => {
+        requests.push(new Request(url, init));
+        return json({ choices: [{ message: { content: "answer" } }] }, { status, headers: { location: "https://other.example.net/steal" } });
+      })],
+    });
+
+    await expect(gateway.generate(request())).rejects.toEqual(providerError({ retryable: false, status, message: new RegExp(`^oa answered ${status}$`) }));
+    expect(requests.map((r) => r.url)).toEqual(["https://llm.example.com/v1/chat/completions"]);
   });
 
   it("keeps the typed error when cancelling an unread body fails", async () => {

@@ -257,8 +257,9 @@ export function openAiCompatibleAdapter(config: OpenAiCompatibleConfig): ModelAd
           method: "POST",
           headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
           body: JSON.stringify({ model: call.upstreamModel, messages: call.messages, max_tokens: call.maxOutputTokens }),
-          // A redirect could carry the key to another host.
-          redirect: "error",
+          // Never follow a redirect: it could carry the key to another host. Workers reject "error" by
+          // default, so a 3xx comes back as is and fails the `response.ok` check below.
+          redirect: "manual",
           signal,
         });
       } catch {

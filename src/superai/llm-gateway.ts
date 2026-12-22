@@ -247,8 +247,9 @@ export function openAiCompatibleProvider(
             max_tokens: request.maxTokens,
             temperature: request.temperature,
           }),
-          // Fixed upstream host: a redirect is never expected and could carry the key elsewhere.
-          redirect: "error",
+          // Fixed upstream host: never follow a redirect, it could carry the key elsewhere. Workers
+          // reject "error" by default, so a 3xx comes back as is and fails the `response.ok` check below.
+          redirect: "manual",
           signal,
         });
       } catch {
