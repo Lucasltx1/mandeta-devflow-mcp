@@ -1,4 +1,5 @@
 import asyncio
+import json
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from operator import add
@@ -19,6 +20,7 @@ from psycopg.sql import SQL, Identifier
 from app import main, retention
 from app.main import app, configure_connection, selector_loop_factory
 from app.retention import first_checkpoint_id_at, load_retention, prune_idle_threads
+from test_auth import bearer, request
 
 WEEK = timedelta(days=7)
 TABLES = ("checkpoints", "checkpoint_blobs", "checkpoint_writes")
@@ -231,15 +233,19 @@ def test_skips_the_sweep_while_another_instance_holds_the_lock(database: Databas
         now = datetime.now(UTC) + WEEK
         async with await database.open() as other:
             await other.execute("SELECT pg_advisory_lock(hashtext('mandeta-devflow-checkpoint-retention'))")
-            assert await prune_idle_threads(database.open, WEEK, now) == 0
+            sweep = retention.RetentionSweep(started_at=now)
+            assert await prune_idle_threads(database.open, WEEK, now, sweep=sweep) == 0
+            assert sweep.status == "skipped_locked"
             assert await database.rows("idle") == before
         assert await prune_idle_threads(database.open, WEEK, now) == 1
 
     run(scenario)
 
 
-def test_one_failing_thread_does_not_stop_the_others(
-    database: Database, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize("healthy_threads", [(), ("a", "z")])
+def test_failing_threads_are_counted_and_do_not_stop_the_others(
+    database: Database, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    healthy_threads: tuple[str, ...],
 ) -> None:
     prune = AsyncPostgresSaver.aprune
 
@@ -251,10 +257,14 @@ def test_one_failing_thread_does_not_stop_the_others(
     monkeypatch.setattr(AsyncPostgresSaver, "aprune", fail_for_one)
 
     async def scenario() -> None:
-        for name in ("a", "broken", "z"):
+        for name in sorted((*healthy_threads, "broken")):
             await database.write(name, "one", "two")
         before = await database.rows("broken")
-        assert await prune_idle_threads(database.open, WEEK, datetime.now(UTC) + WEEK) == 2
+        now = datetime.now(UTC) + WEEK
+        sweep = retention.RetentionSweep(started_at=now)
+        assert await prune_idle_threads(database.open, WEEK, now, sweep=sweep) == len(healthy_threads)
+        assert sweep.thread_failures == 1
+        assert sweep.status == ("partial_failure" if healthy_threads else "failed")
         assert await database.rows("broken") == before
 
     run(scenario)
@@ -263,7 +273,7 @@ def test_one_failing_thread_does_not_stop_the_others(
 
 
 def test_service_sweeps_at_startup_without_delaying_requests(
-    database: Database, monkeypatch: pytest.MonkeyPatch
+    database: Database, monkeypatch: pytest.MonkeyPatch, auth_token: str,
 ) -> None:
     monkeypatch.setenv("ORCHESTRATOR_DATABASE_URL", database.dsn)
     monkeypatch.setenv("ORCHESTRATOR_CHECKPOINT_RETENTION_DAYS", "3")
@@ -271,7 +281,7 @@ def test_service_sweeps_at_startup_without_delaying_requests(
     received = []
     cancelled = []
 
-    async def never_ending(open_connection, period) -> int:
+    async def never_ending(open_connection, period, now, *, sweep) -> int:
         async with await open_connection() as connection:
             row = await (await connection.execute("SELECT current_schema() AS name")).fetchone()
             received.append((row["name"], period))
@@ -286,6 +296,9 @@ def test_service_sweeps_at_startup_without_delaying_requests(
     async def scenario() -> None:
         async with app.router.lifespan_context(app):
             await started.wait()
+            status, _, body = await request(app, "/status", [bearer(auth_token)])
+            assert status == 200
+            assert json.loads(body)["retention"] == {"days": 3, "last_sweep": None}
             graph = app.state.dev_graph
             assert await graph.ainvoke({"task_id": "task-4"}, thread("busy")) == {
                 "task_id": "task-4", "status": "initialized",
@@ -318,6 +331,7 @@ def test_failed_sweep_is_logged_without_details_and_retried(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     attempts = []
+    state = retention.RetentionState(days=7)
 
     async def open_connection() -> AsyncConnection:
         attempts.append(True)
@@ -325,11 +339,13 @@ def test_failed_sweep_is_logged_without_details_and_retried(
 
     async def scenario() -> None:
         with pytest.raises(TimeoutError):
-            await asyncio.wait_for(retention.run_retention(open_connection, WEEK), 0.5)
+            await asyncio.wait_for(retention.run_retention(open_connection, WEEK, state), 0.5)
 
     monkeypatch.setattr(retention, "SWEEP_INTERVAL_SECONDS", 0.01)
     run(scenario)
     assert len(attempts) > 1
+    assert state.last_sweep.status == "failed"
+    assert state.last_sweep.error_code == "sweep_failed"
     assert "Checkpoint retention sweep failed: OperationalError" in caplog.text
     assert "private detail" not in caplog.text
 

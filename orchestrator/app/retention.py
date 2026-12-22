@@ -2,8 +2,10 @@ import logging
 import re
 from asyncio import sleep, timeout
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from os import getenv
+from typing import Literal
 
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from psycopg import AsyncConnection, Error as PostgresError
@@ -17,6 +19,23 @@ SWEEP_TIMEOUT_SECONDS = 30 * 60
 UUID_EPOCH_OFFSET = 0x01B21DD213814000
 
 OpenConnection = Callable[[], Awaitable[AsyncConnection]]
+
+
+@dataclass
+class RetentionSweep:
+    started_at: datetime
+    finished_at: datetime | None = None
+    status: Literal["succeeded", "partial_failure", "failed", "skipped_locked"] = "succeeded"
+    threads_pruned: int = 0
+    thread_failures: int = 0
+    error_code: Literal["sweep_failed", "sweep_timeout"] | None = None
+
+
+@dataclass
+class RetentionState:
+    days: int | None
+    last_sweep: RetentionSweep | None = None
+
 
 # Threads with more than one checkpoint in some namespace, whose newest one is before the cutoff.
 # COLLATE "C" compares bytes, which is chronological for these IDs whatever the database locale.
@@ -70,13 +89,19 @@ async def prune_if_idle(connection: AsyncConnection, saver: AsyncPostgresSaver, 
         return True
 
 
-async def prune_idle_threads(open_connection: OpenConnection, retention: timedelta, now: datetime | None = None) -> int:
+async def prune_idle_threads(
+    open_connection: OpenConnection, retention: timedelta, now: datetime | None = None,
+    *, sweep: RetentionSweep | None = None,
+) -> int:
     """Reduce every thread idle for longer than the retention to its latest checkpoint.
 
     Returns how many threads were pruned. Only idle threads are touched because pruning is not safe
     while a run forks or replays from an old checkpoint; appending to the thread meanwhile is.
     """
-    cutoff = first_checkpoint_id_at((now or datetime.now(UTC)) - retention)
+    now = now or datetime.now(UTC)
+    if sweep is None:
+        sweep = RetentionSweep(started_at=now)
+    cutoff = first_checkpoint_id_at(now - retention)
     # Its own connection: the service pool is small and must stay free for requests.
     async with await open_connection() as connection:
         # Two instances pruning the same thread would deadlock or fail to serialize. The lock ends
@@ -87,32 +112,40 @@ async def prune_idle_threads(open_connection: OpenConnection, retention: timedel
         lock = await cursor.fetchone()
         if not lock or not lock["acquired"]:
             logger.info("Checkpoint retention skipped: another instance is running it")
+            sweep.status = "skipped_locked"
             return 0
 
         cursor = await connection.execute(IDLE_THREADS_SQL, (cutoff,))
         thread_ids = [row["thread_id"] for row in await cursor.fetchall()]
         saver = AsyncPostgresSaver(connection)
-        pruned = 0
         for thread_id in thread_ids:
             try:
-                pruned += await prune_if_idle(connection, saver, thread_id, cutoff)
+                sweep.threads_pruned += await prune_if_idle(connection, saver, thread_id, cutoff)
             except (PostgresError, NotImplementedError) as exc:
+                sweep.thread_failures += 1
                 if connection.closed:
                     raise
                 # One transaction per thread, so this one is unchanged and the next sweep retries it.
                 log_failure("Could not prune a checkpoint thread", exc)
-        logger.info("Checkpoint retention pruned %d of %d idle threads", pruned, len(thread_ids))
-        return pruned
+        if sweep.thread_failures:
+            sweep.status = "partial_failure" if sweep.threads_pruned else "failed"
+        logger.info("Checkpoint retention pruned %d of %d idle threads", sweep.threads_pruned, len(thread_ids))
+        return sweep.threads_pruned
 
 
-async def run_retention(open_connection: OpenConnection, retention: timedelta) -> None:
+async def run_retention(open_connection: OpenConnection, retention: timedelta, state: RetentionState) -> None:
     """Prune at startup and then periodically, until cancelled. A failed sweep never stops the service."""
     while True:
+        sweep = RetentionSweep(started_at=datetime.now(UTC))
         try:
             async with timeout(SWEEP_TIMEOUT_SECONDS):
-                await prune_idle_threads(open_connection, retention)
+                await prune_idle_threads(open_connection, retention, sweep.started_at, sweep=sweep)
         except Exception as exc:
+            sweep.status = "failed"
+            sweep.error_code = "sweep_timeout" if isinstance(exc, TimeoutError) else "sweep_failed"
             log_failure("Checkpoint retention sweep failed", exc)
+        sweep.finished_at = datetime.now(UTC)
+        state.last_sweep = sweep
         await sleep(SWEEP_INTERVAL_SECONDS)
 
 

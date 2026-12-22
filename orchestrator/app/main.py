@@ -1,11 +1,12 @@
 import logging
-from asyncio import AbstractEventLoop, SelectorEventLoop, create_task, gather, get_running_loop, sleep
+from asyncio import AbstractEventLoop, Lock, SelectorEventLoop, create_task, gather, get_running_loop, sleep, timeout
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from os import getenv
 from typing import Literal
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, Response
+from fastapi.responses import JSONResponse
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from psycopg import AsyncConnection, Error as PostgresError
 from psycopg.conninfo import conninfo_to_dict
@@ -14,11 +15,22 @@ from psycopg_pool import AsyncConnectionPool, PoolTimeout
 
 from .auth import BearerAuthMiddleware, load_auth_token
 from .graphs.dev_graph import build_dev_graph
-from .retention import RETENTION_DAYS_VARIABLE, load_retention, run_retention
+from .retention import RETENTION_DAYS_VARIABLE, RetentionState, load_retention, log_failure, run_retention
 
 logger = logging.getLogger(__name__)
 CHECKPOINT_LOCK_POLL_INTERVAL_SECONDS = 0.1
 CHECKPOINT_LOCK_TIMEOUT_SECONDS = 30
+# Long enough for a reconnection and a busy free-plan database, so slowness is not reported as an outage.
+DATABASE_STATUS_POOL_TIMEOUT_SECONDS = 3
+DATABASE_STATUS_STATEMENT_TIMEOUT = "5s"
+DATABASE_STATUS_TIMEOUT_SECONDS = 9
+DATABASE_SIZE_SQL = """
+SELECT pg_catalog.pg_database_size(current_database()) AS database_size_bytes,
+       COALESCE(sum(pg_catalog.pg_total_relation_size(c.oid)), 0)::bigint AS checkpoint_schema_size_bytes
+FROM pg_catalog.pg_class AS c
+JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+WHERE n.nspname = 'orchestrator_checkpoints' AND c.relkind IN ('r', 'm', 'S')
+"""
 
 
 def selector_loop_factory(*, use_subprocess: bool = False) -> Callable[[], AbstractEventLoop]:
@@ -104,11 +116,14 @@ async def lifespan(service: FastAPI) -> AsyncIterator[None]:
 
         service.state.dev_graph = build_dev_graph(AsyncPostgresSaver(pool))
         service.state.auth_token = auth_token
+        service.state.database_pool = pool
+        service.state.database_status_lock = Lock()
+        service.state.retention = RetentionState(days=retention.days if retention is not None else None)
         background = []
         if retention is None:
             logger.warning("Checkpoint history is never pruned: %s is not set", RETENTION_DAYS_VARIABLE)
         else:
-            background.append(create_task(run_retention(open_connection, retention)))
+            background.append(create_task(run_retention(open_connection, retention, service.state.retention)))
         try:
             yield
         finally:
@@ -117,6 +132,9 @@ async def lifespan(service: FastAPI) -> AsyncIterator[None]:
             await gather(*background, return_exceptions=True)
             del service.state.auth_token
             del service.state.dev_graph
+            del service.state.database_pool
+            del service.state.database_status_lock
+            del service.state.retention
 
 
 app = FastAPI(
@@ -132,3 +150,25 @@ app.add_middleware(BearerAuthMiddleware)
 @app.get("/health")
 async def health() -> dict[str, Literal["ok"]]:
     return {"status": "ok"}
+
+
+@app.get("/status")
+async def operational_status(request: Request, response: Response):
+    state = request.app.state
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        # Reject concurrent probes before they can borrow both checkpoint connections.
+        if state.database_status_lock.locked():
+            return JSONResponse({"error": "status_busy"}, status_code=503, headers=response.headers)
+        async with state.database_status_lock, timeout(DATABASE_STATUS_TIMEOUT_SECONDS):
+            async with state.database_pool.connection(timeout=DATABASE_STATUS_POOL_TIMEOUT_SECONDS) as connection:
+                async with connection.transaction():
+                    await connection.execute(
+                        "SELECT set_config('statement_timeout', %s, true)", (DATABASE_STATUS_STATEMENT_TIMEOUT,)
+                    )
+                    cursor = await connection.execute(DATABASE_SIZE_SQL)
+                    sizes = await cursor.fetchone()
+    except (PostgresError, PoolTimeout, TimeoutError) as exc:
+        log_failure("Database status query failed", exc)
+        return JSONResponse({"error": "database_unavailable"}, status_code=503, headers=response.headers)
+    return {**sizes, "retention": state.retention}
