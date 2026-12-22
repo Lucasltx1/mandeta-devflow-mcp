@@ -7,6 +7,7 @@ import worker from "../src/index";
 import {
   registerAgentProfile, registerModel, registerProvider, registerRuntime, registerWorker,
 } from "../src/services/agent-registry";
+import { reserveBudget } from "../src/services/run-budget";
 import { harness } from "./fakes";
 import { seedProject, testSecrets, uniqueSlug } from "./helpers";
 
@@ -136,6 +137,24 @@ describe("route_agent via authenticated MCP", () => {
       .toEqual({ status: "no_route", projectId: ownProject });
     expect(resultData(await call(routingEnv, operator, { ...requests, project_slug: ownProject, autonomy_level: 4 })))
       .toEqual({ status: "no_route", projectId: ownProject });
+  });
+
+  it("routes on the balance left by the project's runs", async () => {
+    const limit = projectSettings(false).remainingBudget;
+    const reserve = (projectId: string, tokens: number) =>
+      reserveBudget(baseEnv.DB, { projectId, runId: uniqueSlug("run") }, { tokens, costUsdMicros: 1 }, limit);
+    await reserve(otherProject, limit.tokens);
+    await reserve(ownProject, limit.tokens - estimate.tokens);
+    expect(resultData(await call(routingEnv, AGENT_FIXTURE, requests))).toMatchObject({ status: "selected", agentId });
+    await reserve(ownProject, 1);
+    expect(resultData(await call(routingEnv, AGENT_FIXTURE, requests))).toEqual({ status: "no_route", projectId: ownProject });
+  });
+
+  it("answers no route when only the cost balance is gone", async () => {
+    const limit = projectSettings(false).remainingBudget;
+    await reserveBudget(baseEnv.DB, { projectId: ownProject, runId: "run-1" },
+      { tokens: 1, costUsdMicros: limit.costUsdMicros - estimate.costUsdMicros + 1 }, limit);
+    expect(resultData(await call(routingEnv, AGENT_FIXTURE, requests))).toEqual({ status: "no_route", projectId: ownProject });
   });
 
   it("rejects injected permissions and refuses to route without valid server configuration", async () => {

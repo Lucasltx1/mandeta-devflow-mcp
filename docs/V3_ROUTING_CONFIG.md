@@ -1,6 +1,6 @@
 # Configuração de Roteamento V3 (`V3_ROUTING_CONFIG`)
 
-O binding `V3_ROUTING_CONFIG` define as concessões de acesso por família de agente, as políticas de orçamento, o orçamento restante e as estimativas usadas pelo roteamento V3 (`route_agent`) e pela coleta de artefatos (`collect_artifacts`).
+O binding `V3_ROUTING_CONFIG` define as concessões de acesso por família de agente, as políticas de orçamento, o limite de orçamento e as estimativas usadas pelo roteamento V3 (`route_agent`) e pela coleta de artefatos (`collect_artifacts`).
 
 A fonte da verdade do schema e das regras de acesso está em [`src/mcp/access.ts`](../src/mcp/access.ts) (`routingConfig`, `readRoutingConfig`, `resolveArtifactProject`, `resolveRoutingContext`) e [`src/contracts/v3.ts`](../src/contracts/v3.ts) (`BudgetPolicySchema`, `AgentProfileSchema`).
 
@@ -41,12 +41,13 @@ O objeto raiz é estrito (`z.strictObject`): qualquer campo extra não declarado
 - **`agentGrants`**: mapeia o identificador da família de agente (`agentId`) para o projeto (`projectId`) e as capacidades (`capabilities`) concedidas a ela.
 - **`projects`**: mapeia o slug do projeto (`projectSlug`) para sua configuração de roteamento.
 - **`policy`**: corresponde ao `BudgetPolicySchema` sem `version` e `projectId`, que são preenchidos automaticamente pelo servidor (`CONTRACT_VERSION = 3` e o `projectId` resolvido). Não inclua `version` nem `projectId` dentro de `policy`.
+- **`remainingBudget`**: é o **limite total** do projeto, apesar do nome. O servidor desconta dele o que os runs V3 reservaram ou gastaram (`v3_budget_runs`, ver [ADR-005](adr/ADR-005-authoritative-budget.md)). O limite não se renova por dia ou mês. Para liberar mais orçamento, aumente o valor; reduzi-lo abaixo do que já foi gasto deixa o saldo em zero.
 - **Unidades de custo**: `maxCostUsdMicrosPerRun` e `costUsdMicros` são inteiros em **milionésimos de dólar** (`costUsdMicros`). Zero (`0`) significa sem verba.
 - **Kill switch**: `killSwitchEnabled: true` impede novos roteamentos para o projeto inteiro (`AgentRouter.route` retorna `null`), sem abortar execuções já iniciadas (ver [ADR-004](adr/ADR-004-kill-switch.md)).
 
 ## Quem usa
 
-- **`route_agent`**: lê `V3_ROUTING_CONFIG` sempre (tanto para credenciais de agente quanto para credenciais de operador).
+- **`route_agent`**: lê `V3_ROUTING_CONFIG` sempre (tanto para credenciais de agente quanto para credenciais de operador) e escolhe a rota pelo saldo real do projeto. Sem saldo para a estimativa, responde `no_route`.
 - **`collect_artifacts`**: lê `V3_ROUTING_CONFIG` (`agentGrants`) apenas quando a chamada usa credencial de agente. Credenciais de operador informam `project_slug` diretamente e não leem `V3_ROUTING_CONFIG`.
 
 ## Regras de acesso e erros

@@ -166,6 +166,7 @@ export function resolveArtifactProject(
   return grant.projectId;
 }
 
+/** `remainingBudget` here is the configured limit; route on the balance from src/services/run-budget.ts. */
 export function resolveRoutingContext(
   env: AppEnv,
   family: string | undefined,
