@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { diagnose, githubApi, ISSUE_TITLE, readAgentStats, readRuns, syncIssue } from "./mcp-health.mjs";
+import { diagnose, failedSteps, githubApi, ISSUE_TITLE, readAgentStats, readRuns, syncIssue } from "./mcp-health.mjs";
 
 const now = Date.parse("2026-12-22T12:00:00Z");
 const daysAgo = (n) => new Date(now - n * 86_400_000).toISOString();
@@ -23,6 +23,24 @@ test("a workflow is reported above the failure rate, ignoring pull requests and 
   ]);
   const old = runs("Deploy", ["success", "success", "success", "success"]).map((run) => ({ ...run, created_at: daysAgo(7.5) }));
   assert.equal(check({ runs: [...runs("Deploy", ["failure", "failure", "success"]), ...old] }).length, 1);
+});
+
+test("a failing workflow names the failed step of its latest failure", async () => {
+  const ci = runs("Deploy", ["failure", "failure", "success"]).map((run, i) => ({ ...run, id: i + 1, created_at: daysAgo(3 - i) }));
+  const healthy = runs("CI", ["failure", "success", "success"]).map((run) => ({ ...run, id: 9 }));
+  const paths = [];
+  const api = (jobs) => ({ list: async (path) => { paths.push(path); return jobs; } });
+  const steps = [{ name: "Build", conclusion: "success" }, { name: "Apply migrations", conclusion: "failure" }];
+
+  const causes = await failedSteps(api([{ name: "ok", conclusion: "success", steps: [] }, { name: "deploy", conclusion: "failure", steps }]), [...ci, ...healthy], now);
+  assert.deepEqual(paths, ["/actions/runs/2/jobs?filter=latest"]);
+  assert.deepEqual(check({ runs: ci, causes }), [
+    'workflow "Deploy": 2 de 3 execuções falharam em 7 dias\n  - causa: job "deploy", passo "Apply migrations"',
+  ]);
+
+  // A job that never started (billing, no runner) has no steps: the finding stays, without a cause.
+  const none = await failedSteps(api([{ name: "deploy", conclusion: "failure", steps: [] }]), ci, now);
+  assert.deepEqual(check({ runs: ci, causes: none }), ['workflow "Deploy": 2 de 3 execuções falharam em 7 dias']);
 });
 
 test("only stale, non-draft pull requests are reported", () => {

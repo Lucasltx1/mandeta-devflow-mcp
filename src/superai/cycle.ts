@@ -3,6 +3,7 @@
  *
  *   precheck (no LLM) ─┬─ ready tasks  -> record a `task` cycle; the executors pick the tasks up
  *                      ├─ changed sources -> Scout summaries -> Hermes idle learning
+ *                      ├─ MCP diagnosis with a new cause (health.ts) -> Hermes idle learning
  *                      └─ nothing      -> Hermes records a `noop` cycle, 0 tokens, no LLM call
  *
  * Every model call goes through the LLM gateway (task 2), so the agent's daily budget and the
@@ -25,6 +26,7 @@ import type { MemoryEnv } from "../services/memory";
 import { budgetBlock, type BudgetBlock } from "./budget";
 import { loadSuperAiConfig } from "./config";
 import { DEFAULT_LEARNER, fitMaterial, runIdleLearning, type Completer, type IdleLearningResult, type SkillProposer } from "./hermes";
+import { markFindingsLearned, unlearnedFindings, type HealthFinding, type HealthGitHub } from "./health";
 import { settleDrafts } from "./learning-drafts";
 import { runLearningReview, type ReviewerResult } from "./reviewer";
 import { reviseDrafts } from "./revision";
@@ -48,6 +50,8 @@ export interface CycleDeps {
   readonly providers?: readonly LlmProvider[];
   /** Promotes approved skill drafts as PRs; without it they wait for a context that has one. */
   readonly proposeSkill?: SkillProposer;
+  /** Reads the daily MCP diagnosis; without it the cycle learns only from external sources. */
+  readonly healthGitHub?: () => HealthGitHub;
   readonly logger?: Logger;
   readonly now?: () => number;
 }
@@ -96,6 +100,17 @@ function gatewayCompleter(deps: CycleDeps, providers: () => readonly LlmProvider
     );
     return { text: result.text, provider: result.provider, tokensUsed: result.tokensUsed };
   };
+}
+
+/** The diagnosis is extra material: failing to read it is logged and never stops the cycle. */
+async function readDiagnosis(deps: CycleDeps, agent: string, log: Logger): Promise<HealthFinding[]> {
+  if (deps.healthGitHub === undefined) return [];
+  try {
+    return await unlearnedFindings(deps.env.DB, deps.healthGitHub());
+  } catch (error) {
+    log.warn("superai.cycle.diagnosis_failed", { agent, kind: error instanceof Error ? error.name : "Error" });
+    return [];
+  }
 }
 
 /** Runs one cycle for `agent`. Errors propagate after Hermes has recorded them. */
@@ -161,7 +176,8 @@ export async function runSuperAiCycle(deps: CycleDeps, agent = DEFAULT_LEARNER):
   // Hermes gets only what fits one prompt; the rest stays unmarked and is summarized again next
   // cycle. Sources are marked seen only after Hermes consumed their material: if learning fails,
   // the next cycle sees the same change again instead of losing it.
-  const { fits, deferred } = fitMaterial(scout?.material ?? []);
+  const diagnosis = await readDiagnosis(deps, agent, log);
+  const { fits, deferred } = fitMaterial([...diagnosis.map((finding) => finding.material), ...(scout?.material ?? [])]);
   if (deferred.length > 0) log.warn("superai.cycle.material_deferred", { agent, used: fits.length, deferred: deferred.length });
   const learning = await runIdleLearning(
     { env: deps.env, complete, logger: log, now, maxReviewRounds: config.reviewMaxRounds },
@@ -176,15 +192,18 @@ export async function runSuperAiCycle(deps: CycleDeps, agent = DEFAULT_LEARNER):
   for (const change of scout?.seen ?? []) {
     if (!deferredUrls.has(change.source.url)) await markSourceSeen(db, change, now());
   }
+  if (learning.usableReply) await markFindingsLearned(db, diagnosis.filter((finding) => fits.includes(finding.material)), now());
+  const action = diagnosis.length > 0 ? "learn" : pre.action;
   log.info("superai.cycle.done", {
     agent,
-    action: pre.action,
+    action,
     cycleId: learning.cycleId,
     summarized: scout?.summarized ?? 0,
+    diagnosed: diagnosis.length,
     heldForReview: learning.heldForReview.length,
     tokens: (scout?.tokensUsed ?? 0) + learning.tokensUsed,
   });
-  return { action: pre.action, scout, learning, review, sourceFailures: pre.failures.length };
+  return { action, scout, learning, review, sourceFailures: pre.failures.length };
 }
 
 /**

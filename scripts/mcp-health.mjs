@@ -35,17 +35,37 @@ function agentFindings(stats) {
 }
 
 /** Pull request runs are left out: a red CI on a branch is the check doing its job. */
-function workflowFindings(runs, now) {
+function failingWorkflows(runs, now) {
   const byName = new Map();
   for (const run of runs) {
     if (now - Date.parse(run.created_at) > LIMITS.windowDays * DAY_MS) continue; // the API filters by whole days
     if (run.event === "pull_request" || run.status !== "completed") continue;
-    const { total, failed } = byName.get(run.name) ?? { total: 0, failed: 0 };
-    byName.set(run.name, { total: total + 1, failed: failed + Number(FAILED.has(run.conclusion)) });
+    const { total, failures } = byName.get(run.name) ?? { total: 0, failures: [] };
+    byName.set(run.name, { total: total + 1, failures: FAILED.has(run.conclusion) ? [...failures, run] : failures });
   }
   return [...byName]
-    .filter(([, { total, failed }]) => total >= LIMITS.minRuns && failed >= LIMITS.minFailures && failed / total > LIMITS.maxFailureRate)
-    .map(([name, { total, failed }]) => `workflow "${name}": ${failed} de ${total} execuções falharam em ${LIMITS.windowDays} dias`);
+    .filter(([, { total, failures }]) => total >= LIMITS.minRuns && failures.length >= LIMITS.minFailures && failures.length / total > LIMITS.maxFailureRate)
+    .map(([name, { total, failures }]) => ({ name, total, failures }));
+}
+
+/** The cause line is read by src/superai/health.ts, which turns the finding into material for Hermes. */
+function workflowFindings(runs, now, causes) {
+  return failingWorkflows(runs, now).map(({ name, total, failures }) => {
+    const cause = causes.has(name) ? `\n  - causa: ${causes.get(name)}` : "";
+    return `workflow "${name}": ${failures.length} de ${total} execuções falharam em ${LIMITS.windowDays} dias${cause}`;
+  });
+}
+
+/** The first failed step of the latest failure of each reported workflow; a job that never started has none. */
+export async function failedSteps(api, runs, now) {
+  const causes = new Map();
+  for (const { name, failures } of failingWorkflows(runs, now)) {
+    const latest = failures.reduce((a, b) => (Date.parse(b.created_at) > Date.parse(a.created_at) ? b : a));
+    const jobs = await api.list(`/actions/runs/${latest.id}/jobs?filter=latest`, "jobs");
+    const failed = jobs.flatMap((job) => (job.steps ?? []).filter((step) => FAILED.has(step.conclusion)).map((step) => `job "${job.name}", passo "${step.name}"`));
+    if (failed.length > 0) causes.set(name, failed[0]);
+  }
+  return causes;
 }
 
 function pullFindings(pulls, now) {
@@ -54,8 +74,8 @@ function pullFindings(pulls, now) {
     .map((pr) => `PR #${pr.number}: sem atividade há ${Math.floor((now - Date.parse(pr.updated_at)) / DAY_MS)} dias`);
 }
 
-export function diagnose({ stats, runs, pulls }, now) {
-  return [...agentFindings(stats), ...workflowFindings(runs, now), ...pullFindings(pulls, now)];
+export function diagnose({ stats, runs, pulls, causes = new Map() }, now) {
+  return [...agentFindings(stats), ...workflowFindings(runs, now, causes), ...pullFindings(pulls, now)];
 }
 
 /** Opens, updates or closes the single issue; an unchanged diagnosis writes nothing. */
@@ -144,7 +164,7 @@ async function main() {
       readRuns(api, now),
       api.list("/pulls?state=open"),
     ]);
-    const findings = diagnose({ stats, runs, pulls }, now);
+    const findings = diagnose({ stats, runs, pulls, causes: await failedSteps(api, runs, now) }, now);
     const outcome = process.env.DRY_RUN === "true" ? "dry run" : await syncIssue(api, findings);
     const lines = findings.length === 0 ? ["Nenhum limite ultrapassado."] : findings.map((f) => `- ${f}`);
     const summary = [`Famílias: ${stats.length}. Execuções: ${runs.length}. PRs abertos: ${pulls.length}. Issue: ${outcome}.`, "", ...lines, ""].join("\n");
