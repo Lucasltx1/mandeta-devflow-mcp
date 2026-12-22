@@ -361,6 +361,15 @@ describe("buildPrompt", () => {
     expect(prompt).toContain("DELIVERED <seq> <pr_url>, BLOCKED <seq> <reason>, or NO_TASK <reason>");
   });
 
+  it("warns that a commit replaces the whole file (PR #139 deleted 70 lines)", () => {
+    const prompt = buildPrompt(config, {});
+    expect(prompt).toContain("commit_files replaces each file with exactly the content you send");
+    expect(prompt).toContain("at most 2000 lines per call");
+    expect(prompt).toContain("restore any line it lost");
+    expect(prompt).toContain("check it against docs/SPEC.md first");
+    expect(prompt).toContain("expires after 900 seconds without a heartbeat");
+  });
+
   it("adds the task number when given", () => {
     expect(buildPrompt(config, { task: 5 })).toContain('"agent": "hermes", "task": 5}');
   });

@@ -41,6 +41,7 @@ export const CONFIG_FACTS = [
   "Every wrangler.jsonc sets compatibility_date explicitly, so a change to wrangler's default compatibility date does not affect this repo.",
   'The only Container (cloud-agents/hermes) uses scheduling_policy "durable_object", not the default policy.',
   "Configuration files are wrangler.jsonc; there is no wrangler.toml.",
+  "R2 holds the V3 run artifacts, only through the Worker binding V3_ARTIFACTS (src/services/artifacts.ts); R2 custom domains and the R2 REST API are not used.",
 ] as const;
 
 /** One prompt paragraph with the declared dependencies and the configuration facts. */
