@@ -317,7 +317,7 @@ Conclusao sobre a SPEC: RF1, RF2, RF4 (como biblioteca), RF5 e RF6 (no codigo) e
 - **Isolamento de artefatos:** a chave tem prefixo de projeto e run, e IDs que mudariam o prefixo sao recusados. Testes cobrem projetos e runs com prefixo compartilhado. O teto de bytes e reservado atomicamente em D1 antes do `put` condicional, e as consultas usam bind.
 - **Segredos do gateway:**
   - A chave OpenAI-compatible vem de secret e nunca aparece em erro ou log (testes conferem o texto exposto).
-  - A URL base exige https, sem credenciais nem query, e `redirect: "error"` impede vazar a chave por redirecionamento.
+  - A URL base exige https, sem credenciais nem query, e `redirect: "manual"` com qualquer 3xx tratado como falha impede vazar a chave por redirecionamento.
   - No adapter OpenAI-compatible, a leitura da resposta HTTP e limitada a 2 MiB. O adapter Workers AI recebe o resultado direto do binding, sem esse limite de leitura.
 - **Escopo do `route_agent`:**
   - Credencial de agente so roteia no projeto e nas capacidades da propria concessao.
