@@ -11,12 +11,18 @@
 import { ConfigError, requireSecret, requireVar } from "../env";
 import { logger } from "../logger";
 import { activateSkillsFromPush, type SkillFileReader } from "../services/skills";
-import { validateRepoPath } from "./client";
+import { indexableFileRequests, validateRepoPath } from "./client";
 import { GitHubInputError, type IndexJobMessage } from "./types";
 
 export const SIGNATURE_HEADER = "X-Hub-Signature-256";
 export const MAX_WEBHOOK_BYTES = 10 * 1024 * 1024;
-export const FILES_PER_MESSAGE = 25;
+/**
+ * GitHub calls one queue message may plan. Workers Free allows 50 subrequests per invocation, and
+ * the consumer runs one message per invocation (wrangler.jsonc max_batch_size = 1). In production,
+ * runs planned at up to 40 calls passed at once, 45-48 only after retries, and 52 or more never
+ * did: 35 leaves room for the client's own GET retries.
+ */
+export const GITHUB_CALLS_PER_MESSAGE = 35;
 /** GitHub lists at most this many commits in a push payload; a push at the cap may hide paths. */
 export const MAX_PUSH_COMMITS = 2048;
 const QUEUE_BATCH_LIMIT = 100;
@@ -108,24 +114,36 @@ export function collectFileChanges(commits: readonly PushCommit[]): FileChanges 
   return { upserts, deletes };
 }
 
-/** Splits changes into queue messages of at most FILES_PER_MESSAGE paths each. */
+/**
+ * Splits changes into queue messages of at most GITHUB_CALLS_PER_MESSAGE planned GitHub calls. The
+ * cost depends on each path's depth, so a fixed number of files would not bound it. A path that
+ * alone exceeds the budget gets its own message.
+ */
 export function buildIndexJobs(syncRunId: number, commitSha: string, changes: FileChanges): IndexJobMessage[] {
   const items: { path: string; del: boolean }[] = [
     ...changes.upserts.map((path) => ({ path, del: false })),
     ...changes.deletes.map((path) => ({ path, del: true })),
   ];
-  const jobs: IndexJobMessage[] = [];
-  for (let i = 0; i < items.length; i += FILES_PER_MESSAGE) {
-    const chunk = items.slice(i, i + FILES_PER_MESSAGE);
-    jobs.push({
-      type: "index_files",
-      syncRunId,
-      commitSha,
-      upserts: chunk.filter((c) => !c.del).map((c) => c.path),
-      deletes: chunk.filter((c) => c.del).map((c) => c.path),
-    });
+  const chunks: (typeof items)[] = [];
+  let planned = 0;
+  for (const item of items) {
+    const cost = indexableFileRequests(item.path);
+    const current = chunks[chunks.length - 1];
+    if (current === undefined || planned + cost > GITHUB_CALLS_PER_MESSAGE) {
+      chunks.push([item]);
+      planned = cost;
+    } else {
+      current.push(item);
+      planned += cost;
+    }
   }
-  return jobs;
+  return chunks.map((chunk) => ({
+    type: "index_files",
+    syncRunId,
+    commitSha,
+    upserts: chunk.filter((c) => !c.del).map((c) => c.path),
+    deletes: chunk.filter((c) => c.del).map((c) => c.path),
+  }));
 }
 
 async function readBody(request: Request): Promise<ArrayBuffer | null> {

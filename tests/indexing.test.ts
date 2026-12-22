@@ -1,7 +1,8 @@
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { GitHubClient } from "../src/github/client";
+import { GitHubClient, indexableFileRequests } from "../src/github/client";
 import type { IndexJobMessage } from "../src/github/types";
+import { GITHUB_CALLS_PER_MESSAGE } from "../src/github/webhook";
 import { MAX_CHUNK_CHARS, MAX_CHUNK_LINES, chunkFile } from "../src/indexing/chunker";
 import { MAX_INDEX_FILE_BYTES, checkContent, checkPath, checkSize } from "../src/indexing/filter";
 import {
@@ -288,6 +289,22 @@ describe("indexing pipeline", () => {
     }
     const status = await getIndexStatus(h.env);
     expect(status.lastSyncRun).toMatchObject({ id: plan.syncRunId, status: "done", filesProcessed: 3 });
+  });
+
+  it("a large reindex completes with every message within the GitHub call budget", async () => {
+    const files = Object.fromEntries(Array.from({ length: 38 }, (_, i) => [`pkg/src/routes/f${i}.ts`, `export const v${i} = ${i};\n`]));
+    const h = harness(files);
+    const plan = await enqueueReindex(h.env, "full", h.github);
+    expect(h.sent.length).toBeGreaterThan(1);
+    for (const job of h.sent) {
+      const before = h.requests.length;
+      await processIndexJob(h.env, h.github, job);
+      const made = h.requests.length - before;
+      // The planned cost is what the client really spends.
+      expect(made).toBe(job.upserts.reduce((sum, path) => sum + indexableFileRequests(path), 0));
+      expect(made).toBeLessThanOrEqual(GITHUB_CALLS_PER_MESSAGE);
+    }
+    expect((await getIndexStatus(h.env)).lastSyncRun).toMatchObject({ id: plan.syncRunId, status: "done", filesProcessed: 38 });
   });
 
   it("incremental reindex skips unchanged blobs; deletes remove vectors and the row", async () => {

@@ -206,6 +206,11 @@ export interface GitHubClientOptions {
   readonly fetcher?: typeof fetch;
 }
 
+/** GitHub calls getIndexableFile makes for `path`: one tree listing per path segment, plus the blob. */
+export function indexableFileRequests(path: string): number {
+  return path.split("/").length + 1;
+}
+
 export class GitHubClient {
   private readonly token: string;
   private readonly owner: string;

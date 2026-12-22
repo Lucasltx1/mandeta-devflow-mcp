@@ -8,19 +8,20 @@ import {
   resetJwksCache,
   timingSafeEqualString,
 } from "../src/auth";
-import { GitHubClient, MAX_PR_PAGE } from "../src/github/client";
+import { GitHubClient, MAX_PR_PAGE, indexableFileRequests } from "../src/github/client";
 import { ProtectedBranchError, type IndexJobMessage } from "../src/github/types";
 import { skillContentSha } from "../src/services/skill-format";
 import type { SkillFileReader } from "../src/services/skills";
 import { coordinatorClient } from "../src/index";
 import {
-  FILES_PER_MESSAGE,
+  GITHUB_CALLS_PER_MESSAGE,
   MAX_PUSH_COMMITS,
   buildIndexJobs,
   collectFileChanges,
   handleGithubWebhook,
   verifyWebhookSignature,
 } from "../src/github/webhook";
+import wranglerConfig from "../wrangler.jsonc?raw";
 
 // ---------------------------------------------------------------------------------------------
 // Fixtures (test-only placeholder values; no real credential)
@@ -626,12 +627,34 @@ describe("collectFileChanges / buildIndexJobs", () => {
     expect(changes).toEqual({ upserts: ["b.ts"], deletes: ["a.ts"] });
   });
 
-  it(`splits jobs into messages of at most ${FILES_PER_MESSAGE} paths`, () => {
-    const upserts = Array.from({ length: FILES_PER_MESSAGE + 3 }, (_, i) => `f${i}.ts`);
-    const jobs = buildIndexJobs(7, "c".repeat(40), { upserts, deletes: ["gone.ts"] });
-    expect(jobs).toHaveLength(2);
-    expect(jobs[0]?.upserts).toHaveLength(FILES_PER_MESSAGE);
-    expect(jobs[1]).toMatchObject({ upserts: upserts.slice(FILES_PER_MESSAGE), deletes: ["gone.ts"], syncRunId: 7 });
+  const jobCost = (job: IndexJobMessage): number =>
+    [...job.upserts, ...job.deletes].reduce((sum, path) => sum + indexableFileRequests(path), 0);
+
+  it("splits jobs by GitHub calls, so deep paths never exceed the budget of one invocation", () => {
+    const upserts = Array.from({ length: 38 }, (_, i) => `extensao-mcp/src/routes/f${i}.ts`);
+    const deletes = ["gone.ts", "src/gone.ts"];
+    const jobs = buildIndexJobs(7, "c".repeat(40), { upserts, deletes });
+    for (const job of jobs) expect(jobCost(job)).toBeLessThanOrEqual(GITHUB_CALLS_PER_MESSAGE);
+    // Nothing lost, repeated or reordered.
+    expect(jobs.flatMap((job) => job.upserts)).toEqual(upserts);
+    expect(jobs.flatMap((job) => job.deletes)).toEqual(deletes);
+    expect(jobs.every((job) => job.syncRunId === 7)).toBe(true);
+  });
+
+  it("the consumer takes one message per invocation, as the budget assumes", () => {
+    expect([...wranglerConfig.matchAll(/"max_batch_size":\s*(\d+)/g)].map((m) => m[1])).toEqual(["1"]);
+  });
+
+  it("fills a message up to the budget before opening another", () => {
+    const perMessage = Math.floor(GITHUB_CALLS_PER_MESSAGE / indexableFileRequests("f.ts"));
+    const upserts = Array.from({ length: perMessage + 1 }, (_, i) => `f${i}.ts`);
+    expect(buildIndexJobs(7, "c".repeat(40), { upserts, deletes: [] }).map((job) => job.upserts.length)).toEqual([perMessage, 1]);
+  });
+
+  it("sends a path that alone exceeds the budget in its own message, and no message without changes", () => {
+    const deep = `${"d/".repeat(GITHUB_CALLS_PER_MESSAGE)}f.ts`;
+    expect(buildIndexJobs(7, "c".repeat(40), { upserts: ["a.ts", deep, "b.ts"], deletes: [] }).map((job) => job.upserts)).toEqual([["a.ts"], [deep], ["b.ts"]]);
+    expect(buildIndexJobs(7, "c".repeat(40), { upserts: [], deletes: [] })).toEqual([]);
   });
 });
 
