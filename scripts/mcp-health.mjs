@@ -1,8 +1,7 @@
 /**
- * Daily MCP self-diagnosis (.github/workflows/mcp-health.yml). Reads agent_stats and the GitHub API,
- * applies the fixed limits below and keeps one issue open while any of them is exceeded. No LLM and
- * no task or memory write (like every profile read, agent_stats lifts throttles already past their
- * TTL). A failed or malformed read fails the job: missing data is never reported as healthy.
+ * Daily MCP self-diagnosis (.github/workflows/mcp-health.yml). Reads agent_stats, the learning drafts
+ * waiting for review and the GitHub API, applies the fixed limits below and keeps one issue open while
+ * any of them is exceeded. No LLM and no write to devflow-cloud. A failed or malformed read fails the job: missing data is never reported as healthy.
  */
 import { appendFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
@@ -18,6 +17,7 @@ export const LIMITS = Object.freeze({
   minFailures: 2, // one failure can be a race, such as a PR head moving during auto-merge
   maxFailureRate: 0.3,
   stalePrDays: 3,
+  staleDraftDays: 3,
 });
 const BOT = "github-actions[bot]";
 const FAILED = new Set(["failure", "timed_out", "startup_failure"]);
@@ -25,6 +25,15 @@ const DAY_MS = 86_400_000;
 const PAGE = 100;
 const MAX_PAGES = 10;
 const TIMEOUT_MS = 20_000;
+
+/** An error this script worded itself. Any other message may carry a server response and is not logged. */
+class HealthError extends Error {}
+
+export function safeMessage(error) {
+  if (error instanceof HealthError) return error.message;
+  if (!(error instanceof Error)) return "unknown error";
+  return Number.isInteger(error.code) ? `${error.name} (${error.code})` : error.name;
+}
 
 const percent = (rate) => `${Math.round(rate * 100)}%`;
 
@@ -74,8 +83,13 @@ function pullFindings(pulls, now) {
     .map((pr) => `PR #${pr.number}: sem atividade há ${Math.floor((now - Date.parse(pr.updated_at)) / DAY_MS)} dias`);
 }
 
-export function diagnose({ stats, runs, pulls, causes = new Map() }, now) {
-  return [...agentFindings(stats), ...workflowFindings(runs, now, causes), ...pullFindings(pulls, now)];
+function draftFindings(drafts, now) {
+  const stale = drafts.filter((d) => now - d.waitingSince > LIMITS.staleDraftDays * DAY_MS).length;
+  return stale === 0 ? [] : [`rascunhos de aprendizado: ${stale} sem veredito há mais de ${LIMITS.staleDraftDays} dias`];
+}
+
+export function diagnose({ stats, runs, pulls, drafts = [], causes = new Map() }, now) {
+  return [...agentFindings(stats), ...workflowFindings(runs, now, causes), ...pullFindings(pulls, now), ...draftFindings(drafts, now)];
 }
 
 /** Opens, updates or closes the single issue; an unchanged diagnosis writes nothing. */
@@ -105,7 +119,7 @@ export function githubApi({ repo, token, request = fetch }) {
       signal: AbortSignal.timeout(TIMEOUT_MS),
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
-    if (!response.ok) throw new Error(`GitHub ${method} ${path.split("?")[0]} returned ${response.status}`);
+    if (!response.ok) throw new HealthError(`GitHub ${method} ${path.split("?")[0]} returned ${response.status}`);
     return response.json();
   };
   return {
@@ -119,7 +133,7 @@ export function githubApi({ repo, token, request = fetch }) {
         if (batch.length < PAGE) return items;
       }
       // GitHub stops at 1000 filtered runs, so a full last page cannot be told from a cut list.
-      throw new Error(`GitHub GET ${path.split("?")[0]} reached ${MAX_PAGES * PAGE} items`);
+      throw new HealthError(`GitHub GET ${path.split("?")[0]} reached ${MAX_PAGES * PAGE} items`);
     },
   };
 }
@@ -136,17 +150,28 @@ export async function readRuns(api, now) {
   return (await Promise.all(days.map((day) => api.list(`/actions/runs?created=${day}`, "workflow_runs")))).flat();
 }
 
+async function readTool(client, name, args) {
+  const result = await client.callTool({ name, arguments: args }, undefined, { timeout: TIMEOUT_MS });
+  if (result.isError || result.content?.[0]?.type !== "text") throw new HealthError(`${name} failed`);
+  return JSON.parse(result.content[0].text);
+}
+
+/** include_own: the token is of the family that writes the drafts, which the default list hides. */
+export async function readLearningDrafts(client) {
+  const drafts = await readTool(client, "list_learning_reviews", { limit: PAGE, include_own: true });
+  if (!Array.isArray(drafts) || !drafts.every((d) => Number.isSafeInteger(d?.waitingSince))) throw new HealthError("list_learning_reviews returned an unexpected answer");
+  return drafts;
+}
+
 export async function readAgentStats(client) {
-  const result = await client.callTool({ name: "agent_stats", arguments: {} }, undefined, { timeout: TIMEOUT_MS });
-  if (result.isError || result.content?.[0]?.type !== "text") throw new Error("agent_stats failed");
-  const stats = JSON.parse(result.content[0].text);
-  if (!Array.isArray(stats) || stats.length === 0 || !stats.every(validStats)) throw new Error("agent_stats returned an unexpected answer");
+  const stats = await readTool(client, "agent_stats", {});
+  if (!Array.isArray(stats) || stats.length === 0 || !stats.every(validStats)) throw new HealthError("agent_stats returned an unexpected answer");
   return stats;
 }
 
 function required(name) {
   const value = process.env[name];
-  if (!value) throw new Error(`${name} is not set`);
+  if (!value) throw new HealthError(`${name} is not set`);
   return value;
 }
 
@@ -159,12 +184,13 @@ async function main() {
     await client.connect(new StreamableHTTPClientTransport(new URL(required("DEVFLOW_MCP_URL")), {
       requestInit: { headers: { Authorization: `Bearer ${token}` }, redirect: "error" },
     }), { timeout: TIMEOUT_MS });
-    const [stats, runs, pulls] = await Promise.all([
+    const [stats, drafts, runs, pulls] = await Promise.all([
       readAgentStats(client),
+      readLearningDrafts(client),
       readRuns(api, now),
       api.list("/pulls?state=open"),
     ]);
-    const findings = diagnose({ stats, runs, pulls, causes: await failedSteps(api, runs, now) }, now);
+    const findings = diagnose({ stats, runs, pulls, drafts, causes: await failedSteps(api, runs, now) }, now);
     const outcome = process.env.DRY_RUN === "true" ? "dry run" : await syncIssue(api, findings);
     const lines = findings.length === 0 ? ["Nenhum limite ultrapassado."] : findings.map((f) => `- ${f}`);
     const summary = [`Famílias: ${stats.length}. Execuções: ${runs.length}. PRs abertos: ${pulls.length}. Issue: ${outcome}.`, "", ...lines, ""].join("\n");
@@ -177,7 +203,7 @@ async function main() {
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   main().catch((error) => {
-    console.error(`MCP health check failed: ${error.message}`);
+    console.error(`MCP health check failed: ${safeMessage(error)}`);
     process.exitCode = 1;
   });
 }

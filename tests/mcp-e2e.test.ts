@@ -637,7 +637,7 @@ describe("/mcp operator acting for an agent family (on_behalf)", () => {
     propose_skill: () => ({ name: "some-skill", content: "---\nname: some-skill\n---\nbody", agent: "claude" }),
     review_skill: () => ({ name: "some-skill", version: "1.0.0", agent: "codex", verdict: "APPROVED" }),
     revoke_skill: () => ({ name: "some-skill", agent: "claude", reason: "r" }),
-    review_learning: () => ({ loop_id: 1, verdict: "approved", agent: "codex" }),
+    review_learning: () => ({ loop_id: 1, round: 0, verdict: "approved", agent: "codex" }),
     acquire_file_lock: (slug) => ({ project_slug: slug, task: 1, path: "src/a.ts", agent: "claude" }),
     release_file_lock: () => ({ path: "src/a.ts", agent: "claude" }),
     save_memory: (slug) => ({ project_slug: slug, category: "adr", title: "t", content: "c", author_agent: "claude" }),
@@ -670,7 +670,7 @@ describe("/mcp operator acting for an agent family (on_behalf)", () => {
   });
 
   it("keeps review_learning for agent credentials, even with on_behalf", async () => {
-    const out = await rawTool("review_learning", { loop_id: 1, verdict: "approved", agent: "codex", on_behalf: true, on_behalf_reason: "teste" });
+    const out = await rawTool("review_learning", { loop_id: 1, round: 0, verdict: "approved", agent: "codex", on_behalf: true, on_behalf_reason: "teste" });
     expect(out.isError).toBe(true);
     expect(out.text).toMatch(/^forbidden: review_learning needs an agent-bound credential/);
   });
@@ -1248,20 +1248,23 @@ describe("/mcp agent-bound credentials (MCP_AGENT_TOKENS)", () => {
     // The author's family sees nothing to review and cannot approve its own draft.
     const ownList = await as(CLAUDE_TOKEN, "list_learning_reviews", { limit: 100 });
     expect((ownList.data as { loopId: number }[]).some((p) => p.loopId === held.loopId)).toBe(false);
-    const own = await as(CLAUDE_TOKEN, "review_learning", { loop_id: held.loopId, verdict: "approved" });
+    // Its family can still read it on request, which is how the health check measures the queue.
+    const withOwn = await as(CLAUDE_TOKEN, "list_learning_reviews", { limit: 100, include_own: true });
+    expect((withOwn.data as { loopId: number; waitingSince: number }[]).find((p) => p.loopId === held.loopId)?.waitingSince).toBeGreaterThan(0);
+    const own = await as(CLAUDE_TOKEN, "review_learning", { loop_id: held.loopId, round: 0, verdict: "approved" });
     expect(own.isError).toBe(true);
     expect(own.text).toMatch(/^forbidden/);
     // A codex credential cannot pose as claude through the arguments.
-    const spoofed = await as(CODEX_TOKEN, "review_learning", { loop_id: held.loopId, verdict: "approved", agent: "claude" });
+    const spoofed = await as(CODEX_TOKEN, "review_learning", { loop_id: held.loopId, round: 0, verdict: "approved", agent: "claude" });
     expect(spoofed.text).toMatch(/^forbidden/);
     // The operator token decides escalations in the panel, not here.
-    const operator = await tool("review_learning", { loop_id: held.loopId, verdict: "approved" });
+    const operator = await tool("review_learning", { loop_id: held.loopId, round: 0, verdict: "approved" });
     expect(operator.isError).toBe(true);
     expect(operator.text).toMatch(/agent-bound credential/);
 
     const listed = await as(CODEX_TOKEN, "list_learning_reviews", { limit: 100 });
     expect((listed.data as { loopId: number; draft: { title: string } }[]).find((p) => p.loopId === held.loopId)?.draft.title).toBe(title);
-    const approved = await as(CODEX_TOKEN, "review_learning", { loop_id: held.loopId, verdict: "approved" });
+    const approved = await as(CODEX_TOKEN, "review_learning", { loop_id: held.loopId, round: 0, verdict: "approved" });
     expect(approved.isError).toBe(false);
     expect(approved.data).toMatchObject({ loop: { status: "approved", reviewers: ["codex"] }, settle: { outcome: "promoted" } });
     const memory = await env.DB.prepare("SELECT author_agent FROM memories WHERE title = ?1").bind(title).first();

@@ -37,6 +37,10 @@ const MAX_OUTPUT_TOKENS = 4096;
 const MAX_REPLY_CHARS = 100_000;
 /** Rough upper bound for open-weight tokenizers on mixed PT/EN text. */
 const CHARS_PER_TOKEN = 3;
+/** Role and end markers the chat template adds around each message. */
+export const MESSAGE_OVERHEAD_TOKENS = 8;
+/** Template preamble and the opening of the reply, once per request. */
+export const REQUEST_OVERHEAD_TOKENS = 32;
 const ROLES = ["system", "user", "assistant"] as const;
 
 export type ChatRole = (typeof ROLES)[number];
@@ -130,7 +134,8 @@ export function parseLlmRequest(value: unknown): LlmRequest {
 /** Worst-case tokens for a request: what is reserved before calling a provider. */
 export function estimateTokens(request: LlmRequest): number {
   const chars = request.messages.reduce((sum, m) => sum + m.content.length, 0);
-  return Math.ceil(chars / CHARS_PER_TOKEN) + request.maxTokens;
+  const template = REQUEST_OVERHEAD_TOKENS + request.messages.length * MESSAGE_OVERHEAD_TOKENS;
+  return Math.ceil(chars / CHARS_PER_TOKEN) + template + request.maxTokens;
 }
 
 function replyText(value: unknown, provider: string): string {

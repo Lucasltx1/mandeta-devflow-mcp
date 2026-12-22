@@ -204,7 +204,7 @@ export class AgentCoordinatorDO extends DurableObject<AppEnv> {
     const claimed = await this.env.DB.prepare(
       `UPDATE tasks
           SET claimed_by = ?1, lease_expires_at = ?2, status = 'IN_PROGRESS', updated_at = ?3,
-              claimed_at = CASE WHEN status = 'IN_PROGRESS' AND claimed_by = ?1 THEN claimed_at ELSE ?3 END
+              claimed_at = CASE WHEN status = 'IN_PROGRESS' AND claimed_by = ?1 AND lease_expires_at > ?3 THEN claimed_at ELSE ?3 END
         WHERE id = ?4
           AND (?5 = 0 OR assignee IS ?6)
           AND (

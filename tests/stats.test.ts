@@ -295,3 +295,12 @@ describe("automatic demotion", () => {
     expect(await agentTier(env, fam)).toBe("heavy");
   });
 });
+
+describe("agent_stats is a read", () => {
+  it("does not lift an expired throttle or change any profile", async () => {
+    const id = uniqueSlug("throttled");
+    await env.DB.prepare("INSERT INTO agent_profiles (agent_id, display_name, quota_status, updated_at) VALUES (?1, ?1, 'throttled', 1)").bind(id).run();
+    expect((await agentStats(env)).map((s) => s.agent)).toContain(id);
+    expect(await env.DB.prepare("SELECT quota_status, updated_at FROM agent_profiles WHERE agent_id = ?1").bind(id).first()).toEqual({ quota_status: "throttled", updated_at: 1 });
+  });
+});

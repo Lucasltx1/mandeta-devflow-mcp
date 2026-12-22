@@ -28,6 +28,8 @@ const MAX_TARGET_ID = 200;
 const MAX_REVIEWERS = 10;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 // Whitespace and control characters: a URL carrying them is either malformed or smuggling a header.
+/** `new URL` also takes `https:host`, which the CHECK constraint of external_sources refuses. */
+const HTTPS_PREFIX_RE = /^https:\/\//i;
 const UNSAFE_URL_CHARS_RE = /[\s\u0000-\u001f\u007f]/;
 
 export const SOURCE_KINDS = ["rss", "github_release", "docs"] as const;
@@ -126,7 +128,7 @@ export function httpsUrl(value: unknown, field = "url"): string {
   } catch {
     throw invalid(`${field} must be an absolute https URL`);
   }
-  if (parsed.protocol !== "https:" || parsed.hostname === "") throw invalid(`${field} must be an absolute https URL`);
+  if (!HTTPS_PREFIX_RE.test(value) || parsed.protocol !== "https:" || parsed.hostname === "") throw invalid(`${field} must be an absolute https URL`);
   if (parsed.username !== "" || parsed.password !== "") throw invalid(`${field} must not embed credentials`);
   return value;
 }

@@ -191,3 +191,29 @@ describe("routing", () => {
     expect(await ranking()).toEqual([SLOW, FAST]);
   });
 });
+
+describe("time without a live lease", () => {
+  async function expired() {
+    const h = harness();
+    const project_slug = uniqueSlug("expired");
+    await wf.createProject(env, { slug: project_slug, name: "Expired", tasks: [{ title: "T", assignee: "codex" }] });
+    const ref = { project_slug, task: 1, agent: "codex" };
+    const { task } = await wf.claimTask(h.env, h.coord, ref);
+    await env.DB.prepare("UPDATE tasks SET claimed_at = claimed_at - ?2, lease_expires_at = 1 WHERE id = ?1").bind(task.id, 30 * MINUTE).run();
+    return { h, ref, taskId: task.id };
+  }
+
+  it("records nothing when the operator delivers after the lease ran out", async () => {
+    const { h, ref } = await expired();
+    expect((await wf.completeTask(h.env, h.coord, { ...ref, status: "REVIEW", report: "done" })).status).toBe("REVIEW");
+    expect(await runs()).toEqual([]);
+  });
+
+  it("starts again when the holder claims its own expired lease", async () => {
+    const { h, ref, taskId } = await expired();
+    expect((await h.coord.claimTask({ taskId, agent: "codex" })).ok).toBe(true);
+    await wf.completeTask(h.env, h.coord, { ...ref, status: "REVIEW", report: "done" });
+    const [run] = await runs();
+    expect(run?.ms).toBeLessThan(MINUTE);
+  });
+});

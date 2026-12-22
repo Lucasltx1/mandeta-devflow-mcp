@@ -377,3 +377,32 @@ describe("Cron Trigger", () => {
     expect(rows.at(-1)).toMatchObject({ mode: "noop", tokens_used: 0 });
   });
 });
+
+describe("an unusable reply from Hermes", () => {
+  it("leaves the source for the next cycle instead of losing its change", async () => {
+    const { env, agent } = await setup();
+    const source = await addExternalSource(db, { name: "Feed", url: `https://${uniqueSlug("bad")}.example.com/f`, kind: "rss" });
+    const noise = await addExternalSource(db, { name: "Noise", url: `https://${uniqueSlug("noise")}.example.com/f`, kind: "rss" });
+    const web = fakeWeb({ [source.url]: () => new Response("release 2"), [noise.url]: () => new Response("marketing") });
+    let hermesReply = "Sorry, here is what I found";
+    const provider: LlmProvider = {
+      name: "workers-ai",
+      model: "fake",
+      complete: async (request) => {
+        const [system, user] = request.messages.map((m) => m.content);
+        if (system?.startsWith("You are Argus")) return { text: JSON.stringify({ verdict: "approved", reason: "ok" }), totalTokens: 1 };
+        if (system?.startsWith("You are Scout")) return { text: user?.includes("marketing") ? JSON.stringify({ title: "Ad", summary: "Ad.", relevant: false }) : SCOUT_REPLY, totalTokens: 1 };
+        return { text: hermesReply, totalTokens: 1 };
+      },
+    };
+    const seen = async (id: number | null) => (await db.prepare("SELECT last_hash FROM external_sources WHERE id = ?1").bind(id).first<{ last_hash: string | null }>())?.last_hash !== null;
+
+    await runSuperAiCycle({ env, providers: [provider], fetcher: web.fetcher, now: () => NOW }, agent);
+    expect([await seen(source.id), await seen(noise.id)]).toEqual([false, true]);
+
+    hermesReply = HERMES_REPLY;
+    const next = await runSuperAiCycle({ env, providers: [provider], fetcher: web.fetcher, now: () => NOW + 31 * 60_000 }, agent);
+    expect(next).toMatchObject({ action: "learn", learning: { usableReply: true } });
+    expect(await seen(source.id)).toBe(true);
+  });
+});

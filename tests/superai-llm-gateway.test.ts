@@ -12,6 +12,8 @@ import {
   completeChat,
   errorDetail,
   workersAiText,
+  MESSAGE_OVERHEAD_TOKENS,
+  REQUEST_OVERHEAD_TOKENS,
   estimateTokens,
   openAiCompatibleProvider,
   parseLlmRequest,
@@ -105,7 +107,7 @@ describe("budget", () => {
     const reservation = await reserveTokens(env.DB, agent, 50, NOW, 1000);
     await settleReservation(env.DB, reservation, 80);
     expect((await getBudget(env.DB, agent, NOW, 1000)).tokensUsedToday).toBe(80);
-    await settleReservation(env.DB, { agentId: agent, tokens: 500 }, 0);
+    await settleReservation(env.DB, { ...reservation, tokens: 500 }, 0);
     expect((await getBudget(env.DB, agent, NOW, 1000)).tokensUsedToday).toBe(0);
   });
 
@@ -140,7 +142,7 @@ describe("request validation", () => {
   });
 
   it("estimates prompt plus output tokens", () => {
-    expect(estimateTokens(parseLlmRequest({ messages: [{ role: "user", content: "x".repeat(30) }], maxTokens: 5 }))).toBe(15);
+    expect(estimateTokens(parseLlmRequest({ messages: [{ role: "user", content: "x".repeat(30) }], maxTokens: 5 }))).toBe(10 + 5 + MESSAGE_OVERHEAD_TOKENS + REQUEST_OVERHEAD_TOKENS);
   });
 });
 
@@ -413,5 +415,22 @@ describe("buildProviders", () => {
 
   it("fails on a malformed key instead of silently skipping it", () => {
     expect(() => buildProviders({ AI: ai, DB: env.DB, GROQ_API_KEY: "short" })).toThrow(/GROQ_API_KEY/);
+  });
+});
+
+describe("budget accounting across calls", () => {
+  it("does not return yesterday's reservation to today's budget", async () => {
+    const agent = await registerAgent();
+    const tomorrow = Date.UTC(2026, 11, 17, 0, 0, 1);
+    const yesterday = await reserveTokens(env.DB, agent, 100, NOW, 1000);
+    await reserveTokens(env.DB, agent, 100, tomorrow, 1000);
+    await settleReservation(env.DB, yesterday, 0);
+    expect((await getBudget(env.DB, agent, tomorrow, 1000)).tokensUsedToday).toBe(100);
+  });
+
+  it("reserves the chat template of every message, not only its text", () => {
+    const messages = Array.from({ length: 50 }, () => ({ role: "user", content: "x" }));
+    // Chat templates wrap each message in role and end markers: at least 4 tokens each.
+    expect(estimateTokens(parseLlmRequest({ messages, maxTokens: 1 }))).toBeGreaterThan(50 * 4 + 50);
   });
 });

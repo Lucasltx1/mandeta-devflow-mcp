@@ -563,11 +563,11 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
     "list_learning_reviews",
     {
       description:
-        "Lista memórias e skills aprendidas pelo Hermes que aguardam revisão cruzada (rascunhos ainda não promovidos). Com credencial de agente, omite as da própria família.",
-      inputSchema: { limit: z.number().int().min(1).max(100).optional() },
+        "Lista memórias e skills aprendidas pelo Hermes que aguardam revisão cruzada (rascunhos ainda não promovidos). Com credencial de agente, omite as da própria família, que ela não pode revisar; include_own=true as inclui só para leitura.",
+      inputSchema: { limit: z.number().int().min(1).max(100).optional(), include_own: z.boolean().optional() },
       annotations: READ,
     },
-    (a) => run(() => listPendingReviews(env.DB, { ...(boundAgent === undefined ? {} : { reviewer: boundAgent }), limit: a.limit })),
+    (a) => run(() => listPendingReviews(env.DB, { ...(boundAgent === undefined || a.include_own === true ? {} : { reviewer: boundAgent }), limit: a.limit })),
   );
   tools.registerTool(
     "review_learning",
@@ -576,6 +576,7 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
         "Veredito sobre um rascunho de aprendizado (loop_id de list_learning_reviews). Exige credencial de agente de família diferente do autor. approved → promove (memória no D1 + Vectorize; skill vira PR de propose_skill); changes_requested consome uma rodada, devolve o rascunho ao autor para revisão com o feedback e, na última (max 3), escala ao operador.",
       inputSchema: {
         loop_id: z.number().int().positive(),
+        round: z.number().int().min(0).max(3).describe("round de list_learning_reviews; um veredito sobre rodada já encerrada é recusado"),
         verdict: z.enum(["approved", "changes_requested"]),
         feedback: z
           .string()
@@ -590,7 +591,7 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
       run(async () =>
         reviewLearning(
           { env, proposeSkill: githubSkillProposer(env), logger: log },
-          { loopId: a.loop_id, reviewer: requireBoundAgent(a.agent), verdict: a.verdict, feedback: a.feedback },
+          { loopId: a.loop_id, round: a.round, reviewer: requireBoundAgent(a.agent), verdict: a.verdict, feedback: a.feedback },
         ),
       ),
   );

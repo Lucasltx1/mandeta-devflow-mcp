@@ -190,3 +190,28 @@ describe("argus feedback", () => {
     expect(await draft(s.draftId)).toMatchObject({ awaiting_revision: 1 });
   });
 });
+
+describe("a verdict on a round that is over", () => {
+  it("is refused after the draft was revised, and does not use a round", async () => {
+    const s = await setup();
+    const late = await family("late");
+    const [item] = (await listPendingReviews(db, { limit: 100 })).filter((p) => p.loopId === s.loopId);
+    await reviewLearning({ env: s.env }, { loopId: s.loopId, round: item?.round, reviewer: s.reviewer, verdict: "changes_requested", feedback: "vague" });
+    await db.prepare("UPDATE learning_drafts SET awaiting_revision = 0, revision = 1 WHERE id = ?1").bind(s.draftId).run();
+
+    await expect(reviewLearning({ env: s.env }, { loopId: s.loopId, round: item?.round, reviewer: late, verdict: "changes_requested" })).rejects.toMatchObject({ code: "conflict" });
+    expect((await listPendingReviews(db, { limit: 100 })).find((p) => p.loopId === s.loopId)?.round).toBe(1);
+    expect(await listFeedback(db, s.draftId)).toHaveLength(1);
+  });
+
+  it("counts once when two reviewers answer the same round together", async () => {
+    const s = await setup();
+    const other = await family("rev2");
+    const results = await Promise.allSettled(
+      [s.reviewer, other].map((reviewer) => reviewLearning({ env: s.env }, { loopId: s.loopId, round: 0, reviewer, verdict: "changes_requested", feedback: "vague" })),
+    );
+    expect(results.map((r) => r.status).sort()).toEqual(["fulfilled", "rejected"]);
+    expect(await listFeedback(db, s.draftId)).toHaveLength(1);
+    expect(await draft(s.draftId)).toMatchObject({ awaiting_revision: 1 });
+  });
+});
