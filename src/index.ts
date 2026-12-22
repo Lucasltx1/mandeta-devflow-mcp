@@ -1,5 +1,5 @@
 /**
- * Worker entry (docs/SPEC.md "Arquitetura"): routes /mcp, /webhooks/github, and /superai/*;
+ * Worker entry (docs/SPEC.md "Arquitetura"): routes /mcp, /webhooks/github, /superai/* and /v3/orchestrator/*;
  * anything else is 404. Also the INDEX_QUEUE consumer, the super-ai Cron Trigger and the
  * AgentCoordinatorDO and ProviderCircuitDO exports.
  */
@@ -13,7 +13,9 @@ import { enqueueReindex, handleIndexBatch } from "./indexing/queue-consumer";
 import { logger } from "./logger";
 import { handleMcpRequest } from "./mcp/server";
 import { enforceRateLimit } from "./rate-limit";
-import { ARTIFACT_MAINTENANCE_CRON, maintainArtifacts } from "./services/artifact-maintenance";
+import { handleOrchestratorRoute, ORCHESTRATOR_ROUTE_PREFIX } from "./run-routes";
+import { isArtifactMaintenanceTime, maintainArtifacts, V3_MAINTENANCE_CRON } from "./services/artifact-maintenance";
+import { sweepRuns } from "./services/run-delivery";
 import type { CoordinatorApi } from "./services/workflow";
 import { handleScheduled } from "./superai/cycle";
 import { githubSkillProposer } from "./superai/learning-drafts";
@@ -54,6 +56,7 @@ async function route(request: Request, env: AppEnv, ctx: ExecutionContext): Prom
       env,
       coord: coordinatorClient(env),
       readOnly: principal.kind === "read_only_bearer",
+      waitUntil: (work) => ctx.waitUntil(work),
       ...(principal.kind === "agent_bearer" ? { agent: principal.agent } : {}),
     });
   }
@@ -80,6 +83,7 @@ async function route(request: Request, env: AppEnv, ctx: ExecutionContext): Prom
     if (bounded instanceof Response) return bounded;
     return handleSuperAiRoute(bounded, env, auth.principal);
   }
+  if (pathname.startsWith(ORCHESTRATOR_ROUTE_PREFIX)) return handleOrchestratorRoute(request, env);
   return new Response(JSON.stringify({ success: false, data: null, error: "not_found" }), {
     status: 404,
     headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
@@ -103,10 +107,11 @@ export default {
     await handleIndexBatch(batch, env);
   },
 
-  /** Cron Triggers (wrangler.jsonc `triggers.crons`): hourly artifact maintenance and the 24/7 super-ai cycle. */
+  /** Cron Triggers (wrangler.jsonc `triggers.crons`): V3 maintenance (artifacts and runs) and the 24/7 super-ai cycle. */
   async scheduled(controller, env, ctx): Promise<void> {
-    if (controller.cron === ARTIFACT_MAINTENANCE_CRON) {
-      ctx.waitUntil(maintainArtifacts(env).then(() => undefined));
+    if (controller.cron === V3_MAINTENANCE_CRON) {
+      const work = isArtifactMaintenanceTime(controller.scheduledTime) ? maintainArtifacts(env) : sweepRuns(env);
+      ctx.waitUntil(work.then(() => undefined));
       return;
     }
     ctx.waitUntil(handleScheduled(controller.cron, { env, proposeSkill: githubSkillProposer(env), healthGitHub: () => new GitHubClient(env) }).then(() => undefined));

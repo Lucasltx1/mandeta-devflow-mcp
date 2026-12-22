@@ -50,6 +50,8 @@ O objeto raiz é estrito (`z.strictObject`): qualquer campo extra não declarado
 - **`route_agent`**: lê `V3_ROUTING_CONFIG` sempre (tanto para credenciais de agente quanto para credenciais de operador) e escolhe a rota pelo saldo real do projeto. Sem saldo para a estimativa, responde `no_route`.
 - **`collect_artifacts`**: lê `V3_ROUTING_CONFIG` (`agentGrants`) apenas quando a chamada usa credencial de agente. Credenciais de operador informam `project_slug` diretamente e não leem `V3_ROUTING_CONFIG`.
 
+- **`start_run`, `run_status` e `cancel_run`**: `start_run` lê sempre a configuração e exige a capacidade `text-generation` na concessão e no projeto, uma estimativa para o agente e uma política de pelo menos 52.160 tokens e 1.276 milionésimos de dólar por run. As outras duas a leem apenas para credenciais de agente.
+
 ## Regras de acesso e erros
 
 1. **Configuração ausente ou inválida**:
@@ -57,7 +59,7 @@ O objeto raiz é estrito (`z.strictObject`): qualquer campo extra não declarado
    - Internamente, `readRoutingConfig` lança `ConfigError` com as mensagens `"V3_ROUTING_CONFIG must be valid JSON"` (JSON malformado) ou `"V3_ROUTING_CONFIG is missing or invalid"` (ausente ou falha no schema estrito), que não são expostas ao cliente MCP.
 2. **Escopo de projeto por família de agente**:
    - Uma credencial de agente só acessa o `projectId` definido na sua entrada em `agentGrants`.
-   - Sem concessão em `agentGrants` para a família, ou se `requestedProject` for diferente do `grant.projectId`: lança `ServiceError` com código **`forbidden`** (`"Routing is outside this credential's project scope"` no `route_agent`, ou `"Artifact collection is outside this credential's project scope"` no `collect_artifacts`).
+   - Sem concessão em `agentGrants` para a família, ou se `requestedProject` for diferente do `grant.projectId`: lança `ServiceError` com código **`forbidden`** (`"Routing is outside this credential's project scope"` no `route_agent`, ou `"Artifacts and runs are outside this credential's project scope"` no `collect_artifacts`).
 3. **Capacidades efetivas**:
    - As capacidades efetivas são a **interseção** entre `grant.capabilities` e `projects[projectId].capabilities`.
    - Se alguma capacidade requerida não estiver em `grant.capabilities`: lança `ServiceError` com código **`forbidden`** (`"Routing capability is outside this credential's scope"`).

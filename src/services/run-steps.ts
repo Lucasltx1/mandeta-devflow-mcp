@@ -1,0 +1,220 @@
+/**
+ * Steps of a V3 run, called by the orchestrator (docs/adr/ADR-006-first-v3-run.md). Each call runs
+ * at most one step. Whoever takes a step holds a token for STEP_LEASE_MS; a result that arrives
+ * later, or from another holder, is refused.
+ */
+import { CONTRACT_VERSION, type ExecutionResponse, type ModelRequest, type ModelResponse } from "../contracts/v3";
+import type { CircuitOutcome } from "../do/provider-circuit";
+import { AgentRouter, type AgentRoute } from "./agent-router";
+import { createArtifactStore } from "./artifacts";
+import { ServiceError } from "./errors";
+import { createModelGateway, workersAiAdapter } from "./model-gateway";
+import { recordSpend, reserveBudget } from "./run-budget";
+import {
+  closeIdleRun, findRun, finishRun, GENERATION_LIMIT, isRunning, keyOf, loadRun, log, MAX_GENERATIONS, MAX_OUTPUT_TOKENS, MAX_WRITES,
+  OUTPUT_ARTIFACT_ID, policyOf, RUN_AUTONOMY, RUN_CAPABILITY, RUN_MODELS, RUN_PROVIDER_ID, RUN_RESERVATION, stopReason, toStatus,
+  type RunKey, type RunRow, type RunsEnv, type RunStatus,
+} from "./runs";
+
+export const STEP_LEASE_MS = 120_000;
+export const MODEL_TIMEOUT_MS = 60_000;
+/** Longer than the model call, so a slow success does not reopen the circuit. */
+const PROBE_TIMEOUT_MS = 90_000;
+
+type Clock = () => number;
+
+/** A finished run answers like one that does not exist. */
+async function activeRun(env: RunsEnv, key: RunKey): Promise<RunRow> {
+  const run = await findRun(env.DB, key);
+  if (run === null || run.finished_at !== null || run.checkpoint === null) throw new ServiceError("not_found", "no active run");
+  return run;
+}
+
+export async function runCheckpoint(env: RunsEnv, key: RunKey): Promise<ExecutionResponse<"checkpoint">> {
+  const run = await activeRun(env, key);
+  return { version: CONTRACT_VERSION, projectId: run.project_id, runId: run.run_id, checkpointId: run.checkpoint ?? "admitted" };
+}
+
+/** Runs the step after `checkpointId`. If the run is already past it, only reports the state. */
+export async function resumeRun(env: RunsEnv, key: RunKey, checkpointId: string, clock: Clock = Date.now): Promise<RunStatus> {
+  const run = await activeRun(env, key);
+  if (run.checkpoint !== checkpointId || isRunning(run, clock())) return toStatus(run, clock());
+  if (run.checkpoint === "closing") return toStatus(await finishRun(env, run, clock()), clock());
+  if (stopReason(run, clock()) !== null) return toStatus(await stopIfDue(env, run, clock()), clock());
+  const next = run.checkpoint === "admitted" ? await generate(env, run, clock) : await store(env, run, clock);
+  return toStatus(next, clock());
+}
+
+async function stopIfDue(env: RunsEnv, run: RunRow, now: number): Promise<RunRow> {
+  const stop = stopReason(run, now);
+  return stop === null ? run : closeIdleRun(env.DB, run, stop.outcome, stop.failureCode, now);
+}
+
+/** Gives the step up. The attempt still counts, and the run stops here if it was the last one. */
+async function endStep(env: RunsEnv, run: RunRow, now: number): Promise<RunRow> {
+  const released = await env.DB.prepare(`
+    UPDATE v3_runs SET step_token = NULL, step_expires_at = NULL, updated_at = ?4
+    WHERE project_id = ?1 AND run_id = ?2 AND step_token = ?3 RETURNING *
+  `).bind(run.project_id, run.run_id, run.step_token, now).first<RunRow>();
+  return released === null ? loadRun(env.DB, keyOf(run)) : stopIfDue(env, released, now);
+}
+
+// ----------------------------------------------------------------------------------- generation
+
+async function generate(env: RunsEnv, before: RunRow, clock: Clock): Promise<RunRow> {
+  const now = clock();
+  // The worst case is charged together with the attempt: if this call dies, the charge stays.
+  const run = await env.DB.prepare(`
+    UPDATE v3_runs SET step_token = ?3, step_expires_at = ?4, updated_at = ?5, generations = generations + 1,
+      spent_tokens = spent_tokens + ?6, spent_cost_usd_micros = spent_cost_usd_micros + ?7
+    WHERE project_id = ?1 AND run_id = ?2 AND checkpoint = 'admitted' AND cancel_requested = 0
+      AND generations < ?8 AND (step_expires_at IS NULL OR step_expires_at <= ?5)
+    RETURNING *
+  `).bind(before.project_id, before.run_id, crypto.randomUUID(), now + STEP_LEASE_MS, now, GENERATION_LIMIT.tokens, GENERATION_LIMIT.costUsdMicros, MAX_GENERATIONS)
+    .first<RunRow>();
+  if (run === null) return loadRun(env.DB, keyOf(before));
+
+  let route: AgentRoute | null = null;
+  try {
+    route = await routeOf(env, run);
+    if (route !== null) await chargeBudget(env.DB, run, now);
+  } catch (error) {
+    if (route !== null) await report(run, route, "cancelled");
+    await undoGeneration(env.DB, run, clock());
+    throw error;
+  }
+  if (route === null) {
+    log.warn("v3.run.no_route", keyOf(run));
+    return undoGeneration(env.DB, run, clock());
+  }
+
+  let reply: ModelResponse;
+  try {
+    reply = await callModel(env, run);
+  } catch (error) {
+    log.warn("v3.run.generation_failed", { ...keyOf(run), generation: run.generations, kind: error instanceof Error ? error.name : "Error" });
+    try {
+      return await endStep(env, run, clock());
+    } finally {
+      await report(run, route, "provider_failure");
+    }
+  }
+  try {
+    return await storeText(env.DB, run, reply, clock());
+  } finally {
+    await report(run, route, "success");
+  }
+}
+
+/** The run's own agent, chosen under the policy it was admitted with. Null when it cannot run now. */
+async function routeOf(env: RunsEnv, run: RunRow): Promise<AgentRoute | null> {
+  const route = await new AgentRouter({ probeTimeoutMs: PROBE_TIMEOUT_MS }).route(
+    env,
+    { projectId: run.project_id, requiredCapabilities: [RUN_CAPABILITY], autonomyLevel: RUN_AUTONOMY },
+    {
+      permissions: { projectId: run.project_id, capabilities: [RUN_CAPABILITY] },
+      policy: policyOf(run),
+      // What this run reserved: the project's balance already excludes it.
+      remainingBudget: RUN_RESERVATION,
+      estimates: [{ agentId: run.agent_id, ...GENERATION_LIMIT, latencyMs: 0 }],
+    },
+  );
+  if (route === null) return null;
+  const { providerId, modelId } = route.agent.profile;
+  if (providerId === run.provider_id && modelId === run.model_id) return route;
+  // The registry changed after the admission: the run keeps the model it was admitted with.
+  await report(run, route, "cancelled");
+  return null;
+}
+
+/** Copies the run's charge to the budget before the model is called (run-budget.ts, recordSpend). */
+async function chargeBudget(db: D1Database, run: RunRow, now: number): Promise<void> {
+  const key = keyOf(run);
+  // Repeating the reservation returns it, with what is recorded, or fails if it was closed.
+  const { spent } = await reserveBudget(db, key, RUN_RESERVATION, RUN_RESERVATION, now);
+  await recordSpend(db, key, spent, { tokens: run.spent_tokens, costUsdMicros: run.spent_cost_usd_micros }, now);
+}
+
+/** Nothing was called, so the attempt and its charge are taken back. */
+async function undoGeneration(db: D1Database, run: RunRow, now: number): Promise<RunRow> {
+  const undone = await db.prepare(`
+    UPDATE v3_runs SET step_token = NULL, step_expires_at = NULL, updated_at = ?4, generations = generations - 1,
+      spent_tokens = spent_tokens - ?5, spent_cost_usd_micros = spent_cost_usd_micros - ?6
+    WHERE project_id = ?1 AND run_id = ?2 AND step_token = ?3 RETURNING *
+  `).bind(run.project_id, run.run_id, run.step_token, now, GENERATION_LIMIT.tokens, GENERATION_LIMIT.costUsdMicros).first<RunRow>();
+  return undone ?? loadRun(db, keyOf(run));
+}
+
+async function callModel(env: RunsEnv, run: RunRow): Promise<ModelResponse> {
+  const gateway = createModelGateway({
+    adapters: [workersAiAdapter(RUN_PROVIDER_ID, env.AI, RUN_MODELS)], timeoutMs: MODEL_TIMEOUT_MS, logger: log,
+  });
+  const reply = await gateway.generate({
+    version: CONTRACT_VERSION, ...keyOf(run), requestId: `${run.run_id}:generation-${run.generations}`,
+    providerId: run.provider_id, modelId: run.model_id,
+    messages: JSON.parse(run.prompt_json ?? "[]") as ModelRequest["messages"], maxOutputTokens: MAX_OUTPUT_TOKENS,
+  });
+  if (reply.text.trim() === "") throw new Error("the model returned an empty text");
+  return reply;
+}
+
+/** Stores the text with its real usage. If a cancellation came meanwhile, the text is dropped. */
+async function storeText(db: D1Database, run: RunRow, { text, usage }: ModelResponse, now: number): Promise<RunRow> {
+  const stored = await db.prepare(`
+    UPDATE v3_runs SET step_token = NULL, step_expires_at = NULL, updated_at = ?4,
+      spent_tokens = spent_tokens - ?5 + ?6, spent_cost_usd_micros = spent_cost_usd_micros - ?7 + ?8,
+      output_text = CASE cancel_requested WHEN 0 THEN ?9 END,
+      checkpoint = CASE cancel_requested WHEN 0 THEN 'generated' ELSE 'closing' END,
+      outcome = CASE cancel_requested WHEN 0 THEN NULL ELSE 'cancelled' END
+    WHERE project_id = ?1 AND run_id = ?2 AND step_token = ?3 AND step_expires_at > ?4 RETURNING *
+  `).bind(
+    run.project_id, run.run_id, run.step_token, now, GENERATION_LIMIT.tokens, usage.inputTokens + usage.outputTokens,
+    GENERATION_LIMIT.costUsdMicros, usage.costUsdMicros, text,
+  ).first<RunRow>();
+  if (stored !== null) return stored;
+  log.warn("v3.run.late_result", { ...keyOf(run), step: "generation" });
+  return loadRun(db, keyOf(run));
+}
+
+/** The run does not depend on the circuit record, so a failure to write it is only logged. */
+async function report(run: RunRow, route: AgentRoute, outcome: CircuitOutcome): Promise<void> {
+  try {
+    await route.finish(outcome);
+  } catch (error) {
+    log.error("v3.run.circuit_report_failed", { ...keyOf(run), outcome, error });
+  }
+}
+
+// ------------------------------------------------------------------------------------- artifact
+
+async function store(env: RunsEnv, before: RunRow, clock: Clock): Promise<RunRow> {
+  const now = clock();
+  const run = await env.DB.prepare(`
+    UPDATE v3_runs SET step_token = ?3, step_expires_at = ?4, updated_at = ?5, writes = writes + 1
+    WHERE project_id = ?1 AND run_id = ?2 AND checkpoint = 'generated' AND cancel_requested = 0
+      AND writes < ?6 AND (step_expires_at IS NULL OR step_expires_at <= ?5)
+    RETURNING *
+  `).bind(before.project_id, before.run_id, crypto.randomUUID(), now + STEP_LEASE_MS, now, MAX_WRITES).first<RunRow>();
+  if (run === null) return loadRun(env.DB, keyOf(before));
+
+  try {
+    // A repeated write replaces the previous version, so the run lists one artifact at most.
+    await createArtifactStore(env.V3_ARTIFACTS, env.DB, { now: clock }).put(
+      { version: CONTRACT_VERSION, ...keyOf(run) }, OUTPUT_ARTIFACT_ID, "text/markdown", new TextEncoder().encode(run.output_text ?? ""),
+    );
+  } catch (error) {
+    const reason = error instanceof ServiceError ? error.details?.reason : undefined;
+    log.warn("v3.run.write_failed", { ...keyOf(run), write: run.writes, reason: reason ?? (error instanceof Error ? error.name : "Error") });
+    const released = await endStep(env, run, clock());
+    if (reason !== "quota_exceeded" || released.checkpoint !== "generated") return released;
+    return closeIdleRun(env.DB, released, "failed", "artifact_quota_exceeded", clock());
+  }
+  // A cancellation that came during the write is too late: the artifact is stored.
+  const stored = await env.DB.prepare(`
+    UPDATE v3_runs SET step_token = NULL, step_expires_at = NULL, updated_at = ?4, checkpoint = 'closing', outcome = 'succeeded'
+    WHERE project_id = ?1 AND run_id = ?2 AND step_token = ?3 AND step_expires_at > ?4 RETURNING *
+  `).bind(run.project_id, run.run_id, run.step_token, clock()).first<RunRow>();
+  if (stored !== null) return stored;
+  log.warn("v3.run.late_result", { ...keyOf(run), step: "write" });
+  return loadRun(env.DB, keyOf(run));
+}
