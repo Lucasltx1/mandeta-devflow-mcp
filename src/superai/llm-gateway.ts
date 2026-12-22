@@ -35,8 +35,6 @@ export const MAX_MESSAGE_CHARS = 32_000;
 const MAX_PROMPT_CHARS = 120_000;
 const MAX_OUTPUT_TOKENS = 4096;
 const MAX_REPLY_CHARS = 100_000;
-/** Rough upper bound for open-weight tokenizers on mixed PT/EN text. */
-const CHARS_PER_TOKEN = 3;
 /** Role and end markers the chat template adds around each message. */
 export const MESSAGE_OVERHEAD_TOKENS = 8;
 /** Template preamble and the opening of the reply, once per request. */
@@ -131,11 +129,15 @@ export function parseLlmRequest(value: unknown): LlmRequest {
   });
 }
 
-/** Worst-case tokens for a request: what is reserved before calling a provider. */
+/**
+ * Worst-case tokens for a request: what is reserved before calling a provider. Byte-level tokenizers
+ * use at most one token per UTF-8 byte; the settlement returns the usual difference right after the call.
+ */
 export function estimateTokens(request: LlmRequest): number {
-  const chars = request.messages.reduce((sum, m) => sum + m.content.length, 0);
+  const encoder = new TextEncoder();
+  const bytes = request.messages.reduce((sum, m) => sum + encoder.encode(m.content).byteLength, 0);
   const template = REQUEST_OVERHEAD_TOKENS + request.messages.length * MESSAGE_OVERHEAD_TOKENS;
-  return Math.ceil(chars / CHARS_PER_TOKEN) + template + request.maxTokens;
+  return bytes + template + request.maxTokens;
 }
 
 function replyText(value: unknown, provider: string): string {

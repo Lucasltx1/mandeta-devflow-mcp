@@ -3,10 +3,10 @@ import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import type { Principal } from "../src/auth";
 import type { AppEnv } from "../src/env";
-import { holdForReview, listDraftHistory, reviewLearning } from "../src/superai/learning-drafts";
+import { holdForReview, listDraftHistory } from "../src/superai/learning-drafts";
 import { PANEL_HTML, PANEL_JS, handleSuperAiRoute } from "../src/superai/routes";
 import { harness } from "./fakes";
-import { seedProject, uniqueSlug } from "./helpers";
+import { reviewNow, seedProject, uniqueSlug } from "./helpers";
 
 const db = env.DB;
 const READ_ONLY: Principal = { kind: "read_only_bearer" };
@@ -30,7 +30,7 @@ async function reviewedDraft() {
     title,
     payload: { category: "pitfall", content: "llama-3.1-8b was retired; use llama-3.3-70b-instruct-fp8-fast.", tags: ["idle-learning"] },
   });
-  await reviewLearning({ env: h.env }, { loopId: held.loopId, reviewer, verdict: "changes_requested", feedback: "Say which file pins the model." });
+  await reviewNow({ env: h.env }, { loopId: held.loopId, reviewer, verdict: "changes_requested", feedback: "Say which file pins the model." });
   return { author, reviewer, title, ...held };
 }
 

@@ -190,7 +190,8 @@ export async function runSuperAiCycle(deps: CycleDeps, agent = DEFAULT_LEARNER):
   );
   // An off-schema reply consumed nothing, so its sources stay unmarked like the deferred ones.
   const unread = learning.usableReply ? deferred : [...deferred, ...fits];
-  const unreadUrls = new Set(unread.map((item) => item.sourceUrl));
+  const summaries = new Set(scout?.material ?? []);
+  const unreadUrls = new Set(unread.filter((item) => summaries.has(item)).map((item) => item.sourceUrl));
   for (const change of scout?.seen ?? []) {
     if (!unreadUrls.has(change.source.url)) await markSourceSeen(db, change, now());
   }

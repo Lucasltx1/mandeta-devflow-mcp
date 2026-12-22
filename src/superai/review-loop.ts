@@ -40,7 +40,7 @@ export interface SubmitReviewInput {
   readonly reviewer: unknown;
   readonly verdict: unknown;
   /** The loop's `round` when the reviewer read the material; a verdict on an older round is refused. */
-  readonly round?: unknown;
+  readonly round: unknown;
 }
 
 /** Writes that belong to the verdict, in the same transaction; each must be conditional on changes() > 0. */
@@ -107,11 +107,11 @@ export async function submitReview(db: D1Database, input: SubmitReviewInput, log
   const loopId = reqInt(input.loopId, "loopId", 1, Number.MAX_SAFE_INTEGER);
   const reviewer = validAgentId(input.reviewer, "reviewer");
   const verdict = oneOf(input.verdict, "verdict", REVIEW_VERDICTS);
-  const seenRound = input.round === undefined ? null : reqInt(input.round, "round", 0, MAX_REVIEW_ROUNDS);
+  const seenRound = reqInt(input.round, "round", 0, MAX_REVIEW_ROUNDS);
   const loop = await loadLoop(db, loopId);
 
   if (loop.status !== "pending") throw new ServiceError("conflict", `review loop ${loopId} is already ${loop.status}`);
-  if (seenRound !== null && seenRound !== loop.round) {
+  if (seenRound !== loop.round) {
     throw new ServiceError("conflict", `review loop ${loopId} moved from round ${seenRound} to ${loop.round}; read the draft again`);
   }
   if (loop.authorAgent === null) {

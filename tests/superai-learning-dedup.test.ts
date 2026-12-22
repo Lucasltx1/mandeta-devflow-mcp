@@ -3,12 +3,12 @@ import { env as workerEnv } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import type { Logger } from "../src/logger";
 import { RECENT_DRAFTS_WINDOW_MS, parseReply, runIdleLearning, type ChatRequest, type Completer } from "../src/superai/hermes";
-import { holdForReview, listRecentDraftTitles, reviewLearning } from "../src/superai/learning-drafts";
+import { holdForReview, listRecentDraftTitles } from "../src/superai/learning-drafts";
 import { isUpgradeAdvice } from "../src/superai/quality";
 import { reviseDrafts } from "../src/superai/revision";
 import { NEAR_DUPLICATE_SCORE, SAME_REASON_SCORE, closest, cosine, embedOrNull } from "../src/superai/similarity";
 import { embed, harness } from "./fakes";
-import { seedProject, uniqueSlug } from "./helpers";
+import { reviewNow, seedProject, uniqueSlug } from "./helpers";
 
 const db = workerEnv.DB;
 const NOW = Date.UTC(2026, 11, 18, 12);
@@ -175,9 +175,9 @@ describe("repeated reviewer reason", () => {
     const reviewer = await family("rev");
     const draft = await held(slug, author, `Lesson ${uniqueSlug("t")}`);
     const first = "The draft does not say what changed in the update or its effect on the team's stack.";
-    await reviewLearning({ env: h.env }, { loopId: draft.loopId, reviewer, verdict: "changes_requested", feedback: first });
+    await reviewNow({ env: h.env }, { loopId: draft.loopId, reviewer, verdict: "changes_requested", feedback: first });
     await reviseDrafts({ env: h.env, complete: fakeComplete("off schema").complete, now: () => NOW }, author);
-    await reviewLearning({ env: h.env }, { loopId: draft.loopId, reviewer, verdict: "changes_requested", feedback: second });
+    await reviewNow({ env: h.env }, { loopId: draft.loopId, reviewer, verdict: "changes_requested", feedback: second });
     return { env: h.env, author, ...draft };
   }
 

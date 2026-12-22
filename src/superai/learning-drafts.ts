@@ -317,7 +317,7 @@ export async function listPendingReviews(db: D1Database, options: { reviewer?: s
               max(l.updated_at, d.updated_at) AS waiting_since
        FROM learning_drafts d JOIN review_loops l ON l.id = d.review_loop_id
        WHERE d.status = 'pending' AND d.awaiting_revision = 0 AND l.status = 'pending'
-       ORDER BY l.updated_at, l.id LIMIT ?1`,
+       ORDER BY waiting_since, l.id LIMIT ?1`,
     )
     .bind(MAX_LIST)
     .all<DraftRow & Record<string, unknown> & { waiting_since: number }>();
@@ -523,7 +523,7 @@ export async function settleDrafts(deps: SettleDeps, limit = 20): Promise<{ prom
 export interface ReviewLearningInput {
   readonly loopId: unknown;
   /** `round` from listPendingReviews: refuses a verdict on a version that is no longer the current one. */
-  readonly round?: unknown;
+  readonly round: unknown;
   /** Authenticated reviewer identity (from the credential, never from a request body). */
   readonly reviewer: string;
   readonly verdict: unknown;
@@ -556,7 +556,7 @@ export async function reviewLearning(deps: SettleDeps, input: ReviewLearningInpu
   }
   const verdict = input.verdict as ReviewVerdict;
   // One transaction with the round: a second reviewer never sees the new round before awaiting_revision.
-  const loop = await submitReview(db, { loopId: current.id, round: input.round ?? current.round, reviewer, verdict }, deps.logger, ({ round, status }) => [
+  const loop = await submitReview(db, { loopId: current.id, round: input.round, reviewer, verdict }, deps.logger, ({ round, status }) => [
     db
       .prepare("INSERT INTO learning_draft_feedback (draft_id, round, reviewer, verdict, feedback) SELECT ?1, ?2, ?3, ?4, ?5 WHERE changes() > 0")
       .bind(draftId, round, reviewer, verdict, feedback),

@@ -9,12 +9,11 @@ import {
   listFeedback,
   listPendingReviews,
   parseFeedback,
-  reviewLearning,
 } from "../src/superai/learning-drafts";
 import { buildReviewPrompt, runLearningReview } from "../src/superai/reviewer";
 import { MAX_REVISIONS_PER_CYCLE, reviseDrafts } from "../src/superai/revision";
 import { harness } from "./fakes";
-import { seedProject, uniqueSlug } from "./helpers";
+import { reviewNow, seedProject, uniqueSlug } from "./helpers";
 
 const db = workerEnv.DB;
 const NOW = Date.UTC(2026, 11, 17, 12);
@@ -66,7 +65,7 @@ beforeEach(async () => {
 describe("reviewLearning feedback", () => {
   it("keeps the reason and sends a changes_requested draft back to its author", async () => {
     const s = await setup();
-    const result = await reviewLearning({ env: s.env }, { loopId: s.loopId, reviewer: s.reviewer, verdict: "changes_requested", feedback: "  Say which command.  " });
+    const result = await reviewNow({ env: s.env }, { loopId: s.loopId, reviewer: s.reviewer, verdict: "changes_requested", feedback: "  Say which command.  " });
 
     expect(result.loop).toMatchObject({ round: 1, status: "pending" });
     expect(await listFeedback(db, s.draftId)).toEqual([{ round: 1, reviewer: s.reviewer, verdict: "changes_requested", feedback: "Say which command." }]);
@@ -74,12 +73,12 @@ describe("reviewLearning feedback", () => {
     // Nobody reviews the same text again before the author revises it.
     expect(await pendingIds()).not.toContain(s.draftId);
     const other = await family("rev2");
-    await expect(reviewLearning({ env: s.env }, { loopId: s.loopId, reviewer: other, verdict: "approved" })).rejects.toMatchObject({ code: "conflict" });
+    await expect(reviewNow({ env: s.env }, { loopId: s.loopId, reviewer: other, verdict: "approved" })).rejects.toMatchObject({ code: "conflict" });
   });
 
   it("does not send an escalated draft back: the operator decides", async () => {
     const s = await setup(1);
-    const result = await reviewLearning({ env: s.env }, { loopId: s.loopId, reviewer: s.reviewer, verdict: "changes_requested", feedback: "wrong" });
+    const result = await reviewNow({ env: s.env }, { loopId: s.loopId, reviewer: s.reviewer, verdict: "changes_requested", feedback: "wrong" });
     expect(result.loop.status).toBe("escalated");
     expect(await draft(s.draftId)).toMatchObject({ awaiting_revision: 0 });
     expect(await listFeedback(db, s.draftId)).toHaveLength(1);
@@ -87,7 +86,7 @@ describe("reviewLearning feedback", () => {
 
   it("keeps the reason of an approval without asking for a revision", async () => {
     const s = await setup();
-    await reviewLearning({ env: s.env }, { loopId: s.loopId, reviewer: s.reviewer, verdict: "approved" });
+    await reviewNow({ env: s.env }, { loopId: s.loopId, reviewer: s.reviewer, verdict: "approved" });
     expect(await listFeedback(db, s.draftId)).toEqual([{ round: 1, reviewer: s.reviewer, verdict: "approved", feedback: null }]);
     expect(await draft(s.draftId)).toMatchObject({ awaiting_revision: 0, status: "promoted" });
   });
@@ -95,9 +94,9 @@ describe("reviewLearning feedback", () => {
   it("refuses an invalid reason before recording any verdict", async () => {
     const s = await setup();
     await expect(
-      reviewLearning({ env: s.env }, { loopId: s.loopId, reviewer: s.reviewer, verdict: "changes_requested", feedback: "x".repeat(MAX_FEEDBACK_CHARS + 1) }),
+      reviewNow({ env: s.env }, { loopId: s.loopId, reviewer: s.reviewer, verdict: "changes_requested", feedback: "x".repeat(MAX_FEEDBACK_CHARS + 1) }),
     ).rejects.toMatchObject({ code: "invalid_input" });
-    await expect(reviewLearning({ env: s.env }, { loopId: s.loopId, reviewer: s.reviewer, verdict: "changes_requested", feedback: 42 })).rejects.toThrow(/feedback/);
+    await expect(reviewNow({ env: s.env }, { loopId: s.loopId, reviewer: s.reviewer, verdict: "changes_requested", feedback: 42 })).rejects.toThrow(/feedback/);
     expect(await listFeedback(db, s.draftId)).toEqual([]);
     expect(await db.prepare("SELECT round FROM review_loops WHERE id = ?1").bind(s.loopId).first()).toEqual({ round: 0 });
   });
@@ -115,7 +114,7 @@ describe("reviewLearning feedback", () => {
 describe("reviseDrafts", () => {
   it("rewrites the draft with the feedback, then puts it back up for the next round", async () => {
     const s = await setup();
-    await reviewLearning({ env: s.env }, { loopId: s.loopId, reviewer: s.reviewer, verdict: "changes_requested", feedback: "Name the verify command." });
+    await reviewNow({ env: s.env }, { loopId: s.loopId, reviewer: s.reviewer, verdict: "changes_requested", feedback: "Name the verify command." });
     const llm = fakeComplete(
       JSON.stringify({ category: "convention", title: `${s.title} (npm test)`, content: "Run npm test before sending a task to REVIEW.", tags: ["testing"] }),
     );
@@ -144,7 +143,7 @@ describe("reviseDrafts", () => {
 
   it("keeps the draft as it was when the reply is off-schema, so the review goes on", async () => {
     const s = await setup();
-    await reviewLearning({ env: s.env }, { loopId: s.loopId, reviewer: s.reviewer, verdict: "changes_requested", feedback: "vague" });
+    await reviewNow({ env: s.env }, { loopId: s.loopId, reviewer: s.reviewer, verdict: "changes_requested", feedback: "vague" });
     const llm = fakeComplete('{"category":"opinion","title":"x","content":"y"}');
     expect(await reviseDrafts({ env: s.env, complete: llm.complete, now: () => NOW }, s.author)).toMatchObject({ revised: 0, kept: 1 });
     expect(await draft(s.draftId)).toMatchObject({ title: s.title, revision: 0, awaiting_revision: 0 });
@@ -153,7 +152,7 @@ describe("reviseDrafts", () => {
 
   it("leaves the draft waiting when the budget runs out", async () => {
     const s = await setup();
-    await reviewLearning({ env: s.env }, { loopId: s.loopId, reviewer: s.reviewer, verdict: "changes_requested", feedback: "vague" });
+    await reviewNow({ env: s.env }, { loopId: s.loopId, reviewer: s.reviewer, verdict: "changes_requested", feedback: "vague" });
     const llm = fakeComplete(() => {
       throw new BudgetExceededError(s.author, "exhausted");
     });
@@ -170,7 +169,7 @@ describe("reviseDrafts", () => {
     const { slug } = await seedProject([]);
     for (let i = 0; i < MAX_REVISIONS_PER_CYCLE + 1; i += 1) {
       const held = await holdForReview(db, { kind: "memory", projectSlug: slug, authorAgent: s.author, title: `L ${uniqueSlug("t")}`, payload: { category: "pitfall", content: "c", tags: [] } });
-      await reviewLearning({ env: s.env }, { loopId: held.loopId, reviewer: s.reviewer, verdict: "changes_requested", feedback: "more detail" });
+      await reviewNow({ env: s.env }, { loopId: held.loopId, reviewer: s.reviewer, verdict: "changes_requested", feedback: "more detail" });
     }
     const someoneElse = fakeComplete("{}");
     expect(await reviseDrafts({ env: s.env, complete: someoneElse.complete }, await family("other"))).toMatchObject({ revised: 0, kept: 0 });
@@ -196,10 +195,10 @@ describe("a verdict on a round that is over", () => {
     const s = await setup();
     const late = await family("late");
     const [item] = (await listPendingReviews(db, { limit: 100 })).filter((p) => p.loopId === s.loopId);
-    await reviewLearning({ env: s.env }, { loopId: s.loopId, round: item?.round, reviewer: s.reviewer, verdict: "changes_requested", feedback: "vague" });
+    await reviewNow({ env: s.env }, { loopId: s.loopId, round: item?.round, reviewer: s.reviewer, verdict: "changes_requested", feedback: "vague" });
     await db.prepare("UPDATE learning_drafts SET awaiting_revision = 0, revision = 1 WHERE id = ?1").bind(s.draftId).run();
 
-    await expect(reviewLearning({ env: s.env }, { loopId: s.loopId, round: item?.round, reviewer: late, verdict: "changes_requested" })).rejects.toMatchObject({ code: "conflict" });
+    await expect(reviewNow({ env: s.env }, { loopId: s.loopId, round: item?.round, reviewer: late, verdict: "changes_requested" })).rejects.toMatchObject({ code: "conflict" });
     expect((await listPendingReviews(db, { limit: 100 })).find((p) => p.loopId === s.loopId)?.round).toBe(1);
     expect(await listFeedback(db, s.draftId)).toHaveLength(1);
   });
@@ -208,10 +207,27 @@ describe("a verdict on a round that is over", () => {
     const s = await setup();
     const other = await family("rev2");
     const results = await Promise.allSettled(
-      [s.reviewer, other].map((reviewer) => reviewLearning({ env: s.env }, { loopId: s.loopId, round: 0, reviewer, verdict: "changes_requested", feedback: "vague" })),
+      [s.reviewer, other].map((reviewer) => reviewNow({ env: s.env }, { loopId: s.loopId, round: 0, reviewer, verdict: "changes_requested", feedback: "vague" })),
     );
     expect(results.map((r) => r.status).sort()).toEqual(["fulfilled", "rejected"]);
     expect(await listFeedback(db, s.draftId)).toHaveLength(1);
     expect(await draft(s.draftId)).toMatchObject({ awaiting_revision: 1 });
+  });
+});
+
+describe("listPendingReviews order", () => {
+  it("puts the draft that waits longest first, counting from its last revision", async () => {
+    const [revised, waiting] = [await setup(), await setup()];
+    const at = (table: string, id: number, time: number) => db.prepare(`UPDATE ${table} SET updated_at = ?2 WHERE id = ?1`).bind(id, time).run();
+    await at("review_loops", revised.loopId, 1);
+    await at("learning_drafts", revised.draftId, 300);
+    await at("review_loops", waiting.loopId, 200);
+    await at("learning_drafts", waiting.draftId, 200);
+    expect((await listPendingReviews(db, { limit: 1 })).map((p) => [p.loopId, p.waitingSince])).toEqual([[waiting.loopId, 200]]);
+  });
+
+  it("refuses a verdict that does not say which round it read", async () => {
+    const s = await setup();
+    await expect(reviewNow({ env: s.env }, { loopId: s.loopId, round: undefined, reviewer: s.reviewer, verdict: "approved" })).rejects.toThrow(/round/);
   });
 });

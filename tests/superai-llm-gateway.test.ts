@@ -142,7 +142,7 @@ describe("request validation", () => {
   });
 
   it("estimates prompt plus output tokens", () => {
-    expect(estimateTokens(parseLlmRequest({ messages: [{ role: "user", content: "x".repeat(30) }], maxTokens: 5 }))).toBe(10 + 5 + MESSAGE_OVERHEAD_TOKENS + REQUEST_OVERHEAD_TOKENS);
+    expect(estimateTokens(parseLlmRequest({ messages: [{ role: "user", content: "x".repeat(30) }], maxTokens: 5 }))).toBe(30 + 5 + MESSAGE_OVERHEAD_TOKENS + REQUEST_OVERHEAD_TOKENS);
   });
 });
 
@@ -432,5 +432,12 @@ describe("budget accounting across calls", () => {
     const messages = Array.from({ length: 50 }, () => ({ role: "user", content: "x" }));
     // Chat templates wrap each message in role and end markers: at least 4 tokens each.
     expect(estimateTokens(parseLlmRequest({ messages, maxTokens: 1 }))).toBeGreaterThan(50 * 4 + 50);
+  });
+});
+
+describe("the reservation is an upper bound", () => {
+  it.each(["1 ".repeat(1_000), "ção".repeat(200), "a b c d"])("covers one token per byte (%#)", (content) => {
+    const bytes = new TextEncoder().encode(content).byteLength;
+    expect(estimateTokens(parseLlmRequest({ messages: [{ role: "user", content }], maxTokens: 1 }))).toBeGreaterThan(bytes);
   });
 });

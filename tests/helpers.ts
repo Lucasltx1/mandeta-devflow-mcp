@@ -1,4 +1,8 @@
 /** Shared fixtures for D1-backed tests. All values are test-only placeholders. */
+import type { Logger } from "../src/logger";
+import { reviewLearning, type ReviewLearningInput, type ReviewLearningResult, type SettleDeps } from "../src/superai/learning-drafts";
+import type { ReviewLoop } from "../src/superai/models";
+import { getReviewLoop, submitReview, type SubmitReviewInput } from "../src/superai/review-loop";
 import { env } from "cloudflare:workers";
 import type { TaskWeight } from "../src/services/tiers";
 import type { Task, TaskKind, TaskStatus } from "../src/services/workflow";
@@ -120,3 +124,12 @@ export const failingVectorize = {
 
 /** Secrets are not in the generated Env type (wrangler secrets); tests read the test-only values. */
 export const testSecrets = env as unknown as Required<import("../src/env").AppSecrets>;
+
+/** A verdict from a reviewer that has just read the draft: takes the loop's current round unless given one. */
+export async function reviewNow(deps: SettleDeps, input: Omit<ReviewLearningInput, "round"> & { round?: unknown }): Promise<ReviewLearningResult> {
+  return reviewLearning(deps, { round: (await getReviewLoop(deps.env.DB, input.loopId)).round, ...input });
+}
+
+export async function submitNow(db: D1Database, input: Omit<SubmitReviewInput, "round">, logger?: Logger): Promise<ReviewLoop> {
+  return submitReview(db, { round: (await getReviewLoop(db, input.loopId)).round, ...input }, logger);
+}
