@@ -15,7 +15,7 @@ import { REPO_FACTS } from "./repo-facts";
 export const TEAM_CONTEXT = [
   "The team builds mandeta-devflow-mcp, a remote MCP server on Cloudflare Workers in strict TypeScript.",
   `It uses Durable Objects, D1, Vectorize (embeddings ${EMBEDDING_MODEL}, 1024 dimensions), Workers AI (chat models ${WORKERS_AI_MODEL} and ${REVIEWER_MODEL}),`,
-  "Queues, Cron Triggers, the MCP TypeScript SDK, zod and vitest with the Workers pool; deploys run on GitHub Actions with wrangler.",
+  "R2, Queues, Cron Triggers, the MCP TypeScript SDK, zod and vitest with the Workers pool; deploys run on GitHub Actions with wrangler.",
   REPO_FACTS,
 ].join(" ");
 

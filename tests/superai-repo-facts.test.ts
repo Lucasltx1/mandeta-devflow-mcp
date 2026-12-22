@@ -68,6 +68,16 @@ describe("configuration facts match the wrangler.jsonc files", () => {
   });
 });
 
+describe("R2 in the stack", () => {
+  // Without it, argus refused R2 lessons because "the team's stack does not use R2".
+  it("is named in the context and matches the only R2 binding", () => {
+    const buckets = [rootWrangler, extensionWrangler, hermesWrangler].map(jsonc).flatMap((c) => (c.r2_buckets as { binding: string }[] | undefined) ?? []);
+    expect(buckets.map((b) => b.binding)).toEqual(["V3_ARTIFACTS"]);
+    expect(CONFIG_FACTS.some((fact) => fact.includes("R2") && fact.includes("V3_ARTIFACTS"))).toBe(true);
+    expect(TEAM_CONTEXT).toContain("R2, Queues");
+  });
+});
+
 describe("foreignVersion", () => {
   const sdkMajor = majorOf(rootPackage.dependencies["@modelcontextprotocol/sdk"]);
 
