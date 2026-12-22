@@ -64,6 +64,33 @@ A rota responde `503` com `{"error":"database_unavailable"}` se a consulta falha
 `{"error":"status_busy"}` se outra requisição já estiver consultando. `GET /health` continua público e
 responde sem consultar o banco.
 
+## Runs V3
+
+O Worker entrega um run em `POST /v3/runs/start`, com o mesmo Bearer token e o corpo `start` do contrato V3
+(`src/contracts/v3.ts`). O serviço responde `202` e trabalha em segundo plano: pergunta ao Worker em que etapa o
+run está, pede a seguinte e repete até o fim. O fluxo completo está na [ADR-006](../docs/adr/ADR-006-first-v3-run.md).
+
+| Variável | Valor |
+|---|---|
+| `V3_WORKER_URL` | Origem `https` do Worker, sem caminho. Já está no `render.yaml`. |
+| `V3_ORCHESTRATOR_TOKEN` | Segredo com o mesmo valor do Worker, 32 caracteres ou mais, diferente de `ORCHESTRATOR_AUTH_TOKEN`. |
+
+Sem uma delas, o serviço sobe normalmente, avisa no log e a rota responde `503` com `{"error":"not_configured"}`.
+Com um valor inválido, ele não sobe.
+
+- **Estado oficial:** fica no Worker. O Supabase guarda só IDs, a etapa e contadores; o prompt e o texto gerado nunca
+  passam por aqui.
+- **Reinício:** o run fica parado até o Worker entregar de novo, pelo cron (minutos 7 e 37, para runs parados há mais de
+  5 minutos) ou quando alguém repete o `start_run`. A nova entrega continua da última etapa gravada no Worker.
+- **Pedido repetido:** se a instância já trabalha no run, responde `202` com `running` e não abre outra execução. Entre
+  duas instâncias, o Worker garante que cada etapa aconteça uma vez.
+- **Limites:** 10 minutos por entrega e 10 entregas ao mesmo tempo; acima disso, `503` com `{"error":"busy"}`. Falha de
+  rede, timeout, `429` e `5xx` têm 3 tentativas (espera de 2 s e 8 s). Sem avanço, espera 15 s, até 12 vezes.
+- **Resultado da entrega:** fica no log e em `outcome` na thread `projectId:runId`: `finished`, `not_active` (run já
+  encerrado ou inexistente), `no_progress`, `worker_unavailable`, `worker_rejected` ou `worker_invalid_response`.
+- **Retenção:** uma entrega dura minutos e a poda só alcança threads paradas há pelo menos um dia, então nunca apaga o
+  histórico de um run em andamento.
+
 ## Regenerar o lock de dependências
 
 Depois de alterar as dependências de execução em `pyproject.toml`, execute em Bash,

@@ -16,5 +16,10 @@ services:
         sync: false
       - key: ORCHESTRATOR_AUTH_TOKEN
         sync: false
+      # V3 runs stay off until the token is set in the Render dashboard (orchestrator/README.md).
+      - key: V3_WORKER_URL
+        value: https://mandeta-devflow-mcp.mandetalucas.workers.dev
+      - key: V3_ORCHESTRATOR_TOKEN
+        sync: false
       - key: ORCHESTRATOR_CHECKPOINT_RETENTION_DAYS
         value: "7"
