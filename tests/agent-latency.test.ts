@@ -116,7 +116,11 @@ describe("routing", () => {
     }
   });
   afterEach(async () => {
-    await env.DB.prepare("DELETE FROM agent_profiles WHERE agent_id IN (?1, ?2)").bind(FAST, SLOW).run();
+    // Open tasks count as load in the next test's ranking.
+    await env.DB.batch([
+      env.DB.prepare("DELETE FROM tasks WHERE assignee IN (?1, ?2)").bind(FAST, SLOW),
+      env.DB.prepare("DELETE FROM agent_profiles WHERE agent_id IN (?1, ?2)").bind(FAST, SLOW),
+    ]);
   });
 
   it("puts a clearly slower family after the others, in the shortlist and in the live queue", async () => {
