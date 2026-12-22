@@ -807,7 +807,7 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
   tools.registerTool(
     "semantic_search",
     {
-      description: "Busca semântica no repositório (repo-code) ou memórias (agent-memory): path, start_line, end_line, blob_sha, score.",
+      description: "Busca semântica no repositório (repo-code) ou memórias (agent-memory): path, start_line, end_line, blob_sha, score. Em repo-code, código-fonte vem antes de docs e testes de score próximo, salvo se a consulta pedir docs ou testes.",
       inputSchema: {
         query: text(QUERY_MAX),
         scope: z.enum(["repo-code", "agent-memory"]).optional(),

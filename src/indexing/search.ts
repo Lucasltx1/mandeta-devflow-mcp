@@ -3,12 +3,15 @@
  * by the `scope` metadata (`repo-code` | `agent-memory`). Also index_status for the panel/MCP.
  */
 import type { Chunk } from "./chunker";
+import { rankCodeHits } from "./ranking";
 import { getTarget, inspectCandidate, PENDING_MARK, type TargetEnv, type TargetName } from "./targets";
 
 export const EMBEDDING_MODEL = "@cf/baai/bge-m3";
 export const EMBEDDING_DIMENSIONS = 1024;
 export const EMBED_BATCH_SIZE = 50;
 export const MAX_TOP_K = 20;
+/** Code hits fetched to rerank. 50 is the most Vectorize returns with metadata. */
+const CODE_POOL = 50;
 /** Snippet stored in vector metadata (Vectorize caps metadata at 10 KiB per vector). */
 export const METADATA_TEXT_CHARS = 1_500;
 const MAX_QUERY_CHARS = 2_000;
@@ -133,6 +136,14 @@ export interface SemanticSearchInput {
 const str = (v: unknown): string => (typeof v === "string" ? v : "");
 const num = (v: unknown): number => (typeof v === "number" ? v : Number(v ?? 0));
 
+/** Best `topK` code hits in reranked order (ranking.ts), optionally one per file. */
+function selectCodeHits(query: string, hits: readonly CodeHit[], topK: number, distinctPaths: boolean): CodeHit[] {
+  const ranked = rankCodeHits(query, hits);
+  if (!distinctPaths) return ranked.slice(0, topK);
+  const paths = new Set<string>();
+  return ranked.filter((hit) => !paths.has(hit.path) && paths.add(hit.path)).slice(0, topK);
+}
+
 function toHit(match: VectorizeMatch, scope: VectorScope): SearchHit {
   const m = (match.metadata ?? {}) as Record<string, unknown>;
   if (scope === "repo-code") {
@@ -168,21 +179,18 @@ export async function semanticSearch(env: AiEnv & TargetEnv, input: SemanticSear
     throw new SearchInputError("scope must be repo-code or agent-memory");
   }
   const topK = Math.min(Math.max(Math.trunc(input.topK ?? 8), 1), MAX_TOP_K);
-  const distinctPaths = input.scope === "repo-code" && input.distinctPaths === true;
   const target = getTarget(env, input.target ?? "active");
   const [vector] = await embedTexts(env, [query], target);
   const result = await target.index.query(vector ?? [], {
-    topK: distinctPaths ? Math.min(topK * 3, MAX_TOP_K) : topK,
+    topK: input.scope === "repo-code" ? CODE_POOL : topK,
     returnMetadata: "all",
     filter: { ...(input.filter ?? {}), scope: input.scope },
   });
   const hits = result.matches.map((match) => toHit(match, input.scope));
-  const paths = new Set<string>();
-  const selected = distinctPaths ? hits.filter((hit) => {
-    if (hit.scope !== "repo-code" || paths.has(hit.path)) return false;
-    paths.add(hit.path);
-    return true;
-  }).slice(0, topK) : hits;
+  const selected =
+    input.scope === "repo-code"
+      ? selectCodeHits(query, hits.filter((hit) => hit.scope === "repo-code"), topK, input.distinctPaths === true)
+      : hits;
   return input.includeSnippets === false ? selected.map((hit) => ({ ...hit, snippet: "" })) : selected;
 }
 
