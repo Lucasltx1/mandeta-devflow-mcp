@@ -102,7 +102,7 @@ Regras comuns:
 - Só repetir em falha de rede, timeout, 429 e 5xx. Os outros 4xx encerram a tentativa.
 - O Worker só considera o run entregue com `202` e JSON válido. Durante o cold start, o Render pode responder com uma página de espera.
 - Esses dois tokens não aparecem em log, erro ou resposta. Quem grava os dois é o operador.
-- `V3_ORCHESTRATOR_TOKEN` só abre as duas rotas acima. Ela não acessa `/mcp`. O corpo apenas localiza o run: `projectId` e `runId` precisam corresponder a um run ativo no D1, e agente, modelo e limites vêm sempre dessa linha. Um run encerrado ou inexistente responde o mesmo `404`.
+- `V3_ORCHESTRATOR_TOKEN` só abre as duas rotas acima. Ela não acessa `/mcp`. Se ela repetir um token do `/mcp`, essas rotas e o `/mcp` respondem `500` até a correção. O corpo apenas localiza o run: `projectId` e `runId` precisam corresponder a um run ativo no D1, e agente, modelo e limites vêm sempre dessa linha. Um run encerrado ou inexistente responde o mesmo `404`.
 
 ## Sequência
 
@@ -201,7 +201,7 @@ sequenceDiagram
 | Queda depois do R2, antes de `closing` | Grava de novo; a versão anterior é substituída | Uso real lançado | Um só `output` |
 | Falha na liquidação | Continua em `closing`; o cron repete, mesmo depois do prazo | Mantida até liquidar | Inalterado |
 | Uso real acima do reservado | Registra o valor real; novas reservas podem ser bloqueadas (tarefa 6) | Liquidada pelo valor real | Gravado normalmente |
-| Resposta atrasada de uma etapa cujo prazo venceu | Recusada pelo token de posse | O custo máximo já lançado permanece | Inalterado |
+| Resposta atrasada de uma etapa cujo prazo venceu | Recusada pelo token de posse. Na gravação, a reserva da versão já exige a posse | O custo máximo já lançado permanece | Inalterado |
 
 O motivo da falha é gravado como código curto, sem mensagem do provedor, prompt ou credencial.
 
