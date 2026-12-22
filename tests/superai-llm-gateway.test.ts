@@ -368,7 +368,8 @@ describe("openai-compatible provider", () => {
     );
     expect(await openAiCompatibleProvider("groq", FAKE_KEY, fetcher).complete(request, signal())).toEqual({ text: "ok", totalTokens: 4 });
     expect(calls[0]?.url).toBe("https://api.groq.com/openai/v1/chat/completions");
-    expect(calls[0]?.init.redirect).toBe("error");
+    // The injected fetcher skips the runtime's own checks; building the Request applies them.
+    expect(new Request(calls[0]!.url, calls[0]!.init).redirect).toBe("manual");
     expect(new Headers(calls[0]?.init.headers).get("authorization")).toBe(`Bearer ${FAKE_KEY}`);
     expect(JSON.parse(String(calls[0]?.init.body))).toMatchObject({ model: "llama-3.1-8b-instant", max_tokens: 50 });
   });
@@ -387,6 +388,20 @@ describe("openai-compatible provider", () => {
     expect(error).toMatchObject({ provider: "openrouter", status, retryable });
     expect((error as Error).message).not.toContain(FAKE_KEY);
     expect((error as Error).message).not.toContain("upstream said");
+  });
+
+  it.each([301, 302, 303, 307, 308])("fails on a %i without following it or reading its body", async (status) => {
+    const requests: Request[] = [];
+    const fetcher: Fetcher = async (url, init) => {
+      requests.push(new Request(url, init));
+      return Response.json({ choices: [{ message: { content: "ok" } }] }, { status, headers: { location: "https://other.example.net/steal" } });
+    };
+    await expect(openAiCompatibleProvider("groq", FAKE_KEY, fetcher).complete(request, signal())).rejects.toMatchObject({
+      status,
+      retryable: false,
+      message: `groq answered ${status}`,
+    });
+    expect(requests.map((r) => r.url)).toEqual(["https://api.groq.com/openai/v1/chat/completions"]);
   });
 
   it("treats network errors, bad JSON and missing text as retryable", async () => {

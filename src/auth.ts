@@ -342,6 +342,12 @@ export function configuredBearers(env: AuthEnv): readonly string[] {
   return found;
 }
 
+/** True when the value of `name` is also another variable, secret or agent token of this Worker. */
+export function isReusedSecret(env: AuthEnv, name: string): boolean {
+  const { [name]: value, ...others } = env as Readonly<Record<string, unknown>>;
+  return Object.values(others).includes(value) || (typeof value === "string" && configuredBearers(others as AuthEnv).includes(value));
+}
+
 /** Loads every bearer secret and fails closed unless all of them are distinct. */
 function loadBearerSecrets(env: AuthEnv): BearerSecrets {
   const operator = requireSecret(env, "MCP_AUTH_TOKEN");

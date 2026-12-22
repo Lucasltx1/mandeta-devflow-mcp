@@ -181,7 +181,7 @@ export async function startRun(env: RunsEnv, input: StartInput, scope: StartScop
   if (input.projectId !== scope.context.permissions.projectId) throw new ServiceError("forbidden", "run is outside this credential's project scope");
   if (input.runId.length > MAX_RUN_ID_LENGTH) throw invalid(`runId must have at most ${MAX_RUN_ID_LENGTH} characters`);
   const run = (await findRequest(env.DB, input, scope.startedBy)) ?? (await createRun(env, input, scope, now));
-  const admitted = run.checkpoint === null ? await admitRun(env, run, scope.context.remainingBudget, now) : run;
+  const admitted = run.checkpoint === null ? await admitRun(env, run, scope, now) : run;
   const active = admitted.finished_at === null && !isRunning(admitted, now);
   return { status: toStatus(admitted, now), deliver: active ? admitted : null };
 }
@@ -198,10 +198,17 @@ async function findRequest(db: D1Database, input: StartInput, startedBy: string 
   return run;
 }
 
+/** What stops every new run of the project, or null. */
+function blockReason(env: RunsEnv, context: RoutingContext): { message: string; reason: string } | null {
+  if (env.V3_RUNS_ENABLED !== "true") return { message: "V3 runs are disabled", reason: "runs_disabled" };
+  if (context.policy.killSwitchEnabled) return { message: "the project's kill switch is on", reason: "kill_switch_enabled" };
+  return null;
+}
+
 async function createRun(env: RunsEnv, input: StartInput, { context, startedBy }: StartScope, now: number): Promise<RunRow> {
-  if (env.V3_RUNS_ENABLED !== "true") throw refuse("V3 runs are disabled", "runs_disabled");
+  const blocked = blockReason(env, context);
+  if (blocked !== null) throw refuse(blocked.message, blocked.reason);
   const { policy } = context;
-  if (policy.killSwitchEnabled) throw refuse("the project's kill switch is on", "kill_switch_enabled");
   if (policy.maxTokensPerRun < RUN_RESERVATION.tokens || policy.maxCostUsdMicrosPerRun < RUN_RESERVATION.costUsdMicros) {
     throw refuse("the project policy allows less than one run needs", "policy_below_reservation");
   }
@@ -264,10 +271,13 @@ async function buildPrompt(db: D1Database, input: StartInput): Promise<ModelRequ
 }
 
 /** Reserves the budget and admits the run. Repeating it after a crash continues from where it stopped. */
-async function admitRun(env: RunsEnv, run: RunRow, limit: BudgetAmount, now: number): Promise<RunRow> {
+async function admitRun(env: RunsEnv, run: RunRow, { context }: StartScope, now: number): Promise<RunRow> {
   const key = keyOf(run);
+  // They may have changed since the run was created, and until it is admitted they still apply.
+  const blocked = blockReason(env, context);
+  if (blocked !== null) return finishRun(env, await closeIdleRun(env.DB, run, "failed", blocked.reason, now), now);
   try {
-    await reserveBudget(env.DB, key, RUN_RESERVATION, limit, now);
+    await reserveBudget(env.DB, key, RUN_RESERVATION, context.remainingBudget, now);
   } catch (error) {
     const reason = error instanceof ServiceError ? error.details?.reason : undefined;
     // Closed: the run ended while this start was reserving.

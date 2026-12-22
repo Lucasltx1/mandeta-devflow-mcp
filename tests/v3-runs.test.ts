@@ -217,6 +217,20 @@ describe("starting a run", () => {
   });
 });
 
+describe("a start that is repeated after the project was blocked", () => {
+  it.each<[string, boolean, Record<string, unknown>]>([
+    ["kill_switch_enabled", true, {}],
+    ["runs_disabled", false, { V3_RUNS_ENABLED: undefined }],
+  ])("ends the run that was not admitted yet: %s", async (reason, killSwitch, overrides) => {
+    await start(envWith());
+    await env.DB.prepare("UPDATE v3_runs SET checkpoint = NULL, deadline_at = NULL").run();
+    const { status } = await startRun(envWith(answer, overrides), input(), { context: context(killSwitch), startedBy: "claude" });
+    expect(status.state).toBe("failed");
+    expect((await row()).failure_code).toBe(reason);
+    expect(await spent()).toEqual({ tokens: 0, costUsdMicros: 0 });
+  });
+});
+
 describe("failures", () => {
   it("generates again after a provider failure, and charges the worst case of the lost attempt", async () => {
     let calls = 0;
@@ -450,6 +464,26 @@ describe("delivery and sweep", () => {
     expect((await start(e, "run-2")).status.state).toBe("failed");
   });
 
+  it("cancels a run stuck in admission when that was requested", async () => {
+    const e = envWith();
+    await start(e);
+    await env.DB.prepare("UPDATE v3_runs SET checkpoint = NULL, deadline_at = NULL, cancel_requested = 1").run();
+    await sweepRuns(e, { now: () => Date.now() + ADMISSION_TIMEOUT_MS + 1 });
+    expect((await row()).outcome).toBe("cancelled");
+  });
+
+  it("moves a run that always fails to the end of the queue", async () => {
+    const e = envWith();
+    await start(e);
+    await env.DB.prepare("UPDATE v3_runs SET checkpoint = 'closing', outcome = 'failed', spent_tokens = 5").run();
+    // Closed with another usage: the settlement is refused every time.
+    await env.DB.prepare("UPDATE v3_budget_runs SET outcome = 'settled', closed_at = 1, spent_tokens = 9").run();
+    const now = Date.now() + IDLE_MS + 1;
+    expect(await sweepRuns(e, { now: () => now })).toBe(1);
+    expect(await row()).toMatchObject({ finished_at: null, updated_at: now });
+    expect(await sweepRuns(e, { now: () => now })).toBe(0);
+  });
+
   it("runs from the maintenance Cron Trigger", async () => {
     const e = envWith();
     await start(e, "run-1", Date.now() - RUN_DEADLINE_MS - 1);
@@ -553,7 +587,7 @@ describe("credentials", () => {
   });
 
   it("creates nothing while the orchestrator is not configured", async () => {
-    for (const missing of [{ ORCHESTRATOR_AUTH_TOKEN: undefined }, { ORCHESTRATOR_URL: "http://orchestrator.test" }]) {
+    for (const missing of [{ ORCHESTRATOR_AUTH_TOKEN: undefined }, { ORCHESTRATOR_AUTH_TOKEN: testSecrets.MCP_AUTH_TOKEN }, { ORCHESTRATOR_AUTH_TOKEN: CLAUDE }, { ORCHESTRATOR_URL: "http://orchestrator.test" }]) {
       expect(await tool(mcpEnv(missing), CLAUDE, "start_run", args())).toMatch(/^not_configured:/);
     }
     expect(await findRun(env.DB, key())).toBeNull();
@@ -569,7 +603,7 @@ describe("credentials", () => {
     expect((await send(e, "/superai/status", ORCHESTRATOR, {})).status).toBe(401);
   });
 
-  it.each([undefined, "short", CLAUDE, OUTBOUND, testSecrets.MCP_AUTH_TOKEN])("closes the routes when the token is missing, short or reused", async (token) => {
+  it.each([undefined, "short", CLAUDE, OUTBOUND, testSecrets.MCP_AUTH_TOKEN, testSecrets.GITHUB_WEBHOOK_SECRET])("closes the routes when the token is missing, short or reused", async (token) => {
     const e = mcpEnv({ V3_ORCHESTRATOR_TOKEN: token });
     const response = await send(e, "/v3/orchestrator/checkpoint", token ?? ORCHESTRATOR, scope());
     expect(response.status).toBe(500);

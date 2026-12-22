@@ -1,0 +1,136 @@
+/**
+ * Daily check of the orchestrator, from the super-ai Cron Trigger: opens a notice for the operator
+ * (operator-notices.ts) when the service does not answer, the retention sweep failed or the
+ * checkpoint database is close to the Supabase Free limit, and resolves it when that ends.
+ */
+import { logger as rootLogger, type Logger } from "../logger";
+import { openNotice, resolveNotice } from "./operator-notices";
+import {
+  fetchOrchestratorStatus, orchestratorConfig,
+  type OrchestratorConfig, type OrchestratorEnv, type OrchestratorStatus, type StatusFailure, type StatusFetcher, type StatusResult,
+} from "./orchestrator-client";
+
+/** At most 5 x 90 s of requests and 4 x 20 s of pauses: under the 15 minutes of a Cron Trigger. */
+export const MAX_ATTEMPTS = 5;
+export const RETRY_PAUSE_MS = 20_000;
+export const DATABASE_LIMIT_BYTES = 500_000_000;
+export const DATABASE_WARNING_RATIO = 0.8;
+const DAY_MS = 86_400_000;
+const HOUR_MS = 3_600_000;
+/**
+ * Only the ticks of this UTC hour check: the invocation is shared with the super-ai cycle, and D1
+ * Free allows 50 queries in each one. The second tick of the hour is the chance to run if the first is lost.
+ */
+const WATCH_HOUR_UTC = 9;
+const JOB = "orchestrator-watch";
+const GUIDE = "infra/README.md, seção \"Daily check\"";
+
+export const NOTICE_UNAVAILABLE = "orchestrator_unavailable";
+export const NOTICE_SWEEP = "orchestrator_sweep_failed";
+export const NOTICE_DATABASE = "orchestrator_database_size";
+
+export type WatchEnv = OrchestratorEnv & { readonly DB: D1Database };
+export type WatchOutcome = "disabled" | "already_checked" | "checked" | "unavailable";
+
+export interface WatchDeps {
+  readonly now?: () => number;
+  readonly sleep?: (ms: number) => Promise<void>;
+  readonly fetcher?: StatusFetcher;
+  readonly logger?: Logger;
+}
+
+const FAILURE_TEXT: Readonly<Record<StatusFailure, string>> = {
+  timeout: "não respondeu a tempo",
+  unreachable: "não aceitou a conexão",
+  unauthorized: "recusou o token: ORCHESTRATOR_AUTH_TOKEN precisa ser igual no Worker e no Render",
+  database_unavailable: "está no ar, mas não conseguiu consultar o banco",
+  status_busy: "continuou ocupado com outra consulta de estado",
+  http_error: "respondeu com erro",
+  invalid_response: "respondeu em um formato inesperado",
+};
+
+export function isWatchTime(scheduledTime: number): boolean {
+  return Math.floor((scheduledTime % DAY_MS) / HOUR_MS) === WATCH_HOUR_UTC;
+}
+
+/** One check per UTC day: the lease lasts until midnight and is never released earlier. */
+async function claimDay(db: D1Database, now: number): Promise<boolean> {
+  const midnight = (Math.floor(now / DAY_MS) + 1) * DAY_MS;
+  const row = await db.prepare(`
+    INSERT INTO job_leases (name, expires_at) VALUES (?1, ?2)
+    ON CONFLICT (name) DO UPDATE SET expires_at = ?2 WHERE expires_at <= ?3
+    RETURNING expires_at
+  `).bind(JOB, midnight, now).first();
+  return row !== null;
+}
+
+/** The service starts its first sweep when it wakes up and reports nothing until that sweep ends. */
+function sweepPending(status: OrchestratorStatus): boolean {
+  return status.retention.days !== null && status.retention.last_sweep === null;
+}
+
+/** Repeats while the service is starting. Keeps the last good answer if a later attempt fails. */
+async function readStatus(config: OrchestratorConfig, deps: WatchDeps): Promise<StatusResult> {
+  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms); }));
+  let result = await fetchOrchestratorStatus(config, deps.fetcher);
+  for (let attempt = 1; attempt < MAX_ATTEMPTS; attempt += 1) {
+    if (result.ok ? !sweepPending(result.status) : result.reason === "unauthorized") break;
+    await sleep(RETRY_PAUSE_MS);
+    const next = await fetchOrchestratorStatus(config, deps.fetcher);
+    if (next.ok || !result.ok) result = next;
+  }
+  return result;
+}
+
+function unavailableMessage(result: Extract<StatusResult, { ok: false }>): string {
+  const code = result.httpStatus === null ? "" : ` (HTTP ${result.httpStatus})`;
+  const cause = result.reason === "unauthorized" ? "" : " O projeto do Supabase pode estar pausado.";
+  return `O orchestrator ${FAILURE_TEXT[result.reason]}${code}.${cause} Como conferir: ${GUIDE}.`;
+}
+
+function sweepNotice(env: WatchEnv, status: OrchestratorStatus, now: number): D1PreparedStatement[] {
+  const { days, last_sweep: sweep } = status.retention;
+  if (days === null || sweep?.status === "succeeded") return [resolveNotice(env, NOTICE_SWEEP, now)];
+  // Still running, or another instance held the lock: nothing is known, so an open notice stays.
+  if (sweep === null || sweep.status === "skipped_locked") return [];
+  const extent = sweep.status === "failed" ? "falhou" : "terminou com falhas em algumas threads";
+  return [openNotice(env, NOTICE_SWEEP, `A última varredura de retenção do orchestrator ${extent}. Como conferir: ${GUIDE}.`, now)];
+}
+
+function databaseNotice(env: WatchEnv, status: OrchestratorStatus, now: number): D1PreparedStatement {
+  const ratio = status.database_size_bytes / DATABASE_LIMIT_BYTES;
+  if (ratio <= DATABASE_WARNING_RATIO) return resolveNotice(env, NOTICE_DATABASE, now);
+  const megabytes = Math.round(status.database_size_bytes / 1_000_000);
+  return openNotice(env, NOTICE_DATABASE,
+    `O banco de checkpoints está com ${megabytes} MB, ${Math.floor(ratio * 100)}% dos 500 MB do plano gratuito do Supabase. O que fazer: ${GUIDE}.`, now);
+}
+
+export async function watchOrchestrator(env: WatchEnv, deps: WatchDeps = {}): Promise<WatchOutcome> {
+  const now = deps.now ?? Date.now;
+  const log = deps.logger ?? rootLogger.child({ component: "orchestrator_watch" });
+  const config = orchestratorConfig(env);
+  if (config === null) {
+    log.info("orchestrator.watch.disabled", { reason: "not_configured" });
+    return "disabled";
+  }
+  if (!(await claimDay(env.DB, now()))) return "already_checked";
+
+  const result = await readStatus(config, deps);
+  if (!result.ok) {
+    log.warn("orchestrator.watch.unavailable", { reason: result.reason, httpStatus: result.httpStatus });
+    await openNotice(env, NOTICE_UNAVAILABLE, unavailableMessage(result), now()).run();
+    return "unavailable";
+  }
+  const { status } = result;
+  await env.DB.batch([
+    resolveNotice(env, NOTICE_UNAVAILABLE, now()),
+    ...sweepNotice(env, status, now()),
+    databaseNotice(env, status, now()),
+  ]);
+  log.info("orchestrator.watch.checked", {
+    databaseSizeBytes: status.database_size_bytes,
+    checkpointSchemaSizeBytes: status.checkpoint_schema_size_bytes,
+    sweep: status.retention.last_sweep?.status ?? null,
+  });
+  return "checked";
+}

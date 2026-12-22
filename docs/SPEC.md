@@ -29,7 +29,7 @@ Construir um servidor MCP remoto hospedado na Cloudflare (`mandeta-devflow-mcp`)
    - `query_memory` realiza busca semântica + filtro por tipo/tags/projeto.
 4. **Contexto Semântico & Leitura Exata do GitHub**:
    - Indexação automática (inicial + incremental via webhook `push` + fila `INDEX_QUEUE`) no Cloudflare Vectorize (`repo-code`) usando embeddings Workers AI (`@cf/baai/bge-m3`).
-   - `semantic_search` retorna trechos com `path`, `start_line`, `end_line`, `blob_sha` e `score`.
+   - `semantic_search` retorna trechos com `path`, `start_line`, `end_line`, `blob_sha` e `score` (cosseno). Em `repo-code`, a ordem prioriza código-fonte sobre documentação e testes de score próximo, salvo se a consulta os pedir (`src/indexing/ranking.ts`).
    - Leitura exata: `get_tree`, `get_file` (com intervalo de linhas), `search_code`, `recent_commits`, `list_pull_requests` (cada PR traz `fromFork`: head fora deste repositório), `get_pr_diff`, `trigger_reindex`, `index_status`, `vector_eval` (consultas-ouro: recall@k e MRR do índice ativo × candidato).
 5. **Escrita Segura no GitHub**:
    - `create_branch`, `commit_files` (batch via Git Data API), `open_pull_request`, `comment_pr`.
@@ -71,6 +71,7 @@ Tabelas no **Cloudflare D1** (`migrations/0001_init.sql`):
 - `indexed_files_next` (`migrations/0003_indexed_files_next.sql`): mesma forma, controle do índice candidato (`VECTORIZE_NEXT`); copiado para `indexed_files` no PR de promoção.
 - `sync_runs`: `id`, `trigger` (`manual|webhook`), `commit_sha`, `status` (`queued|running|done|error`), `files_total`, `files_processed`, `error_message`, `started_at`, `finished_at`.
 - `operator_actions` (`migrations/0021_operator_actions.sql`): `id`, `project_id` (opcional), `task_seq` (opcional), `tool`, `acting_agent`, `recorded_by` (`operator`), `reason`, `succeeded` (nulo = desfecho desconhecido, ex.: o Worker parou), `created_at`; chamadas de credencial de operador com `on_behalf`. Excluir um projeto mantém as linhas (`ON DELETE SET NULL`).
+- `operator_notices` (`migrations/0028_operator_notices.sql`): `kind` (PK), `message`, `opened_at`, `updated_at`, `resolved_at` (nulo = em aberto); avisos ao operador abertos e encerrados pelas verificações agendadas, uma linha por tipo. `list_operator_actions` os devolve em `notices`.
 
 Estado transacional no **Durable Object (`AgentCoordinatorDO`)**:
 - `file_locks` (SQLite interno do DO): `path` (PK), `holder_agent`, `task_id`, `expires_at`.

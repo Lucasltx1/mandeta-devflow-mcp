@@ -3,7 +3,7 @@
  * `POST /v3/orchestrator/checkpoint` and `POST /v3/orchestrator/resume`. V3_ORCHESTRATOR_TOKEN opens
  * only these. The body locates the run; agent, model and limits always come from D1.
  */
-import { configuredBearers, timingSafeEqualString } from "./auth";
+import { isReusedSecret, timingSafeEqualString } from "./auth";
 import { boundRequestBody } from "./body-limit";
 import { ExecutionGatewaySchemas } from "./contracts/v3";
 import { ConfigError, requireSecret, type AppEnv } from "./env";
@@ -23,8 +23,7 @@ const failure = (status: number, error: string): Response => json(status, { succ
 /** Fails closed when the token is missing, short or equal to any other credential. */
 async function authorized(request: Request, env: AppEnv): Promise<boolean> {
   const expected = requireSecret(env, "V3_ORCHESTRATOR_TOKEN");
-  const { V3_ORCHESTRATOR_TOKEN: _own, ...others } = env;
-  if (configuredBearers(others).includes(expected) || env.ORCHESTRATOR_AUTH_TOKEN === expected) throw new ConfigError("V3_ORCHESTRATOR_TOKEN must differ from every other token");
+  if (isReusedSecret(env, "V3_ORCHESTRATOR_TOKEN")) throw new ConfigError("V3_ORCHESTRATOR_TOKEN must differ from every other token");
   const presented = /^Bearer\s+(\S+)\s*$/i.exec(request.headers.get("Authorization") ?? "")?.[1];
   return presented !== undefined && timingSafeEqualString(presented, expected);
 }

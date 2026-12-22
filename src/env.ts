@@ -21,6 +21,7 @@ type ConfigVarName =
   | "ALLOWED_USER_EMAIL"
   | "CF_ACCESS_TEAM_DOMAIN"
   | "CF_ACCESS_AUD"
+  | "ORCHESTRATOR_URL"
   | "GITHUB_REPO_OWNER"
   | "GITHUB_REPO_NAME"
   | "GITHUB_DEFAULT_BRANCH";
@@ -37,8 +38,7 @@ export type AppEnv = Omit<Env, ConfigVarName | "COORDINATOR_DO" | "PROVIDER_CIRC
     /** Optional Service Binding to the extensao-mcp router; absent until that Worker is deployed. */
     readonly ROUTER?: Fetcher;
     readonly ROUTER_ADMIN_TOKEN?: string;
-    /** Origin and bearer of the orchestrator (src/services/run-delivery.ts). */
-    readonly ORCHESTRATOR_URL?: string;
+    /** Same bearer as in Render; without it the daily check and the V3 runs are off (src/services/orchestrator-client.ts). */
     readonly ORCHESTRATOR_AUTH_TOKEN?: string;
     /** Only "true" lets new V3 runs start (docs/adr/ADR-006-first-v3-run.md). */
     readonly V3_RUNS_ENABLED?: string;

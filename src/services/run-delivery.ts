@@ -4,7 +4,9 @@
  * the runs that are past their deadline or already have a result.
  */
 import { CONTRACT_VERSION, ExecutionGatewaySchemas } from "../contracts/v3";
-import { ConfigError, MIN_SECRET_LENGTH } from "../env";
+import { isReusedSecret } from "../auth";
+import { ConfigError } from "../env";
+import { orchestratorConfig, type OrchestratorEnv } from "./orchestrator-client";
 import { closeIdleRun, finishRun, keyOf, log, stopReason, type RunRow, type RunsEnv } from "./runs";
 
 /** `waitUntil` ends 30 seconds after the response. */
@@ -17,26 +19,17 @@ export const IDLE_MS = 5 * 60 * 1000;
 export const RUNS_PER_SWEEP = 3;
 const MAX_RESPONSE_BYTES = 64 * 1024;
 
-export interface OrchestratorEnv {
-  /** Origin of the orchestrator (wrangler.jsonc `vars`). */
-  readonly ORCHESTRATOR_URL?: string;
-  /** Same value as in Render, set with `wrangler secret put`. */
-  readonly ORCHESTRATOR_AUTH_TOKEN?: string;
-}
-export type DeliveryEnv = RunsEnv & OrchestratorEnv;
+type AuthEnv = Parameters<typeof isReusedSecret>[0];
+export type DeliveryEnv = RunsEnv & OrchestratorEnv & AuthEnv;
 export type DeliveryFetcher = (url: string, init: RequestInit) => Promise<Response>;
 
 /** Where and how to deliver. Throws while the integration is not configured. */
-export function deliveryTarget(env: OrchestratorEnv): { url: string; token: string } {
-  const { ORCHESTRATOR_URL: address = "", ORCHESTRATOR_AUTH_TOKEN: token = "" } = env;
-  if (token.length < MIN_SECRET_LENGTH || !/^[\x21-\x7e]+$/.test(token)) {
-    throw new ConfigError(`ORCHESTRATOR_AUTH_TOKEN must have at least ${MIN_SECRET_LENGTH} printable characters and no spaces`);
-  }
-  const url = URL.canParse(address) ? new URL(address) : null;
-  if (url === null || url.protocol !== "https:" || url.href !== `${url.origin}/`) {
-    throw new ConfigError("ORCHESTRATOR_URL must be an https origin without path, credentials, query or fragment");
-  }
-  return { url: `${url.origin}/v3/runs/start`, token };
+export function deliveryTarget(env: OrchestratorEnv & AuthEnv): { url: string; token: string } {
+  const config = orchestratorConfig(env);
+  if (config === null) throw new ConfigError("ORCHESTRATOR_URL and ORCHESTRATOR_AUTH_TOKEN are required for V3 runs");
+  // It is sent to Render: it must not open anything here.
+  if (isReusedSecret(env, "ORCHESTRATOR_AUTH_TOKEN")) throw new ConfigError("ORCHESTRATOR_AUTH_TOKEN must differ from every other token");
+  return { url: new URL("/v3/runs/start", config.statusUrl).href, token: config.token };
 }
 
 /**
@@ -116,15 +109,16 @@ export async function sweepRuns(env: DeliveryEnv, options: { now?: () => number;
 }
 
 async function sweepRun(env: DeliveryEnv, run: RunRow, now: number, fetcher?: DeliveryFetcher): Promise<void> {
-  const stop = run.checkpoint === null ? { outcome: "failed" as const, failureCode: "admission_interrupted" } : stopReason(run, now);
+  // First, moves the run to the end of the queue: one that never advances or always fails must not block the others.
+  await env.DB.prepare("UPDATE v3_runs SET updated_at = ?3 WHERE project_id = ?1 AND run_id = ?2 AND finished_at IS NULL")
+    .bind(run.project_id, run.run_id, now).run();
+  const stop = stopReason(run, now) ??
+    (run.checkpoint === null ? { outcome: "failed" as const, failureCode: "admission_interrupted" } : null);
   const current = stop === null ? run : await closeIdleRun(env.DB, run, stop.outcome, stop.failureCode, now);
   if (current.checkpoint === "closing") {
     await finishRun(env, current, now);
     return;
   }
   if (current.finished_at !== null) return;
-  // Moves the run to the end of the queue, so one that never advances does not block the others.
-  await env.DB.prepare("UPDATE v3_runs SET updated_at = ?3 WHERE project_id = ?1 AND run_id = ?2 AND finished_at IS NULL")
-    .bind(run.project_id, run.run_id, now).run();
   await deliverRun(env, current, SWEEP_DELIVERY_TIMEOUT_MS, fetcher);
 }

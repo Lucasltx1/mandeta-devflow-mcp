@@ -41,6 +41,7 @@ import {
   setOperatorActionProject,
   withoutConfiguredBearer,
 } from "../services/operator-actions";
+import { listOperatorNotices } from "../services/operator-notices";
 import { pollExecutor, AGENT_CAPABILITIES, configureAgentProfile, listAgentProfiles, recommendAgents, rebalanceTasks, setAgentQuota, setAgentTier } from "../services/rebalancer";
 import { reviewTask } from "../services/review";
 import { routeSpecialist, SPECIALIST_FAMILIES } from "../services/specialist-routing";
@@ -456,12 +457,13 @@ export function buildMcpServer({ env, coord, readOnly, waitUntil, agent: boundAg
   tools.registerTool(
     "list_operator_actions",
     {
-      description: "Só operador: últimas 50 chamadas feitas com on_behalf (em nome de uma família), de um projeto ou de todos, inclusive sem projeto.",
+      description: "Só operador: últimas 50 chamadas feitas com on_behalf (em nome de uma família), de um projeto ou de todos, inclusive sem projeto, e os avisos das verificações agendadas (notices, sempre globais; resolvedAt nulo = em aberto).",
       inputSchema: { project_slug: project.optional() },
       annotations: READ,
     },
     (a) => run(async () => ({
       actions: await listOperatorActions(env, a.project_slug === undefined ? null : (await workflow.getProject(env, a.project_slug)).id),
+      notices: await listOperatorNotices(env),
     })),
   );
   tools.registerTool(
@@ -856,7 +858,7 @@ export function buildMcpServer({ env, coord, readOnly, waitUntil, agent: boundAg
   tools.registerTool(
     "semantic_search",
     {
-      description: "Busca semântica no repositório (repo-code) ou memórias (agent-memory): path, start_line, end_line, blob_sha, score.",
+      description: "Busca semântica no repositório (repo-code) ou memórias (agent-memory): path, start_line, end_line, blob_sha, score. Em repo-code, código-fonte vem antes de docs e testes de score próximo, salvo se a consulta pedir docs ou testes.",
       inputSchema: {
         query: text(QUERY_MAX),
         scope: z.enum(["repo-code", "agent-memory"]).optional(),
