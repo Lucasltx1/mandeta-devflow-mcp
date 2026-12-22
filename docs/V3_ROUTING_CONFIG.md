@@ -31,7 +31,7 @@ O objeto raiz é estrito (`z.strictObject`): qualquer campo extra não declarado
       tokens: number,        // inteiro >= 0
       costUsdMicros: number, // inteiro >= 0
       latencyMs: number      // inteiro >= 0
-    }>                       // máx. MAX_DISCOVERY_LIMIT (50) itens
+    }>                       // máx. MAX_DISCOVERY_LIMIT (200) itens
   }>
 }
 ```
@@ -52,8 +52,8 @@ O objeto raiz é estrito (`z.strictObject`): qualquer campo extra não declarado
 ## Regras de acesso e erros
 
 1. **Configuração ausente ou inválida**:
-   - Se `V3_ROUTING_CONFIG` for uma string que não é JSON válido: lança `ConfigError` (`"V3_ROUTING_CONFIG must be valid JSON"`).
-   - Se `V3_ROUTING_CONFIG` estiver ausente ou falhar na validação estrita do schema: lança `ConfigError` (`"V3_ROUTING_CONFIG is missing or invalid"`).
+   - O cliente MCP recebe o código **`not_configured`** (`"not_configured: a required secret or variable is missing on the server"` via `toolError` em `src/mcp/server.ts`), tanto quando a variável está ausente quanto quando está presente com JSON ou schema inválido.
+   - Internamente, `readRoutingConfig` lança `ConfigError` com as mensagens `"V3_ROUTING_CONFIG must be valid JSON"` (JSON malformado) ou `"V3_ROUTING_CONFIG is missing or invalid"` (ausente ou falha no schema estrito), que não são expostas ao cliente MCP.
 2. **Escopo de projeto por família de agente**:
    - Uma credencial de agente só acessa o `projectId` definido na sua entrada em `agentGrants`.
    - Sem concessão em `agentGrants` para a família, ou se `requestedProject` for diferente do `grant.projectId`: lança `ServiceError` com código **`forbidden`** (`"Routing is outside this credential's project scope"` no `route_agent`, ou `"Artifact collection is outside this credential's project scope"` no `collect_artifacts`).
@@ -64,7 +64,7 @@ O objeto raiz é estrito (`z.strictObject`): qualquer campo extra não declarado
 4. **Projeto sem política configurada**:
    - Se `projects[projectId]` não existir: lança `ServiceError` com código **`not_found`** (`"No routing policy configured for this project"`).
 5. **Operador sem `project_slug`**:
-   - Credencial de operador sem `project_slug` informado: lança `ServiceError` de validação (`invalid`, `"project_slug is required for operator routing"` ou `"project_slug is required for operator artifact collection"`).
+   - Credencial de operador sem `project_slug` informado: lança `ServiceError` com código **`invalid_input`** (`"project_slug is required for operator routing"` ou `"project_slug is required for operator artifact collection"`).
 
 ## Como configurar
 
