@@ -1,5 +1,5 @@
 import logging
-from asyncio import AbstractEventLoop, SelectorEventLoop, get_running_loop, sleep
+from asyncio import AbstractEventLoop, SelectorEventLoop, create_task, gather, get_running_loop, sleep
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from os import getenv
@@ -14,6 +14,7 @@ from psycopg_pool import AsyncConnectionPool, PoolTimeout
 
 from .auth import BearerAuthMiddleware, load_auth_token
 from .graphs.dev_graph import build_dev_graph
+from .retention import load_retention, run_retention
 
 logger = logging.getLogger(__name__)
 CHECKPOINT_LOCK_POLL_INTERVAL_SECONDS = 0.1
@@ -55,6 +56,7 @@ async def setup_checkpoints(pool: AsyncConnectionPool) -> None:
 @asynccontextmanager
 async def lifespan(service: FastAPI) -> AsyncIterator[None]:
     auth_token = load_auth_token()
+    retention = load_retention()
     dsn = getenv("ORCHESTRATOR_DATABASE_URL", "").strip()
     if not dsn:
         raise RuntimeError("ORCHESTRATOR_DATABASE_URL is required for PostgreSQL checkpoints")
@@ -62,6 +64,23 @@ async def lifespan(service: FastAPI) -> AsyncIterator[None]:
         connection_options = conninfo_to_dict(dsn)
     except PostgresError:
         raise RuntimeError("ORCHESTRATOR_DATABASE_URL is not a valid PostgreSQL DSN") from None
+
+    connection_kwargs = {
+        "autocommit": True,
+        "row_factory": dict_row,
+        "prepare_threshold": None,
+        "connect_timeout": 5,
+        "sslmode": connection_options.get("sslmode", "require"),
+    }
+
+    async def open_connection() -> AsyncConnection:
+        connection = await AsyncConnection.connect(dsn, **connection_kwargs)
+        try:
+            await configure_connection(connection)
+        except BaseException:
+            await connection.close()
+            raise
+        return connection
 
     async with AsyncConnectionPool(
         dsn,
@@ -71,13 +90,7 @@ async def lifespan(service: FastAPI) -> AsyncIterator[None]:
         timeout=10,
         configure=configure_connection,
         check=AsyncConnectionPool.check_connection,
-        kwargs={
-            "autocommit": True,
-            "row_factory": dict_row,
-            "prepare_threshold": None,
-            "connect_timeout": 5,
-            "sslmode": connection_options.get("sslmode", "require"),
-        },
+        kwargs=connection_kwargs,
     ) as pool:
         try:
             await setup_checkpoints(pool)
@@ -91,9 +104,12 @@ async def lifespan(service: FastAPI) -> AsyncIterator[None]:
 
         service.state.dev_graph = build_dev_graph(AsyncPostgresSaver(pool))
         service.state.auth_token = auth_token
+        retention_task = create_task(run_retention(open_connection, retention))
         try:
             yield
         finally:
+            retention_task.cancel()
+            await gather(retention_task, return_exceptions=True)
             del service.state.auth_token
             del service.state.dev_graph
 

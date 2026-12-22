@@ -11,6 +11,7 @@ RUN python -m pip install --no-cache-dir --only-binary=:all: --require-hashes -r
 
 COPY app/auth.py ./app/auth.py
 COPY app/main.py ./app/main.py
+COPY app/retention.py ./app/retention.py
 COPY app/graphs/dev_graph.py ./app/graphs/dev_graph.py
 
 USER 10001:10001

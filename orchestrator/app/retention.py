@@ -1,0 +1,94 @@
+import logging
+import re
+from asyncio import sleep, timeout
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime, timedelta
+from os import getenv
+
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from psycopg import AsyncConnection, Error as PostgresError
+
+logger = logging.getLogger(__name__)
+RETENTION_DAYS_VARIABLE = "ORCHESTRATOR_CHECKPOINT_RETENTION_DAYS"
+DEFAULT_RETENTION_DAYS = 7
+MAX_RETENTION_DAYS = 3650
+SWEEP_INTERVAL_SECONDS = 6 * 60 * 60
+SWEEP_TIMEOUT_SECONDS = 30 * 60
+# 100 ns intervals between the UUID epoch (1582-10-15) and the Unix epoch.
+UUID_EPOCH_OFFSET = 0x01B21DD213814000
+
+OpenConnection = Callable[[], Awaitable[AsyncConnection]]
+
+# Threads with more than one checkpoint in some namespace, whose newest one is before the cutoff.
+IDLE_THREADS_SQL = """
+SELECT thread_id FROM checkpoints
+GROUP BY thread_id
+HAVING max(checkpoint_id) < %s AND count(*) > count(DISTINCT checkpoint_ns)
+"""
+
+
+def load_retention() -> timedelta:
+    value = getenv(RETENTION_DAYS_VARIABLE, "").strip()
+    if not value:
+        return timedelta(days=DEFAULT_RETENTION_DAYS)
+    if not re.fullmatch(r"[0-9]{1,4}", value) or not 1 <= int(value) <= MAX_RETENTION_DAYS:
+        raise RuntimeError(f"{RETENTION_DAYS_VARIABLE} must be a whole number of days from 1 to {MAX_RETENTION_DAYS}")
+    return timedelta(days=int(value))
+
+
+def first_checkpoint_id_at(moment: datetime) -> str:
+    """The lowest checkpoint ID created at a moment. LangGraph IDs are UUIDv6, so they sort by time."""
+    ticks = (moment - datetime(1970, 1, 1, tzinfo=UTC)) // timedelta(microseconds=1) * 10 + UUID_EPOCH_OFFSET
+    return f"{ticks >> 28:08x}-{ticks >> 12 & 0xFFFF:04x}-6{ticks & 0xFFF:03x}-8000-000000000000"
+
+
+async def prune_idle_threads(open_connection: OpenConnection, retention: timedelta, now: datetime | None = None) -> int:
+    """Reduce every thread idle for longer than the retention to its latest checkpoint.
+
+    Returns how many threads were pruned. Only idle threads are touched because pruning is not safe
+    while a run forks or replays from an old checkpoint; appending to the thread meanwhile is.
+    """
+    cutoff = first_checkpoint_id_at((now or datetime.now(UTC)) - retention)
+    # Its own connection: the service pool is small and must stay free for requests.
+    async with await open_connection() as connection:
+        # Two instances pruning the same thread would deadlock or fail to serialize. The lock ends
+        # with the connection.
+        cursor = await connection.execute(
+            "SELECT pg_try_advisory_lock(hashtext('mandeta-devflow-checkpoint-retention')) AS acquired"
+        )
+        lock = await cursor.fetchone()
+        if not lock or not lock["acquired"]:
+            logger.info("Checkpoint retention skipped: another instance is running it")
+            return 0
+
+        cursor = await connection.execute(IDLE_THREADS_SQL, (cutoff,))
+        thread_ids = [row["thread_id"] for row in await cursor.fetchall()]
+        saver = AsyncPostgresSaver(connection)
+        pruned = 0
+        for thread_id in thread_ids:
+            try:
+                await saver.aprune([thread_id], strategy="keep_latest")
+                pruned += 1
+            except (PostgresError, NotImplementedError) as exc:
+                if connection.closed:
+                    raise
+                # One transaction per thread, so this one is unchanged and the next sweep retries it.
+                log_failure("Could not prune a checkpoint thread", exc)
+        logger.info("Checkpoint retention pruned %d of %d idle threads", pruned, len(thread_ids))
+        return pruned
+
+
+async def run_retention(open_connection: OpenConnection, retention: timedelta) -> None:
+    """Prune at startup and then periodically, until cancelled. A failed sweep never stops the service."""
+    while True:
+        try:
+            async with timeout(SWEEP_TIMEOUT_SECONDS):
+                await prune_idle_threads(open_connection, retention)
+        except Exception as exc:
+            log_failure("Checkpoint retention sweep failed", exc)
+        await sleep(SWEEP_INTERVAL_SECONDS)
+
+
+def log_failure(message: str, exc: Exception) -> None:
+    # Driver messages can carry connection details, so only the type and code are logged.
+    logger.error("%s: %s (sqlstate=%s)", message, type(exc).__name__, getattr(exc, "sqlstate", None))

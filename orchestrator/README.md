@@ -6,7 +6,11 @@ Toda rota, exceto `GET /health`, exige `Authorization: Bearer <token>` com o val
 
 No Supabase, use uma conexão direta ou o Supavisor em modo **session** (porta 5432). O setup usa um lock de sessão durante as migrações. Configure `sslmode=require` ou `sslmode=verify-full` com os certificados necessários. [Conectar ao PostgreSQL no Supabase](https://supabase.com/docs/guides/database/connecting-to-postgres)
 
-Projetos Supabase gratuitos podem pausar após uma semana de inatividade. Se o banco estiver pausado, retome o projeto antes de iniciar o serviço. O checkpointer guarda histórico por thread. Defina uma política de retenção antes de habilitar execuções em produção para limitar o crescimento desse histórico. [Planos do Supabase](https://supabase.com/pricing)
+Projetos Supabase gratuitos podem pausar após uma semana de inatividade. Se o banco estiver pausado, retome o projeto antes de iniciar o serviço. [Planos do Supabase](https://supabase.com/pricing)
+
+O checkpointer guarda o histórico de cada thread. Ao subir e depois a cada 6 horas, o serviço reduz ao checkpoint mais recente as threads sem atividade há mais de `ORCHESTRATOR_CHECKPOINT_RETENTION_DAYS` dias (de 1 a 3650; o padrão é 7). Um valor inválido impede o serviço de subir. A thread continua utilizável, mas não é mais possível retomar um checkpoint anterior. A poda roda em segundo plano, com uma conexão própria além das duas do pool, e só uma instância poda por vez.
+
+A poda não limita tudo: o último checkpoint de cada thread nunca é apagado, uma thread com atividade constante guarda todo o histórico, e threads que usam `DeltaChannel` são ignoradas, com um erro no log. O espaço liberado é reaproveitado pelo PostgreSQL, mas o tamanho do banco em disco não diminui sozinho.
 
 Para rodar o verify com Docker disponível, use Python 3.12 ou superior e execute estes comandos a partir de `orchestrator/`:
 
