@@ -20,6 +20,7 @@ import { getIndexStatus, SearchInputError, semanticSearch } from "../indexing/se
 import { parseTargetName } from "../indexing/targets";
 import { logger } from "../logger";
 import { MAX_DISCOVERY_LIMIT, TRUST_LEVELS } from "../services/agent-registry";
+import { remainingBudget } from "../services/run-budget";
 import { AgentRouter } from "../services/agent-router";
 import { createArtifactStore } from "../services/artifacts";
 import { executeCommand } from "../services/command-interpreter";
@@ -683,13 +684,15 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
       const context = resolveRoutingContext(env, boundAgent, a.project_slug, a.required_capabilities);
       const { slug: projectId } = await workflow.getProject(env, context.permissions.projectId);
       if (context.policy.killSwitchEnabled) return { status: "blocked", reason: "kill_switch_enabled", projectId };
+      // The configured budget is the project's limit; route on what its runs have left of it.
+      const balance = await remainingBudget(env.DB, projectId, context.remainingBudget);
       const route = await new AgentRouter().route(env, {
         projectId,
         requiredCapabilities: a.required_capabilities,
         autonomyLevel: a.autonomy_level,
         minTrustLevel: a.min_trust_level,
         excludeAgentIds: a.exclude_agent_ids,
-      }, context);
+      }, { ...context, remainingBudget: balance });
       if (!route) return { status: "no_route", projectId };
 
       // This tool only selects a route, so any circuit attempt is released without a provider outcome.
