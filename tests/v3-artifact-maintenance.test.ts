@@ -63,13 +63,14 @@ describe("V3 artifact maintenance", () => {
     const scope = scopeOf();
     for (let i = 0; i < 105; i += 1) await store.put(scope, `a-${i}`, mediaType, body);
     await expect(failingCleanup.deleteRun(scope)).rejects.toMatchObject({ details: { reason: "release_unconfirmed" } });
-    await store.put(scope, "a-200", mediaType, body);
-    expect(await accounted()).toBe(530);
+    await store.put(scope, "a-0", mediaType, body);
+    // Writing a-0 again already freed its old version.
+    expect(await accounted()).toBe(525);
 
     expect(await run()).toEqual({ ...nothing, released: 100, more: true });
-    expect(await run()).toEqual({ ...nothing, released: 5 });
+    expect(await run()).toEqual({ ...nothing, released: 4 });
     expect(await run()).toEqual(nothing);
-    expect(await artifactIds(scope)).toEqual(["a-200"]);
+    expect(await artifactIds(scope)).toEqual(["a-0"]);
     expect(await accounted()).toBe(5);
   });
 
@@ -115,6 +116,26 @@ describe("V3 artifact maintenance", () => {
     expect(await run({ V3_ARTIFACTS: flaky })).toEqual({ ...nothing, released: 2, failed: 1 });
     expect(await accounted()).toBe(5);
     expect(await run()).toEqual({ ...nothing, released: 1 });
+  });
+
+  it("keeps the progress of a run that is cut short", async () => {
+    const scope = scopeOf();
+    for (let i = 0; i < 60; i += 1) await store.put(scope, `a-${i}`, mediaType, body);
+    await expect(failingCleanup.deleteRun(scope)).rejects.toThrow();
+    let deletes = 0;
+    const db = new Proxy(env.DB, {
+      get(target, property) {
+        if (property === "prepare") return (sql: string) => {
+          if (sql.includes("DELETE FROM v3_artifact_usage") && (deletes += 1) === 2) throw new Error("cut short");
+          return target.prepare(sql);
+        };
+        const value: unknown = Reflect.get(target, property, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    await expect(run({ DB: db })).rejects.toThrow("cut short");
+    expect(await accounted()).toBe(35 * 5);
+    expect(await run()).toEqual({ ...nothing, released: 35 });
   });
 
   it("stays within D1 Free's 50 queries with the most work one run takes", async () => {

@@ -3,7 +3,10 @@ import {
   type ExecutionRequest,
   type ExecutionResponse,
 } from "../contracts/v3";
+import { logger as rootLogger } from "../logger";
 import { invalid, ServiceError } from "./errors";
+
+const log = rootLogger.child({ component: "v3_artifacts" });
 
 /*
  * Every write gets its own R2 key, which is never reused; D1 says which version is live. A put that
@@ -18,6 +21,8 @@ const artifactSchema = collect.response.shape.artifacts.element;
 const PAGE_SIZE = 100;
 /** Versions one call cleans up. Keeps every method far below D1 Free's 50 queries per invocation. */
 const PURGE_BATCH = 100;
+/** The sweep records its progress in D1 this often, so a run cut short by a Worker limit still advances. */
+const SWEEP_CHUNK = 25;
 const RECONCILE_BATCH = 10;
 const READ_ATTEMPTS = 3;
 export const MAX_ARTIFACT_BYTES = 10 * 1024 * 1024;
@@ -346,7 +351,8 @@ export function createArtifactStore(bucket: ArtifactBucket, db: D1Database, opti
         try {
           const outcome = await resolveWrite({ runKey: row.run_key, artifactId: row.artifact_id }, row.object_key, row.reservation_id);
           if (outcome !== "pending") result[outcome] += 1;
-        } catch {
+        } catch (error) {
+          if (result.failed === 0) log.warn("v3.artifacts.settle_failed", { objectKey: row.object_key, error });
           result.failed += 1;
         }
       }
@@ -355,11 +361,23 @@ export function createArtifactStore(bucket: ArtifactBucket, db: D1Database, opti
         SELECT object_key FROM v3_artifact_usage WHERE retired_at IS NOT NULL ORDER BY retired_at LIMIT ?1
       `).bind(PURGE_BATCH + 1).all<{ object_key: string }>();
       const batch = retired.results.slice(0, PURGE_BATCH).map((row) => row.object_key);
-      // Never delete the objects: see purge.
-      const emptied = await Promise.allSettled(batch.map((key) => bucket.put(key, new Uint8Array(0))));
-      const done = batch.filter((_, index) => emptied[index]?.status === "fulfilled");
-      if (done.length > 0) result.released += (await forgetVersions(db, done)).count;
-      result.failed += batch.length - done.length;
+      let releaseError: { objectKey: string; error: unknown } | null = null;
+      for (let start = 0; start < batch.length; start += SWEEP_CHUNK) {
+        const emptied: string[] = [];
+        // Never delete the objects: see purge.
+        await Promise.all(batch.slice(start, start + SWEEP_CHUNK).map(async (objectKey) => {
+          try {
+            await bucket.put(objectKey, new Uint8Array(0));
+            emptied.push(objectKey);
+          } catch (error) {
+            result.failed += 1;
+            releaseError ??= { objectKey, error };
+          }
+        }));
+        if (emptied.length > 0) result.released += (await forgetVersions(db, emptied)).count;
+      }
+      // One is enough to find the cause; the count goes in the result.
+      if (releaseError !== null) log.warn("v3.artifacts.release_failed", releaseError);
 
       const more = expired === PURGE_BATCH || uncertain.results.length === RECONCILE_BATCH || retired.results.length > PURGE_BATCH;
       return { ...result, more };

@@ -283,7 +283,7 @@ async function manageArtifacts(
   const single = action === "delete_artifact" || action === "reconcile";
   if (single !== (artifactId !== undefined)) throw invalid(`artifact_id is ${single ? "required" : "not allowed"} for ${action}`);
   if (deletes && confirm !== true) throw invalid(`${action} cannot be undone: send confirm=true`);
-  if (deletes) log.info("mcp.artifacts_delete", { projectId: scope.projectId, runId: scope.runId, action });
+  if (deletes) log.info("mcp.artifacts_delete", { projectId: scope.projectId, runId: scope.runId, artifactId, action });
   const target = { projectId: scope.projectId, runId: scope.runId, action };
   if (artifactId === undefined) return { ...target, ...(deletes ? await store.deleteRun(scope) : await store.release(scope)) };
   return { ...target, ...(deletes ? await store.delete(scope, artifactId) : await store.reconcile(scope, artifactId)) };
