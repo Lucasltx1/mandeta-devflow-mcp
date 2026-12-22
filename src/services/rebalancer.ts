@@ -166,10 +166,10 @@ export function pickTarget(
   const docsOnly = task.kind === "build" && task.weight === "light" && task.files.length > 0 && task.files.every((path) =>
     !path.includes("..") && /^(?!\/)(?:[^/\\]+\/)*[^/\\]+\.mdx?$/i.test(path),
   );
-  const eligible = (p: AgentProfile) => p.agentId !== from && (toAgent === undefined || p.agentId === toAgent);
-  const docs = docsOnly ? rankAgents(profiles, load, "docs", task.weight).find(eligible) : undefined;
+  const eligible = profiles.filter((p) => p.agentId !== from && (toAgent === undefined || p.agentId === toAgent));
+  const docs = docsOnly ? rankAgents(eligible, load, "docs", task.weight)[0] : undefined;
   if (docs?.proven) return docs;
-  const general = rankAgents(profiles, load, task.kind, task.weight).find(eligible);
+  const general = rankAgents(eligible, load, task.kind, task.weight)[0];
   return general?.proven ? general : docs ?? general;
 }
 

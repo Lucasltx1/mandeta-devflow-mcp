@@ -2,7 +2,7 @@
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { recoverExpiredLeases } from "../src/services/lease-recovery";
-import { configureAgentProfile, pollExecutor, recommendAgents, setAgentQuota, type AgentRecommendation } from "../src/services/rebalancer";
+import { configureAgentProfile, pollExecutor, pickTarget, recommendAgents, setAgentQuota, type AgentRecommendation } from "../src/services/rebalancer";
 import { agentStats } from "../src/services/stats";
 import * as wf from "../src/services/workflow";
 import { harness } from "./fakes";
@@ -153,6 +153,16 @@ describe("routing", () => {
     const order = await ranking();
     await env.DB.prepare("DELETE FROM agent_profiles WHERE agent_id = ?1").bind(GONE).run();
     expect(order).toEqual([FAST, SLOW]);
+  });
+
+  it("does not measure the candidates against the family that is losing the task", () => {
+    const profile = (agentId: string, priorityOrder: number, minutes: number) => ({
+      agentId, priorityOrder, displayName: agentId, capabilities: ["build"], quotaStatus: "available" as const, tier: "light" as const,
+      maxContextTokens: null, routingEnabled: true, updatedAt: 0,
+      workTime: { light: { runs: 3, medianMs: minutes * MINUTE }, heavy: { runs: 0, medianMs: null } },
+    });
+    const profiles = [profile("owner", 1, 10), profile(SLOW, 2, 150), profile(FAST, 3, 40)];
+    expect(pickTarget({ files: [], assignee: "owner", kind: "build", weight: "light" }, profiles, new Map())?.agentId).toBe(FAST);
   });
 
   it.each([
