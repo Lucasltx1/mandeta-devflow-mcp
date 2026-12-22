@@ -102,7 +102,7 @@ describe("collect_artifacts via authenticated MCP", () => {
   it("rejects out-of-scope projects and agents without a grant", async () => {
     expectToolError(await call(scopedEnv, AGENT_FIXTURE, { ...input, project_slug: otherProject }), /^forbidden:/);
     expectToolError(await call(scopedEnv, UNGRANTED_FIXTURE, { ...input, project_slug: ownProject }), /^forbidden:/);
-    expectToolError(await call(baseEnv, AGENT_FIXTURE), /^not_configured:/);
+    expectToolError(await call(Object.assign({}, baseEnv, { V3_ROUTING_CONFIG: undefined }), AGENT_FIXTURE), /^not_configured:/);
   });
 
   it("lets operators list existing projects without a routing config and reports missing projects", async () => {
