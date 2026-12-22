@@ -13,5 +13,4 @@ CREATE TABLE task_runs (
   finished_at  INTEGER NOT NULL
 );
 
-CREATE INDEX idx_task_runs_family ON task_runs (agent_family, weight, id DESC);
 CREATE INDEX idx_task_runs_task ON task_runs (task_id);

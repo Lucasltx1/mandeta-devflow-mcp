@@ -3,10 +3,12 @@
  * "Confiabilidade por agente"). It includes whatever the agent waited for in between, such as an
  * operator's approval, so routing uses it only to tell clearly slow families apart.
  */
-import { TASK_WEIGHTS, agentFamily, type TaskWeight } from "./tiers";
+import { agentFamily, type TaskWeight } from "./tiers";
 
 /** Runs per family and weight that count: the latest ones, so an old slow period fades. */
 const RECENT_RUNS = 20;
+/** Deliveries read in total: bounds the rows each routing decision costs in D1. */
+const MAX_RUNS_READ = 500;
 const MIN_RUNS = 3;
 const SLOW_FACTOR = 3;
 /** Floor for the fastest median: a family that claims only when the work is done looks instant. */
@@ -44,10 +46,11 @@ export async function workTimes(db: D1Database): Promise<Map<string, FamilyWorkT
     .prepare(
       `SELECT family, weight, ms FROM (
          SELECT agent_family AS family, weight, finished_at - started_at AS ms,
-                ROW_NUMBER() OVER (PARTITION BY agent_family, weight ORDER BY id DESC) AS position FROM task_runs)
+                ROW_NUMBER() OVER (PARTITION BY agent_family, weight ORDER BY id DESC) AS position
+           FROM (SELECT * FROM task_runs ORDER BY id DESC LIMIT ?2))
        WHERE position <= ?1`,
     )
-    .bind(RECENT_RUNS)
+    .bind(RECENT_RUNS, MAX_RUNS_READ)
     .all<{ family: string; weight: TaskWeight; ms: number }>();
   const samples = new Map<string, Record<TaskWeight, number[]>>();
   for (const { family, weight, ms } of results) {
@@ -59,18 +62,15 @@ export async function workTimes(db: D1Database): Promise<Map<string, FamilyWorkT
   return new Map([...samples].map(([family, entry]) => [family, { light: summarize(entry.light), heavy: summarize(entry.heavy) }]));
 }
 
-/** Weights in which each family is clearly slower than the fastest one. Too few runs never count against it. */
-export function slowWeights(times: ReadonlyMap<string, FamilyWorkTime>): Map<string, TaskWeight[]> {
-  const slow = new Map<string, TaskWeight[]>();
-  for (const weight of TASK_WEIGHTS) {
-    const measured = [...times].flatMap(([family, time]) => {
-      const { runs, medianMs } = time[weight];
-      return medianMs === null || runs < MIN_RUNS ? [] : [{ family, medianMs }];
-    });
-    const limit = SLOW_FACTOR * Math.max(MIN_BASELINE_MS, Math.min(...measured.map((m) => m.medianMs)));
-    for (const { family, medianMs } of measured) {
-      if (medianMs > limit) slow.set(family, [...(slow.get(family) ?? []), weight]);
-    }
-  }
-  return slow;
+/** Which of these candidates are clearly slower than the fastest one. Too few runs never count against a family. */
+export function slowFamilies(
+  candidates: readonly { readonly agentId: string; readonly workTime?: FamilyWorkTime }[],
+  weight: TaskWeight,
+): Set<string> {
+  const measured = candidates.flatMap(({ agentId, workTime = NO_WORK_TIME }) => {
+    const { runs, medianMs } = workTime[weight];
+    return medianMs === null || runs < MIN_RUNS ? [] : [{ agentId, medianMs }];
+  });
+  const limit = SLOW_FACTOR * Math.max(MIN_BASELINE_MS, Math.min(...measured.map((m) => m.medianMs)));
+  return new Set(measured.filter((m) => m.medianMs > limit).map((m) => m.agentId));
 }

@@ -151,7 +151,7 @@ function toStats(agent: string, tier: AgentTier, c: Counters, workTime: FamilyWo
 export async function agentStats(env: WorkflowEnv, input: { agent?: unknown } = {}): Promise<AgentStats[]> {
   const only = input.agent === undefined || input.agent === null ? null : agentFamily(agentId(input.agent));
   const [counters, times] = await Promise.all([collect(env), workTimes(env.DB)]);
-  const families = only === null ? [...counters.keys()].sort() : [only];
+  const families = only === null ? [...new Set([...counters.keys(), ...times.keys()])].sort() : [only];
   return Promise.all(families.map(async (f) => toStats(f, await agentTier(env, f), counters.get(f) ?? zero(), times.get(f) ?? NO_WORK_TIME)));
 }
 

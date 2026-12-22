@@ -2,7 +2,7 @@
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { recoverExpiredLeases } from "../src/services/lease-recovery";
-import { configureAgentProfile, pollExecutor, recommendAgents, type AgentRecommendation } from "../src/services/rebalancer";
+import { configureAgentProfile, pollExecutor, recommendAgents, setAgentQuota, type AgentRecommendation } from "../src/services/rebalancer";
 import { agentStats } from "../src/services/stats";
 import * as wf from "../src/services/workflow";
 import { harness } from "./fakes";
@@ -93,6 +93,11 @@ describe("agent_stats", () => {
     expect(stats?.workTime).toEqual({ light: { runs: 0, medianMs: null }, heavy: { runs: 4, medianMs: 30 * MINUTE } });
   });
 
+  it("lists a measured family that has no profile and no task of its own", async () => {
+    await record("ghost", "light", [5]);
+    expect((await agentStats(env)).map((s) => s.agent)).toContain("ghost");
+  });
+
   it("uses only the latest runs, so an old slow period fades", async () => {
     await record("codex", "light", [...Array<number>(20).fill(300), ...Array<number>(20).fill(5)]);
     const [stats] = await agentStats(env, { agent: "codex" });
@@ -123,6 +128,27 @@ describe("routing", () => {
     await wf.createProject(env, { slug: project_slug, name: "Live", tasks: [] });
     for (const family of [FAST, SLOW]) await pollExecutor(env, project_slug, family, true);
     expect(await ranking({ project_slug })).toEqual([FAST, SLOW]);
+  });
+
+  it("dispatches a waiting task to the faster family", async () => {
+    await record(FAST, "light", [20, 20, 20]);
+    await record(SLOW, "light", [90, 90, 90]);
+    const project_slug = uniqueSlug("poll");
+    await wf.createProject(env, { slug: project_slug, name: "Poll", tasks: [{ title: "Readme", weight: "light", files: ["README.md"] }] }, true);
+    await pollExecutor(env, project_slug, SLOW, true);
+    expect((await pollExecutor(env, project_slug, FAST)).ready).toEqual([1]);
+  });
+
+  it("compares only families that can take the task", async () => {
+    const GONE = "aaa-gone";
+    await configureAgentProfile(env, { agent_id: GONE, display_name: GONE, capabilities: ["docs"], routing_enabled: true });
+    await setAgentQuota(env, { agent_id: GONE, quota_status: "exhausted" });
+    await record(GONE, "light", [10, 10, 10]);
+    await record(FAST, "light", [40, 40, 40]);
+    await record(SLOW, "light", [150, 150, 150]);
+    const order = await ranking();
+    await env.DB.prepare("DELETE FROM agent_profiles WHERE agent_id = ?1").bind(GONE).run();
+    expect(order).toEqual([FAST, SLOW]);
   });
 
   it.each([
