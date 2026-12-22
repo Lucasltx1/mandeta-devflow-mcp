@@ -86,7 +86,7 @@ Se a chamada ao modelo falhar ou o Worker cair no meio, o custo máximo continua
 
 Regras comuns:
 
-- URLs só `https`, `redirect: "error"`, corpo de até 64 KB, validação pelo contrato na entrada e na resposta.
+- URLs só `https`, redirecionamento nunca seguido (no Worker, `redirect: "manual"`; qualquer 3xx é falha), corpo de até 64 KB, validação pelo contrato na entrada e na resposta.
 - Só repetir em falha de rede, timeout, 429 e 5xx. Os outros 4xx encerram a tentativa.
 - O Worker só considera o run entregue com `202` e JSON válido. Durante o cold start, o Render pode responder com uma página de espera.
 - Esses dois tokens não aparecem em log, erro ou resposta. Quem grava os dois é o operador.
