@@ -321,6 +321,21 @@ describe("V3 artifact reconciliation", () => {
     expect(await text(target, "result")).toBe("hello");
   });
 
+  it("releases a write whose key holds an object it did not write, instead of making it live", async () => {
+    const target = { ...scope, runId: "reconcile-foreign" };
+    const before = await accountedBytes();
+    await strandedPut(target, "result", body);
+    const key = await env.DB.prepare("SELECT object_key FROM v3_artifact_usage WHERE run_key = ?1")
+      .bind(`v3/${target.projectId}/${target.runId}/`).first<string>("object_key");
+    if (key === null) throw new Error("reservation row missing");
+    await env.V3_ARTIFACTS.put(key, "outside");
+
+    await expect(lateStore.reconcile(target, "result")).resolves.toEqual({ settled: 0, released: 1, pending: 0 });
+    await expect(store.list({ ...listRequest, runId: target.runId })).resolves.toMatchObject({ artifacts: [] });
+    expect(await accountedBytes()).toBe(before);
+    expect(await bytesInR2(target)).toBe(0);
+  });
+
   it("does not release a write that lands between the read and the fence", async () => {
     const target = { ...scope, runId: "reconcile-fence-race" };
     const before = await accountedBytes();

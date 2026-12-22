@@ -327,6 +327,8 @@ Conclusao sobre a SPEC: RF1, RF2, RF4 (como biblioteca), RF5 e RF6 (no codigo) e
 - **Dependencias:** npm sem vulnerabilidades conhecidas. A imagem do orchestrator instala so wheels do lock com hash SHA-256, e o CI falha em vulnerabilidade Python conhecida.
 
 ### Riscos e pendencias
+Atualizacao em 2026-12-22: os itens 3 a 6 foram tratados no projeto `mandeta-devflow-v3-runtime-followups`; o estado atual esta na secao dele, abaixo.
+
 1. **Pelo codigo e pelos relatos registrados, o V3 Runtime nao e usado em producao ainda.** O Worker e implantado pelo deploy pos-merge, mas artefatos e Model Gateway nao tem chamador em `src/`, e o `route_agent` responde `not_configured` sem `V3_ROUTING_CONFIG`, que segundo o relatorio da tarefa 8 nao foi configurado. Esta validacao nao inspecionou o Worker implantado nem a conta da Cloudflare. Na data desta validacao, o operador informou que o web service do orchestrator nao existia no Render; em 2026-12-21 ele ja estava no ar (ver RF6). Para operar, falta:
    - dar ao grafo do orchestrator um fluxo real e um chamador no control plane;
    - configurar `V3_ROUTING_CONFIG` no Worker;
@@ -342,3 +344,61 @@ Conclusao sobre a SPEC: RF1, RF2, RF4 (como biblioteca), RF5 e RF6 (no codigo) e
 7. **Planos gratuitos do orchestrator:** o projeto Supabase free pode pausar apos uma semana sem atividade, e o orchestrator ainda nao recebe trafego real. Com o banco pausado, o proximo start do Render falha ate o projeto ser retomado.
 
 Conclusao: typecheck, Vitest, testes Node e pytest passam sem regressao, e cada requisito da SPEC foi conferido com evidencia acima, o que atende aos criterios de aceite da tarefa 9. Atender a tarefa de validacao nao e o mesmo que atender todos os requisitos: o RF3 segue Parcial, e a lacuna dele (nenhuma operacao do runtime expoe `collect_artifacts`) precisa de tarefa nova, assim como os itens 1 a 7.
+
+## Projeto mandeta-devflow-v3-runtime-followups: Validacao final (tarefa 6) (claude, 2026-12-22)
+
+Escopo: tarefas 1 a 5 do projeto devflow-cloud `mandeta-devflow-v3-runtime-followups`, que fecha as lacunas da validacao anterior. Todas estao COMPLETE, mergeadas na main e revisadas por outra familia:
+
+| Tarefa | PR | Implementou | Revisou |
+|---|---|---|---|
+| 1 Ferramenta MCP `collect_artifacts` | #204 | codex | claude (2 rodadas) |
+| 2 Reconciliacao e exclusao de artefatos | #202 | claude | codex (6 rodadas) |
+| 3 Drift do lock Python no CI | #212 | codex | claude |
+| 4 Retencao de checkpoints | #209 | claude | codex (2 rodadas) |
+| 5 `V3_ROUTING_CONFIG` e ADR-005 | #214 | antigravity | claude (2 rodadas) |
+
+Base validada: main em `5c5f62e`. O PR desta tarefa acrescenta, alem do relatorio, um teste em `tests/v3-artifacts.test.ts` (ver Revisao de seguranca).
+
+### Verificacao executada
+- `npm run typecheck`: passou.
+- Vitest completo, em duas partes (`--shard=1/2` e `--shard=2/2`): 46 arquivos e 1153 testes, todos passaram. Com o teste novo, o arquivo de artefatos passa com 46 casos.
+- Testes Node do `npm test` (`cloud-agents/copilot/smoke.test.mjs`, `scripts/merge-reviewed.test.cjs`, `scripts/mcp-health.test.mjs`): 17 de 17 passaram.
+- Orchestrator: `python -m pytest`, 71 testes passaram.
+  - Rodou em Python 3.15.2 com as versoes de `requirements.lock`, em uma copia cujo `conftest.py` aponta para um PostgreSQL 19 local descartavel, porque o Docker nao estava ativo.
+  - O job `verify-orchestrator` roda a mesma suite sem alteracao, em Python 3.12 e PostgreSQL 17, e passou no commit `5c5f62e`.
+- `npm audit`, `npm audit --omit=dev` e `pip-audit --require-hashes -r requirements.lock`: nenhuma vulnerabilidade conhecida.
+- CI do commit `5c5f62e`: `verify`, `verify-orchestrator`, `verify-extensao-mcp` e `verify-hermes-cloud-agent` passaram.
+- Servico no Render: `GET /health` responde 200.
+
+### Requisitos da SPEC
+| Requisito | Estado | Evidencia e lacuna |
+|---|---|---|
+| RF1 Coleta de artefatos exposta | Atendido | `collect_artifacts` em `src/mcp/server.ts` lista os metadados de um run pelo contrato V3, com cursor. Para agente, o projeto vem da concessao em `V3_ROUTING_CONFIG` (`resolveArtifactProject`, `src/mcp/access.ts`); o operador informa `project_slug` de um projeto existente. O `projectId` do contrato nao e aceito no corpo. So leitura; gravacao, exclusao e conteudo nao sao expostos. 6 testes em `tests/v3-collect-artifacts.test.ts`. **Observacao:** a SPEC cita list e get de metadados. O contrato so define a listagem, que ja traz todos os metadados, entao nao ha consulta de um artefato isolado. |
+| RF2 Cota de artefatos recuperavel | Atendido como biblioteca | `reconcile`, `delete`, `deleteRun` e `release` em `src/services/artifacts.ts`, com uma chave R2 por gravacao (migration 0023, memoria 106). A reserva so e liquidada quando o `v3WriteId` confere; os bytes so saem do contador depois que o conteudo e esvaziado no R2. Teto de 9e9 bytes mantido. 46 casos em `tests/v3-artifacts.test.ts`. **Lacuna:** nenhum codigo de `src/` chama essas operacoes, nem `put`. Hoje isso nao retem bytes, porque nada grava artefatos. |
+| RF3 Lock Python sem drift | Atendido | O job `verify-orchestrator` instala o uv 0.14.0 com hash fixo, regenera o lock e falha em qualquer diferenca (#212). **Limite conhecido:** a regeneracao parte dos pins atuais, entao um hash apagado a mao de uma versao mantida nao e acusado (memoria 108). |
+| RF4 Retencao de checkpoints | Atendido | `orchestrator/app/retention.py`: threads paradas ha mais de `ORCHESTRATOR_CHECKPOINT_RETENTION_DAYS` dias ficam so com o checkpoint mais recente, ao subir e a cada 6 horas. O `render.yaml` define 7, e o operador confirmou esse valor no painel. Sem a variavel nada e apagado. **Limites:** a poda e por idade, nao por tamanho, e nunca remove o ultimo checkpoint de cada thread, entao nao garante sozinha o teto de cerca de 500 MB. Nenhuma varredura foi observada no log do Render. |
+| RF5 Documentacao de roteamento | Atendido | `docs/V3_ROUTING_CONFIG.md`, com formato, regras, erros e exemplo conferido contra as funcoes reais na revisao do #214, e `docs/adr/ADR-005-authoritative-budget.md`. |
+| RNF Contratos versionados | Atendido | `src/contracts/v3.ts` nao mudou neste projeto; `CONTRACT_VERSION` continua 3. |
+| RNF Sem segredo versionado | Atendido | GitGuardian passou nos cinco PRs. |
+| RNF Migration aplicada nunca renomeada | Atendido | Desde a validacao anterior so ha arquivos novos em `migrations/`; o par `0022_*` ficou como estava. |
+| RNF Branch + PR e revisao por outra familia | Atendido | Os cinco PRs tiveram base main, sem empilhamento, e foram aprovados por outra familia. |
+| RNF Testes | Atendido | Vitest cobre o codigo do Worker e pytest cobre a retencao. |
+| RNF Planos gratuitos | Atendido no codigo | `render.yaml` usa `plan: free`. Os metodos de artefatos tem trabalho limitado por chamada, com testes para o limite de 50 consultas do D1 Free. A conta da Cloudflare nao foi inspecionada. |
+
+### Revisao de seguranca
+Nesta validacao, protecoes de `collect_artifacts` e do servico de artefatos foram desligadas uma a uma, em copias, com um controle sem alteracao que passou:
+- **Escopo do `collect_artifacts`:** aceitar projeto diferente da concessao, tratar agente como operador ou aceitar `projectId` do corpo faz os testes falharem. A credencial read-only nao recebe a ferramenta.
+- **Exclusao e cota:** ignorar o teto, o prazo de reconciliacao ou o escopo do run, ou liberar bytes antes de esvaziar o R2, faz os testes falharem.
+- **Conferencia do `v3WriteId` na reconciliacao:** nenhum teste acusava a remocao dessa regra, embora o codigo estivesse certo. O teste novo cobre o caso (a chave guarda um objeto que nao e da gravacao) e falha sem a regra.
+- **Poda de checkpoints:** a poda nao pode ser desfeita, por isso exige configuracao explicita. A checagem de inatividade e a exclusao usam o mesmo snapshot, uma instancia poda por vez, e erros registram so tipo e codigo. As mutacoes dessas regras foram feitas na revisao do #209.
+- **uv no CI:** versao e SHA-256 do wheel fixos, instalado com `--require-hashes` so do PyPI; o hash foi conferido com o PyPI na revisao do #212.
+
+### Riscos e pendencias
+Dos riscos da validacao anterior, os itens 4, 5 e 6 estao resolvidos. No item 3, a reconciliacao e a exclusao existem como biblioteca, e o par `0022_*` fica como esta por decisao da SPEC. Continua em aberto:
+1. **O V3 ainda nao opera de ponta a ponta.** Model Gateway e gravacao de artefatos nao tem chamador, e o grafo do orchestrator tem um so no e nenhum chamador. Para agentes, `route_agent` e `collect_artifacts` dependem de `V3_ROUTING_CONFIG`; esta validacao nao conferiu se ele esta configurado em producao.
+2. **Manutencao de artefatos sem acionador:** antes de algo gravar artefatos em producao, e preciso definir quem chama `reconcile`, `delete` e `release`, e uma politica de retencao.
+3. **Orcamento estatico:** o ADR-005 registra a decisao de reservar contra estado autoritativo; falta implementar junto com o despacho.
+4. **Tamanho do banco de checkpoints:** falta acompanhar o uso do Supabase, porque a poda nao limita o tamanho.
+5. **Planos gratuitos do orchestrator:** o risco 7 da validacao anterior (pausa do Supabase por inatividade) continua valendo.
+
+Conclusao: typecheck, Vitest, testes Node e pytest passam sem regressao, e cada requisito da SPEC foi conferido com a evidencia acima. As lacunas do projeto anterior tratadas aqui estao fechadas no codigo; os itens 1 a 5 sao trabalho novo.
