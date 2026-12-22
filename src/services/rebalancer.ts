@@ -4,14 +4,15 @@
  * rebalance_tasks moves PENDING/BLOCKED, unclaimed tasks away from agents that are not
  * `available` (or from an explicit `from_agent`) to the available agent whose capabilities include
  * the task kind, preferring families with evidence of execution, then the lowest open-task load,
- * then the lowest priority_order. IN_PROGRESS tasks are never moved: their lease must
+ * then those not clearly slower than the others, then the lowest priority_order. IN_PROGRESS tasks are never moved: their lease must
  * expire (or be handed off) first. A heavy task only goes to a heavy agent
  * (docs/SPEC.md "Camadas de agentes, checkpoints e skills (v2)").
  */
 import { logger } from "../logger";
 import { ServiceError, agentId, invalid, oneOf, parseJsonArray, reqInt, reqString, stringArray } from "./errors";
+import { slowWeights, workTimes } from "./latency";
 import { suggestFromRouter, type RouterEnv, type RouterSuggestion } from "./router-client";
-import { AGENT_TIERS, DEFAULT_TIERS, agentFamily, canTake, type AgentTier } from "./tiers";
+import { AGENT_TIERS, DEFAULT_TIERS, agentFamily, canTake, type AgentTier, type TaskWeight } from "./tiers";
 import { getProject, getTaskById, projectStatus, unmetDependencies, toTask, type Task, type TaskKind, type TaskRow, type WorkflowEnv } from "./workflow";
 
 const log = logger.child({ component: "rebalancer" });
@@ -25,6 +26,8 @@ export interface AgentProfile {
   readonly lastUsed?: number;
   /** Completed a task or has a live executor. Unset in the live queue, where every family is present. */
   readonly proven?: boolean;
+  /** Task weights in which the family is clearly slower than the others (latency.ts). */
+  readonly slowFor?: readonly TaskWeight[];
   readonly displayName: string;
   readonly capabilities: string[];
   readonly quotaStatus: QuotaStatus;
@@ -144,9 +147,11 @@ function rankAgents(
   capability: string,
   weight: Task["weight"],
 ): AgentProfile[] {
+  // Reviews are not timed, so the time spent building says nothing about them.
+  const slow = (p: AgentProfile): number => Number(capability !== "review" && (p.slowFor?.includes(weight) ?? false));
   return profiles
     .filter((p) => routingAvailable(p) && p.capabilities.includes(capability) && canTake(p.tier, weight))
-    .sort((a, b) => Number(b.proven ?? false) - Number(a.proven ?? false) || (load.get(a.agentId) ?? 0) - (load.get(b.agentId) ?? 0) || (a.lastUsed ?? 0) - (b.lastUsed ?? 0) || a.priorityOrder - b.priorityOrder || a.agentId.localeCompare(b.agentId));
+    .sort((a, b) => Number(b.proven ?? false) - Number(a.proven ?? false) || (load.get(a.agentId) ?? 0) - (load.get(b.agentId) ?? 0) || slow(a) - slow(b) || (a.lastUsed ?? 0) - (b.lastUsed ?? 0) || a.priorityOrder - b.priorityOrder || a.agentId.localeCompare(b.agentId));
 }
 
 /** Best available agent for `task`: has the capability and the tier for its weight, is not the current owner, lowest load then priority. */
@@ -182,6 +187,11 @@ export async function rotationProfiles(env: Pick<WorkflowEnv, "DB">): Promise<Ag
   return profiles.map(p => ({ ...p, lastUsed: last.get(p.agentId) ?? 0 }));
 }
 
+async function withSpeed(env: Pick<WorkflowEnv, "DB">, profiles: readonly AgentProfile[]): Promise<AgentProfile[]> {
+  const slow = slowWeights(await workTimes(env.DB));
+  return profiles.map((p) => ({ ...p, slowFor: slow.get(p.agentId) ?? [] }));
+}
+
 /**
  * Marks families that have shown they can run work. A registration alone has zero load, so without
  * this it would outrank every family that is actually working.
@@ -193,7 +203,7 @@ export async function withEvidence(env: Pick<WorkflowEnv, "DB">, profiles: reado
      UNION SELECT agent_id FROM executor_presence WHERE expires_at > ?1`,
   ).bind(now).all<{ agent: string }>();
   const proven = new Set(results.map((row) => rootAgent(row.agent)));
-  return profiles.map((p) => ({ ...p, proven: proven.has(p.agentId) }));
+  return withSpeed(env, profiles.map((p) => ({ ...p, proven: proven.has(p.agentId) })));
 }
 
 export async function liveProfiles(env: WorkflowEnv, projectId: number, now = Date.now()) {
@@ -203,7 +213,7 @@ export async function liveProfiles(env: WorkflowEnv, projectId: number, now = Da
       .bind(projectId, now).all<{ agent_id: string }>(),
   ]);
   const live = new Set(presence.results.map(p => p.agent_id));
-  return profiles.filter(p => live.has(p.agentId) && routingAvailable(p));
+  return withSpeed(env, profiles.filter(p => live.has(p.agentId) && routingAvailable(p)));
 }
 
 // The caller's family comes from the authenticated transport, never from the task or prompt.

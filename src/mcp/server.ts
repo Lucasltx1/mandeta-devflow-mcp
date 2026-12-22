@@ -633,7 +633,7 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
     "agent_stats",
     {
       description:
-        "Confiabilidade por família de agente: tarefas concluídas e revisadas, aprovação na 1ª rodada, média de rodadas, handoffs por lease expirado, skills revogadas. Mostra quem é elegível a promoção (>= 10 revisadas e >= 80%); promover é só com set_agent_tier. Abaixo de 50% com 10+ revisadas o rebaixamento para probation é automático, exceto para heavy, que só é sinalizado (belowDemotionThreshold). Elegibilidade e rebaixamento contam só as revisões desde a última mudança de nível (reviewedSinceTierSet/firstRoundSinceTierSet); as demais taxas cobrem todo o histórico.",
+        "Confiabilidade por família de agente: tarefas concluídas e revisadas, aprovação na 1ª rodada, média de rodadas, handoffs por lease expirado, skills revogadas e mediana do tempo entre reivindicação e entrega por peso (workTime, últimas 20 entregas). Mostra quem é elegível a promoção (>= 10 revisadas e >= 80%); promover é só com set_agent_tier. Abaixo de 50% com 10+ revisadas o rebaixamento para probation é automático, exceto para heavy, que só é sinalizado (belowDemotionThreshold). Elegibilidade e rebaixamento contam só as revisões desde a última mudança de nível (reviewedSinceTierSet/firstRoundSinceTierSet); as demais taxas cobrem todo o histórico.",
       inputSchema: { agent: agent.optional() },
       annotations: READ,
     },
