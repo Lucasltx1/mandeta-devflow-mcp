@@ -1,0 +1,148 @@
+/**
+ * Daily MCP self-diagnosis (.github/workflows/mcp-health.yml). Reads agent_stats and the GitHub API,
+ * applies the fixed limits below and keeps one issue open while any of them is exceeded. No LLM and
+ * no write to devflow-cloud. A failed read fails the job: missing data is never reported as healthy.
+ */
+import { appendFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+
+export const ISSUE_TITLE = "Autodiagnóstico do MCP: limites ultrapassados";
+export const LIMITS = Object.freeze({
+  windowDays: 7,
+  minReviewed: 5,
+  minFirstRoundRate: 0.5,
+  minRuns: 3,
+  maxFailureRate: 0.3,
+  stalePrDays: 3,
+});
+const BOT = "github-actions[bot]";
+const FAILED = new Set(["failure", "timed_out", "startup_failure"]);
+const DAY_MS = 86_400_000;
+const PAGE = 100;
+const MAX_PAGES = 10;
+const TIMEOUT_MS = 20_000;
+
+const percent = (rate) => `${Math.round(rate * 100)}%`;
+
+function agentFindings(stats) {
+  return stats
+    .filter((s) => s.tasksReviewed >= LIMITS.minReviewed && s.firstRoundApprovalRate < LIMITS.minFirstRoundRate)
+    .map((s) => `\`${s.agent}\`: ${percent(s.firstRoundApprovalRate)} de aprovação na 1ª rodada em ${s.tasksReviewed} revisões`);
+}
+
+/** Pull request runs are left out: a red CI on a branch is the check doing its job. */
+function workflowFindings(runs) {
+  const byName = new Map();
+  for (const run of runs) {
+    if (run.event === "pull_request" || run.status !== "completed") continue;
+    const { total, failed } = byName.get(run.name) ?? { total: 0, failed: 0 };
+    byName.set(run.name, { total: total + 1, failed: failed + Number(FAILED.has(run.conclusion)) });
+  }
+  return [...byName]
+    .filter(([, { total, failed }]) => total >= LIMITS.minRuns && failed / total > LIMITS.maxFailureRate)
+    .map(([name, { total, failed }]) => `workflow "${name}": ${failed} de ${total} execuções falharam em ${LIMITS.windowDays} dias`);
+}
+
+function pullFindings(pulls, now) {
+  return pulls
+    .filter((pr) => !pr.draft && now - Date.parse(pr.updated_at) > LIMITS.stalePrDays * DAY_MS)
+    .map((pr) => `PR #${pr.number}: sem atividade há ${Math.floor((now - Date.parse(pr.updated_at)) / DAY_MS)} dias`);
+}
+
+export function diagnose({ stats, runs, pulls }, now) {
+  return [...agentFindings(stats), ...workflowFindings(runs), ...pullFindings(pulls, now)];
+}
+
+/** Opens, updates or closes the single issue; an unchanged diagnosis writes nothing. */
+export async function syncIssue(api, findings) {
+  const issues = await api.list("/issues?state=open");
+  const open = issues.find((i) => i.title === ISSUE_TITLE && i.user?.login === BOT && !i.pull_request);
+  if (findings.length === 0) {
+    if (!open) return "healthy";
+    await api.send("PATCH", `/issues/${open.number}`, { state: "closed", state_reason: "completed" });
+    return "closed";
+  }
+  const body = findings.map((f) => `- ${f}`).join("\n");
+  if (!open) {
+    await api.send("POST", "/issues", { title: ISSUE_TITLE, body });
+    return "opened";
+  }
+  if (open.body === body) return "unchanged";
+  await api.send("PATCH", `/issues/${open.number}`, { body });
+  return "updated";
+}
+
+export function githubApi({ repo, token, request = fetch }) {
+  const call = async (method, path, body) => {
+    const response = await request(`https://api.github.com/repos/${repo}${path}`, {
+      method,
+      headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json" },
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    if (!response.ok) throw new Error(`GitHub ${method} ${path.split("?")[0]} returned ${response.status}`);
+    return response.json();
+  };
+  return {
+    send: call,
+    async list(path, key) {
+      const items = [];
+      for (let page = 1; page <= MAX_PAGES; page += 1) {
+        const data = await call("GET", `${path}&per_page=${PAGE}&page=${page}`);
+        const batch = key === undefined ? data : data[key];
+        items.push(...batch);
+        if (batch.length < PAGE) return items;
+      }
+      throw new Error(`GitHub GET ${path.split("?")[0]} has more than ${MAX_PAGES * PAGE} items`);
+    },
+  };
+}
+
+export async function readAgentStats(client) {
+  const result = await client.callTool({ name: "agent_stats", arguments: {} }, undefined, { timeout: TIMEOUT_MS });
+  if (result.isError || result.content?.[0]?.type !== "text") throw new Error("agent_stats failed");
+  const stats = JSON.parse(result.content[0].text);
+  if (!Array.isArray(stats) || stats.length === 0) throw new Error("agent_stats returned no families");
+  return stats;
+}
+
+function required(name) {
+  const value = process.env[name];
+  if (!value) throw new Error(`${name} is not set`);
+  return value;
+}
+
+async function main() {
+  const api = githubApi({ repo: required("GITHUB_REPOSITORY"), token: required("GITHUB_TOKEN") });
+  const token = required("DEVFLOW_MCP_TOKEN");
+  const client = new Client({ name: "devflow-mcp-health", version: "1.0.0" });
+  const now = Date.now();
+  try {
+    await client.connect(new StreamableHTTPClientTransport(new URL(required("DEVFLOW_MCP_URL")), {
+      requestInit: { headers: { Authorization: `Bearer ${token}` }, redirect: "error" },
+    }), { timeout: TIMEOUT_MS });
+    const since = new Date(now - LIMITS.windowDays * DAY_MS).toISOString().slice(0, 10);
+    const [stats, runs, pulls] = await Promise.all([
+      readAgentStats(client),
+      api.list(`/actions/runs?created=%3E%3D${since}`, "workflow_runs"),
+      api.list("/pulls?state=open"),
+    ]);
+    const findings = diagnose({ stats, runs, pulls }, now);
+    const outcome = process.env.DRY_RUN === "true" ? "dry run" : await syncIssue(api, findings);
+    const lines = findings.length === 0 ? ["Nenhum limite ultrapassado."] : findings.map((f) => `- ${f}`);
+    const summary = [`Famílias: ${stats.length}. Execuções: ${runs.length}. PRs abertos: ${pulls.length}. Issue: ${outcome}.`, "", ...lines, ""].join("\n");
+    console.log(summary);
+    if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary);
+  } finally {
+    await client.close();
+  }
+}
+
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+  main().catch((error) => {
+    console.error(`MCP health check failed: ${error.message}`);
+    process.exitCode = 1;
+  });
+}

@@ -279,6 +279,14 @@ Secrets do repositório (Settings → Secrets and variables → Actions, ou `gh 
 
 Rodar o gate localmente (ex.: conferir um intervalo): `GITHUB_TOKEN=$(gh auth token) GITHUB_REPOSITORY=<owner>/<repo> GATE_BRANCH=main GATE_REQUIRE_REVIEW=false BEFORE_SHA=<último deploy> GITHUB_SHA=<sha> node scripts/release-gate.mjs`. No CI, `BEFORE_SHA` é a tag `deployed/production` (movida a cada deploy).
 
+### Autodiagnóstico do MCP
+O workflow **MCP health** (`.github/workflows/mcp-health.yml`) roda todo dia às 09:17 UTC, sem LLM. Ele mantém uma única issue aberta enquanto algum limite de `scripts/mcp-health.mjs` estiver ultrapassado e a fecha quando a situação normaliza:
+- família com menos de 50% de aprovação na 1ª rodada, a partir de 5 revisões;
+- workflow com mais de 30% de falhas em 7 dias, a partir de 3 execuções e sem contar as de PR;
+- PR aberto há mais de 3 dias sem atividade.
+
+Para ver o diagnóstico sem mexer na issue: `gh workflow run mcp-health.yml --ref main -f dry_run=true`. Se o MCP ou a API do GitHub não responder, o job falha.
+
 ### Provisionar o bucket R2 de artefatos V3
 
 Antes de incorporar o PR que adiciona `V3_ARTIFACTS`, o operador deve habilitar R2 na conta usada pelo deploy e criar o bucket privado com o nome fixado em `wrangler.jsonc`. Se o bucket já existir, confirme o nome e a conta com o comando de listagem.
