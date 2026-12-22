@@ -307,6 +307,8 @@ Crie o bucket vazio e dedique-o ao serviço de artefatos. A migração D1 `0022_
 
 Uma pré-condição de escrita rejeitada libera a reserva, a menos que o objeto na chave seja da própria gravação, repetida; nesse caso ela é confirmada. O campo `v3WriteId` nos metadados do objeto identifica a reserva que o gravou. Não altere reservas pendentes diretamente no D1: use `reconcile`.
 
+O operador faz tudo isso pela ferramenta MCP `manage_artifacts` (`delete_artifact` e `delete_run` exigem `confirm=true`). De hora em hora, um cron próprio continua `release` e `reconcile` sozinho, em lotes. Nenhum artefato ativo é excluído por idade, a menos que `V3_ARTIFACT_RETENTION_DAYS` esteja definido; veja a [ADR-007](docs/adr/ADR-007-artifact-retention.md).
+
 ### Blue/green do Vectorize
 Mudanças que afetam o banco vetorial (modelo de embedding, dimensões, metadados) nunca alteram o índice ativo no lugar. O índice ativo (`VECTORIZE`) continua servindo todas as buscas enquanto um índice candidato (`VECTORIZE_NEXT`) é preenchido e avaliado.
 

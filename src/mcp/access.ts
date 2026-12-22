@@ -30,6 +30,7 @@ export const OPERATOR_TOOLS: ReadonlySet<string> = new Set([
   "update_task",
   "trigger_reindex",
   "list_operator_actions",
+  "manage_artifacts",
 ]);
 
 /** Arguments that name the agent performing the action (filters such as agent_stats.agent are not here). */
