@@ -22,7 +22,9 @@ async function withFreeBytes(bytes: number, run: () => Promise<void>): Promise<v
   const key = "test/quota-fixture";
   const occupied = MAX_ARTIFACT_STORAGE_BYTES - (await accountedBytes()) - bytes;
   await env.DB.prepare(
-    "INSERT INTO v3_artifact_usage (object_key, stored_bytes, etag, reserved_bytes, reservation_id) VALUES (?1, ?2, 'fixture', 0, NULL)",
+    `INSERT INTO v3_artifact_usage
+      (object_key, stored_bytes, etag, reserved_bytes, reservation_id, run_key, artifact_id, media_type, write_seq, reserved_at)
+    VALUES (?1, ?2, 'fixture', 0, NULL, 'test/', 'quota-fixture', 'text/plain', 1, 0)`,
   ).bind(key, occupied).run();
   try {
     await run();
@@ -35,7 +37,6 @@ const bucketMethods = {
   head: env.V3_ARTIFACTS.head.bind(env.V3_ARTIFACTS),
   get: env.V3_ARTIFACTS.get.bind(env.V3_ARTIFACTS),
   put: env.V3_ARTIFACTS.put.bind(env.V3_ARTIFACTS),
-  delete: env.V3_ARTIFACTS.delete.bind(env.V3_ARTIFACTS),
 };
 type Bucket = Parameters<typeof createArtifactStore>[0];
 type Scope = typeof scope;
@@ -45,6 +46,11 @@ const storeWith = (overrides: Partial<Bucket>, now: () => number = Date.now) =>
 const later = () => Date.now() + RECONCILE_GRACE_MS;
 const lateStore = createArtifactStore(env.V3_ARTIFACTS, env.DB, { now: later });
 const failing = async (): Promise<never> => { throw new Error("interrupted RPC"); };
+/** A bucket that stores artifacts but fails to empty them. */
+const failingCleanup = {
+  put: (async (...call: Parameters<typeof bucketMethods.put>) =>
+    (call[2] === undefined ? failing() : bucketMethods.put(...call))) as Bucket["put"],
+};
 const reason = (value: string) => ({ code: "conflict", details: { reason: value } });
 
 /** Starts a put that R2 never answers. `land` sends that same request afterwards, as a late RPC would. */
@@ -336,6 +342,22 @@ describe("V3 artifact reconciliation", () => {
     expect(await bytesInR2(target)).toBe(0);
   });
 
+  // Codex round 3, finding 4.
+  it("reports success for a write that reconcile committed first", async () => {
+    const target = { ...scope, runId: "reconcile-first" };
+    const before = await accountedBytes();
+    const slow = storeWith({
+      put: (async (...call: Parameters<typeof bucketMethods.put>) => {
+        const object = await bucketMethods.put(...call);
+        await expect(lateStore.reconcile(target, "result")).resolves.toMatchObject({ settled: 1 });
+        return object;
+      }) as Bucket["put"],
+    });
+    await expect(slow.put(target, "result", mediaType, body)).resolves.toMatchObject({ sizeBytes: 5 });
+    expect(await text(target, "result")).toBe("hello");
+    expect(await accountedBytes()).toBe(before + 5);
+  });
+
   it("settles the newest of several unconfirmed writes that landed", async () => {
     const target = { ...scope, runId: "reconcile-newest" };
     const before = await accountedBytes();
@@ -396,6 +418,32 @@ describe("V3 artifact deletion", () => {
     expect(await accountedBytes()).toBe(before);
   });
 
+  // Codex round 3, finding 1.
+  it.each(["delete", "deleteRun", "replacement", "reconcile"] as const)("keeps a repeated put out after cleanup by %s", async (cleanup) => {
+    const target = { ...scope, runId: `repeated-put-${cleanup}` };
+    const before = await accountedBytes();
+    let repeat = async (): Promise<R2Object | null> => { throw new Error("no put was sent"); };
+    const repeating = storeWith({
+      put: (async (...call: Parameters<typeof bucketMethods.put>) => {
+        repeat = () => bucketMethods.put(...call);
+        return bucketMethods.put(...call);
+      }) as Bucket["put"],
+    });
+    await repeating.put(target, "result", mediaType, body);
+    if (cleanup === "delete") await store.delete(target, "result");
+    if (cleanup === "deleteRun") await store.deleteRun(target);
+    if (cleanup === "replacement") await store.put(target, "result", mediaType, new Uint8Array(3));
+    if (cleanup === "reconcile") {
+      await storeWith(failingCleanup).put(target, "result", mediaType, new Uint8Array(3));
+      await store.reconcile(target, "result");
+    }
+    const kept = cleanup === "delete" || cleanup === "deleteRun" ? 0 : 3;
+
+    await expect(repeat()).resolves.toBeNull();
+    expect(await bytesInR2(target)).toBe(kept);
+    expect(await accountedBytes()).toBe(before + kept);
+  });
+
   // Codex round 2, finding 2.
   it("keeps a late overwrite out after the same bytes are written again", async () => {
     const target = { ...scope, runId: "late-overwrite" };
@@ -415,15 +463,15 @@ describe("V3 artifact deletion", () => {
     const target = { ...scope, runId: `late-delete-${operation}` };
     const before = await accountedBytes();
     await store.put(target, "result", mediaType, new Uint8Array(9));
-    await expect(storeWith({ delete: failing }).delete(target, "result")).rejects.toMatchObject(reason("release_unconfirmed"));
+    await expect(storeWith(failingCleanup).delete(target, "result")).rejects.toMatchObject(reason("release_unconfirmed"));
     await expect(store.get(target, "result")).resolves.toBeNull();
     expect(await accountedBytes()).toBe(before + 9);
     const slow = storeWith({
-      delete: async (keys) => {
+      put: (async (...call: Parameters<typeof bucketMethods.put>) => {
         await store.reconcile(target, "result");
         await store.put(target, "result", mediaType, body);
-        await bucketMethods.delete(keys);
-      },
+        return bucketMethods.put(...call);
+      }) as Bucket["put"],
     });
 
     await slow[operation](target, "result");
@@ -478,7 +526,7 @@ describe("V3 artifact deletion", () => {
     const target = { ...scope, runId: "replace-cleanup" };
     const before = await accountedBytes();
     await store.put(target, "result", mediaType, new Uint8Array(9));
-    await expect(storeWith({ delete: failing }).put(target, "result", mediaType, body)).resolves.toMatchObject({ sizeBytes: 5 });
+    await expect(storeWith(failingCleanup).put(target, "result", mediaType, body)).resolves.toMatchObject({ sizeBytes: 5 });
     expect(await accountedBytes()).toBe(before + 14);
     await expect(store.reconcile(target, "result")).resolves.toEqual({ settled: 0, released: 1, pending: 0 });
     expect(await accountedBytes()).toBe(before + 5);
@@ -509,9 +557,12 @@ describe("V3 artifact deletion", () => {
     await expect(measured.deleteRun(target)).resolves.toEqual({ releasedBytes: 500, more: true });
     expect(counted.count()).toBeLessThanOrEqual(50);
     await expect(store.list({ ...listRequest, ...target })).resolves.toEqual({ ...target, artifacts: [] });
-    await expect(measured.deleteRun(target)).resolves.toEqual({ releasedBytes: 25, more: false });
-    expect(await accountedBytes()).toBe(before);
-    expect(await bytesInR2(target)).toBe(0);
+    // Codex round 3, finding 2: freeing the rest must not remove what was written since.
+    await store.put(target, "a-0", mediaType, new Uint8Array(9));
+    await expect(measured.release(target)).resolves.toEqual({ releasedBytes: 25, more: false });
+    expect((await store.get(target, "a-0"))?.artifact.sizeBytes).toBe(9);
+    expect(await accountedBytes()).toBe(before + 9);
+    expect(await bytesInR2(target)).toBe(9);
   });
 
   it("keeps reconcile within D1 Free's query limit with many unconfirmed writes", async () => {
@@ -530,5 +581,32 @@ describe("V3 artifact deletion", () => {
     await expect(store.delete(scope, "../run-2/result")).rejects.toMatchObject({ code: "invalid_input" });
     await expect(store.reconcile(scope, "../run-2/result")).rejects.toMatchObject({ code: "invalid_input" });
     await expect(store.deleteRun({ ...scope, runId: "../x" })).rejects.toMatchObject({ code: "invalid_input" });
+  });
+});
+
+// Codex round 3, finding 3. Runs the real migrations on a renamed copy of the table.
+describe("V3 artifact version migration", () => {
+  const queries = (name: string, table: string): string[] => {
+    const migration = env.TEST_MIGRATIONS?.find((candidate) => candidate.name.startsWith(name));
+    if (migration === undefined) throw new Error(`migration ${name} missing`);
+    return migration.queries.map((query) => query.replaceAll("v3_artifact", table));
+  };
+  const migrate = async (name: string, table: string) => {
+    await env.DB.batch(queries(name, table).map((query) => env.DB.prepare(query)));
+  };
+
+  it.each([["live row", 5, 0, null], ["pending reservation", 0, 5, "write-1"]])("refuses a database with a %s", async (kind, stored, reserved, reservation) => {
+    const table = `copy_${kind.replace(" ", "_")}`;
+    await migrate("0022_v3_artifact_quota", table);
+    await env.DB.prepare(`INSERT INTO ${table}_usage (object_key, stored_bytes, etag, reserved_bytes, reservation_id) VALUES ('k', ?1, 'etag', ?2, ?3)`)
+      .bind(stored, reserved, reservation).run();
+
+    await expect(migrate("0023_v3_artifact_versions", table)).rejects.toThrow(/NOT NULL/);
+    expect(await env.DB.prepare(`SELECT accounted_bytes FROM ${table}_quota`).first("accounted_bytes")).toBe(5);
+  });
+
+  it("accepts an empty table", async () => {
+    await migrate("0022_v3_artifact_quota", "copy_empty");
+    await expect(migrate("0023_v3_artifact_versions", "copy_empty")).resolves.toBeUndefined();
   });
 });

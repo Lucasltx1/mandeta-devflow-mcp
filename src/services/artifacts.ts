@@ -6,13 +6,11 @@ import {
 import { invalid, ServiceError } from "./errors";
 
 /*
- * Every write gets its own R2 key, which is never reused; D1 says which version is live. A put or
- * delete that lands late can therefore only touch its own version, never a newer one.
+ * Every write gets its own R2 key, which is never reused; D1 says which version is live. A put that
+ * lands late, or twice, can therefore only touch its own version, never a newer one.
  *
- * A version stays charged until its bytes cannot be in R2 any more:
- * - a confirmed object is deleted, then its row;
- * - an unconfirmed write is replaced by an empty tombstone, then its row is deleted. The tombstone
- *   stays forever: the late put requires an absent object, so it can never land.
+ * A version leaves the accounting only after an empty tombstone replaced its bytes. The tombstone
+ * stays forever: a late or repeated put requires an absent object, so it can never land uncharged.
  */
 const collect = ExecutionGatewaySchemas.collect_artifacts;
 const scopeSchema = collect.response.pick({ version: true, projectId: true, runId: true });
@@ -34,14 +32,16 @@ type ArtifactScope = ReturnType<typeof scopeSchema.parse>;
 type Artifact = ReturnType<typeof artifactSchema.parse>;
 type ListRequest = ExecutionRequest<"collect_artifacts">;
 type ListResponse = ExecutionResponse<"collect_artifacts">;
-type ArtifactBucket = Pick<R2Bucket, "head" | "get" | "delete"> & {
+type ArtifactBucket = Pick<R2Bucket, "head" | "get"> & {
   put(key: string, body: ArrayBuffer | Uint8Array<ArrayBuffer>, options: R2PutOptions & { onlyIf: R2Conditional }): Promise<R2Object | null>;
   put(key: string, body: Uint8Array<ArrayBuffer>): Promise<R2Object>;
 };
 type StoreOptions = { now?: () => number };
 type ArtifactRef = { runKey: string; artifactId: string };
-type VersionRow = { object_key: string; reservation_id: string | null; reserved_at: number | null; retired_at: number | null };
+type VersionRow = { object_key: string; reservation_id: string | null; reserved_at: number };
 type ArtifactRow = { artifact_id: string; media_type: string; stored_bytes: number };
+/** `more`: retired versions are still charged. Free them with `release`. */
+type ReleaseResult = { releasedBytes: number; more: boolean };
 type ReconcileResult = {
   /** Unconfirmed writes found in R2 and made live. */
   settled: number;
@@ -86,10 +86,11 @@ async function reserveWrite(db: D1Database, ref: ArtifactRef, objectKey: string,
 
 /**
  * Makes a written version live and retires every version reserved before it, in one transaction.
- * Returns false if the version was retired meanwhile, by a delete or by a write reserved after it.
+ * Returns whether the version is live, also when a concurrent call committed it first. False means
+ * it was retired meanwhile, by a delete or by a write reserved after it.
  */
 async function commitWrite(db: D1Database, ref: ArtifactRef, writeId: string, object: R2Object, at: number): Promise<boolean> {
-  const [, committed] = await db.batch([
+  const [, , live] = await db.batch([
     db.prepare(`
       UPDATE v3_artifact_usage SET retired_at = ?5
       WHERE run_key = ?1 AND artifact_id = ?2 AND retired_at IS NULL AND write_seq < (
@@ -98,10 +99,13 @@ async function commitWrite(db: D1Database, ref: ArtifactRef, writeId: string, ob
     `).bind(ref.runKey, ref.artifactId, object.key, writeId, at),
     db.prepare(`
       UPDATE v3_artifact_usage SET stored_bytes = ?3, etag = ?4, reserved_bytes = 0, reservation_id = NULL
-      WHERE object_key = ?1 AND reservation_id = ?2 AND retired_at IS NULL RETURNING object_key
+      WHERE object_key = ?1 AND reservation_id = ?2 AND retired_at IS NULL
     `).bind(object.key, writeId, object.size, object.etag),
+    db.prepare(`
+      SELECT object_key FROM v3_artifact_usage WHERE object_key = ?1 AND reservation_id IS NULL AND retired_at IS NULL
+    `).bind(object.key),
   ]);
-  return committed?.results.length === 1;
+  return live?.results.length === 1;
 }
 
 async function forgetVersions(db: D1Database, objectKeys: string[]): Promise<{ count: number; bytes: number }> {
@@ -113,31 +117,24 @@ async function forgetVersions(db: D1Database, objectKeys: string[]): Promise<{ c
   return { count: removed.results.length, bytes: removed.results.reduce((sum, row) => sum + row.bytes, 0) };
 }
 
-/** Removes retired versions from R2, then from the accounting. If R2 fails, they stay charged for a later call. */
+/** Empties retired versions in R2, then drops them from the accounting. If R2 fails, they stay charged for a later call. */
 async function purge(bucket: ArtifactBucket, db: D1Database, rows: VersionRow[]): Promise<{ count: number; bytes: number }> {
   if (rows.length === 0) return { count: 0, bytes: 0 };
-  // An unconfirmed write may be there, may land later or may never exist. A tombstone covers all three.
-  for (const row of rows) if (row.reservation_id !== null) await bucket.put(row.object_key, new Uint8Array(0));
-  const confirmed = rows.filter((row) => row.reservation_id === null).map((row) => row.object_key);
-  if (confirmed.length > 0) await bucket.delete(confirmed);
+  // Never delete the object: that would let a repeated or late put of this version land again.
+  await Promise.all(rows.map((row) => bucket.put(row.object_key, new Uint8Array(0))));
   return forgetVersions(db, rows.map((row) => row.object_key));
 }
 
 async function retiredVersions(db: D1Database, runKey: string, artifactId: string | null, limit: number): Promise<VersionRow[]> {
   const rows = await db.prepare(`
-    SELECT object_key, reservation_id, reserved_at, retired_at FROM v3_artifact_usage
+    SELECT object_key, reservation_id, reserved_at FROM v3_artifact_usage
     WHERE run_key = ?1 AND (?2 IS NULL OR artifact_id = ?2) AND retired_at IS NOT NULL LIMIT ?3
   `).bind(runKey, artifactId, limit).all<VersionRow>();
   return rows.results;
 }
 
-/** Hides one artifact, or a whole run, in one statement, then frees up to PURGE_BATCH of its versions. */
-async function remove(bucket: ArtifactBucket, db: D1Database, runKey: string, artifactId: string | null, at: number)
-  : Promise<{ releasedBytes: number; more: boolean }> {
-  await db.prepare(`
-    UPDATE v3_artifact_usage SET retired_at = ?3
-    WHERE run_key = ?1 AND (?2 IS NULL OR artifact_id = ?2) AND retired_at IS NULL
-  `).bind(runKey, artifactId, at).run();
+/** Frees up to PURGE_BATCH retired versions of one artifact, or of a whole run. Never touches live ones. */
+async function release(bucket: ArtifactBucket, db: D1Database, runKey: string, artifactId: string | null): Promise<ReleaseResult> {
   const rows = await retiredVersions(db, runKey, artifactId, PURGE_BATCH + 1);
   try {
     const { bytes } = await purge(bucket, db, rows.slice(0, PURGE_BATCH));
@@ -145,6 +142,15 @@ async function remove(bucket: ArtifactBucket, db: D1Database, runKey: string, ar
   } catch {
     throw new ServiceError("conflict", "artifacts are deleted but their storage was not released yet", { reason: "release_unconfirmed" });
   }
+}
+
+/** Hides one artifact, or a whole run, in one statement, then frees the first batch of its versions. */
+async function remove(bucket: ArtifactBucket, db: D1Database, runKey: string, artifactId: string | null, at: number): Promise<ReleaseResult> {
+  await db.prepare(`
+    UPDATE v3_artifact_usage SET retired_at = ?3
+    WHERE run_key = ?1 AND (?2 IS NULL OR artifact_id = ?2) AND retired_at IS NULL
+  `).bind(runKey, artifactId, at).run();
+  return release(bucket, db, runKey, artifactId);
 }
 
 /** Internal storage. Callers must authorize project and run before passing their scope. */
@@ -218,13 +224,14 @@ export function createArtifactStore(bucket: ArtifactBucket, db: D1Database, opti
       const ref = refOf(scope, artifactId);
       for (let attempt = 0; attempt < READ_ATTEMPTS; attempt += 1) {
         const row = await db.prepare(`
-          SELECT object_key, artifact_id, media_type, stored_bytes FROM v3_artifact_usage
+          SELECT object_key, artifact_id, media_type, stored_bytes, etag FROM v3_artifact_usage
           WHERE run_key = ?1 AND artifact_id = ?2 AND reservation_id IS NULL AND retired_at IS NULL
-        `).bind(ref.runKey, ref.artifactId).first<ArtifactRow & { object_key: string }>();
+        `).bind(ref.runKey, ref.artifactId).first<ArtifactRow & { object_key: string; etag: string }>();
         if (row === null) return null;
         const object = await bucket.get(row.object_key);
-        if (object !== null) return { artifact: describe(row), body: object.body };
-        // A concurrent write or delete can remove the version between the two reads: look again.
+        if (object?.etag === row.etag) return { artifact: describe(row), body: object.body };
+        // A concurrent write or delete can empty the version between the two reads: look again.
+        await object?.body.cancel();
       }
       throw new ServiceError("conflict", "stored artifact is missing from the bucket");
     },
@@ -254,14 +261,14 @@ export function createArtifactStore(bucket: ArtifactBucket, db: D1Database, opti
     async reconcile(scope: ArtifactScope, artifactId: string): Promise<ReconcileResult> {
       const ref = refOf(scope, artifactId);
       const rows = await db.prepare(`
-        SELECT object_key, reservation_id, reserved_at, retired_at FROM v3_artifact_usage
+        SELECT object_key, reservation_id, reserved_at FROM v3_artifact_usage
         WHERE run_key = ?1 AND artifact_id = ?2 AND reservation_id IS NOT NULL AND retired_at IS NULL
         ORDER BY write_seq DESC LIMIT ?3
       `).bind(ref.runKey, ref.artifactId, RECONCILE_BATCH).all<VersionRow>();
       const result: ReconcileResult = { settled: 0, released: 0, pending: 0 };
       for (const row of rows.results) {
         if (row.reservation_id === null) continue;
-        const running = row.reserved_at === null || now() - row.reserved_at < RECONCILE_GRACE_MS;
+        const running = now() - row.reserved_at < RECONCILE_GRACE_MS;
         const outcome = running ? "pending" : await resolveWrite(ref, row.object_key, row.reservation_id);
         result[outcome] += 1;
         if (outcome === "settled") break; // It retired every older version; the purge below takes them.
@@ -271,17 +278,23 @@ export function createArtifactStore(bucket: ArtifactBucket, db: D1Database, opti
     },
 
     /**
-     * Removes one artifact, including writes still in progress, and releases its bytes. On
-     * release_unconfirmed the artifact is already gone for readers; call again to free its storage.
+     * Removes one artifact, including writes still in progress, and releases its bytes. If `more` is
+     * true, or on release_unconfirmed, it is already gone for readers: call `release` to free the
+     * rest. Repeating the delete would also remove whatever was written since.
      */
-    async delete(scope: ArtifactScope, artifactId: string): Promise<{ artifactId: string; releasedBytes: number; more: boolean }> {
+    async delete(scope: ArtifactScope, artifactId: string): Promise<ReleaseResult & { artifactId: string }> {
       const ref = refOf(scope, artifactId);
       return { artifactId, ...await remove(bucket, db, ref.runKey, ref.artifactId, now()) };
     },
 
-    /** Same as delete, for every artifact of the run at once. Call again while more is true. */
-    async deleteRun(scope: ArtifactScope): Promise<{ releasedBytes: number; more: boolean }> {
+    /** Same as delete, for every artifact of the run at once. */
+    async deleteRun(scope: ArtifactScope): Promise<ReleaseResult> {
       return remove(bucket, db, runKeyOf(scope), null, now());
+    },
+
+    /** Frees storage that deletes and replacements in this run left behind. Call again while `more` is true. */
+    async release(scope: ArtifactScope): Promise<ReleaseResult> {
+      return release(bucket, db, runKeyOf(scope), null);
     },
   };
 }
