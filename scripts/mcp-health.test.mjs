@@ -5,7 +5,7 @@ import { diagnose, githubApi, ISSUE_TITLE, readAgentStats, syncIssue } from "./m
 const now = Date.parse("2026-12-22T12:00:00Z");
 const daysAgo = (n) => new Date(now - n * 86_400_000).toISOString();
 const family = (agent, tasksReviewed, firstRoundApprovalRate) => ({ agent, tasksReviewed, firstRoundApprovalRate });
-const runs = (name, conclusions, event = "push") => conclusions.map((conclusion) => ({ name, event, status: "completed", conclusion }));
+const runs = (name, conclusions, event = "push") => conclusions.map((conclusion) => ({ name, event, status: "completed", conclusion, created_at: daysAgo(1) }));
 const check = (data) => diagnose({ stats: [], runs: [], pulls: [], ...data }, now);
 
 test("a family is reported only below the rate and with enough reviews", () => {
@@ -16,10 +16,12 @@ test("a family is reported only below the rate and with enough reviews", () => {
 test("a workflow is reported above the failure rate, ignoring pull requests and unfinished runs", () => {
   assert.deepEqual(check({ runs: runs("Deploy", ["failure", "failure"]) }), []);
   assert.deepEqual(check({ runs: runs("CI", ["failure", "failure", "failure"], "pull_request") }), []);
-  assert.deepEqual(check({ runs: [...runs("Deploy", ["failure", "success"]), { name: "Deploy", event: "push", status: "queued", conclusion: null }] }), []);
+  assert.deepEqual(check({ runs: [...runs("Deploy", ["failure", "success"]), { name: "Deploy", event: "push", status: "queued", conclusion: null, created_at: daysAgo(0) }] }), []);
   assert.deepEqual(check({ runs: runs("Deploy", ["failure", "timed_out", "success", "cancelled"]) }), [
     'workflow "Deploy": 2 de 4 execuções falharam em 7 dias',
   ]);
+  const old = runs("Deploy", ["success"]).map((run) => ({ ...run, created_at: daysAgo(7.5) }));
+  assert.equal(check({ runs: [...runs("Deploy", ["failure", "success", "success"]), ...old] }).length, 1);
 });
 
 test("only stale, non-draft pull requests are reported", () => {
@@ -63,6 +65,9 @@ test("GitHub lists follow pages, and errors do not carry the token", async () =>
   const api = githubApi({ repo: "o/r", token: "secret-value", request: async (url) => Response.json({ items: pages[Number(new URL(url).searchParams.get("page")) - 1] }) });
   assert.equal((await api.list("/x?state=open", "items")).length, 101);
 
+  const full = githubApi({ repo: "o/r", token: "secret-value", request: async () => Response.json(pages[0]) });
+  await assert.rejects(full.list("/x?state=open"), /reached 1000 items/);
+
   const failing = githubApi({ repo: "o/r", token: "secret-value", request: async () => new Response("", { status: 500 }) });
   await assert.rejects(failing.list("/x?state=open"), (error) => error.message === "GitHub GET /x returned 500");
 });
@@ -71,5 +76,7 @@ test("an MCP error or an empty answer is a failure, not a healthy result", async
   const client = (result) => ({ callTool: async () => result });
   await assert.rejects(readAgentStats(client({ isError: true, content: [{ type: "text", text: "[]" }] })));
   await assert.rejects(readAgentStats(client({ content: [{ type: "text", text: "[]" }] })));
-  assert.equal((await readAgentStats(client({ content: [{ type: "text", text: '[{"agent":"a"}]' }] }))).length, 1);
+  await assert.rejects(readAgentStats(client({ content: [{ type: "text", text: '[{"agent":"a","tasksReviewed":5}]' }] })));
+  const valid = JSON.stringify([family("a", 0, null), family("b", 5, 0.4)]);
+  assert.equal((await readAgentStats(client({ content: [{ type: "text", text: valid }] }))).length, 2);
 });

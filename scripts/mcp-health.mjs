@@ -1,7 +1,8 @@
 /**
  * Daily MCP self-diagnosis (.github/workflows/mcp-health.yml). Reads agent_stats and the GitHub API,
  * applies the fixed limits below and keeps one issue open while any of them is exceeded. No LLM and
- * no write to devflow-cloud. A failed read fails the job: missing data is never reported as healthy.
+ * no task or memory write (like every profile read, agent_stats lifts throttles already past their
+ * TTL). A failed or malformed read fails the job: missing data is never reported as healthy.
  */
 import { appendFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
@@ -33,9 +34,10 @@ function agentFindings(stats) {
 }
 
 /** Pull request runs are left out: a red CI on a branch is the check doing its job. */
-function workflowFindings(runs) {
+function workflowFindings(runs, now) {
   const byName = new Map();
   for (const run of runs) {
+    if (now - Date.parse(run.created_at) > LIMITS.windowDays * DAY_MS) continue; // the API filters by whole days
     if (run.event === "pull_request" || run.status !== "completed") continue;
     const { total, failed } = byName.get(run.name) ?? { total: 0, failed: 0 };
     byName.set(run.name, { total: total + 1, failed: failed + Number(FAILED.has(run.conclusion)) });
@@ -52,7 +54,7 @@ function pullFindings(pulls, now) {
 }
 
 export function diagnose({ stats, runs, pulls }, now) {
-  return [...agentFindings(stats), ...workflowFindings(runs), ...pullFindings(pulls, now)];
+  return [...agentFindings(stats), ...workflowFindings(runs, now), ...pullFindings(pulls, now)];
 }
 
 /** Opens, updates or closes the single issue; an unchanged diagnosis writes nothing. */
@@ -95,16 +97,23 @@ export function githubApi({ repo, token, request = fetch }) {
         items.push(...batch);
         if (batch.length < PAGE) return items;
       }
-      throw new Error(`GitHub GET ${path.split("?")[0]} has more than ${MAX_PAGES * PAGE} items`);
+      // GitHub stops at 1000 filtered runs, so a full last page cannot be told from a cut list.
+      throw new Error(`GitHub GET ${path.split("?")[0]} reached ${MAX_PAGES * PAGE} items`);
     },
   };
+}
+
+function validStats(s) {
+  if (typeof s?.agent !== "string" || !/^[a-z0-9][a-z0-9_-]*$/i.test(s.agent)) return false;
+  if (!Number.isSafeInteger(s.tasksReviewed) || s.tasksReviewed < 0) return false;
+  return s.tasksReviewed === 0 ? s.firstRoundApprovalRate === null : Number.isFinite(s.firstRoundApprovalRate);
 }
 
 export async function readAgentStats(client) {
   const result = await client.callTool({ name: "agent_stats", arguments: {} }, undefined, { timeout: TIMEOUT_MS });
   if (result.isError || result.content?.[0]?.type !== "text") throw new Error("agent_stats failed");
   const stats = JSON.parse(result.content[0].text);
-  if (!Array.isArray(stats) || stats.length === 0) throw new Error("agent_stats returned no families");
+  if (!Array.isArray(stats) || stats.length === 0 || !stats.every(validStats)) throw new Error("agent_stats returned an unexpected answer");
   return stats;
 }
 
