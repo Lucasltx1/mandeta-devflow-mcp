@@ -117,6 +117,19 @@ describe("unlearnedFindings", () => {
     expect(await unlearnedFindings(db, fakeGitHub([DEPLOY.replace("Apply migrations", "Upload")]).github)).toHaveLength(1);
   });
 
+  it("does not return when a later approval only reorders the same pull requests", async () => {
+    const family = uniqueSlug("fam");
+    await reviewedTask(family, "https://github.com/acme/app/pull/9");
+    await reviewedTask(family, "https://github.com/acme/app/pull/12");
+    const setReviewed = (pull: number, at: number) =>
+      db.prepare("UPDATE tasks SET reviewed_at = ?2 WHERE pr_url = ?1 AND implemented_by = ?3").bind(`https://github.com/acme/app/pull/${pull}`, at, family).run();
+    const { github } = fakeGitHub([rateOf(family)], { 9: [verdict("a")], 12: [verdict("b")] });
+    await setReviewed(12, NOW + 1);
+    await markFindingsLearned(db, await unlearnedFindings(db, github), NOW);
+    await setReviewed(9, NOW + 2);
+    expect(await unlearnedFindings(db, github)).toEqual([]);
+  });
+
   it("does not return to a cause already learned after another one", async () => {
     const upload = DEPLOY.replace("Apply migrations", "Upload");
     for (const finding of [DEPLOY, upload]) await markFindingsLearned(db, await unlearnedFindings(db, fakeGitHub([finding]).github), NOW);

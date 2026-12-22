@@ -49,7 +49,8 @@ async function reworkedPulls(db: D1Database, repo: string, family: string): Prom
     )
     .bind(prefix, family, MAX_PULLS_PER_FAMILY)
     .all<{ number: number }>();
-  return results.map((row) => row.number);
+  // By number: the cause hash must not change when a later review only reorders the same pull requests.
+  return results.map((row) => row.number).sort((x, y) => x - y);
 }
 
 /** The latest CHANGES_REQUESTED feedback on a pull request, as the Worker posted it (review.ts). */
