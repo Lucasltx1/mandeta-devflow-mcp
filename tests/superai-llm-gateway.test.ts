@@ -7,8 +7,10 @@ import { BudgetExceededError, budgetBlock, getBudget, nextUtcMidnight, reserveTo
 import {
   LlmUnavailableError,
   ProviderError,
+  REVIEWER_MODEL,
   WORKERS_AI_MODEL,
   buildProviders,
+  buildReviewerProviders,
   completeChat,
   errorDetail,
   workersAiText,
@@ -426,6 +428,23 @@ describe("buildProviders", () => {
   it("adds configured fallbacks in order", () => {
     const providers = buildProviders({ AI: ai, DB: env.DB, OPENROUTER_API_KEY: FAKE_KEY, GROQ_API_KEY: FAKE_KEY });
     expect(providers.map((p) => p.name)).toEqual(["workers-ai", "groq", "openrouter"]);
+  });
+
+  it("puts the reviewer's own model before the shared chain", () => {
+    const providers = buildReviewerProviders({ AI: ai, DB: env.DB, GROQ_API_KEY: FAKE_KEY });
+    expect(REVIEWER_MODEL).not.toBe(WORKERS_AI_MODEL);
+    expect(providers.map((p) => p.name)).toEqual(["workers-ai", "workers-ai", "groq"]);
+    expect(providers.slice(0, 2).map((p) => p.model)).toEqual([REVIEWER_MODEL, WORKERS_AI_MODEL]);
+  });
+
+  it("sends a reasoning effort only to the reviewer's model", async () => {
+    const inputs: Record<string, unknown>[] = [];
+    const recording = { run: async (_model: string, input: Record<string, unknown>) => { inputs.push(input); return { response: "x" }; } } as unknown as Ai;
+    for (const provider of buildReviewerProviders({ AI: recording, DB: env.DB })) {
+      await provider.complete(parseLlmRequest(REQUEST), AbortSignal.timeout(1000));
+    }
+    expect(inputs[0]).toMatchObject({ reasoning_effort: "low" });
+    expect(inputs[1]).not.toHaveProperty("reasoning_effort");
   });
 
   it("fails on a malformed key instead of silently skipping it", () => {
