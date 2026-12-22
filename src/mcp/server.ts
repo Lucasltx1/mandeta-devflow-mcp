@@ -10,7 +10,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { z } from "zod";
 import { configuredBearers } from "../auth";
-import { AgentProfileSchema, BudgetPolicySchema } from "../contracts/v3";
+import { AgentProfileSchema, BudgetPolicySchema, ExecutionGatewaySchemas } from "../contracts/v3";
 import { ConfigError, type AppEnv } from "../env";
 import { GitHubClient, MAX_PR_PAGE, assertNoReviewVerdict } from "../github/client";
 import { GitHubApiError, GitHubInputError, GitHubRateLimitError, ProtectedBranchError, type FileChange } from "../github/types";
@@ -21,10 +21,11 @@ import { parseTargetName } from "../indexing/targets";
 import { logger } from "../logger";
 import { MAX_DISCOVERY_LIMIT, TRUST_LEVELS } from "../services/agent-registry";
 import { AgentRouter } from "../services/agent-router";
+import { createArtifactStore } from "../services/artifacts";
 import { executeCommand } from "../services/command-interpreter";
 import { getContextPack } from "../services/context-pack";
 import { ServiceError } from "../services/errors";
-import { ACTING_AGENT_ARGS, ON_BEHALF_ARGS, accessDenial, actingAgent, isGuardedTool, operatorDenial, resolveRoutingContext } from "./access";
+import { ACTING_AGENT_ARGS, ON_BEHALF_ARGS, accessDenial, actingAgent, isGuardedTool, operatorDenial, resolveArtifactProject, resolveRoutingContext } from "./access";
 import { agentWriteDenial } from "./agent-guards";
 import { backfillMemoryVectors, queryMemory, saveMemory } from "../services/memory";
 import {
@@ -694,6 +695,23 @@ export function buildMcpServer({ env, coord, readOnly, agent: boundAgent }: McpD
       await route.finish("cancelled");
       const { agentId, runtimeId, workerId, providerId, modelId } = route.agent.profile;
       return { status: "selected", projectId, agentId, runtimeId, workerId, providerId, modelId, estimate: route.estimate };
+    }),
+  );
+  // Artifact metadata is scoped to an agent grant or the operator. The status-only
+  // credential has neither authorization, so registration stays below the read-only return.
+  tools.registerTool(
+    "collect_artifacts",
+    {
+      description: "Lista metadados de artefatos V3 de um run. O operador informa project_slug e o agente usa o projeto da sua concessão. Para continuar, passe nextCursor como cursor.",
+      inputSchema: ExecutionGatewaySchemas.collect_artifacts.request.omit({ projectId: true }).extend({
+        project_slug: project.optional(),
+      }),
+      annotations: READ,
+    },
+    ({ project_slug, ...request }) => run(async () => {
+      const slug = resolveArtifactProject(env, boundAgent, project_slug);
+      const { slug: projectId } = await workflow.getProject(env, slug);
+      return createArtifactStore(env.V3_ARTIFACTS, env.DB).list({ ...request, projectId });
     }),
   );
   tools.registerTool(
