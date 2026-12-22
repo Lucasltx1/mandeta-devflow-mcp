@@ -1,6 +1,6 @@
 # ADR-006: Primeiro fluxo V3 de ponta a ponta
 
-- **Status:** Proposto. As tarefas 7 e 8 só começam depois da aprovação registrada no fim deste documento.
+- **Status:** Aceito
 - **Data:** 2026-12-22
 - **Contexto:** o contrato V3 (`src/contracts/v3.ts`), o `AgentRouter`, o Model Gateway, os artefatos em R2 e o orchestrator no Render existem, mas nada os liga. Falta definir o menor fluxo real, sem custo e capaz de sobreviver a quedas dos dois lados.
 
@@ -234,4 +234,4 @@ As páginas consultadas do Render não informam um tempo máximo de resposta HTT
 
 ## Aprovação do operador
 
-Pendente. Registrar aqui a data e a decisão antes do merge.
+Aprovada pelo operador em 2026-12-22, sem ressalvas, na versão do commit `fc6b25f`.
