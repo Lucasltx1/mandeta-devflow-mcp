@@ -15,6 +15,7 @@ export const LIMITS = Object.freeze({
   minReviewed: 5,
   minFirstRoundRate: 0.5,
   minRuns: 3,
+  minFailures: 2, // one failure can be a race, such as a PR head moving during auto-merge
   maxFailureRate: 0.3,
   stalePrDays: 3,
 });
@@ -43,7 +44,7 @@ function workflowFindings(runs, now) {
     byName.set(run.name, { total: total + 1, failed: failed + Number(FAILED.has(run.conclusion)) });
   }
   return [...byName]
-    .filter(([, { total, failed }]) => total >= LIMITS.minRuns && failed / total > LIMITS.maxFailureRate)
+    .filter(([, { total, failed }]) => total >= LIMITS.minRuns && failed >= LIMITS.minFailures && failed / total > LIMITS.maxFailureRate)
     .map(([name, { total, failed }]) => `workflow "${name}": ${failed} de ${total} execuções falharam em ${LIMITS.windowDays} dias`);
 }
 
@@ -106,7 +107,13 @@ export function githubApi({ repo, token, request = fetch }) {
 function validStats(s) {
   if (typeof s?.agent !== "string" || !/^[a-z0-9][a-z0-9_-]*$/i.test(s.agent)) return false;
   if (!Number.isSafeInteger(s.tasksReviewed) || s.tasksReviewed < 0) return false;
-  return s.tasksReviewed === 0 ? s.firstRoundApprovalRate === null : Number.isFinite(s.firstRoundApprovalRate);
+  return s.tasksReviewed === 0 ? s.firstRoundApprovalRate === null : s.firstRoundApprovalRate >= 0 && s.firstRoundApprovalRate <= 1 && s.firstRoundApprovalRate !== null;
+}
+
+/** One query per day: GitHub cuts a filtered list at 1000 runs, and PR checks alone could fill a week. */
+export async function readRuns(api, now) {
+  const days = Array.from({ length: LIMITS.windowDays + 1 }, (_, i) => new Date(now - i * DAY_MS).toISOString().slice(0, 10));
+  return (await Promise.all(days.map((day) => api.list(`/actions/runs?created=${day}`, "workflow_runs")))).flat();
 }
 
 export async function readAgentStats(client) {
@@ -132,10 +139,9 @@ async function main() {
     await client.connect(new StreamableHTTPClientTransport(new URL(required("DEVFLOW_MCP_URL")), {
       requestInit: { headers: { Authorization: `Bearer ${token}` }, redirect: "error" },
     }), { timeout: TIMEOUT_MS });
-    const since = new Date(now - LIMITS.windowDays * DAY_MS).toISOString().slice(0, 10);
     const [stats, runs, pulls] = await Promise.all([
       readAgentStats(client),
-      api.list(`/actions/runs?created=%3E%3D${since}`, "workflow_runs"),
+      readRuns(api, now),
       api.list("/pulls?state=open"),
     ]);
     const findings = diagnose({ stats, runs, pulls }, now);

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { diagnose, githubApi, ISSUE_TITLE, readAgentStats, syncIssue } from "./mcp-health.mjs";
+import { diagnose, githubApi, ISSUE_TITLE, readAgentStats, readRuns, syncIssue } from "./mcp-health.mjs";
 
 const now = Date.parse("2026-12-22T12:00:00Z");
 const daysAgo = (n) => new Date(now - n * 86_400_000).toISOString();
@@ -15,13 +15,14 @@ test("a family is reported only below the rate and with enough reviews", () => {
 
 test("a workflow is reported above the failure rate, ignoring pull requests and unfinished runs", () => {
   assert.deepEqual(check({ runs: runs("Deploy", ["failure", "failure"]) }), []);
+  assert.deepEqual(check({ runs: runs("Deploy", ["failure", "success", "success"]) }), []);
   assert.deepEqual(check({ runs: runs("CI", ["failure", "failure", "failure"], "pull_request") }), []);
   assert.deepEqual(check({ runs: [...runs("Deploy", ["failure", "success"]), { name: "Deploy", event: "push", status: "queued", conclusion: null, created_at: daysAgo(0) }] }), []);
   assert.deepEqual(check({ runs: runs("Deploy", ["failure", "timed_out", "success", "cancelled"]) }), [
     'workflow "Deploy": 2 de 4 execuções falharam em 7 dias',
   ]);
-  const old = runs("Deploy", ["success"]).map((run) => ({ ...run, created_at: daysAgo(7.5) }));
-  assert.equal(check({ runs: [...runs("Deploy", ["failure", "success", "success"]), ...old] }).length, 1);
+  const old = runs("Deploy", ["success", "success", "success", "success"]).map((run) => ({ ...run, created_at: daysAgo(7.5) }));
+  assert.equal(check({ runs: [...runs("Deploy", ["failure", "failure", "success"]), ...old] }).length, 1);
 });
 
 test("only stale, non-draft pull requests are reported", () => {
@@ -72,11 +73,20 @@ test("GitHub lists follow pages, and errors do not carry the token", async () =>
   await assert.rejects(failing.list("/x?state=open"), (error) => error.message === "GitHub GET /x returned 500");
 });
 
+test("runs are read one day at a time across the whole window", async () => {
+  const paths = [];
+  await readRuns({ list: async (path) => { paths.push(path); return []; } }, now);
+  assert.equal(paths.length, 8);
+  assert.equal(paths[0], "/actions/runs?created=2026-12-22");
+  assert.equal(paths[7], "/actions/runs?created=2026-12-15");
+});
+
 test("an MCP error or an empty answer is a failure, not a healthy result", async () => {
   const client = (result) => ({ callTool: async () => result });
   await assert.rejects(readAgentStats(client({ isError: true, content: [{ type: "text", text: "[]" }] })));
   await assert.rejects(readAgentStats(client({ content: [{ type: "text", text: "[]" }] })));
   await assert.rejects(readAgentStats(client({ content: [{ type: "text", text: '[{"agent":"a","tasksReviewed":5}]' }] })));
+  await assert.rejects(readAgentStats(client({ content: [{ type: "text", text: JSON.stringify([family("a", 5, 1.2)]) }] })));
   const valid = JSON.stringify([family("a", 0, null), family("b", 5, 0.4)]);
   assert.equal((await readAgentStats(client({ content: [{ type: "text", text: valid }] }))).length, 2);
 });
