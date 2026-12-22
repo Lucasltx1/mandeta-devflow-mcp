@@ -4,7 +4,7 @@ import { env as workerEnv } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vitest";
 import worker from "../src/index";
 import { DEFAULT_LEARNER } from "../src/superai/hermes";
-import { ProviderError, type LlmProvider } from "../src/superai/llm-gateway";
+import { ProviderError, REVIEWER_MODEL, WORKERS_AI_MODEL, type LlmProvider } from "../src/superai/llm-gateway";
 import { SUPER_AI_CRON, handleScheduled, runSuperAiCycle, type CycleEnv } from "../src/superai/cycle";
 import type { Fetcher } from "../src/superai/precheck";
 import { addExternalSource } from "../src/superai/scout";
@@ -216,6 +216,35 @@ describe("runSuperAiCycle", () => {
     expect(h.vectors.has(`m:${promoted?.id}`)).toBe(true);
     const argusBudget = await db.prepare("SELECT tokens_used_today FROM agent_budgets WHERE agent_id = 'argus'").first<{ tokens_used_today: number }>();
     expect(argusBudget?.tokens_used_today).toBeGreaterThanOrEqual(100);
+  });
+
+  it.each([
+    ["reviews with its own model", false, [REVIEWER_MODEL]],
+    ["falls back to Hermes' model when its own fails", true, [REVIEWER_MODEL, WORKERS_AI_MODEL]],
+  ])("argus %s", async (_name, ownModelFails, expectedModels) => {
+    const { env, agent, slug } = await setup();
+    await holdForReview(db, {
+      kind: "memory",
+      projectSlug: slug,
+      authorAgent: agent,
+      title: `Lesson ${uniqueSlug("t")}`,
+      payload: { category: "pitfall", content: "Bound every retry.", tags: ["idle-learning"] },
+    });
+    const chatModels: string[] = [];
+    const embeddings = env.AI as unknown as { run(model: string, input: unknown): Promise<unknown> };
+    const AI = {
+      run: async (model: string, input: Record<string, unknown>) => {
+        if (!("messages" in input)) return embeddings.run(model, input);
+        chatModels.push(model);
+        if (ownModelFails && model === REVIEWER_MODEL) throw new Error("3040: Capacity temporarily exceeded");
+        return { response: JSON.stringify({ verdict: "approved", reason: "ok" }), usage: { total_tokens: 10 } };
+      },
+    } as unknown as Ai;
+
+    const result = await runSuperAiCycle({ env: { ...env, AI }, now: () => NOW }, agent);
+
+    expect(result).toMatchObject({ action: "noop", review: { reviewed: 1, approved: 1, promoted: 1 } });
+    expect(chatModels).toEqual(expectedModels);
   });
 
   it("the reviewer requesting changes keeps the draft unpromoted for the next round", async () => {

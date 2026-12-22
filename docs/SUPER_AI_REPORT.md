@@ -40,12 +40,12 @@ They close the "material cap can stall learning" risk found in the first update 
 - **Promotion only on approval:** an approved memory goes through `saveMemory` (credential filter, D1 + Vectorize); an approved skill goes through the skill proposer (PR that still needs `review_skill` and the operator's merge). A rejected draft is discarded. A claim column prevents double promotion; failed promotions are retried by the cron.
 - **Reviewers:**
   - MCP tools `list_learning_reviews` (read) and `review_learning` (write). `review_learning` needs an agent-bound token; the reviewer is the token's family, and operator tokens are refused.
-  - A scheduled reviewer **`argus`** runs inside the cron. It is registered without task routing and in probation, has its own daily budget, uses the reverse provider order, reviews up to 3 drafts per run, only answers `approved`/`changes_requested`, and never rejects.
+  - A scheduled reviewer **`argus`** runs inside the cron. It is registered without task routing and in probation, has its own daily budget, uses its own model (`@cf/openai/gpt-oss-120b`, low reasoning effort, since 2026-12-22) with Hermes' providers as fallback, reviews up to 3 drafts per run, only answers `approved`/`changes_requested`, and never rejects.
   - After 3 rounds the draft escalates to the operator in the `/superai` panel; the operator's approve/reject promotes or discards it.
 - The cron now settles closed loops first (no LLM call) and wires the GitHub skill proposer.
 - Limitations stated in the PR:
   - `changes_requested` stores no feedback, and Hermes does not revise a draft between rounds.
-  - argus and Hermes share the same configured providers, so their independence is nominal.
+  - argus and Hermes shared the same model until 2026-12-22. argus now has its own; they share one only when argus falls back.
   - One approval is enough to promote a draft.
 
 Review note: #164 was implemented by a separate session and merged without a cross-family review recorded in devflow. This update checked its description, test results and the wiring points listed below; it is **not** a line-by-line review of its 1207 added lines.
@@ -87,7 +87,7 @@ Review note: #164 was implemented by a separate session and merged without a cro
 - **Panel:** authenticated like `/mcp`, rate-limited, body-bounded, JSON-only; writes operator-only; output escaped; CSP `script-src 'self'`, `nosniff`.
 - **Reviewer identity (#164):** `review_learning` takes the reviewer from the agent-bound credential; same family as the author and operator tokens are refused (e2e tests). `argus` acts under a fixed server-side identity.
 - **Budget:** every model call goes through the per-agent reservation; noop cycles cost 0 tokens.
-- **Memory poisoning:** credential filter now runs before a draft is stored; duplicates checked against memories and pending drafts; promotion needs a cross-family approval. Residual: `argus` uses the same providers as Hermes.
+- **Memory poisoning:** credential filter now runs before a draft is stored; duplicates checked against memories and pending drafts; promotion needs a cross-family approval. Residual: `argus` falls back to Hermes' providers when its own model fails.
 - **Destructive migration:** `0016` rebuilt `review_loops` (DROP after copy); deployed successfully.
 - **Production data change outside PRs:** the session that built #164 inserted 11 external sources directly into the production D1 (ids up to 11: Cloudflare product changelogs, TypeScript, zod, vitest releases, among others). They are operational data, not code, but they are not reviewed in any PR.
 

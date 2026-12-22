@@ -30,7 +30,7 @@ import { markFindingsLearned, unlearnedFindings, type HealthFinding, type Health
 import { settleDrafts } from "./learning-drafts";
 import { runLearningReview, type ReviewerResult } from "./reviewer";
 import { reviseDrafts } from "./revision";
-import { buildProviders, completeChat, type GatewayEnv, type LlmProvider } from "./llm-gateway";
+import { buildProviders, buildReviewerProviders, completeChat, type GatewayEnv, type LlmProvider } from "./llm-gateway";
 import { markSourceSeen, precheck, type Fetcher } from "./precheck";
 import { summarizeChanges, type ScoutResult } from "./scout";
 
@@ -135,8 +135,9 @@ export async function runSuperAiCycle(deps: CycleDeps, agent = DEFAULT_LEARNER):
 
   let built: readonly LlmProvider[] | null = null;
   const providers = (): readonly LlmProvider[] => (built ??= deps.providers ?? buildProviders(deps.env, deps.fetcher));
-  // The reviewer prefers the provider Hermes tries last, so the two rarely share a model.
-  const reviewerComplete = gatewayCompleter(deps, () => [...providers()].reverse(), config.dailyTokenLimit, log);
+  // The reviewer has its own model; Hermes' chain is only its fallback.
+  const reviewerProviders = (): readonly LlmProvider[] => deps.providers ?? buildReviewerProviders(deps.env, deps.fetcher);
+  const reviewerComplete = gatewayCompleter(deps, reviewerProviders, config.dailyTokenLimit, log);
   let review: ReviewerResult | null = null;
   try {
     review = await runLearningReview({

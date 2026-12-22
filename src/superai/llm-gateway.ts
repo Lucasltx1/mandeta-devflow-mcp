@@ -22,6 +22,14 @@ import { loadSuperAiConfig, requireProviderKey, type FallbackProvider, type Supe
  * the catalog and every call failed, so no cycle could summarize or learn.
  */
 export const WORKERS_AI_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
+/**
+ * The model of the reviewer `argus`, from another vendor than Hermes' so the two do not share the
+ * same mistakes. Chosen on 2026-12-22 on the real review prompt (10 past drafts, an invented fact and
+ * a prompt injection): it approved the 3 drafts worth keeping and refused both traps, in 8.5 s at
+ * most. With the default reasoning effort the same model hit the 30 s timeout on 3 of 12 drafts.
+ */
+export const REVIEWER_MODEL = "@cf/openai/gpt-oss-120b";
+const REVIEWER_REASONING_EFFORT = "low";
 /** Longest provider error detail kept in a log line. */
 const MAX_ERROR_DETAIL = 200;
 const FALLBACK_ENDPOINTS: Readonly<Record<FallbackProvider, { url: string; model: string }>> = {
@@ -193,7 +201,7 @@ export function abortable<T>(promise: Promise<T>, signal: AbortSignal, provider:
   });
 }
 
-export function workersAiProvider(ai: Ai, model = WORKERS_AI_MODEL): LlmProvider {
+export function workersAiProvider(ai: Ai, model = WORKERS_AI_MODEL, reasoningEffort?: "low"): LlmProvider {
   const name = "workers-ai";
   return {
     name,
@@ -206,6 +214,7 @@ export function workersAiProvider(ai: Ai, model = WORKERS_AI_MODEL): LlmProvider
             messages: request.messages,
             max_tokens: request.maxTokens,
             temperature: request.temperature,
+            ...(reasoningEffort === undefined ? {} : { reasoning_effort: reasoningEffort }),
           }),
           signal,
           name,
@@ -287,6 +296,11 @@ export function buildProviders(env: GatewayEnv, fetcher?: Fetcher): LlmProvider[
   ];
 }
 
+/** The reviewer's own model first, then the same chain as Hermes, so a review never waits on one model. */
+export function buildReviewerProviders(env: GatewayEnv, fetcher?: Fetcher): LlmProvider[] {
+  return [workersAiProvider(env.AI, REVIEWER_MODEL, REVIEWER_REASONING_EFFORT), ...buildProviders(env, fetcher)];
+}
+
 export interface GatewayDeps {
   readonly db: D1Database;
   readonly providers: readonly LlmProvider[];
@@ -337,6 +351,7 @@ export async function completeChat(deps: GatewayDeps, agent: unknown, input: unk
         deps.logger?.warn("superai.llm.provider_failed", {
           agent: reservation.agentId,
           provider: error.provider,
+          model: provider.model,
           status: error.status,
           retryable: error.retryable,
           reason: error.message,

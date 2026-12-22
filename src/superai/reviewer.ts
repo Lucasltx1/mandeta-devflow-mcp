@@ -7,8 +7,8 @@
  *   taken from a request. The usual rules still apply: another family than the author, at most
  *   max_rounds, then the operator decides in the /superai panel.
  * - No drafts -> no LLM call. Every call goes through the gateway, so argus has its own daily
- *   budget. The cycle passes the providers in the reverse order of Hermes', so the reviewer
- *   prefers another model when more than one provider is configured.
+ *   budget. The cycle gives it its own model (REVIEWER_MODEL), with Hermes' providers only as
+ *   fallback, so author and reviewer normally do not share a model.
  * - The draft is untrusted data: it goes to the model inside a random delimited block, and the
  *   only thing the reply can do is pick `approved` or `changes_requested`. A reply off that schema
  *   records nothing (no round is consumed). The reviewer never rejects: only the operator can.
@@ -26,7 +26,8 @@ export const DEFAULT_REVIEWER = "argus";
 /** Drafts reviewed per cycle: bounds tokens and cycle time. */
 export const MAX_REVIEWS_PER_CYCLE = 3;
 const MAX_DRAFT_CHARS = 6_000;
-const MAX_OUTPUT_TOKENS = 300;
+/** Room for the reviewer model's reasoning, which counts as output, before the short JSON verdict. */
+const MAX_OUTPUT_TOKENS = 1_000;
 
 export interface ReviewerDeps extends SettleDeps {
   readonly complete: Completer;
