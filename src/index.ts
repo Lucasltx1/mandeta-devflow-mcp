@@ -104,6 +104,6 @@ export default {
 
   /** Cron Trigger (wrangler.jsonc `triggers.crons`): the 24/7 super-ai cycle. */
   async scheduled(controller, env, ctx): Promise<void> {
-    ctx.waitUntil(handleScheduled(controller.cron, { env, proposeSkill: githubSkillProposer(env) }).then(() => undefined));
+    ctx.waitUntil(handleScheduled(controller.cron, { env, proposeSkill: githubSkillProposer(env), healthGitHub: () => new GitHubClient(env) }).then(() => undefined));
   },
 } satisfies ExportedHandler<AppEnv>;
