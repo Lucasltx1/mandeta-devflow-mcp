@@ -11,6 +11,7 @@
  */
 import { logger } from "../logger";
 import { agentId } from "./errors";
+import { NO_WORK_TIME, workTimes, type FamilyWorkTime } from "./latency";
 import { ensureAgentProfiles } from "./rebalancer";
 import { agentFamily, agentTier, type AgentTier } from "./tiers";
 import type { WorkflowEnv } from "./workflow";
@@ -32,6 +33,8 @@ export interface AgentStats {
   readonly avgReviewRounds: number | null;
   readonly leaseExpiredHandoffs: number;
   readonly skillsRevoked: number;
+  /** Median time from claim to delivery over the latest runs, per task weight. */
+  readonly workTime: FamilyWorkTime;
   /** Reviews since the tier was last set (all history when it never was): base of the two flags. */
   readonly reviewedSinceTierSet: number;
   readonly firstRoundSinceTierSet: number;
@@ -122,7 +125,7 @@ async function collect(env: WorkflowEnv): Promise<Map<string, Counters>> {
   return byFamily;
 }
 
-function toStats(agent: string, tier: AgentTier, c: Counters): AgentStats {
+function toStats(agent: string, tier: AgentTier, c: Counters, workTime: FamilyWorkTime): AgentStats {
   const rate = c.reviewed === 0 ? null : c.firstRound / c.reviewed;
   const enough = c.reviewedRecent >= MIN_REVIEWED_FOR_TIER_CHANGE;
   const recentRate = c.reviewedRecent === 0 ? null : c.firstRoundRecent / c.reviewedRecent;
@@ -136,6 +139,7 @@ function toStats(agent: string, tier: AgentTier, c: Counters): AgentStats {
     avgReviewRounds: c.reviewed === 0 ? null : c.rounds / c.reviewed,
     leaseExpiredHandoffs: c.leaseExpired,
     skillsRevoked: c.skillsRevoked,
+    workTime,
     reviewedSinceTierSet: c.reviewedRecent,
     firstRoundSinceTierSet: c.firstRoundRecent,
     eligibleForPromotion: enough && recentRate !== null && recentRate >= PROMOTION_MIN_RATE && tier !== "heavy",
@@ -146,9 +150,9 @@ function toStats(agent: string, tier: AgentTier, c: Counters): AgentStats {
 /** Metrics for every known family, or for one agent's family (zeros when it has no history). */
 export async function agentStats(env: WorkflowEnv, input: { agent?: unknown } = {}): Promise<AgentStats[]> {
   const only = input.agent === undefined || input.agent === null ? null : agentFamily(agentId(input.agent));
-  const counters = await collect(env);
-  const families = only === null ? [...counters.keys()].sort() : [only];
-  return Promise.all(families.map(async (f) => toStats(f, await agentTier(env, f), counters.get(f) ?? zero())));
+  const [counters, times] = await Promise.all([collect(env), workTimes(env.DB)]);
+  const families = only === null ? [...new Set([...counters.keys(), ...times.keys()])].sort() : [only];
+  return Promise.all(families.map(async (f) => toStats(f, await agentTier(env, f), counters.get(f) ?? zero(), times.get(f) ?? NO_WORK_TIME)));
 }
 
 /**

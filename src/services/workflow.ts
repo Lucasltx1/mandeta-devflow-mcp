@@ -31,6 +31,7 @@ import {
   stringArray,
   withoutCredential,
 } from "./errors";
+import { recordRunStatement } from "./latency";
 import { latestCheckpoint, saveCheckpoint, validateCheckpoint, type StoredCheckpoint } from "./checkpoints";
 import { listOperatorActions, type OperatorAction } from "./operator-actions";
 import { TASK_WEIGHTS, agentFamily, agentTier, assertCanTake, canTake, type TaskWeight } from "./tiers";
@@ -666,13 +667,15 @@ export async function completeTask(
   // while its pull request was being checked does not finish the task.
   const now = Date.now();
   const leaseClause = options.requireLiveLease === true ? " AND lease_expires_at IS NOT NULL AND lease_expires_at > ?5" : "";
-  const [updated, resumed] = await env.DB.batch<{ id: number }>([
+  const resumesParent = status === "COMPLETE" && task.parentTaskId !== null;
+  const [updated, ...followUps] = await env.DB.batch<{ id: number }>([
     env.DB.prepare(
       `UPDATE tasks SET status = ?1, report = ?2, pr_url = COALESCE(?3, pr_url), branch_name = COALESCE(?4, branch_name),
                         updated_at = ?5, implemented_by = ?7, claimed_by = NULL, lease_expires_at = NULL
         WHERE id = ?6 AND status = 'IN_PROGRESS' AND claimed_by = ?7${leaseClause} RETURNING id`,
     ).bind(status, report, prUrl, branch, now, task.id, agent),
-    ...(status === "COMPLETE" && task.parentTaskId !== null ? [resumeParentStatement(env, task.parentTaskId, now)] : []),
+    ...(status === "BLOCKED" ? [] : [recordRunStatement(env.DB, task.id, agent, now)]),
+    ...(resumesParent ? [resumeParentStatement(env, task.parentTaskId, now)] : []),
   ]);
   if ((updated?.results.length ?? 0) === 0) {
     const current = await getTaskById(env, task.id);
@@ -689,7 +692,7 @@ export async function completeTask(
     log.warn("task.release_after_complete_failed", { taskId: task.id, error });
   }
   log.info("task.completed", { taskId: task.id, agent, status, ...(status === requested ? {} : { requested }) });
-  if ((resumed?.results.length ?? 0) > 0) log.info("task.parent_resumed", { parentId: task.parentTaskId });
+  if (resumesParent && (followUps.at(-1)?.results.length ?? 0) > 0) log.info("task.parent_resumed", { parentId: task.parentTaskId });
   return getTaskById(env, task.id);
 }
 
