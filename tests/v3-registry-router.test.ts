@@ -356,6 +356,26 @@ describe("registering an agent with its components", () => {
     expect(await counts()).toEqual(before);
   });
 
+  it("creates nothing when the profile itself is refused", async () => {
+    const { profile } = await seedRegistry();
+    await registerAgentWithComponents(env, profile("known"));
+    const before = await counts();
+    const fresh = uniqueSlug("orphan");
+    const components = { runtimeId: fresh, workerId: fresh, providerId: fresh, modelId: fresh };
+    const refusals: [AgentProfile, number | undefined, string][] = [
+      [profile("writer", { ...components, displayName: `ghp_${"a1B2".repeat(9)}` }), undefined, "invalid_input"],
+      [profile("writer", { ...components, capabilities: ["review"] }), undefined, "forbidden"],
+      [profile("writer", components), 1, "not_found"],
+      [profile("known", components), undefined, "conflict"],
+      [profile("known", components), 7, "conflict"],
+      [profile("known", components), 0, "invalid_input"],
+    ];
+    for (const [input, expectedRevision, code] of refusals) {
+      await expect(registerAgentWithComponents(env, input, expectedRevision === undefined ? {} : { expectedRevision })).rejects.toEqual(withCode(code));
+    }
+    expect(await counts()).toEqual(before);
+  });
+
   it("updates only with the current revision, and can disable the agent", async () => {
     const { slug, profile } = await seedRegistry();
     await registerAgentWithComponents(env, profile("writer"));

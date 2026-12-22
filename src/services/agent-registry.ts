@@ -197,15 +197,23 @@ export async function registerAgentProfile(
   options: { readonly expectedRevision?: number } = {},
 ): Promise<RegisteredAgentProfile> {
   const profile = parse(AgentProfileSchema, input, "agent profile");
-  withoutCredential(profile.displayName, "displayName");
-  // The contract allows repeats; the registry stores each capability once, sorted.
-  const capabilities = [...new Set(profile.capabilities)].sort();
   const { expectedRevision } = options;
+  checkProfileInput(profile, expectedRevision);
+  const write = checkProfileWrite(profile, await checkReferences(env, profile), expectedRevision);
+  return expectedRevision === undefined ? insertProfile(env, write) : updateProfile(env, write, expectedRevision);
+}
+
+function checkProfileInput(profile: AgentProfile, expectedRevision: number | undefined): void {
+  withoutCredential(profile.displayName, "displayName");
   if (expectedRevision !== undefined && (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1)) {
     throw invalid("expectedRevision must be a positive integer");
   }
+}
 
-  const current = await checkReferences(env, profile);
+/** Refuses a write that the stored profile (null when new) does not allow. */
+function checkProfileWrite(profile: AgentProfile, current: ProfileRow | null, expectedRevision: number | undefined): ProfileWrite {
+  // The contract allows repeats; the registry stores each capability once, sorted.
+  const capabilities = [...new Set(profile.capabilities)].sort();
   const needsHeavy = profile.enabled ? heavyCapabilities(capabilities) : [];
   const trust = current?.trust_level ?? "probation";
   if (needsHeavy.length > 0 && trust !== "heavy") {
@@ -214,17 +222,20 @@ export async function registerAgentProfile(
     });
   }
 
-  const write: ProfileWrite = { profile, capabilities, what: `agent '${profile.agentId}' in project '${profile.projectId}'` };
+  const write: ProfileWrite = {
+    profile, capabilities, needsHeavy: needsHeavy.length > 0, what: `agent '${profile.agentId}' in project '${profile.projectId}'`,
+  };
   if (current === null) {
     if (expectedRevision !== undefined) throw new ServiceError("not_found", `${write.what} is not registered`);
-    return insertProfile(env, write);
+    return write;
   }
   if (expectedRevision === undefined) {
     throw new ServiceError("conflict", `${write.what} is already registered; send expectedRevision ${current.revision} to update it`, {
       revision: current.revision,
     });
   }
-  return updateProfile(env, write, expectedRevision, needsHeavy.length > 0);
+  if (current.revision !== expectedRevision) throw staleRevision(write, expectedRevision);
+  return write;
 }
 
 /**
@@ -237,16 +248,21 @@ export async function registerAgentWithComponents(
   input: AgentProfile,
   options: { readonly expectedRevision?: number } = {},
 ): Promise<RegisteredAgentProfile> {
-  const { providerId, modelId, runtimeId, workerId } = parse(AgentProfileSchema, input, "agent profile");
+  const profile = parse(AgentProfileSchema, input, "agent profile");
+  const { providerId, modelId, runtimeId, workerId } = profile;
+  checkProfileInput(profile, options.expectedRevision);
   for (const [field, value] of Object.entries({ providerId, modelId, runtimeId, workerId })) withoutCredential(value, field);
 
   // Checked before creating anything: nothing removes a component created for a refused profile.
-  const [worker, model] = await Promise.all([
+  const [current, worker, model] = await Promise.all([
+    env.DB.prepare(`SELECT ${PROFILE_COLUMNS} FROM v3_agent_profiles WHERE project_slug = ?1 AND agent_id = ?2`)
+      .bind(profile.projectId, profile.agentId).first<ProfileRow>(),
     env.DB.prepare("SELECT runtime_id FROM v3_workers WHERE worker_id = ?1").bind(workerId).first<{ runtime_id: string }>(),
     env.DB.prepare("SELECT provider_id FROM v3_models WHERE model_id = ?1").bind(modelId).first<{ provider_id: string }>(),
   ]);
   if (worker !== null && worker.runtime_id !== runtimeId) throw invalid(`worker '${workerId}' belongs to runtime '${worker.runtime_id}', not '${runtimeId}'`);
   if (model !== null && model.provider_id !== providerId) throw invalid(`model '${modelId}' belongs to provider '${model.provider_id}', not '${providerId}'`);
+  checkProfileWrite(profile, current, options.expectedRevision);
 
   await env.DB.batch([
     env.DB.prepare("INSERT INTO v3_providers (provider_id, display_name) VALUES (?1, ?1) ON CONFLICT DO NOTHING").bind(providerId),
@@ -254,14 +270,18 @@ export async function registerAgentWithComponents(
     env.DB.prepare("INSERT INTO v3_runtimes (runtime_id, display_name) VALUES (?1, ?1) ON CONFLICT DO NOTHING").bind(runtimeId),
     env.DB.prepare("INSERT INTO v3_workers (worker_id, runtime_id, display_name) VALUES (?1, ?2, ?1) ON CONFLICT DO NOTHING").bind(workerId, runtimeId),
   ]);
-  return registerAgentProfile(env, input, options);
+  return registerAgentProfile(env, profile, options);
 }
 
 interface ProfileWrite {
   readonly profile: AgentProfile;
   readonly capabilities: readonly string[];
+  readonly needsHeavy: boolean;
   readonly what: string;
 }
+
+const staleRevision = (write: ProfileWrite, expectedRevision: number): ServiceError =>
+  new ServiceError("conflict", `${write.what} changed since revision ${expectedRevision}; read it and retry`);
 
 function profileValues({ profile, capabilities }: ProfileWrite) {
   return [
@@ -294,7 +314,7 @@ async function insertProfile(env: RegistryEnv, write: ProfileWrite): Promise<Reg
 }
 
 /** The trust condition is repeated in SQL so a concurrent demotion cannot slip in between check and write. */
-async function updateProfile(env: RegistryEnv, write: ProfileWrite, expectedRevision: number, needsHeavy: boolean): Promise<RegisteredAgentProfile> {
+async function updateProfile(env: RegistryEnv, write: ProfileWrite, expectedRevision: number): Promise<RegisteredAgentProfile> {
   const row = await guarded(
     () =>
       env.DB.prepare(
@@ -304,11 +324,11 @@ async function updateProfile(env: RegistryEnv, write: ProfileWrite, expectedRevi
          WHERE project_slug = ?1 AND agent_id = ?2 AND revision = ?11 AND (?12 = 0 OR trust_level = 'heavy')
          RETURNING ${PROFILE_COLUMNS}`,
       )
-        .bind(...profileValues(write), expectedRevision, needsHeavy ? 1 : 0)
+        .bind(...profileValues(write), expectedRevision, write.needsHeavy ? 1 : 0)
         .first<ProfileRow>(),
     write.what,
   );
-  if (row === null) throw new ServiceError("conflict", `${write.what} changed since revision ${expectedRevision}; read it and retry`);
+  if (row === null) throw staleRevision(write, expectedRevision);
   return toProfile(row);
 }
 
