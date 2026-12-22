@@ -138,7 +138,7 @@ sequenceDiagram
 
 - `start`: `requestId` e `runId` são únicos por projeto. Mesmo `requestId` com o mesmo conteúdo devolve o run existente; com conteúdo diferente, ou `runId` já usado por outro pedido, responde `conflict`.
 - `runId` aceita até 64 caracteres, para caber nos IDs derivados.
-- `resume` e `checkpoint` usam `requestId` derivado de `runId` e da etapa. Quem garante a execução única é a posse da etapa no D1.
+- `resume` usa `requestId` derivado de `runId` e da etapa; `checkpoint`, que ainda não conhece a etapa, só de `runId`. Quem garante a execução única é a posse da etapa no D1.
 - `cancel` repetido devolve o estado atual.
 
 ## Cancelamento e kill switch

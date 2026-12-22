@@ -88,6 +88,7 @@ Com um valor inválido, ele não sobe.
   rede, timeout, `429` e `5xx` têm 3 tentativas (espera de 2 s e 8 s). Sem avanço, espera 15 s, até 12 vezes.
 - **Resultado da entrega:** fica no log e em `outcome` na thread `projectId:runId`: `finished`, `not_active` (run já
   encerrado ou inexistente), `no_progress`, `worker_unavailable`, `worker_rejected` ou `worker_invalid_response`.
+  Se a entrega passar de 10 minutos ou o banco falhar, `outcome` fica vazio e o motivo aparece só no log, como erro.
 - **Retenção:** uma entrega dura minutos e a poda só alcança threads paradas há pelo menos um dia, então nunca apaga o
   histórico de um run em andamento.
 
