@@ -1,5 +1,8 @@
 import asyncio
 import json
+import subprocess
+import sys
+from pathlib import Path
 
 import httpx
 import pytest
@@ -88,12 +91,44 @@ def test_a_restart_at_any_call_resumes_without_generating_again(fake, waits, cal
         await fake.hanging.wait()
         await dying.close()
         assert dying._active == {}
+        step, before = fake.step, len(fake.calls)
         state = await deliver(fake, saver if keeps_checkpoints else InMemorySaver())
         assert state["outcome"] in ("finished", "not_active")
+        # It asks first, then goes on from the Worker's step: nothing already finished is asked for again.
+        steps = ["admitted", "generated", "closing"]
+        resumed = [checkpoint for operation, checkpoint in fake.calls[before:] if operation == "resume"]
+        assert fake.calls[before] == ("checkpoint", None)
+        assert resumed == ([] if state["outcome"] == "not_active" else steps[steps.index(step):])
 
     run(scenario)
     assert fake.finished
     assert fake.generations == 1
+
+
+def test_a_step_still_held_by_a_dead_caller_is_waited_for(fake, waits) -> None:
+    async def scenario() -> None:
+        fake.held_calls = 3
+        assert (await deliver(fake))["outcome"] == "finished"
+
+    run(scenario)
+    assert waits == [WAIT_SECONDS] * 3
+    assert [call for call in fake.calls if call[0] == "resume"] == [("resume", "admitted")] * 4 + FULL_RUN[3::2]
+
+
+def test_every_outcome_is_visible_in_production() -> None:
+    """In a fresh process with Uvicorn's logging, because pytest captures what production would drop."""
+    script = """
+import logging, logging.config
+from uvicorn.config import LOGGING_CONFIG
+logging.config.dictConfig(LOGGING_CONFIG)
+from app.main import configure_logging
+configure_logging()
+configure_logging()
+logging.getLogger("app.deliveries").info("delivery ended")
+logging.getLogger("httpx").info("library detail")
+"""
+    result = subprocess.run([sys.executable, "-c", script], cwd=Path(main.__file__).parent.parent, capture_output=True, text=True, timeout=60)
+    assert result.stderr.splitlines() == ["INFO: app.deliveries: delivery ended"]
 
 
 def test_a_repeated_request_does_not_start_a_second_delivery(fake, waits) -> None:

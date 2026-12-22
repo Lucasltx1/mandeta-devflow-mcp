@@ -37,6 +37,16 @@ WHERE n.nspname = 'orchestrator_checkpoints' AND c.relkind IN ('r', 'm', 'S')
 """
 
 
+def configure_logging() -> None:
+    """Show this service's INFO lines. Uvicorn only configures its own loggers, and Python drops the rest below WARNING."""
+    service = logging.getLogger(__package__)
+    service.setLevel(logging.INFO)
+    if not service.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("%(levelname)s: %(name)s: %(message)s"))
+        service.addHandler(handler)
+
+
 def selector_loop_factory(*, use_subprocess: bool = False) -> Callable[[], AbstractEventLoop]:
     """Provide a Uvicorn loop compatible with psycopg on Windows."""
     return SelectorEventLoop
@@ -71,6 +81,7 @@ async def setup_checkpoints(pool: AsyncConnectionPool) -> None:
 
 @asynccontextmanager
 async def lifespan(service: FastAPI) -> AsyncIterator[None]:
+    configure_logging()
     auth_token = load_auth_token()
     worker = load_worker_config(auth_token)
     retention = load_retention()

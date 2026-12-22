@@ -21,6 +21,8 @@ class FakeWorker:
         # Answers given instead of the real one, in order. An exception is raised.
         self.failures: list[httpx.Response | Exception] = []
         self.stuck = False
+        # Calls that answer "running" because a dead caller's step still holds the run.
+        self.held_calls = 0
         # Stops forever at this call, before or after acting on it, as if the caller died there.
         self.hang_at: tuple[int, str] | None = None
         self.hanging = Event()
@@ -58,6 +60,9 @@ class FakeWorker:
 
     def advance(self, checkpoint: str) -> str:
         if self.stuck:
+            return "running"
+        if self.held_calls > 0:
+            self.held_calls -= 1
             return "running"
         if checkpoint != self.step:
             return "checkpointed"
