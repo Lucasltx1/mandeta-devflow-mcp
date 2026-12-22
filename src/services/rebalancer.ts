@@ -128,11 +128,11 @@ export interface RebalancePlan {
 /** Top-level agent of a subagent id (`claude:tests` → `claude`). */
 const rootAgent = (id: string): string => id.split(/[:.]/)[0] ?? id;
 
-/** Open-task count per root agent (non-COMPLETE tasks). */
+/** Tasks each root agent still has to work on. In REVIEW the next step is the reviewer's, so it is not load. */
 export function agentLoad(tasks: readonly Task[], profiles: readonly AgentProfile[]): Map<string, number> {
   const load = new Map<string, number>(profiles.map((p) => [p.agentId, 0]));
   for (const t of tasks) {
-    if (t.assignee !== null && t.status !== "COMPLETE") load.set(rootAgent(t.assignee), (load.get(rootAgent(t.assignee)) ?? 0) + 1);
+    if (t.assignee !== null && t.status !== "COMPLETE" && t.status !== "REVIEW") load.set(rootAgent(t.assignee), (load.get(rootAgent(t.assignee)) ?? 0) + 1);
   }
   return load;
 }
