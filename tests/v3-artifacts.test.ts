@@ -536,6 +536,32 @@ describe("V3 artifact deletion", () => {
     expect(await bytesInR2(target)).toBe(0);
   });
 
+  // Codex round 5.
+  it.each(["delete", "deleteRun"] as const)("reports that %s took effect when D1 fails right after it", async (operation) => {
+    const target = { ...scope, runId: `d1-failure-${operation}` };
+    const before = await accountedBytes();
+    await store.put(target, "result", mediaType, new Uint8Array(9));
+    let statements = 0;
+    const db = new Proxy(env.DB, {
+      get(source, property) {
+        if (property !== "prepare") return Reflect.get(source, property) as unknown;
+        return (query: string) => {
+          statements += 1;
+          return source.prepare(statements === 2 ? "SELECT * FROM missing_table WHERE ?1 = ?2 OR ?3" : query);
+        };
+      },
+    });
+    const flaky = createArtifactStore(env.V3_ARTIFACTS, db);
+
+    const removal = operation === "delete" ? flaky.delete(target, "result") : flaky.deleteRun(target);
+    await expect(removal).rejects.toMatchObject(reason("release_unconfirmed"));
+    await expect(store.get(target, "result")).resolves.toBeNull();
+    await store.put({ ...target }, "other", mediaType, body);
+    await expect(store.release(target)).resolves.toEqual({ releasedBytes: 9, more: false });
+    expect(await text(target, "other")).toBe("hello");
+    expect(await accountedBytes()).toBe(before + 5);
+  });
+
   it("keeps a replaced version charged until its removal succeeds", async () => {
     const target = { ...scope, runId: "replace-cleanup" };
     const before = await accountedBytes();

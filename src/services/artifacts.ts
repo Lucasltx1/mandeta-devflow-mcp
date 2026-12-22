@@ -135,8 +135,8 @@ async function retiredVersions(db: D1Database, runKey: string, artifactId: strin
 
 /** Frees up to PURGE_BATCH retired versions of one artifact, or of a whole run. Never touches live ones. */
 async function release(bucket: ArtifactBucket, db: D1Database, runKey: string, artifactId: string | null): Promise<ReleaseResult> {
-  const rows = await retiredVersions(db, runKey, artifactId, PURGE_BATCH + 1);
   try {
+    const rows = await retiredVersions(db, runKey, artifactId, PURGE_BATCH + 1);
     const { bytes } = await purge(bucket, db, rows.slice(0, PURGE_BATCH));
     return { releasedBytes: bytes, more: rows.length > PURGE_BATCH };
   } catch {
@@ -282,7 +282,8 @@ export function createArtifactStore(bucket: ArtifactBucket, db: D1Database, opti
     /**
      * Removes one artifact, including writes still in progress, and releases its bytes. If `more` is
      * true, or on release_unconfirmed, it is already gone for readers: call `release` to free the
-     * rest. Repeating the delete would also remove whatever was written since.
+     * rest. Repeating the delete would also remove whatever was written since, so after any other
+     * error, whose outcome is unknown, read the artifact first.
      */
     async delete(scope: ArtifactScope, artifactId: string): Promise<ReleaseResult & { artifactId: string }> {
       const ref = refOf(scope, artifactId);
