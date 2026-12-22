@@ -10,8 +10,11 @@ RUN python -m pip install --no-cache-dir --only-binary=:all: --require-hashes -r
     && python -m pip check
 
 COPY app/auth.py ./app/auth.py
+COPY app/contract.py ./app/contract.py
+COPY app/deliveries.py ./app/deliveries.py
 COPY app/main.py ./app/main.py
 COPY app/retention.py ./app/retention.py
+COPY app/worker_client.py ./app/worker_client.py
 COPY app/graphs/dev_graph.py ./app/graphs/dev_graph.py
 
 USER 10001:10001

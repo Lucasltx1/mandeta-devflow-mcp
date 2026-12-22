@@ -18,8 +18,10 @@ from psycopg.rows import dict_row
 from psycopg.sql import SQL, Identifier
 
 from app import main, retention
+from app.graphs.dev_graph import new_delivery
 from app.main import app, configure_connection, selector_loop_factory
 from app.retention import first_checkpoint_id_at, load_retention, prune_idle_threads
+from fake_worker import ORIGIN, TOKEN, FakeWorker
 from test_auth import bearer, request
 
 WEEK = timedelta(days=7)
@@ -277,6 +279,9 @@ def test_service_sweeps_at_startup_without_delaying_requests(
 ) -> None:
     monkeypatch.setenv("ORCHESTRATOR_DATABASE_URL", database.dsn)
     monkeypatch.setenv("ORCHESTRATOR_CHECKPOINT_RETENTION_DAYS", "3")
+    monkeypatch.setenv("V3_WORKER_URL", ORIGIN)
+    monkeypatch.setenv("V3_ORCHESTRATOR_TOKEN", TOKEN)
+    monkeypatch.setattr(main, "open_http_client", FakeWorker().client)
     started = asyncio.Event()
     received = []
     cancelled = []
@@ -299,10 +304,8 @@ def test_service_sweeps_at_startup_without_delaying_requests(
             status, _, body = await request(app, "/status", [bearer(auth_token)])
             assert status == 200
             assert json.loads(body)["retention"] == {"days": 3, "last_sweep": None}
-            graph = app.state.dev_graph
-            assert await graph.ainvoke({"task_id": "task-4"}, thread("busy")) == {
-                "task_id": "task-4", "status": "initialized",
-            }
+            result = await app.state.deliveries.graph.ainvoke(new_delivery("demo", "run-4"), thread("busy"))
+            assert result["run_state"] == "succeeded"
         # Checked here because asyncio.run would cancel a leftover task anyway.
         assert cancelled == [True]
 

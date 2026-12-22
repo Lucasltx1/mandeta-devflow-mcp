@@ -234,6 +234,13 @@ As páginas consultadas do Render não informam um tempo máximo de resposta HTT
 - **Texto vazio** conta como falha de geração.
 - **Ainda não conferido:** CPU por etapa, resposta real do modelo pelo binding e o tempo para acordar o Render. Dependem do primeiro run em produção.
 
+## Decisões da implementação no orchestrator (tarefa 8)
+
+- **Reinício:** o serviço não procura runs interrompidos ao subir. Ele espera a próxima entrega do Worker, que é quem sabe o que ainda está ativo.
+- **Repetição na mesma instância:** a segunda entrega responde `202` com `running` e não abre outra execução.
+- **Entregas simultâneas:** até 10 por instância, o mesmo número de runs por dia. Acima disso, `503`, e o cron tenta de novo.
+- **Configuração ausente** desliga só a rota de runs; `/health` e `/status` continuam funcionando.
+
 ## Alternativas rejeitadas
 
 - **O Worker conduzir tudo pelo cron.** Dispensaria o orchestrator, mas contraria o ADR-001, não prova a integração e avança só a cada 30 minutos.

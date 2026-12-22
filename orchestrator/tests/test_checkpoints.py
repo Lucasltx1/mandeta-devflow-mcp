@@ -9,7 +9,10 @@ from psycopg.rows import dict_row
 from psycopg.sql import SQL, Identifier
 from psycopg_pool import AsyncConnectionPool
 
+from app import main
+from app.graphs.dev_graph import new_delivery
 from app.main import app, configure_connection, selector_loop_factory, setup_checkpoints
+from fake_worker import ORIGIN, TOKEN, FakeWorker
 
 
 async def start() -> None:
@@ -79,25 +82,31 @@ def test_concurrent_startup_on_fresh_database(postgres_dsn: str) -> None:
 
 def test_checkpoint_survives_service_restart(monkeypatch: pytest.MonkeyPatch, postgres_dsn: str) -> None:
     monkeypatch.setenv("ORCHESTRATOR_DATABASE_URL", postgres_dsn)
+    monkeypatch.setenv("V3_WORKER_URL", ORIGIN)
+    monkeypatch.setenv("V3_ORCHESTRATOR_TOKEN", TOKEN)
+    monkeypatch.setattr(main, "open_http_client", FakeWorker().client)
     config = {"configurable": {"thread_id": "checkpoint-restart-test"}}
-    expected = {"task_id": "task-5", "status": "initialized"}
+    expected = {
+        "project_id": "demo", "run_id": "run-5", "checkpoint": "closing", "resumed": "closing",
+        "run_state": "succeeded", "waits": 0, "outcome": "finished",
+    }
 
     async def write_checkpoint():
         async with app.router.lifespan_context(app):
-            graph = app.state.dev_graph
-            assert await graph.ainvoke({"task_id": "task-5"}, config) == expected
+            graph = app.state.deliveries.graph
+            assert await graph.ainvoke(new_delivery("demo", "run-5"), config) == expected
             return graph.checkpointer.conn
 
     async def read_checkpoint():
         async with app.router.lifespan_context(app):
-            graph = app.state.dev_graph
+            graph = app.state.deliveries.graph
             assert graph.checkpointer.conn is not first_pool
             assert (await graph.aget_state(config)).values == expected
             return graph.checkpointer.conn
 
     first_pool = asyncio.run(write_checkpoint(), loop_factory=selector_loop_factory())
     assert first_pool.closed
-    assert not hasattr(app.state, "dev_graph")
+    assert not hasattr(app.state, "deliveries")
     assert asyncio.run(read_checkpoint(), loop_factory=selector_loop_factory()).closed
     with connect(postgres_dsn) as connection:
         tables = connection.execute(

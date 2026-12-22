@@ -311,7 +311,7 @@ O operador faz tudo isso pela ferramenta MCP `manage_artifacts` (`delete_artifac
 
 ### Ativar os runs V3
 
-O fluxo nasce desligado e só funciona depois que o orchestrator também tiver a rota `POST /v3/runs/start` ([ADR-006](docs/adr/ADR-006-first-v3-run.md)). Para ativar:
+O fluxo nasce desligado ([ADR-006](docs/adr/ADR-006-first-v3-run.md)). O Worker cria e executa cada run; o orchestrator decide quando avançar ([detalhes](orchestrator/README.md#runs-v3)). Para ativar:
 
 1. O `ORCHESTRATOR_URL` já está em `wrangler.jsonc`. No Worker, grave dois segredos diferentes entre si e de todos os outros tokens, com 32 caracteres ou mais: `npx wrangler secret put ORCHESTRATOR_AUTH_TOKEN` (o mesmo valor do Render; também liga a verificação diária do orchestrator) e `npx wrangler secret put V3_ORCHESTRATOR_TOKEN` (grave o mesmo valor no Render).
 2. Por PR, defina `"V3_RUNS_ENABLED": "true"` em `vars` do `wrangler.jsonc`.
