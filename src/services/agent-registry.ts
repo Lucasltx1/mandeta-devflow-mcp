@@ -227,6 +227,36 @@ export async function registerAgentProfile(
   return updateProfile(env, write, expectedRevision, needsHeavy.length > 0);
 }
 
+/**
+ * Registers or updates a profile together with whatever it runs on. A provider, model, runtime or
+ * worker that is missing is created, named by its ID. One that exists is left as it is: other
+ * projects may use it, so this never renames or re-enables it. The caller checks that the project exists.
+ */
+export async function registerAgentWithComponents(
+  env: RegistryEnv,
+  input: AgentProfile,
+  options: { readonly expectedRevision?: number } = {},
+): Promise<RegisteredAgentProfile> {
+  const { providerId, modelId, runtimeId, workerId } = parse(AgentProfileSchema, input, "agent profile");
+  for (const [field, value] of Object.entries({ providerId, modelId, runtimeId, workerId })) withoutCredential(value, field);
+
+  // Checked before creating anything: nothing removes a component created for a refused profile.
+  const [worker, model] = await Promise.all([
+    env.DB.prepare("SELECT runtime_id FROM v3_workers WHERE worker_id = ?1").bind(workerId).first<{ runtime_id: string }>(),
+    env.DB.prepare("SELECT provider_id FROM v3_models WHERE model_id = ?1").bind(modelId).first<{ provider_id: string }>(),
+  ]);
+  if (worker !== null && worker.runtime_id !== runtimeId) throw invalid(`worker '${workerId}' belongs to runtime '${worker.runtime_id}', not '${runtimeId}'`);
+  if (model !== null && model.provider_id !== providerId) throw invalid(`model '${modelId}' belongs to provider '${model.provider_id}', not '${providerId}'`);
+
+  await env.DB.batch([
+    env.DB.prepare("INSERT INTO v3_providers (provider_id, display_name) VALUES (?1, ?1) ON CONFLICT DO NOTHING").bind(providerId),
+    env.DB.prepare("INSERT INTO v3_models (model_id, provider_id, display_name) VALUES (?1, ?2, ?1) ON CONFLICT DO NOTHING").bind(modelId, providerId),
+    env.DB.prepare("INSERT INTO v3_runtimes (runtime_id, display_name) VALUES (?1, ?1) ON CONFLICT DO NOTHING").bind(runtimeId),
+    env.DB.prepare("INSERT INTO v3_workers (worker_id, runtime_id, display_name) VALUES (?1, ?2, ?1) ON CONFLICT DO NOTHING").bind(workerId, runtimeId),
+  ]);
+  return registerAgentProfile(env, input, options);
+}
+
 interface ProfileWrite {
   readonly profile: AgentProfile;
   readonly capabilities: readonly string[];

@@ -19,7 +19,7 @@ import { GOLDEN_QUERIES_PATH, vectorEval } from "../indexing/eval";
 import { getIndexStatus, SearchInputError, semanticSearch } from "../indexing/search";
 import { parseTargetName } from "../indexing/targets";
 import { logger } from "../logger";
-import { MAX_DISCOVERY_LIMIT, TRUST_LEVELS } from "../services/agent-registry";
+import { MAX_DISCOVERY_LIMIT, registerAgentWithComponents, TRUST_LEVELS } from "../services/agent-registry";
 import { remainingBudget } from "../services/run-budget";
 import { deliverRun, deliveryTarget, START_DELIVERY_TIMEOUT_MS } from "../services/run-delivery";
 import { cancelRun, RUN_CAPABILITY, runStatus, startRun } from "../services/runs";
@@ -801,6 +801,24 @@ export function buildMcpServer({ env, coord, readOnly, waitUntil, agent: boundAg
     (a) => run(async () => {
       const { slug: projectId } = await workflow.getProject(env, a.project_slug);
       return manageArtifacts(createArtifactStore(env.V3_ARTIFACTS, env.DB), { version: CONTRACT_VERSION, projectId, runId: a.run_id }, a);
+    }),
+  );
+  tools.registerTool(
+    "register_v3_agent",
+    {
+      description: "Operador: registra ou atualiza um agente V3 de um projeto (o que start_run e route_agent usam). Cria o provedor, o modelo, o runtime e o worker que faltarem; os que já existem não mudam. Para o fluxo de geração de texto: capabilities ['text-generation'], providerId 'workers-ai', modelId 'granite-4.0-h-micro'. Um agente novo começa em probation. Atualizar substitui todos os campos e exige expected_revision; sem ele, a recusa informa a revisão atual. Para desativar, envie enabled=false.",
+      inputSchema: AgentProfileSchema.omit({ version: true, projectId: true }).extend({
+        project_slug: project,
+        expected_revision: z.number().int().min(1).optional().describe("Revisão atual do agente; só para atualizar"),
+      }),
+      annotations: WRITE,
+    },
+    ({ project_slug, expected_revision: expectedRevision, ...profile }) => run(async () => {
+      const { slug: projectId } = await workflow.getProject(env, project_slug);
+      const options = expectedRevision === undefined ? {} : { expectedRevision };
+      const saved = await registerAgentWithComponents(env, { ...profile, version: CONTRACT_VERSION, projectId }, options);
+      log.info("mcp.v3_agent_registered", { projectId, agentId: saved.profile.agentId, enabled: saved.profile.enabled, revision: saved.revision });
+      return saved;
     }),
   );
   tools.registerTool(

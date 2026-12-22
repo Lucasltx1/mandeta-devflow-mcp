@@ -573,6 +573,29 @@ describe("credentials", () => {
     }
   });
 
+  it("starts a run with an agent registered through register_v3_agent", async () => {
+    const outbound = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(null, { status: 503 }));
+    try {
+      await env.DB.prepare("DELETE FROM v3_agent_profiles WHERE project_slug = ?1").bind(project).run();
+      const e = mcpEnv();
+      expect(await tool(e, CLAUDE, "start_run", args())).toMatch(/^(conflict|not_found):/);
+      const agent = {
+        project_slug: project, agentId: "writer", displayName: "Writer", capabilities: ["text-generation"],
+        runtimeId: infra, workerId: infra, providerId: "workers-ai", modelId: MODEL, enabled: true,
+      };
+      expect(await tool(e, READER, "register_v3_agent", agent)).toMatch(/not found/);
+      expect(await tool(e, testSecrets.MCP_AUTH_TOKEN, "register_v3_agent", { ...agent, project_slug: "missing-project", runtimeId: "orphan-rt", workerId: "orphan-w" })).toMatch(/^not_found:/);
+      expect(await env.DB.prepare("SELECT 1 FROM v3_runtimes WHERE runtime_id = 'orphan-rt'").first()).toBeNull();
+      expect(JSON.parse(await tool(e, testSecrets.MCP_AUTH_TOKEN, "register_v3_agent", agent))).toMatchObject({ revision: 1, trustLevel: "probation" });
+      expect(await tool(e, testSecrets.MCP_AUTH_TOKEN, "register_v3_agent", agent)).toMatch(/^conflict:.*expectedRevision 1/);
+      expect(JSON.parse(await tool(e, CLAUDE, "start_run", args()))).toMatchObject({ runId: "run-1", state: "queued" });
+      const disabled = { ...agent, enabled: false, expected_revision: 1 };
+      expect(JSON.parse(await tool(e, testSecrets.MCP_AUTH_TOKEN, "register_v3_agent", disabled))).toMatchObject({ profile: { enabled: false }, revision: 2 });
+    } finally {
+      outbound.mockRestore();
+    }
+  });
+
   it("limits agents to their grant and hides the tools from the read-only credential", async () => {
     const e = mcpEnv();
     await startRun(e, input(), { context: context(), startedBy: null });

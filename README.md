@@ -315,7 +315,7 @@ O fluxo nasce desligado e só funciona depois que o orchestrator também tiver a
 
 1. O `ORCHESTRATOR_URL` já está em `wrangler.jsonc`. No Worker, grave dois segredos diferentes entre si e de todos os outros tokens, com 32 caracteres ou mais: `npx wrangler secret put ORCHESTRATOR_AUTH_TOKEN` (o mesmo valor do Render; também liga a verificação diária do orchestrator) e `npx wrangler secret put V3_ORCHESTRATOR_TOKEN` (grave o mesmo valor no Render).
 2. Por PR, defina `"V3_RUNS_ENABLED": "true"` em `vars` do `wrangler.jsonc`.
-3. Registre no projeto um agente com a capacidade `text-generation`, provedor `workers-ai` e modelo `granite-4.0-h-micro`, e configure o projeto em `V3_ROUTING_CONFIG` ([guia](docs/V3_ROUTING_CONFIG.md)). **Ainda não há ferramenta para esse registro**: hoje só o código o faz, em `src/services/agent-registry.ts`.
+3. Com a ferramenta de operador `register_v3_agent`, registre no projeto um agente com a capacidade `text-generation`, provedor `workers-ai` e modelo `granite-4.0-h-micro`; ela cria o runtime e o worker que você nomear. Depois configure o projeto em `V3_ROUTING_CONFIG` ([guia](docs/V3_ROUTING_CONFIG.md)), com uma estimativa para o mesmo `agentId`.
 
 Use `start_run`, `run_status` e `cancel_run`. O motivo de uma falha fica em `v3_runs.failure_code` e no log `v3.run.finished`. Para impedir novos runs, desligue `V3_RUNS_ENABLED` ou ative o kill switch do projeto; os que já começaram terminam. Para parar tudo, apague o segredo `V3_ORCHESTRATOR_TOKEN`: nenhuma etapa avança e o cron encerra os runs em até 2 horas e meia após a admissão.
 
