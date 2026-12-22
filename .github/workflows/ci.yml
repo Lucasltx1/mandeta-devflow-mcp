@@ -85,6 +85,25 @@ jobs:
           cache-dependency-path: |
             orchestrator/requirements.lock
             orchestrator/pyproject.toml
+      - name: Install uv for lock verification
+        run: |
+          # SHA-256 of the uv 0.14.0 Linux x86-64 wheel published on PyPI.
+          echo 'uv==0.14.0 --hash=sha256:db600d1278ae358b79cad74f956e1e147a9d234303dbf67c2749bb9f0446bb66' |
+            python -m pip --isolated install --index-url https://pypi.org/simple --only-binary=:all: --no-deps --require-hashes -r /dev/stdin
+      - name: Check orchestrator lockfile drift
+        shell: bash
+        run: |
+          generated_lock="$(mktemp "$RUNNER_TEMP/orchestrator-requirements.XXXXXX")"
+          # Seed uv's resolver with the existing pins and keep the manual header out of the diff.
+          tail -n +4 requirements.lock > "$generated_lock"
+          echo 'pip==26.3.1' | uv --no-config pip compile pyproject.toml - \
+            --universal --python-version 3.12 --only-binary :all: --generate-hashes \
+            --no-sources --default-index https://pypi.org/simple --no-header -o "$generated_lock" > /dev/null
+          if ! diff -u --strip-trailing-cr --label requirements.lock --label regenerated-requirements.lock \
+            <(tail -n +4 requirements.lock) "$generated_lock"; then
+            echo "::error file=orchestrator/requirements.lock::Lockfile drift detected. See orchestrator/README.md to regenerate it."
+            exit 1
+          fi
       - name: Install test and locked runtime dependencies
         run: |
           python - <<'PY' > "$RUNNER_TEMP/orchestrator-test-requirements.txt"

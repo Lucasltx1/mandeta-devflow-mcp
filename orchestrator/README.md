@@ -21,4 +21,30 @@ python -m pytest
 
 O teste de persistência usa um PostgreSQL descartável em Docker, com porta local aleatória.
 
+## Regenerar o lock de dependências
+
+Depois de alterar as dependências de execução em `pyproject.toml`, execute em Bash,
+a partir de `orchestrator/`, com `uv` 0.14.0. A cópia do lock fornece as versões
+já fixadas ao resolvedor e mantém o cabeçalho manual no arquivo final.
+
+```bash
+(
+  set -euo pipefail
+  generated_lock="$(mktemp)"
+  trap 'rm -f -- "$generated_lock"' EXIT
+  tail -n +4 requirements.lock > "$generated_lock"
+  echo 'pip==26.3.1' | uv --no-config pip compile pyproject.toml - \
+    --universal --python-version 3.12 --only-binary :all: --generate-hashes \
+    --no-sources --default-index https://pypi.org/simple --no-header -o "$generated_lock"
+  { head -n 3 requirements.lock && cat "$generated_lock"; } > "$generated_lock.with-header"
+  mv -- "$generated_lock.with-header" requirements.lock
+)
+git diff -- requirements.lock
+```
+
+O CI compara todo o corpo regenerado, incluindo hashes e comentários de origem,
+antes de instalar as dependências do orchestrator. O `uv` reaproveita os hashes
+das versões que continuam fixadas. A instalação com `pip --require-hashes`
+valida os artefatos selecionados para o ambiente.
+
 Para executar o serviço diretamente no Windows, use `python -m uvicorn app.main:app --loop app.main:selector_loop_factory` com o DSN configurado. O driver assíncrono usa um loop de seleção nessa plataforma. [Psycopg assíncrono](https://www.psycopg.org/psycopg3/docs/advanced/async.html)
