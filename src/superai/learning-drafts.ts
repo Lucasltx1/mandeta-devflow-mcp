@@ -31,7 +31,7 @@ export type DraftKind = (typeof DRAFT_KINDS)[number];
 export type DraftStatus = "pending" | "promoting" | "promoted" | "discarded";
 /** A 'promoting' claim older than this is considered abandoned and taken over. */
 export const PROMOTION_LEASE_MS = 10 * 60 * 1000;
-export const DRAFT_TARGET_PREFIX = "draft:";
+const DRAFT_TARGET_PREFIX = "draft:";
 const MAX_LIST = 100;
 
 export interface MemoryDraftPayload {
@@ -94,7 +94,7 @@ export interface DraftFeedback {
 
 /**
  * Whether the evidence kept with skill drafts may still go to a model: the repository can become
- * private after the scan, so it is asked before every such call. Not given: no restriction (the caller has no skill drafts from a scan).
+ * private after the scan, so the gateway asks it right before every such call. Not given: no restriction (the caller has no skill drafts from a scan).
  */
 export type MayShareEvidence = () => Promise<boolean>;
 
@@ -259,7 +259,8 @@ async function loadDraft(db: D1Database, id: number): Promise<LearningDraft> {
 
 /**
  * Stores a draft and opens its review loop. If the loop cannot be opened (e.g. the author is not
- * a registered family) the draft is removed, so no draft exists without a loop.
+ * a registered family) the draft is removed, so no draft exists without a loop. The loop and its
+ * link to the draft are one transaction, so no open loop exists without a draft either.
  */
 export async function holdForReview(db: D1Database, input: HoldInput, maxRounds = MAX_REVIEW_ROUNDS): Promise<{ draftId: number; loopId: number }> {
   const row = await db
@@ -281,11 +282,18 @@ export async function holdForReview(db: D1Database, input: HoldInput, maxRounds 
     .first<{ id: number }>();
   if (row === null) throw new Error("learning_drafts insert returned no row");
   try {
-    const loop = await openReviewLoop(db, { targetType: input.kind, targetId: draftTargetId(row.id), authorAgent: input.authorAgent }, maxRounds);
-    await db.prepare("UPDATE learning_drafts SET review_loop_id = ?2 WHERE id = ?1").bind(row.id, loop.id).run();
+    const targetId = draftTargetId(row.id);
+    const link = db
+      .prepare(
+        `UPDATE learning_drafts SET review_loop_id =
+           (SELECT id FROM review_loops WHERE target_type = ?2 AND target_id = ?3 AND status = 'pending') WHERE id = ?1`,
+      )
+      .bind(row.id, input.kind, targetId);
+    const loop = await openReviewLoop(db, { targetType: input.kind, targetId, authorAgent: input.authorAgent }, maxRounds, [link]);
     return { draftId: row.id, loopId: loop.id as number };
   } catch (error) {
-    await db.prepare("DELETE FROM learning_drafts WHERE id = ?1").bind(row.id).run();
+    // Linked: the transaction went through and only its answer was lost, so the review goes on.
+    await db.prepare("DELETE FROM learning_drafts WHERE id = ?1 AND review_loop_id IS NULL").bind(row.id).run();
     throw error;
   }
 }

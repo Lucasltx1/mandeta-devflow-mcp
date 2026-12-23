@@ -21,7 +21,7 @@ import { validateSkillContent, validateSkillName } from "../services/skill-forma
 import { BudgetExceededError } from "./budget";
 import { parseLearning, parseSkill, type ChatRequest, type Completer, type SkillProposal } from "./hermes";
 import { MAX_SKILL_DRAFT_CHARS, finishRevision, fitsReview, listAwaitingRevision, withdrawDraft, type DraftFeedback, type LearningDraft, type MayShareEvidence, type MemoryDraftPayload } from "./learning-drafts";
-import { LlmUnavailableError } from "./llm-gateway";
+import { LlmUnavailableError, SendRefusedError } from "./llm-gateway";
 import { LEARNING_RULES, SKILL_RULES, TEAM_CONTEXT, skillFormatRule } from "./quality";
 import { SAME_REASON_SCORE, cosine, embedOrNull } from "./similarity";
 
@@ -149,6 +149,7 @@ export async function reviseDrafts(deps: RevisionDeps, agent: string): Promise<R
   const result = { revised: 0, kept: 0, withdrawn: 0, tokensUsed: 0, stopped: null as RevisionResult["stopped"] };
 
   for (const { draft, feedback } of waiting) {
+    // The feedback quotes the evidence, and comparing it sends it to the embedding model.
     if (draft.kind === "skill" && (await deps.mayShareEvidence?.()) === false) continue;
     // The reviewer asked twice for the same missing thing: the author has no source to add it from
     // (it would invent details), so the draft is withdrawn without spending a model call.
@@ -161,10 +162,12 @@ export async function reviseDrafts(deps: RevisionDeps, agent: string): Promise<R
     }
     let text: string;
     try {
-      const reply = await (draft.kind === "skill" ? (deps.completeSkill ?? deps.complete) : deps.complete)(agent, buildRevisionPrompt(draft, feedback));
+      const prompt = buildRevisionPrompt(draft, feedback);
+      const reply = await (draft.kind === "skill" ? (deps.completeSkill ?? deps.complete)(agent, prompt, deps.mayShareEvidence) : deps.complete(agent, prompt));
       result.tokensUsed += reply.tokensUsed;
       text = reply.text;
     } catch (error) {
+      if (error instanceof SendRefusedError) continue;
       if (error instanceof BudgetExceededError || error instanceof LlmUnavailableError) {
         result.stopped = error instanceof BudgetExceededError ? "budget" : "no_provider";
         log.warn("superai.revision.stopped", { agent, reason: result.stopped });

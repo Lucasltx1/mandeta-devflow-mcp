@@ -18,8 +18,8 @@
  * (revision.ts), using the reviewers' feedback, so the next round reviews a new version.
  * While Hermes is paused by the operator or its daily budget ran out (FR 4), the cycle stops after
  * the reviewer: no source fetch and no model call until the 00:00 UTC reset.
- * Once a day the cycle is instead the search for a skill the MCP needs (skill-needs.ts), alone so it
- * stays within the queries and subrequests of one invocation.
+ * Two fixed slots a day are not a cycle but the search for a skill the MCP needs (skill-needs.ts;
+ * the second only repeats a failed first), so it costs the usual cycles no query or subrequest.
  * Overlapping runs are skipped: a cycle of the same agent still open for less than
  * IN_FLIGHT_WINDOW_MS means the previous run has not finished.
  */
@@ -58,8 +58,10 @@ export interface CycleDeps {
   readonly proposeSkill?: SkillProposer;
   /** Reads the daily MCP diagnosis; without it the cycle learns only from external sources. */
   readonly healthGitHub?: () => HealthGitHub;
-  /** Reads the evidence for the daily skill scan; without it there is no scan. */
+  /** Reads the evidence for the daily skill scan and the repository's visibility; without it there is no scan. */
   readonly skillNeeds?: () => NeedsGitHub;
+  /** This run is a skill scan slot (isSkillScanTime), not a learning cycle. */
+  readonly skillScanSlot?: boolean;
   readonly logger?: Logger;
   readonly now?: () => number;
 }
@@ -68,8 +70,8 @@ export type CycleResult =
   | { readonly action: "skipped"; readonly reason: "in_flight" }
   /** FR 4: the agent is paused by the operator or out of budget until 00:00 UTC; nothing fetched. */
   | { readonly action: "paused"; readonly reason: BudgetBlock; readonly review: ReviewerResult | null }
-  /** The daily skill scan took this cycle. */
-  | { readonly action: "skill_scan"; readonly scan: ScanResult }
+  /** A skill scan slot; null when today's scan already ran or the agent is paused or out of budget. */
+  | { readonly action: "skill_scan"; readonly scan: ScanResult | null }
   | { readonly action: "task"; readonly cycleId: number; readonly readyTasks: number; readonly review: ReviewerResult | null }
   | {
       readonly action: "learn" | "noop";
@@ -102,9 +104,9 @@ async function recordTaskCycle(db: D1Database, agent: string, readyTasks: number
 
 /** The gateway as Hermes, the Scout and the reviewer see it. Providers are built on first use. */
 function gatewayCompleter(deps: CycleDeps, providers: () => readonly LlmProvider[], dailyTokenLimit: number, log: Logger): Completer {
-  return async (agent, request) => {
+  return async (agent, request, maySend) => {
     const result = await completeChat(
-      { db: deps.env.DB, providers: providers(), dailyTokenLimit, logger: log, ...(deps.now === undefined ? {} : { now: deps.now }) },
+      { db: deps.env.DB, providers: providers(), dailyTokenLimit, logger: log, ...(maySend === undefined ? {} : { maySend }), ...(deps.now === undefined ? {} : { now: deps.now }) },
       agent,
       request,
     );
@@ -155,12 +157,13 @@ export async function runSuperAiCycle(deps: CycleDeps, agent = DEFAULT_LEARNER):
   const reviewerComplete = gatewayCompleter(deps, reviewerProviders, config.dailyTokenLimit, log);
   const learningProject = deps.env.SUPER_AI_PROJECT_SLUG?.trim() || DEFAULT_LEARNING_PROJECT;
 
-  if (deps.skillNeeds !== undefined && (await budgetBlock(db, agent, now(), config.dailyTokenLimit)) === null) {
+  if (deps.skillNeeds !== undefined && deps.skillScanSlot === true) {
+    if ((await budgetBlock(db, agent, now(), config.dailyTokenLimit)) !== null) return { action: "skill_scan", scan: null };
     const scan = await runSkillScan(
       { env: deps.env, github: deps.skillNeeds, complete: reviewerComplete, maxReviewRounds: config.reviewMaxRounds, logger: log, now },
       { agent, projectSlug: learningProject },
     );
-    if (scan !== null) return { action: "skill_scan", scan };
+    return { action: "skill_scan", scan };
   }
 
   const settled = await settleDrafts(

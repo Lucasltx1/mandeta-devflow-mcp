@@ -399,17 +399,9 @@ describe("Cron Trigger", () => {
   it("runs the cycle from the Worker's scheduled handler", async () => {
     const { env } = await setup();
     await registerAgent(DEFAULT_LEARNER);
-    await db.prepare("DELETE FROM skill_scans").run();
-    const tick = async () => {
-      const ctx = createExecutionContext();
-      await worker.scheduled(createScheduledController({ cron: SUPER_AI_CRON, scheduledTime: NOW }), env as never, ctx);
-      await waitOnExecutionContext(ctx);
-    };
-    // The first run of the day is the skill scan (skill-needs.ts); the next one is the usual cycle.
-    await tick();
-    expect(await db.prepare("SELECT count(*) AS n FROM skill_scans WHERE agent_id = ?1 AND finished_at IS NOT NULL").bind(DEFAULT_LEARNER).first()).toEqual({ n: 1 });
-    expect((await cycles(DEFAULT_LEARNER)).results).toEqual([]);
-    await tick();
+    const ctx = createExecutionContext();
+    await worker.scheduled(createScheduledController({ cron: SUPER_AI_CRON, scheduledTime: NOW }), env as never, ctx);
+    await waitOnExecutionContext(ctx);
     const rows = (await cycles(DEFAULT_LEARNER)).results;
     expect(rows.at(-1)).toMatchObject({ mode: "noop", tokens_used: 0 });
   });

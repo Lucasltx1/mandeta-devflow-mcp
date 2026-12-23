@@ -102,6 +102,11 @@ export class LlmUnavailableError extends Error {
   }
 }
 
+/** The caller's `maySend` said no: nothing more was sent. */
+export class SendRefusedError extends Error {
+  override readonly name = "SendRefusedError";
+}
+
 export const isRetryableStatus = (status: number): boolean => status === 429 || status >= 500;
 
 export function parseLlmRequest(value: unknown): LlmRequest {
@@ -308,6 +313,8 @@ export interface GatewayDeps {
   readonly logger?: Logger;
   readonly now?: () => number;
   readonly timeoutMs?: number;
+  /** Asked right before each provider gets the request, a fallback included; false throws SendRefusedError. */
+  readonly maySend?: () => Promise<boolean>;
 }
 
 /**
@@ -338,6 +345,7 @@ export async function completeChat(deps: GatewayDeps, agent: unknown, input: unk
   let usedTokens = 0;
   try {
     for (const provider of deps.providers) {
+      if ((await deps.maySend?.()) === false) throw new SendRefusedError("the request may no longer be sent");
       try {
         const reply = await provider.complete(request, AbortSignal.timeout(timeoutMs));
         usedTokens = reply.totalTokens ?? reservation.tokens;

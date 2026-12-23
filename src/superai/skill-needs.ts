@@ -15,13 +15,13 @@
  * first. Author and argus then share a model, so argus is only a first filter for skills;
  * review_skill by another family is the independent check.
  *
- * A scan takes a cycle of its own: Workers Free allows 50 subrequests and 50 D1 queries per
- * invocation. Every scan is a row in skill_scans with its outcome and reason.
+ * A scan runs in two fixed cron slots of its own (isSkillScanTime), instead of a learning cycle:
+ * Workers Free allows 50 subrequests and 50 D1 queries per invocation. Every scan is a row in skill_scans with its outcome and reason.
  *
  * Evidence is untrusted text, and it goes to external providers and maybe to a public PR. So it is only
  * what GitHub already shows to anyone: memories and task reports in D1 are internal and never read
- * here. Nothing is read while the repository is private, the visibility is asked again before every
- * model call, and an item that looks like it has a credential is dropped.
+ * here. Nothing is read while the repository is private, the visibility is asked again right
+ * before every provider gets a prompt, and an item that looks like it has a credential is dropped.
  */
 import type { GitHubClient, PrComment } from "../github/client";
 import { containsCredential } from "../indexing/filter";
@@ -30,12 +30,14 @@ import { ServiceError } from "../services/errors";
 import { validateSkillContent, validateSkillName } from "../services/skill-format";
 import { workflowFindings, HEALTH_ISSUE_AUTHOR, HEALTH_ISSUE_TITLE } from "./health";
 import type { ChatRequest, Completer } from "./hermes";
-import { DRAFT_TARGET_PREFIX, MAX_SKILL_EVIDENCE, holdForReview } from "./learning-drafts";
+import { MAX_SKILL_EVIDENCE, holdForReview } from "./learning-drafts";
 import { sha256Hex } from "./precheck";
 import { SKILL_RULES, TEAM_CONTEXT } from "./quality";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-/** A little under a day, so the half-hourly cron does not drift one slot later every day. */
+/** 03:00 and 15:00 UTC. The second slot scans only when the first failed or did not run. */
+const SCAN_HOURS_UTC: readonly number[] = [3, 15];
+/** Under a day, so a run some minutes earlier than yesterday's still counts as the next day. */
 export const SCAN_INTERVAL_MS = DAY_MS - 15 * 60 * 1000;
 /** A failed or interrupted scan is tried again after this. */
 export const SCAN_RETRY_MS = 3 * 60 * 60 * 1000;
@@ -56,6 +58,11 @@ const WRITE_TOKENS = 2_000;
 const MIN_BODY_CHARS = 300;
 const MAX_BODY_CHARS = 4_500;
 const END_MARK = "END";
+
+export function isSkillScanTime(scheduledTime: number): boolean {
+  const date = new Date(scheduledTime);
+  return SCAN_HOURS_UTC.includes(date.getUTCHours()) && date.getUTCMinutes() === 0;
+}
 
 export type NeedsGitHub = Pick<GitHubClient, "isPublic" | "findOpenIssue" | "listRecentComments">;
 
@@ -247,11 +254,6 @@ export function buildSkillMarkdown(
   }
 }
 
-/** The repository became private during the scan: what was read must not be sent. */
-class RepositoryPrivateError extends Error {
-  override readonly name = "RepositoryPrivateError";
-}
-
 /** The cited evidence, whole: the writer, the reviewer and the revision read the same text. */
 const excerptOf = (cited: readonly Evidence[]): string => cited.map((item) => `${item.source}: ${item.text}`).join("\n").slice(0, MAX_SKILL_EVIDENCE);
 
@@ -259,9 +261,9 @@ const excerptOf = (cited: readonly Evidence[]): string => cited.map((item) => `$
 
 /**
  * Takes today's scan, or null when it already ran. The insert is one statement, so two runs never
- * both take it. First it closes scans interrupted before recording their outcome: a draft whose
- * review loop was opened gets it back and the scan is `held`; otherwise the scan is `failed` and a
- * draft left without a loop is discarded.
+ * both take it. First it closes scans interrupted before recording their outcome: `held` if
+ * the draft was saved with its review loop, otherwise `failed`, and a draft left without a loop is
+ * discarded.
  */
 async function claimScan(db: D1Database, agent: string, now: number): Promise<number | null> {
   const interrupted = "outcome IS NULL AND agent_id = ?1 AND started_at <= ?2";
@@ -277,13 +279,6 @@ async function claimScan(db: D1Database, agent: string, now: number): Promise<nu
   const results = await db.batch<{ id: number }>([
     db
       .prepare(
-        `UPDATE learning_drafts SET review_loop_id =
-             (SELECT max(l.id) FROM review_loops l WHERE l.target_type = 'skill' AND l.target_id = ?3 || learning_drafts.id)
-           WHERE review_loop_id IS NULL AND status = 'pending' AND skill_scan_id IN (SELECT id FROM skill_scans WHERE ${interrupted})`,
-      )
-      .bind(agent, now - SCAN_RETRY_MS, DRAFT_TARGET_PREFIX),
-    db
-      .prepare(
         `UPDATE learning_drafts SET status = 'discarded' WHERE review_loop_id IS NULL AND status = 'pending'
            AND skill_scan_id IN (SELECT id FROM skill_scans WHERE ${interrupted})`,
       )
@@ -296,21 +291,25 @@ async function claimScan(db: D1Database, agent: string, now: number): Promise<nu
       .bind(agent, now - SCAN_RETRY_MS, now),
     claim,
   ]);
-  return results[3]?.results[0]?.id ?? null;
+  return results[2]?.results[0]?.id ?? null;
 }
 
 interface KnownSkill {
   readonly name: string;
-  readonly description: string;
+  /** What the model may read about it; null when the skill is not public, so only its name is checked here. */
+  readonly shown: string | null;
 }
 
-/** Every skill name ever used (a retired name and version cannot be proposed again) and recent drafts. */
+/**
+ * Every skill name ever used (a retired name and version cannot be proposed again) and recent drafts.
+ * Shown to the model: ACTIVE skills, which are in main, and names an earlier scan made from public evidence.
+ */
 async function knownSkills(db: D1Database, since: number): Promise<KnownSkill[]> {
   const { results } = await db
     .prepare(
-      `SELECT name, max(description) AS description FROM skills GROUP BY name
+      `SELECT name, max(CASE WHEN status = 'ACTIVE' THEN description END) AS shown FROM skills GROUP BY name
        UNION ALL
-       SELECT title, 'proposed before' FROM learning_drafts WHERE kind = 'skill' AND (created_at >= ?1 OR status IN ('pending', 'promoting'))
+       SELECT title, CASE WHEN skill_scan_id IS NOT NULL THEN 'proposed before' END FROM learning_drafts WHERE kind = 'skill' AND (created_at >= ?1 OR status IN ('pending', 'promoting'))
        ORDER BY 1, 2`,
     )
     .bind(since)
@@ -327,14 +326,13 @@ async function findAndWrite(
   spend: (tokens: number) => void,
 ): Promise<Omit<ScanResult, "tokensUsed">> {
   const ask = async (prompt: ChatRequest): Promise<string> => {
-    if (!(await github.isPublic())) throw new RepositoryPrivateError();
-    const reply = await deps.complete(options.agent, prompt);
+    const reply = await deps.complete(options.agent, prompt, () => github.isPublic());
     spend(reply.tokensUsed);
     return reply.text;
   };
   const refused = (detail: string) => ({ outcome: "refused" as const, detail, reviewLoop: null });
 
-  const covered = known.map((skill) => `- ${skill.name}: ${skill.description}`).join("\n").slice(0, MAX_COVERED_CHARS);
+  const covered = known.filter((skill) => skill.shown !== null).map((skill) => `- ${skill.name}: ${skill.shown}`).join("\n").slice(0, MAX_COVERED_CHARS);
   let parsed = parseNeed(await ask(findNeedPrompt(evidence, covered, null)), evidence, known);
   if ("refused" in parsed) parsed = parseNeed(await ask(findNeedPrompt(evidence, covered, parsed.refused)), evidence, known);
   if ("refused" in parsed) return refused(parsed.refused);

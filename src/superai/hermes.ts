@@ -68,8 +68,11 @@ export interface ChatReply {
   readonly tokensUsed: number;
 }
 
-/** The LLM gateway (task 2) as seen by Hermes: `(agent, request) => completeChat(deps, agent, request)`. */
-export type Completer = (agent: string, request: ChatRequest) => Promise<ChatReply>;
+/**
+ * The LLM gateway (task 2) as seen by Hermes: `(agent, request) => completeChat(deps, agent, request)`.
+ * `maySend` is asked right before each provider gets the request (GatewayDeps.maySend).
+ */
+export type Completer = (agent: string, request: ChatRequest, maySend?: () => Promise<boolean>) => Promise<ChatReply>;
 
 export interface SkillProposal {
   readonly name: string;

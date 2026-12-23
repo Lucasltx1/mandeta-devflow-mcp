@@ -18,7 +18,7 @@ import { logger as rootLogger, type Logger } from "../logger";
 import { ServiceError } from "../services/errors";
 import type { ChatRequest, Completer } from "./hermes";
 import { BudgetExceededError } from "./budget";
-import { LlmUnavailableError } from "./llm-gateway";
+import { LlmUnavailableError, SendRefusedError } from "./llm-gateway";
 import { MAX_FEEDBACK_CHARS, MAX_SKILL_DRAFT_CHARS, draftJson, fitsReview, listPendingReviews, parseFeedback, reviewLearning, type MayShareEvidence, type PendingReview, type SettleDeps } from "./learning-drafts";
 import { LEARNING_RULES, SKILL_RULES, TEAM_CONTEXT } from "./quality";
 import type { ReviewVerdict } from "./review-loop";
@@ -122,12 +122,12 @@ export async function runLearningReview(deps: ReviewerDeps, reviewer = DEFAULT_R
         // Never judged by its first part: the rest would reach the PR unread.
         review = { verdict: "changes_requested", reason: TOO_LONG };
       } else {
-        if (draft.kind === "skill" && (await deps.mayShareEvidence?.()) === false) continue;
-        const reply = await deps.complete(reviewer, buildReviewPrompt(item));
+        const reply = await deps.complete(reviewer, buildReviewPrompt(item), draft.kind === "skill" ? deps.mayShareEvidence : undefined);
         result.tokensUsed += reply.tokensUsed;
         review = parseReview(reply.text);
       }
     } catch (error) {
+      if (error instanceof SendRefusedError) continue;
       if (error instanceof BudgetExceededError || error instanceof LlmUnavailableError) {
         result.stopped = error instanceof BudgetExceededError ? "budget" : "no_provider";
         log.warn("superai.reviewer.stopped", { reviewer, reason: result.stopped });

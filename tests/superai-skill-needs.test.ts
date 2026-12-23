@@ -1,11 +1,13 @@
 /** Daily skill scan: recurring needs of the MCP become skill drafts (src/superai/skill-needs.ts). */
+import { createExecutionContext, createScheduledController, waitOnExecutionContext } from "cloudflare:test";
 import { env as workerEnv } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vitest";
+import worker from "../src/index";
 import { GitHubClient, type PrComment } from "../src/github/client";
 import { validateSkillContent } from "../src/services/skill-format";
-import { runSuperAiCycle, type CycleEnv } from "../src/superai/cycle";
-import type { ChatRequest } from "../src/superai/hermes";
-import { REVIEWER_MODEL, type LlmProvider } from "../src/superai/llm-gateway";
+import { SUPER_AI_CRON, runSuperAiCycle, type CycleEnv } from "../src/superai/cycle";
+import type { ChatRequest, Completer } from "../src/superai/hermes";
+import { REVIEWER_MODEL, ProviderError, SendRefusedError, completeChat, type LlmProvider } from "../src/superai/llm-gateway";
 import { MAX_SKILL_DRAFT_CHARS, fitsReview, holdForReview, reviewLearning } from "../src/superai/learning-drafts";
 import { runLearningReview } from "../src/superai/reviewer";
 import { reviseDrafts } from "../src/superai/revision";
@@ -15,6 +17,7 @@ import {
   SCAN_RETRY_MS,
   buildSkillMarkdown,
   collectEvidence,
+  isSkillScanTime,
   runSkillScan,
   type NeedsGitHub,
 } from "../src/superai/skill-needs";
@@ -49,7 +52,8 @@ const need = (extra: Record<string, unknown> = {}) =>
 
 function fakeModel(replies: readonly string[]) {
   const requests: ChatRequest[] = [];
-  const complete = async (_agent: string, request: ChatRequest) => {
+  const complete: Completer = async (_agent, request, maySend) => {
+    if ((await maySend?.()) === false) throw new SendRefusedError("refused");
     const text = replies[requests.length];
     requests.push(request);
     if (text === undefined) throw new Error("unexpected model call");
@@ -138,7 +142,7 @@ describe("a repository made private during the scan", () => {
     const s = await setup();
     const left = [...answers];
     const { model, result } = scan(s, [need(), BODY], { ...fakeGitHub(), isPublic: async () => left.shift() ?? false });
-    expect(await result).toMatchObject({ outcome: "failed", detail: "RepositoryPrivateError", reviewLoop: null });
+    expect(await result).toMatchObject({ outcome: "failed", detail: "SendRefusedError", reviewLoop: null });
     expect(model.requests).toHaveLength(calls);
   });
 });
@@ -234,16 +238,6 @@ describe("runSkillScan", () => {
     expect(first).toMatchObject({ outcome: "held", detail: "interrupted", review_loop_id: held?.reviewLoop });
   });
 
-  it("gives a draft its review back when the scan was interrupted between the two writes", async () => {
-    const s = await setup();
-    const held = await scan(s, [need(), BODY]).result;
-    await db.prepare("UPDATE skill_scans SET outcome = NULL, finished_at = NULL, review_loop_id = NULL").run();
-    await db.prepare("UPDATE learning_drafts SET review_loop_id = NULL WHERE author_agent = ?1").bind(s.agent).run();
-    await scan(s, ['{"need":null}'], fakeGitHub(), NOW + SCAN_RETRY_MS).result;
-    expect(await db.prepare("SELECT outcome, review_loop_id FROM skill_scans ORDER BY id LIMIT 1").first()).toEqual({ outcome: "held", review_loop_id: held?.reviewLoop });
-    expect(await db.prepare("SELECT status, review_loop_id FROM learning_drafts WHERE author_agent = ?1").bind(s.agent).first()).toEqual({ status: "pending", review_loop_id: held?.reviewLoop });
-  });
-
   it("closes a scan interrupted before its draft had a review as failed, and discards the draft", async () => {
     const s = await setup();
     await scan(s, [need(), BODY]).result;
@@ -299,6 +293,116 @@ describe("runSkillScan", () => {
   });
 });
 
+describe("what the model reads about other skills", () => {
+  it("shows ACTIVE skills and names from earlier scans, never an unpublished proposal", async () => {
+    const s = await setup();
+    const [active, proposed, news] = [uniqueSlug("active"), uniqueSlug("proposed"), uniqueSlug("news")];
+    for (const [name, status] of [[active, "ACTIVE"], [proposed, "PROPOSED"]] as const) {
+      await db
+        .prepare("INSERT INTO skills (name, version, status, author_agent, description, content, content_sha) VALUES (?1, '1.0.0', ?2, 'codex', ?1 || ' description', 'c', ?3)")
+        .bind(name, status, "b".repeat(64))
+        .run();
+    }
+    await holdForReview(db, { kind: "skill", projectSlug: s.slug, authorAgent: s.agent, title: news, payload: { name: news, content: "c", rationale: "r" } });
+    const { model, result } = scan(s, [need({ name: proposed }), need({ name: news })]);
+    // The names are still taken, though the model was not told about them.
+    expect(await result).toMatchObject({ outcome: "refused" });
+    const first = model.requests[0]?.messages[1]?.content;
+    expect(first).toContain(`${active} description`);
+    expect(first).not.toContain(proposed);
+    expect(first).not.toContain(news);
+  });
+});
+
+describe("holdForReview", () => {
+  const hold = (s: Setup, database: D1Database) =>
+    holdForReview(database, { kind: "skill", projectSlug: s.slug, authorAgent: s.agent, title: "t", payload: { name: "t", content: "c", rationale: "r" } });
+  const left = (s: Setup) =>
+    db
+      .prepare(
+        `SELECT (SELECT count(*) FROM learning_drafts WHERE author_agent = ?1) AS drafts, (SELECT count(*) FROM review_loops WHERE author_agent = ?1) AS loops,
+           (SELECT count(*) FROM learning_drafts d JOIN review_loops l ON l.id = d.review_loop_id WHERE d.author_agent = ?1) AS linked`,
+      )
+      .bind(s.agent)
+      .first();
+
+  it("leaves neither a draft nor a loop when the link cannot be written", async () => {
+    const s = await setup();
+    const broken = {
+      prepare: (sql: string) => db.prepare(sql.includes("SET review_loop_id") ? "UPDATE learning_drafts SET kind = 'broken' WHERE id = ?1 AND ?2 <> ?3" : sql),
+      batch: (statements: D1PreparedStatement[]) => db.batch(statements),
+    } as unknown as D1Database;
+    await expect(hold(s, broken)).rejects.toThrow();
+    expect(await left(s)).toEqual({ drafts: 0, loops: 0, linked: 0 });
+  });
+
+  it("keeps the linked draft when only the answer of the transaction was lost", async () => {
+    const s = await setup();
+    const lossy = {
+      prepare: (sql: string) => db.prepare(sql),
+      batch: async (statements: D1PreparedStatement[]) => {
+        await db.batch(statements);
+        throw new Error("network lost");
+      },
+    } as unknown as D1Database;
+    await expect(hold(s, lossy)).rejects.toThrow("network lost");
+    expect(await left(s)).toEqual({ drafts: 1, loops: 1, linked: 1 });
+  });
+});
+
+describe("the gateway's maySend", () => {
+  it("is asked again before a fallback provider gets the request", async () => {
+    const s = await setup();
+    const sent: string[] = [];
+    const provider = (name: string): LlmProvider => ({
+      name: name as LlmProvider["name"],
+      model: "fake",
+      complete: async () => {
+        sent.push(name);
+        throw new ProviderError(name, true, 503, "down");
+      },
+    });
+    const answers = [true, false];
+    const request = { messages: [{ role: "user", content: "evidence" }], maxTokens: 10, temperature: 0 };
+    await expect(
+      completeChat({ db, providers: [provider("workers-ai"), provider("groq")], dailyTokenLimit: 10_000, maySend: async () => answers.shift() ?? false }, s.agent, request),
+    ).rejects.toBeInstanceOf(SendRefusedError);
+    expect(sent).toEqual(["workers-ai"]);
+  });
+});
+
+describe("the scan slots", () => {
+  it("are 03:00 and 15:00 UTC, one run each", () => {
+    const day = Date.UTC(2026, 11, 24);
+    const slots = Array.from({ length: 48 }, (_, i) => day + i * 1_800_000).filter(isSkillScanTime);
+    expect(slots.map((t) => new Date(t).toISOString().slice(11, 16))).toEqual(["03:00", "15:00"]);
+  });
+
+  it("reach the scan from the Worker's scheduled handler, and no other time does", async () => {
+    const { env } = harness();
+    const tick = async (hour: number) => {
+      const ctx = createExecutionContext();
+      await worker.scheduled(createScheduledController({ cron: SUPER_AI_CRON, scheduledTime: Date.UTC(2026, 11, 24, hour) }), env as never, ctx);
+      await waitOnExecutionContext(ctx);
+    };
+    await db.prepare("INSERT OR IGNORE INTO agent_profiles (agent_id, display_name) VALUES ('hermes', 'Hermes')").run();
+    await tick(4);
+    expect(await lastScan()).toBeNull();
+    await tick(3);
+    expect(await lastScan()).toMatchObject({ agent_id: "hermes" });
+  });
+
+  it("scan again in the second one only after a failure", async () => {
+    const s = await setup();
+    const second = NOW + 12 * 3_600_000;
+    await scan(s, ['{"need":null}']).result;
+    expect(await scan(s, [], fakeGitHub(), second).result).toBeNull();
+    await db.prepare("DELETE FROM skill_scans").run();
+    expect(await scan(s, []).result).toMatchObject({ outcome: "failed" });
+    expect(await scan(s, ['{"need":null}'], fakeGitHub(), second).result).toMatchObject({ outcome: "no_need" });
+  });
+});
+
 describe("the cycle", () => {
   const provider = (replies: string[]): LlmProvider => ({
     name: "workers-ai",
@@ -306,10 +410,17 @@ describe("the cycle", () => {
     complete: async () => ({ text: replies.shift() ?? "{}", totalTokens: 100 }),
   });
 
-  it("runs the scan in a cycle of its own and learns as usual in the next one", async () => {
+  it("does not touch the scan outside its slot", async () => {
+    const s = await setup();
+    const result = await runSuperAiCycle({ env: s.env, providers: [provider([])], fetcher: async () => new Response("", { status: 404 }), skillNeeds: () => fakeGitHub(), now: () => NOW }, s.agent);
+    expect(result.action).toBe("noop");
+    expect(await lastScan()).toBeNull();
+  });
+
+  it("runs the scan in a slot of its own and learns as usual in the next run", async () => {
     const s = await setup();
     const deps = { env: s.env, providers: [provider([need(), BODY])], fetcher: async () => new Response("", { status: 404 }), skillNeeds: () => fakeGitHub() };
-    expect(await runSuperAiCycle({ ...deps, now: () => NOW }, s.agent)).toMatchObject({ action: "skill_scan", scan: { outcome: "held" } });
+    expect(await runSuperAiCycle({ ...deps, skillScanSlot: true, now: () => NOW }, s.agent)).toMatchObject({ action: "skill_scan", scan: { outcome: "held" } });
     expect((await runSuperAiCycle({ ...deps, now: () => NOW + 1_800_000 }, s.agent)).action).toBe("noop");
   });
 
@@ -317,7 +428,7 @@ describe("the cycle", () => {
     const s = await setup();
     const models: string[] = [];
     const AI = { run: async (model: string) => (models.push(model), { response: '{"need":null}', usage: { total_tokens: 10 } }) };
-    await runSuperAiCycle({ env: { ...s.env, AI } as unknown as CycleEnv, skillNeeds: () => fakeGitHub(), now: () => NOW }, s.agent);
+    await runSuperAiCycle({ env: { ...s.env, AI } as unknown as CycleEnv, skillNeeds: () => fakeGitHub(), skillScanSlot: true, now: () => NOW }, s.agent);
     expect(models).toEqual([REVIEWER_MODEL]);
   });
 
@@ -333,8 +444,8 @@ describe("the cycle", () => {
   it("does not scan while the agent is paused", async () => {
     const s = await setup();
     await db.prepare("INSERT INTO agent_budgets (agent_id, daily_token_limit, reset_at, paused) VALUES (?1, 1000, ?2, 1)").bind(s.agent, NOW + 1).run();
-    const result = await runSuperAiCycle({ env: s.env, providers: [provider([])], skillNeeds: () => fakeGitHub(), now: () => NOW }, s.agent);
-    expect(result.action).toBe("paused");
+    const result = await runSuperAiCycle({ env: s.env, providers: [provider([])], skillNeeds: () => fakeGitHub(), skillScanSlot: true, now: () => NOW }, s.agent);
+    expect(result).toEqual({ action: "skill_scan", scan: null });
     expect(await lastScan()).toBeNull();
   });
 });
@@ -388,6 +499,7 @@ describe("a skill draft after the scan", () => {
     const s = await setup();
     await scan(s, [need(), BODY]).result;
     await scan(s, [need(), BODY], fakeGitHub([...THREE, verdict(4, "new")]), NOW + SCAN_INTERVAL_MS).result;
+    // One answer for the list, then one per draft.
     const answers = [true, true];
     const model = fakeModel(['{"verdict":"changes_requested","reason":"generic"}']);
     await runLearningReview({ env: s.env, complete: model.complete, mayShareEvidence: async () => answers.shift() ?? false }, await registerReviewer());
@@ -423,7 +535,44 @@ describe("a skill draft after the scan", () => {
   });
 });
 
+/** The test database, counting each statement run and each batch as one call. */
+function countingDb() {
+  let calls = 0;
+  const counted = (statement: D1PreparedStatement): D1PreparedStatement =>
+    new Proxy(statement, {
+      get(target, key) {
+        if (key === "bind") return (...args: unknown[]) => counted(target.bind(...args));
+        if (key === "raw_statement") return target;
+        const value = Reflect.get(target, key) as unknown;
+        if (typeof value !== "function") return value;
+        return (...args: unknown[]) => (calls++, (value as (...a: unknown[]) => unknown).apply(target, args));
+      },
+    });
+  const DB = {
+    prepare: (sql: string) => counted(db.prepare(sql)),
+    batch: (statements: D1PreparedStatement[]) => (calls++, db.batch(statements.map((x) => (x as unknown as { raw_statement: D1PreparedStatement }).raw_statement))),
+  };
+  return { DB, calls: () => calls };
+}
+
 describe("D1 calls of a cycle", () => {
+  it("are the same with and without the skill scan configured", async () => {
+    const count = async (extra: object) => {
+      const s = await setup();
+      for (let i = 0; i < 2; i++) {
+        const { draftId } = await holdForReview(db, { kind: "memory", projectSlug: s.slug, authorAgent: s.agent, title: `r${i}`, payload: { category: "pitfall", title: `r${i}`, content: "c", tags: [] } as never });
+        await db.prepare("UPDATE learning_drafts SET awaiting_revision = 1 WHERE id = ?1").bind(draftId).run();
+      }
+      const { DB, calls } = countingDb();
+      const provider: LlmProvider = { name: "workers-ai", model: "fake", complete: async () => ({ text: '{"withdraw":true}', totalTokens: 1 }) };
+      await runSuperAiCycle({ env: { ...s.env, DB } as unknown as CycleEnv, providers: [provider], fetcher: async () => new Response("", { status: 404 }), now: () => NOW, ...extra }, s.agent);
+      return calls();
+    };
+    const without = await count({});
+    expect(without).toBeGreaterThan(5);
+    expect(await count({ skillNeeds: () => fakeGitHub() })).toBe(without);
+  });
+
   it.each(["rejected", "approved"])("stay under the Workers Free limit with a queue of %s drafts", async (status) => {
     const s = await setup();
     await scan(s, ['{"need":null}']).result;
@@ -431,28 +580,14 @@ describe("D1 calls of a cycle", () => {
       const { loopId } = await holdForReview(db, { kind: "memory", projectSlug: s.slug, authorAgent: s.agent, title: `t${i}`, payload: { category: "pitfall", title: `t${i}`, content: "c", tags: [] } as never });
       await db.prepare("UPDATE review_loops SET status = ?2 WHERE id = ?1").bind(loopId, status).run();
     }
-    let calls = 0;
-    const counted = (statement: D1PreparedStatement): D1PreparedStatement =>
-      new Proxy(statement, {
-        get(target, key) {
-          if (key === "bind") return (...args: unknown[]) => counted(target.bind(...args));
-          if (key === "raw_statement") return target;
-          const value = Reflect.get(target, key) as unknown;
-          if (typeof value !== "function") return value;
-          return (...args: unknown[]) => (calls++, (value as (...a: unknown[]) => unknown).apply(target, args));
-        },
-      });
-    const DB = {
-      prepare: (sql: string) => counted(db.prepare(sql)),
-      batch: (statements: D1PreparedStatement[]) => (calls++, db.batch(statements.map((x) => (x as unknown as { raw_statement: D1PreparedStatement }).raw_statement))),
-    };
+    const { DB, calls } = countingDb();
     await runSuperAiCycle(
       { env: { ...s.env, DB } as unknown as CycleEnv, providers: [], fetcher: async () => new Response("", { status: 404 }), skillNeeds: () => fakeGitHub(), now: () => NOW + 1_800_000 },
       s.agent,
     );
     const settled = await db.prepare("SELECT count(*) AS n FROM learning_drafts WHERE author_agent = ?1 AND status <> 'pending'").bind(s.agent).first<{ n: number }>();
     expect(settled?.n).toBeGreaterThan(0);
-    expect(calls).toBeLessThanOrEqual(45);
+    expect(calls()).toBeLessThanOrEqual(45);
   });
 });
 
