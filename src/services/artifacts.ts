@@ -24,6 +24,8 @@ const PURGE_BATCH = 100;
 /** The sweep records its progress in D1 this often, so a run cut short by a Worker limit still advances. */
 const SWEEP_CHUNK = 25;
 const RECONCILE_BATCH = 10;
+/** The maintenance cron runs once per hour (V3_MAINTENANCE_CRON). */
+const SWEEP_INTERVAL_MS = 60 * 60 * 1000;
 /** Unconfirmed writes per sweep. Each takes 4 queries, and the sweep shares the 50 of one invocation. */
 const SWEEP_WRITES = 8;
 const READ_ATTEMPTS = 3;
@@ -414,41 +416,57 @@ export function createArtifactStore(bucket: ArtifactBucket, db: D1Database, opti
       const expired = retentionMs === null ? 0 : await retireOlderThan(db, at - retentionMs, at);
       const result = { expired, settled: 0, released: 0, failed: 0 };
 
-      let uncertain = 0;
-      while (uncertain < SWEEP_WRITES) {
-        const row = await nextUncertain(db, at - RECONCILE_GRACE_MS, at);
-        if (row === null) break;
-        uncertain += 1;
-        try {
-          const outcome = await resolveWrite({ runKey: row.run_key, artifactId: row.artifact_id }, row.object_key, row.reservation_id);
-          if (outcome !== "pending") result[outcome] += 1;
-        } catch (error) {
-          if (result.failed === 0) log.warn("v3.artifacts.settle_failed", { objectKey: row.object_key, error });
-          result.failed += 1;
-        }
-      }
-
-      let retired = 0;
-      let releaseError: { objectKey: string; error: unknown } | null = null;
-      while (retired < PURGE_BATCH) {
-        const chunk = await nextRetired(db, at);
-        retired += chunk.length;
-        const emptied: string[] = [];
-        // Never delete the objects: see purge.
-        await Promise.all(chunk.map(async (objectKey) => {
+      const settleWrites = async (): Promise<number> => {
+        let logged = false;
+        for (let tried = 0; tried < SWEEP_WRITES; tried += 1) {
+          const row = await nextUncertain(db, at - RECONCILE_GRACE_MS, at);
+          if (row === null) return tried;
           try {
-            await bucket.put(objectKey, new Uint8Array(0));
-            emptied.push(objectKey);
+            const outcome = await resolveWrite({ runKey: row.run_key, artifactId: row.artifact_id }, row.object_key, row.reservation_id);
+            if (outcome !== "pending") result[outcome] += 1;
           } catch (error) {
+            if (!logged) log.warn("v3.artifacts.settle_failed", { objectKey: row.object_key, error });
+            logged = true;
             result.failed += 1;
-            releaseError ??= { objectKey, error };
           }
-        }));
-        if (emptied.length > 0) result.released += (await forgetVersions(db, emptied)).count;
-        if (chunk.length < SWEEP_CHUNK) break;
+        }
+        return SWEEP_WRITES;
+      };
+
+      const releaseRetired = async (): Promise<number> => {
+        let tried = 0;
+        const errors: { objectKey: string; error: unknown }[] = [];
+        while (tried < PURGE_BATCH) {
+          const chunk = await nextRetired(db, at);
+          tried += chunk.length;
+          const emptied: string[] = [];
+          // Never delete the objects: see purge.
+          await Promise.all(chunk.map(async (objectKey) => {
+            try {
+              await bucket.put(objectKey, new Uint8Array(0));
+              emptied.push(objectKey);
+            } catch (error) {
+              errors.push({ objectKey, error });
+            }
+          }));
+          if (emptied.length > 0) result.released += (await forgetVersions(db, emptied)).count;
+          if (chunk.length < SWEEP_CHUNK) break;
+        }
+        result.failed += errors.length;
+        // One is enough to find the cause; the count goes in the result.
+        if (errors[0] !== undefined) log.warn("v3.artifacts.release_failed", errors[0]);
+        return tried;
+      };
+
+      // The queues take turns to start, so that calls that never answer in one cannot block the other.
+      let [uncertain, retired] = [0, 0];
+      if (Math.floor(at / SWEEP_INTERVAL_MS) % 2 === 0) {
+        uncertain = await settleWrites();
+        retired = await releaseRetired();
+      } else {
+        retired = await releaseRetired();
+        uncertain = await settleWrites();
       }
-      // One is enough to find the cause; the count goes in the result.
-      if (releaseError !== null) log.warn("v3.artifacts.release_failed", releaseError);
 
       const more = expired === PURGE_BATCH || uncertain === SWEEP_WRITES || retired === PURGE_BATCH;
       return { ...result, more };
