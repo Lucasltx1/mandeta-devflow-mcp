@@ -3,7 +3,7 @@
   "name": "mandeta-devflow-mcp",
   "main": "src/index.ts",
   "compatibility_date": "2026-11-29",
-  "compatibility_flags": ["nodejs_compat"],
+  "compatibility_flags": ["nodejs_compat", "fetch_redirect_error"],
 
   "observability": {
     "enabled": true,

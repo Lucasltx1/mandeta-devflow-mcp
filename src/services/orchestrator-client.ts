@@ -73,9 +73,9 @@ export async function fetchOrchestratorStatus(
   try {
     const response = await fetcher(config.statusUrl, {
       headers: { authorization: `Bearer ${config.token}`, accept: "application/json" },
-      // Not followed, so the bearer never reaches another host; a 3xx is a failure below. The Workers
-      // runtime refuses "error" without the fetch_redirect_error compatibility flag.
-      redirect: "manual",
+      // A redirect fails the request, so the bearer never reaches another host. Needs the
+      // fetch_redirect_error compatibility flag (wrangler.jsonc).
+      redirect: "error",
       signal,
     });
     httpStatus = response.status;

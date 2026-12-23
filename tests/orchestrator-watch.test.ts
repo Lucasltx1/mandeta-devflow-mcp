@@ -109,8 +109,15 @@ describe("request", () => {
     const [url, init] = fetcher.mock.calls[0] ?? [];
     expect(url).toBe(config.statusUrl);
     expect(new Headers(init?.headers).get("authorization")).toBe(`Bearer ${TOKEN}`);
-    // The real runtime must accept these options; it refuses redirect: "error".
-    expect(new Request(config.statusUrl, init as RequestInit).redirect).toBe("manual");
+    expect(new Request(config.statusUrl, init as RequestInit).redirect).toBe("error");
+  });
+
+  it("lets the runtime refuse a redirect, so the bearer stays on its host", async () => {
+    const { REDIRECTOR } = env as unknown as { REDIRECTOR: Fetcher };
+    const redirected = vi.fn<StatusFetcher>((url, init) => REDIRECTOR.fetch(url, init));
+    expect((await REDIRECTOR.fetch(config.statusUrl, { redirect: "manual" })).status).toBe(302);
+    expect(await fetchOrchestratorStatus(config, redirected)).toEqual({ ok: false, reason: "unreachable", httpStatus: null });
+    expect(redirected).toHaveBeenCalledTimes(1);
   });
 
   it.each([
@@ -146,11 +153,25 @@ describe("a service that is starting", () => {
     expect(await open()).toEqual([NOTICE_SWEEP]);
   });
 
-  it("keeps the answer it gave when a later attempt fails", async () => {
-    const fetcher = service(json(status(null, 450_000_000)), refuse);
+  it.each<[string, () => Response, number]>([
+    ["stops answering", refuse, 1 + MAX_ATTEMPTS],
+    ["refuses the token", json({ error: "unauthorized" }, 401), 2],
+  ])("is unavailable when it answers once and then %s, and the answer still counts for the database", async (_what, then, calls) => {
+    await check(service(refuse), 0);
+    const fetcher = service(json(status(null, 450_000_000)), then);
+    expect(await check(fetcher, 1)).toBe("unavailable");
+    expect(fetcher).toHaveBeenCalledTimes(calls);
+    expect(await open()).toEqual([NOTICE_DATABASE, NOTICE_UNAVAILABLE]);
+    const notices = await listOperatorNotices(env);
+    expect(notices.find((n) => n.kind === NOTICE_UNAVAILABLE)).toMatchObject({ openedAt: NOON, updatedAt: NOON + DAY });
+  });
+
+  it("starts counting failures again after each answer", async () => {
+    const failures = Array.from({ length: MAX_ATTEMPTS - 1 }, () => refuse);
+    const fetcher = service(...failures, json(status(null)), ...failures, json(status()));
     expect(await check(fetcher)).toBe("checked");
-    expect(fetcher).toHaveBeenCalledTimes(MAX_ATTEMPTS);
-    expect(await open()).toEqual([NOTICE_DATABASE, NOTICE_SWEEP]);
+    expect(fetcher).toHaveBeenCalledTimes(2 * MAX_ATTEMPTS);
+    expect(await open()).toEqual([]);
   });
 
   /** A clock that only the pauses move, and a first sweep that ends with `result` at `endsAfter`. */
