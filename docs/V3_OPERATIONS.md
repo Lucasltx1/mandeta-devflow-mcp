@@ -21,7 +21,7 @@ O binding `V3_ROUTING_CONFIG` define as concessões por família (`agentGrants`)
 
 ## 2. URL e tokens entre Worker e Render
 
-A comunicação entre o Cloudflare Worker e o orchestrator no Render é autenticada nos dois sentidos, com dois segredos diferentes entre si e de todos os outros tokens. Cada um precisa ter 32 caracteres ou mais e usar só `A-Z a-z 0-9 - . _ ~ + /`, com `=` apenas no fim (`orchestrator/app/auth.py`). Para gerar um valor: `python -c "import secrets; print(secrets.token_urlsafe(32))"`.
+A comunicação entre o Cloudflare Worker e o orchestrator no Render é autenticada nos dois sentidos, com dois segredos diferentes entre si e de todos os outros tokens. Cada um precisa ter 32 caracteres ou mais e usar só `A-Z a-z 0-9 - . _ ~ + /`, com `=` apenas no fim (`orchestrator/app/auth.py`). O Worker aceita também outros caracteres, mas o Render não sobe com eles. Para gerar um valor: `python -c "import secrets; print(secrets.token_urlsafe(32))"`.
 
 | Nome | Onde cadastrar | Para que serve |
 |---|---|---|
@@ -159,14 +159,14 @@ Escolha pelo efeito desejado:
 | Cancelar um run | `cancel_run` com `version`, `project_slug`, `runId` e `requestId` | Na hora, se nenhuma etapa estiver em andamento; senão, quando ela terminar |
 | Impedir novos runs de um projeto | `projects.<slug>.policy.killSwitchEnabled = true` em `V3_ROUTING_CONFIG` | Depois do PR, do CI e do deploy |
 | Impedir novos runs em todos os projetos | `V3_RUNS_ENABLED` com `"false"` | Depois do PR, do CI e do deploy |
-| Impedir que o Render inicie novas etapas, em todos os runs | `npx wrangler secret delete V3_ORCHESTRATOR_TOKEN` | Assim que o segredo é removido |
+| Impedir que o Render inicie novas etapas, em todos os runs | `npx wrangler secret delete V3_ORCHESTRATOR_TOKEN` | Para as chamadas que chegarem depois da remoção |
 
 - **Kill switch:** `route_agent` responde `status: "blocked"` com `reason: "kill_switch_enabled"`, e `start_run` responde `conflict` com o mesmo `reason`. Os runs já admitidos continuam ([ADR-004](adr/ADR-004-kill-switch.md)).
-- **Etapa em andamento:** nenhuma dessas ações a interrompe. Uma geração já iniciada termina e é cobrada. Se uma gravação já tiver começado quando você cancelar, o run ainda pode terminar em `succeeded`.
+- **Etapa em andamento:** nenhuma dessas ações a interrompe. Remover o token também não barra uma chamada do Render que o Worker já autenticou: ela ainda pode **iniciar** uma etapa logo depois. Uma geração já iniciada termina e é cobrada. Se uma gravação já tiver começado quando você cancelar, o run ainda pode terminar em `succeeded`.
 
 ### Parada total
 
-1. **Pare as etapas.** Remova o segredo do Worker com `npx wrangler secret delete V3_ORCHESTRATOR_TOKEN`. As próximas chamadas do Render recebem `500`. Uma etapa que já começou continua até terminar.
+1. **Pare as etapas.** Remova o segredo do Worker com `npx wrangler secret delete V3_ORCHESTRATOR_TOKEN`. As próximas chamadas do Render recebem `500`. Isso **não** confirma a interrupção: uma etapa em andamento continua, e uma chamada já autenticada ainda pode iniciar uma geração, que será cobrada, ou uma gravação. Os passos seguintes completam a parada.
 2. **Cancele os runs ativos** com `cancel_run`, usando os dados desta consulta. O cancelamento não depende do Render:
 
    ```bash
@@ -176,9 +176,16 @@ Escolha pelo efeito desejado:
 3. **Impeça novos runs.** Publique `V3_RUNS_ENABLED` com `"false"` e espere o deploy terminar. Até lá, `start_run` continua admitindo runs.
 4. **Confirme que as chamadas antigas terminaram no Worker.** Um `start_run` recebido antes do fim do deploy segue as regras antigas e ainda pode criar um run depois dele. Para cada chamada feita antes disso, em todos os clientes:
    - **respondeu com o estado do run ou com um erro da própria ferramenta**: terminou;
-   - **ficou sem resposta, deu timeout, foi cancelada no cliente ou voltou com erro de rede ou de proxy**: isso **não** prova que terminou. Procure a invocação concluída nos Logs do Worker, no horário da chamada.
+   - **ficou sem resposta, deu timeout, foi cancelada no cliente ou voltou com erro de rede ou de proxy**: isso **não** prova que terminou. Só considere resolvida com uma destas provas:
+     - o `runId` dela já existe em `v3_runs`, no mesmo projeto. Ela não pode criar outro run, e o passo 5 cancela esse, se ainda estiver ativo:
 
-   Se não der para confirmar alguma, trate a parada como **pendente** e não restaure o token. Esperar um tempo fixo não substitui a confirmação.
+       ```bash
+       npx wrangler d1 execute mandeta-devflow-db --remote --command "SELECT project_id, run_id, request_id, outcome, finished_at FROM v3_runs WHERE run_id = '<run>'"
+       ```
+
+     - os Logs do Worker mostram o fim **dessa** chamada, identificada pelo Ray ID que o cliente recebeu (cabeçalho `cf-ray`). O horário não basta, porque os logs não mostram a ferramenta nem o `runId`, e outra chamada pode ter terminado no mesmo momento.
+
+   Se faltar prova para alguma chamada, ou se você não tiver certeza de conhecer todos os clientes, trate a parada como **pendente** e não restaure o token. Esperar um tempo fixo não substitui a prova.
 5. **Cancele o que entrou nesse intervalo.** Repita a consulta e o cancelamento até ela não devolver nenhuma linha. Se um run continuar na lista:
    - com `cancel_requested` igual a `1`, havia uma etapa em andamento: repita o `cancel_run` depois de 2 minutos;
    - com `checkpoint` igual a `closing`, o resultado já foi decidido: o cron conclui o encerramento.
@@ -239,7 +246,7 @@ Esperar não resolve erro de token nem de configuração. O cron passa nos minut
 
 - parado há mais de 5 minutos: reenvia ao Render;
 - não admitido há mais de 10 minutos: pode encerrar com `admission_interrupted`;
-- 2 horas após a admissão: pode encerrar com `deadline_exceeded`. Uma chamada do Render depois desse prazo também decide esse resultado, mas o run pode ficar em `closing` até outra chamada ou o cron publicar `failed`.
+- 2 horas após a admissão: pode encerrar com `deadline_exceeded`. Uma chamada do Render para avançar o run depois desse prazo, sem etapa em andamento, também decide esse resultado, mas o run pode ficar em `closing` até outra chamada ou o cron publicar `failed`.
 
 Esses prazos dizem quando o run **pode** ser encerrado, não quando será.
 
@@ -290,7 +297,7 @@ npx wrangler d1 execute mandeta-devflow-db --remote --command "SELECT CASE WHEN 
   { "project_slug": "<projeto>", "run_id": "<run>", "action": "reconcile", "artifact_id": "<artefato>" }
   ```
 
-  Na resposta, `released` conta o que foi liberado; `settled`, as gravações que existiam no R2 e viraram a versão ativa, que continua ocupando espaço; `pending`, as que ainda não puderam ser resolvidas. Cada chamada trata até 10 versões: repita enquanto o artefato aparecer nesta lista:
+  Na resposta, `released` conta o que foi liberado; `settled`, as gravações que existiam no R2 e viraram a versão ativa, que continua ocupando espaço; `pending`, as que ainda não puderam ser resolvidas. Cada chamada trata até 10 versões: repita enquanto o artefato aparecer na lista abaixo. Se a resposta trouxer só `pending`, sem avanço, espere alguns minutos antes de tentar de novo.
 
   ```bash
   npx wrangler d1 execute mandeta-devflow-db --remote --command "SELECT run_key, artifact_id, COUNT(*) AS versoes, SUM(reserved_bytes) AS bytes FROM v3_artifact_usage WHERE reservation_id IS NOT NULL AND retired_at IS NULL AND reserved_at <= (unixepoch() - 3600) * 1000 GROUP BY run_key, artifact_id ORDER BY bytes DESC, run_key, artifact_id LIMIT 50 OFFSET 0"
@@ -307,17 +314,22 @@ O cron faz o mesmo de hora em hora, em lotes. Não altere essas linhas direto no
 1. Consulte de novo o total em uso. O espaço livre é 9.000.000.000 menos esse valor. Só as versões `retirada` liberam espaço com certeza; uma `incerta` pode ser confirmada e continuar ocupando.
 2. Se houver algum espaço livre, inicie um run com `runId` e `requestId` novos (seção 5). O run que falhou não continua. Cada teste gasta orçamento e conta no limite de 10 runs por dia.
 3. Se ele terminar em `succeeded`, **pare aqui: não exclua nada**.
-4. Se faltar espaço de novo e ainda houver `retirada`, `incerta` ou `incerta recente`, volte ao passo 1 ou espere a gravação recente completar 1 hora.
+4. Se o teste falhar por cota, ou se não houver espaço livre para testar, repita a primeira consulta do passo 1. Se ela devolver alguma linha, volte ao passo 1, inclusive para esperar a `incerta recente` completar 1 hora e resolvê-la com `reconcile`.
 
-Só passe para a exclusão quando não restar nada a liberar e o teste falhar por cota, ou quando não houver nenhum espaço livre para testar.
+**Só passe para a exclusão com as duas condições juntas**, mesmo com a cota totalmente cheia:
+
+- a primeira consulta do passo 1 não devolve **nenhuma** linha: não há `retirada`, `incerta` nem `incerta recente`;
+- o teste falhou por cota **ou** o espaço livre é zero.
+
+Se uma pendência não se resolver, procure `v3.artifacts.settle_failed` ou `v3.artifacts.release_failed` no log do Worker. É uma falha a corrigir, não um motivo para excluir.
 
 **3. Se ainda faltar espaço, exclua artefatos ativos. A exclusão não tem volta.** Esta consulta lista os runs que mais ocupam espaço, sem os que ainda estão ativos, com o `request_id` de cada um (para ver mais linhas, aumente o `OFFSET`):
 
 ```bash
-npx wrangler d1 execute mandeta-devflow-db --remote --command "SELECT u.run_key, r.request_id, datetime(r.finished_at / 1000, 'unixepoch') AS terminou_utc, COUNT(*) AS artefatos, SUM(u.stored_bytes) AS bytes FROM v3_artifact_usage u LEFT JOIN v3_runs r ON u.run_key = 'v3/' || r.project_id || '/' || r.run_id || '/' WHERE u.reservation_id IS NULL AND u.retired_at IS NULL AND (r.run_id IS NULL OR r.finished_at IS NOT NULL) GROUP BY u.run_key ORDER BY bytes DESC, u.run_key LIMIT 50 OFFSET 0"
+npx wrangler d1 execute mandeta-devflow-db --remote --command "SELECT u.run_key, r.request_id, datetime(r.finished_at / 1000, 'unixepoch') AS terminou_utc, COUNT(*) AS artefatos, SUM(u.stored_bytes) AS bytes FROM v3_artifact_usage u JOIN v3_runs r ON u.run_key = 'v3/' || r.project_id || '/' || r.run_id || '/' WHERE u.reservation_id IS NULL AND u.retired_at IS NULL AND r.finished_at IS NOT NULL GROUP BY u.run_key ORDER BY bytes DESC, u.run_key LIMIT 50 OFFSET 0"
 ```
 
-`run_status` e `collect_artifacts` exigem `requestId`: use o `request_id` da linha. Se ele vier vazio, o artefato não tem run registrado: `run_status` responde `not_found`, e `collect_artifacts` aceita qualquer `requestId` em formato válido.
+`run_status` e `collect_artifacts` exigem `requestId`: use o `request_id` da linha. A lista traz só runs registrados e terminados. Um artefato sem run em `v3_runs` não é esperado, porque só os runs gravam artefatos: se encontrar um, não o exclua por este guia e investigue a origem.
 
 1. Confirme o projeto e o run com `collect_artifacts` e leia a lista inteira, seguindo `nextCursor`.
 2. Confirme em `run_status` que o run já terminou. Depois, veja todas as versões dele, inclusive as gravações incertas recentes:
@@ -335,7 +347,7 @@ npx wrangler d1 execute mandeta-devflow-db --remote --command "SELECT u.run_key,
    ```
 
    Abra o arquivo e confira o conteúdo antes de seguir.
-4. Exclua o mínimo e refaça o teste do passo 2 antes de excluir mais. `delete_artifact` remove um artefato. `delete_run` remove **todos os artefatos do run**, mas mantém o registro do run:
+4. Exclua o mínimo. Se souber o tamanho do próximo documento, escolha o menor alvo que cubra o que falta; se não, exclua um alvo por vez. Depois de cada exclusão, confira o espaço livre e refaça o teste do passo 2. `delete_artifact` remove um artefato. `delete_run` remove **todos os artefatos do run**, mas mantém o registro do run:
 
    ```json
    { "project_slug": "<projeto>", "run_id": "<run>", "action": "delete_artifact", "artifact_id": "output", "confirm": true }
