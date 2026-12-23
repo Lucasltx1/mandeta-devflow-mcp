@@ -24,6 +24,8 @@ const PURGE_BATCH = 100;
 /** The sweep records its progress in D1 this often, so a run cut short by a Worker limit still advances. */
 const SWEEP_CHUNK = 25;
 const RECONCILE_BATCH = 10;
+/** Unconfirmed writes per sweep. Each takes 4 queries, and the sweep shares the 50 of one invocation. */
+const SWEEP_WRITES = 8;
 const READ_ATTEMPTS = 3;
 export const MAX_ARTIFACT_BYTES = 10 * 1024 * 1024;
 export const MAX_ARTIFACT_STORAGE_BYTES = 9_000_000_000;
@@ -44,6 +46,7 @@ type ArtifactBucket = Pick<R2Bucket, "head" | "get"> & {
 type StoreOptions = { now?: () => number };
 type ArtifactRef = { runKey: string; artifactId: string };
 type VersionRow = { object_key: string; reservation_id: string | null; reserved_at: number };
+type UncertainRow = { object_key: string; reservation_id: string; run_key: string; artifact_id: string };
 type ArtifactRow = { artifact_id: string; media_type: string; stored_bytes: number };
 /** `more`: retired versions are still charged. Free them with `release`. */
 type ReleaseResult = { releasedBytes: number; more: boolean };
@@ -196,6 +199,33 @@ async function retireOlderThan(db: D1Database, cutoff: number, at: number): Prom
     ) RETURNING object_key
   `).bind(cutoff, at, PURGE_BATCH).all();
   return retired.results.length;
+}
+
+/*
+ * The queue of the sweep follows the last attempt or, without one, the date of the write or removal.
+ * An attempt is marked in the statement that picks the work, right before it starts: what fails goes
+ * to the end, and a sweep cut short leaves what it did not reach at the front. `at` identifies the
+ * sweep, so that it tries each version once.
+ */
+async function nextUncertain(db: D1Database, cutoff: number, at: number): Promise<UncertainRow | null> {
+  return db.prepare(`
+    UPDATE v3_artifact_usage SET attempted_at = ?2 WHERE object_key = (
+      SELECT object_key FROM v3_artifact_usage
+      WHERE reservation_id IS NOT NULL AND retired_at IS NULL AND reserved_at <= ?1 AND attempted_at IS NOT ?2
+      ORDER BY COALESCE(attempted_at, reserved_at) LIMIT 1
+    ) RETURNING object_key, reservation_id, run_key, artifact_id
+  `).bind(cutoff, at).first<UncertainRow>();
+}
+
+/** Up to SWEEP_CHUNK object keys, which the caller tries at the same time. */
+async function nextRetired(db: D1Database, at: number): Promise<string[]> {
+  const rows = await db.prepare(`
+    UPDATE v3_artifact_usage SET attempted_at = ?1 WHERE object_key IN (
+      SELECT object_key FROM v3_artifact_usage WHERE retired_at IS NOT NULL AND attempted_at IS NOT ?1
+      ORDER BY COALESCE(attempted_at, retired_at) LIMIT ?2
+    ) RETURNING object_key
+  `).bind(at, SWEEP_CHUNK).all<{ object_key: string }>();
+  return rows.results.map((row) => row.object_key);
 }
 
 /** Hides one artifact, or a whole run, in one statement, then frees the first batch of its versions. */
@@ -374,7 +404,7 @@ export function createArtifactStore(bucket: ArtifactBucket, db: D1Database, opti
     },
 
     /**
-     * Continues, across every run, what `release` and `reconcile` do for one: up to RECONCILE_BATCH
+     * Continues, across every run, what `release` and `reconcile` do for one: up to SWEEP_WRITES
      * unconfirmed writes older than RECONCILE_GRACE_MS and up to PURGE_BATCH retired versions. One
      * that fails stays charged, does not stop the others and goes to the end of the queue. With
      * `retentionMs`, it first retires up to PURGE_BATCH live artifacts written longer ago than that.
@@ -384,16 +414,11 @@ export function createArtifactStore(bucket: ArtifactBucket, db: D1Database, opti
       const expired = retentionMs === null ? 0 : await retireOlderThan(db, at - retentionMs, at);
       const result = { expired, settled: 0, released: 0, failed: 0 };
 
-      // Each batch is marked as tried in the statement that picks it, so a run cut short moves on too.
-      const uncertain = await db.prepare(`
-        UPDATE v3_artifact_usage SET attempted_at = ?3 WHERE object_key IN (
-          SELECT object_key FROM v3_artifact_usage
-          WHERE reservation_id IS NOT NULL AND retired_at IS NULL AND reserved_at <= ?1
-          ORDER BY COALESCE(attempted_at, reserved_at) LIMIT ?2
-        ) RETURNING object_key, reservation_id, reserved_at, run_key, artifact_id
-      `).bind(at - RECONCILE_GRACE_MS, RECONCILE_BATCH, at).all<VersionRow & { run_key: string; artifact_id: string }>();
-      for (const row of uncertain.results) {
-        if (row.reservation_id === null) continue;
+      let uncertain = 0;
+      while (uncertain < SWEEP_WRITES) {
+        const row = await nextUncertain(db, at - RECONCILE_GRACE_MS, at);
+        if (row === null) break;
+        uncertain += 1;
         try {
           const outcome = await resolveWrite({ runKey: row.run_key, artifactId: row.artifact_id }, row.object_key, row.reservation_id);
           if (outcome !== "pending") result[outcome] += 1;
@@ -403,18 +428,14 @@ export function createArtifactStore(bucket: ArtifactBucket, db: D1Database, opti
         }
       }
 
-      const retired = await db.prepare(`
-        UPDATE v3_artifact_usage SET attempted_at = ?2 WHERE object_key IN (
-          SELECT object_key FROM v3_artifact_usage WHERE retired_at IS NOT NULL
-          ORDER BY COALESCE(attempted_at, retired_at) LIMIT ?1
-        ) RETURNING object_key
-      `).bind(PURGE_BATCH, at).all<{ object_key: string }>();
-      const batch = retired.results.map((row) => row.object_key);
+      let retired = 0;
       let releaseError: { objectKey: string; error: unknown } | null = null;
-      for (let start = 0; start < batch.length; start += SWEEP_CHUNK) {
+      while (retired < PURGE_BATCH) {
+        const chunk = await nextRetired(db, at);
+        retired += chunk.length;
         const emptied: string[] = [];
         // Never delete the objects: see purge.
-        await Promise.all(batch.slice(start, start + SWEEP_CHUNK).map(async (objectKey) => {
+        await Promise.all(chunk.map(async (objectKey) => {
           try {
             await bucket.put(objectKey, new Uint8Array(0));
             emptied.push(objectKey);
@@ -424,11 +445,12 @@ export function createArtifactStore(bucket: ArtifactBucket, db: D1Database, opti
           }
         }));
         if (emptied.length > 0) result.released += (await forgetVersions(db, emptied)).count;
+        if (chunk.length < SWEEP_CHUNK) break;
       }
       // One is enough to find the cause; the count goes in the result.
       if (releaseError !== null) log.warn("v3.artifacts.release_failed", releaseError);
 
-      const more = expired === PURGE_BATCH || uncertain.results.length === RECONCILE_BATCH || batch.length === PURGE_BATCH;
+      const more = expired === PURGE_BATCH || uncertain === SWEEP_WRITES || retired === PURGE_BATCH;
       return { ...result, more };
     },
   };

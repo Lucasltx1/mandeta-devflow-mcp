@@ -131,18 +131,18 @@ describe("V3 artifact maintenance", () => {
 
   it("reaches an uncertain write behind a full batch that keeps failing", async () => {
     const scope = scopeOf();
-    for (let i = 0; i < 10; i += 1) await uncertainPut(scope, `stuck-${i}`, true);
+    for (let i = 0; i < 8; i += 1) await uncertainPut(scope, `stuck-${i}`, true);
     await env.DB.prepare("UPDATE v3_artifact_usage SET reserved_at = reserved_at - 1000").run();
     await uncertainPut(scope, "healthy", true);
 
-    expect(await run({ V3_ARTIFACTS: partlyDown }, later(1))).toEqual({ ...nothing, failed: 10, more: true });
-    expect(await run({ V3_ARTIFACTS: partlyDown }, later(2))).toEqual({ ...nothing, settled: 1, failed: 9, more: true });
+    expect(await run({ V3_ARTIFACTS: partlyDown }, later(1))).toEqual({ ...nothing, failed: 8, more: true });
+    expect(await run({ V3_ARTIFACTS: partlyDown }, later(2))).toEqual({ ...nothing, settled: 1, failed: 7, more: true });
     expect(await artifactIds(scope)).toEqual(["healthy"]);
-    expect(await accounted()).toBe(55);
+    expect(await accounted()).toBe(45);
 
     // Nothing was given up: each one is settled once R2 works.
-    expect(await run({}, later(3))).toEqual({ ...nothing, settled: 10, more: true });
-    expect(await accounted()).toBe(55);
+    expect(await run({}, later(3))).toEqual({ ...nothing, settled: 8, more: true });
+    expect(await accounted()).toBe(45);
   });
 
   it("reaches a retired version behind a full batch that keeps failing", async () => {
@@ -161,13 +161,35 @@ describe("V3 artifact maintenance", () => {
     expect(await accounted()).toBe(0);
   });
 
+  it.each<["head" | "put", number]>([["head", 1], ["put", 25]])("moves on when every run is cut short in its first %s calls", async (method, perRun) => {
+    const scope = scopeOf();
+    const total = perRun * 4;
+    if (method === "head") {
+      for (let i = 0; i < total; i += 1) await uncertainPut(scope, `a-${i}`, true);
+    } else {
+      for (let i = 0; i < total; i += 1) await store.put(scope, `a-${i}`, mediaType, body);
+      await expect(failingCleanup.deleteRun(scope)).rejects.toThrow();
+    }
+    const tried: string[] = [];
+    for (let hour = 1; hour <= 4; hour += 1) {
+      // The call never answers and the run is abandoned there, as when the Worker is stopped.
+      let stop = (): void => undefined;
+      const stopped = new Promise<void>((resolve) => { stop = resolve; });
+      const hanging = { ...real, [method]: (key: string) => { tried.push(key); stop(); return new Promise(() => undefined); } } as unknown as R2Bucket;
+      await Promise.race([run({ V3_ARTIFACTS: hanging }, later(hour)), stopped]);
+    }
+    expect(tried).toHaveLength(total);
+    expect(new Set(tried).size).toBe(total);
+    expect(await accounted()).toBe(total * 5);
+  });
+
   it("does not let new work overtake a version that failed before", async () => {
     const scope = scopeOf();
     await uncertainPut(scope, "stuck-0", true);
     expect(await run({ V3_ARTIFACTS: partlyDown }, later(1))).toEqual({ ...nothing, failed: 1 });
     for (let i = 0; i < 10; i += 1) await uncertainPut(scope, `new-${i}`, true);
     await env.DB.prepare("UPDATE v3_artifact_usage SET reserved_at = ?1 WHERE artifact_id LIKE 'new-%'").bind(later(2)).run();
-    expect(await run({}, later(4))).toEqual({ ...nothing, settled: 10, more: true });
+    expect(await run({}, later(4))).toEqual({ ...nothing, settled: 8, more: true });
     expect(await artifactIds(scope)).toContain("stuck-0");
   });
 
@@ -205,7 +227,7 @@ describe("V3 artifact maintenance", () => {
         return typeof value === "function" ? value.bind(target) : value;
       },
     });
-    expect(await run({ DB: db, V3_ARTIFACT_RETENTION_DAYS: "30" })).toEqual({ ...nothing, settled: 10, released: 100, more: true });
+    expect(await run({ DB: db, V3_ARTIFACT_RETENTION_DAYS: "30" })).toEqual({ ...nothing, settled: 8, released: 100, more: true });
     expect(queries).toBeLessThanOrEqual(50);
   });
 
