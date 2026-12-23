@@ -300,12 +300,26 @@ export function createArtifactStore(bucket: ArtifactBucket, db: D1Database, opti
     async list(input: ListRequest): Promise<ListResponse> {
       const parsed = collect.request.safeParse(input);
       if (!parsed.success) throw invalid("invalid artifact list request");
-      const { version, projectId, runId, cursor } = parsed.data;
+      const { version, projectId, runId, cursor, artifactId } = parsed.data;
+      if (artifactId !== undefined && cursor !== undefined) {
+        throw invalid("cursor cannot be combined with artifactId");
+      }
+      const runKey = runKeyOf({ version, projectId, runId });
+      if (artifactId !== undefined) {
+        const rows = await db.prepare(`
+          SELECT artifact_id, media_type, stored_bytes FROM v3_artifact_usage
+          WHERE run_key = ?1 AND artifact_id = ?2 AND reservation_id IS NULL AND retired_at IS NULL
+          LIMIT 1
+        `).bind(runKey, artifactId).all<ArtifactRow>();
+        return collect.response.parse({
+          version, projectId, runId, artifacts: rows.results.map(describe),
+        });
+      }
       const rows = await db.prepare(`
         SELECT artifact_id, media_type, stored_bytes FROM v3_artifact_usage
         WHERE run_key = ?1 AND artifact_id > ?2 AND reservation_id IS NULL AND retired_at IS NULL
         ORDER BY artifact_id LIMIT ?3
-      `).bind(runKeyOf({ version, projectId, runId }), cursor ?? "", PAGE_SIZE + 1).all<ArtifactRow>();
+      `).bind(runKey, cursor ?? "", PAGE_SIZE + 1).all<ArtifactRow>();
       const artifacts = rows.results.slice(0, PAGE_SIZE).map(describe);
       const nextCursor = rows.results.length > PAGE_SIZE ? artifacts.at(-1)?.artifactId : undefined;
       return collect.response.parse({
