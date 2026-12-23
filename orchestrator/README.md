@@ -60,6 +60,8 @@ inclusive enquanto a primeira estiver em execução. O estado em memória é rei
 
 A consulta de tamanho permite uma requisição por vez, espera até 3 segundos por uma conexão do pool
 e aplica um `statement_timeout` de 5 segundos restrito à transação. O prazo da operação no aplicativo é de 9 segundos.
+Os avisos do driver e do pool aparecem no log só com o modelo da mensagem, o tipo do erro e o SQLSTATE,
+porque os valores podem trazer o endereço e o usuário do banco.
 A rota responde `503` com `{"error":"database_unavailable"}` se a consulta falhar ou exceder o prazo, e com
 `{"error":"status_busy"}` se outra requisição já estiver consultando. `GET /health` continua público e
 responde sem consultar o banco.

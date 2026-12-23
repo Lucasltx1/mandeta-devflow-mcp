@@ -1,11 +1,15 @@
 import asyncio
 import json
+import logging
+import re
+import socket
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 
 import pytest
-from psycopg import OperationalError, connect
+from psycopg import AsyncConnection, OperationalError, connect
 from psycopg.conninfo import make_conninfo
+from psycopg_pool import AsyncConnectionPool
 
 from app import main, retention
 from app.main import app
@@ -189,3 +193,79 @@ def test_status_serializes_completed_sweeps(monkeypatch, auth_token, outcome, co
         assert started <= finished
 
     run(scenario)
+
+
+@pytest.fixture
+def driver_log(monkeypatch, capsys):
+    """What the service writes to stderr. The test calls configure_logging, because pytest adds its own handlers after the fixtures."""
+    for name in ("psycopg", main.__package__):
+        monkeypatch.setattr(logging.getLogger(name), "handlers", [])
+    monkeypatch.setattr(logging.getLogger("psycopg"), "propagate", True)
+    return lambda: capsys.readouterr().err
+
+
+def test_a_connection_that_cannot_be_opened_does_not_log_its_address(monkeypatch, auth_token, caplog, driver_log):
+    main.configure_logging()
+    with socket.socket() as reserved:
+        reserved.bind(("127.0.0.1", 0))  # Bound but not listening, so connections are refused.
+        port = reserved.getsockname()[1]
+        monkeypatch.setattr(app.state, "auth_token", auth_token.encode(), raising=False)
+        monkeypatch.setattr(app.state, "database_status_lock", asyncio.Lock(), raising=False)
+
+        async def scenario():
+            dsn = f"host=127.0.0.1 port={port} user=private_user dbname=private_db connect_timeout=2"
+            async with AsyncConnectionPool(dsn, open=False, min_size=1, max_size=2) as pool:
+                monkeypatch.setattr(app.state, "database_pool", pool, raising=False)
+                status, _, body = await request(app, "/status", [bearer(auth_token)])
+                assert (status, json.loads(body)) == (503, {"error": "database_unavailable"})
+
+        run(scenario)
+    logged = driver_log()
+    # The type depends on the system: Windows reports a refused connection as a timeout.
+    assert re.search(r"^WARNING: psycopg\.pool: error connecting in %r: %s \[\w+, sqlstate=None\]$", logged, re.M)
+    for text in (logged, caplog.text):
+        assert not re.search(rf"127\.0\.0\.1|{port}|private_", text)
+
+
+def test_a_lost_connection_does_not_log_its_address(postgres_dsn, monkeypatch, auth_token, caplog, driver_log):
+    monkeypatch.setenv("ORCHESTRATOR_DATABASE_URL", make_conninfo(postgres_dsn, application_name="lost_connection"))
+    monkeypatch.delenv(retention.RETENTION_DAYS_VARIABLE, raising=False)
+
+    async def refuse(*args, **kwargs):
+        raise OperationalError("connection to private_host failed")
+
+    async def scenario():
+        async with app.router.lifespan_context(app):
+            monkeypatch.setattr(AsyncConnection, "connect", refuse)
+            with connect(postgres_dsn, autocommit=True) as connection:
+                connection.execute(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'lost_connection'"
+                )
+            status, _, body = await request(app, "/status", [bearer(auth_token)])
+            assert (status, json.loads(body)) == (503, {"error": "database_unavailable"})
+
+    run(scenario)
+    logged = driver_log()
+    assert "error connecting" in logged
+    for text in (logged, caplog.text):
+        assert not re.search(r"private_host|host=|user=|127\.0\.0\.1", text)
+
+
+def test_driver_logs_keep_only_the_template_and_the_error_type(driver_log):
+    main.configure_logging()
+    logger = logging.getLogger("psycopg.pool")
+    error = OperationalError("private detail")
+    logger.warning("discarding closed connection: %s", "<AsyncConnection (host=private)>")
+    logger.warning("private message without arguments")
+    try:
+        raise error
+    except OperationalError:
+        logger.exception("failed: %s", error)
+    main.configure_logging()  # Must not add a second handler.
+    logger.warning("last %s", "private")
+    assert driver_log().splitlines() == [
+        "WARNING: psycopg.pool: discarding closed connection: %s",
+        "WARNING: psycopg.pool: message omitted",
+        "ERROR: psycopg.pool: failed: %s [OperationalError, sqlstate=None]",
+        "WARNING: psycopg.pool: last %s",
+    ]

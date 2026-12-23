@@ -37,8 +37,31 @@ WHERE n.nspname = 'orchestrator_checkpoints' AND c.relkind IN ('r', 'm', 'S')
 """
 
 
+class DriverLogFormatter(logging.Formatter):
+    """The message template and the type of the error: the values can carry the address and user of the database."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        values = record.args if isinstance(record.args, tuple) else ()
+        raised = record.exc_info[1] if record.exc_info else None
+        error = next((value for value in (*values, raised) if isinstance(value, BaseException)), None)
+        # Without arguments the message may already have the values in it.
+        message = record.msg if record.args else "message omitted"
+        detail = "" if error is None else f" [{type(error).__name__}, sqlstate={getattr(error, 'sqlstate', None)}]"
+        return f"{record.levelname}: {record.name}: {message}{detail}"
+
+
 def configure_logging() -> None:
-    """Show this service's INFO lines. Uvicorn only configures its own loggers, and Python drops the rest below WARNING."""
+    """Show this service's INFO lines and keep connection details out of the driver's.
+
+    Uvicorn only configures its own loggers, and Python drops the rest below WARNING.
+    """
+    # Every logger of psycopg and its pool ends here. Replaced, so that no other handler sees the original record.
+    driver_handler = logging.StreamHandler()
+    driver_handler.setFormatter(DriverLogFormatter())
+    driver = logging.getLogger("psycopg")
+    driver.propagate = False
+    driver.handlers = [driver_handler]
+
     service = logging.getLogger(__package__)
     service.setLevel(logging.INFO)
     if not service.handlers:
