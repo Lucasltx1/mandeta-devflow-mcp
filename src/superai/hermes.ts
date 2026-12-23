@@ -25,7 +25,7 @@ import { logger as rootLogger, type Logger } from "../logger";
 import { ServiceError, agentId as validAgentId, invalid, projectSlug, reqString, withoutCredential } from "../services/errors";
 import { queryMemory, type Memory, type MemoryEnv } from "../services/memory";
 import { validateSkillContent, validateSkillName } from "../services/skill-format";
-import { MAX_SOURCE_EXCERPT, hasOpenDraft, holdForReview, listRecentDraftTitles } from "./learning-drafts";
+import { MAX_SOURCE_EXCERPT, fitsReview, hasOpenDraft, holdForReview, listRecentDraftTitles } from "./learning-drafts";
 import { MAX_MESSAGE_CHARS } from "./llm-gateway";
 import { MAX_SOURCES_PER_CYCLE } from "./precheck";
 import { LEARNING_RULES, TEAM_CONTEXT, isGenericTitle, isUpgradeAdvice, skillFormatRule } from "./quality";
@@ -352,7 +352,7 @@ function validSkill(skill: SkillProposal, agent: string): SkillProposal | string
   try {
     const name = validateSkillName(skill.name);
     validateSkillContent(skill.content, { name, author: agent });
-    return { ...skill, name };
+    return fitsReview(skill) ? { ...skill, name } : "too long for the reviewer";
   } catch (error) {
     if (!(error instanceof ServiceError)) throw error;
     return error.message;

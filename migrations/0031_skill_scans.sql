@@ -20,3 +20,6 @@ CREATE INDEX idx_skill_scans_started ON skill_scans (started_at);
 -- The reviewer and the author's revision read it instead of source_excerpt.
 ALTER TABLE learning_drafts ADD COLUMN skill_evidence TEXT
   CHECK (skill_evidence IS NULL OR length(skill_evidence) <= 7000);
+-- The scan that wrote the draft, so a scan interrupted after saving it is closed as held, not repeated.
+ALTER TABLE learning_drafts ADD COLUMN skill_scan_id INTEGER;
+CREATE UNIQUE INDEX idx_learning_drafts_skill_scan ON learning_drafts (skill_scan_id) WHERE skill_scan_id IS NOT NULL;

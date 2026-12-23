@@ -44,6 +44,9 @@ export const DEFAULT_LEARNING_PROJECT = "super-ai-model";
 /** Longer than any bounded cycle (sources and model calls have their own timeouts). */
 export const IN_FLIGHT_WINDOW_MS = 20 * 60 * 1000;
 
+/** Drafts settled per cycle: two D1 calls each, and Workers Free allows 50 per invocation. */
+const MAX_SETTLED_PER_CYCLE = 10;
+
 export type CycleEnv = MemoryEnv & GatewayEnv & { readonly SUPER_AI_PROJECT_SLUG?: string };
 
 export interface CycleDeps {
@@ -120,6 +123,18 @@ async function readDiagnosis(deps: CycleDeps, agent: string, log: Logger): Promi
   }
 }
 
+/** Asks GitHub at most once per cycle, and only when needed. An unknown visibility counts as private. */
+function evidenceGate(github: () => NeedsGitHub, log: Logger): () => Promise<boolean> {
+  let answer: Promise<boolean> | null = null;
+  return () =>
+    (answer ??= github()
+      .isPublic()
+      .catch((error: unknown) => {
+        log.warn("superai.cycle.visibility_unknown", { error });
+        return false;
+      }));
+}
+
 /** Runs one cycle for `agent`. Errors propagate after Hermes has recorded them. */
 export async function runSuperAiCycle(deps: CycleDeps, agent = DEFAULT_LEARNER): Promise<CycleResult> {
   const now = deps.now ?? Date.now;
@@ -148,12 +163,11 @@ export async function runSuperAiCycle(deps: CycleDeps, agent = DEFAULT_LEARNER):
     if (scan !== null) return { action: "skill_scan", scan };
   }
 
-  const settled = await settleDrafts({
-    env: deps.env,
-    logger: log,
-    now,
-    ...(deps.proposeSkill === undefined ? {} : { proposeSkill: deps.proposeSkill }),
-  });
+  const settled = await settleDrafts(
+    { env: deps.env, logger: log, now, ...(deps.proposeSkill === undefined ? {} : { proposeSkill: deps.proposeSkill }) },
+    MAX_SETTLED_PER_CYCLE,
+  );
+  const sharing = deps.skillNeeds === undefined ? {} : { mayShareEvidence: evidenceGate(deps.skillNeeds, log) };
   if (settled.promoted + settled.discarded + settled.failed > 0) log.info("superai.cycle.drafts_settled", { agent, ...settled });
 
   let review: ReviewerResult | null = null;
@@ -161,6 +175,7 @@ export async function runSuperAiCycle(deps: CycleDeps, agent = DEFAULT_LEARNER):
     review = await runLearningReview({
       env: deps.env,
       complete: reviewerComplete,
+      ...sharing,
       logger: log,
       now,
       ...(deps.proposeSkill === undefined ? {} : { proposeSkill: deps.proposeSkill }),
@@ -177,7 +192,7 @@ export async function runSuperAiCycle(deps: CycleDeps, agent = DEFAULT_LEARNER):
   }
 
   // Drafts the reviewer sent back are revised before new learning, so the next round sees them.
-  const revision = await reviseDrafts({ env: deps.env, complete, completeSkill: reviewerComplete, logger: log, now }, agent);
+  const revision = await reviseDrafts({ env: deps.env, complete, completeSkill: reviewerComplete, ...sharing, logger: log, now }, agent);
   if (revision.revised + revision.kept + revision.withdrawn > 0 || revision.stopped !== null) log.info("superai.cycle.drafts_revised", { agent, ...revision });
 
   const pre = await precheck({ db, ...(deps.fetcher === undefined ? {} : { fetcher: deps.fetcher }), now }, agent);

@@ -20,7 +20,7 @@ import type { MemoryEnv } from "../services/memory";
 import { validateSkillContent, validateSkillName } from "../services/skill-format";
 import { BudgetExceededError } from "./budget";
 import { parseLearning, parseSkill, type ChatRequest, type Completer, type SkillProposal } from "./hermes";
-import { finishRevision, listAwaitingRevision, withdrawDraft, type DraftFeedback, type LearningDraft, type MemoryDraftPayload } from "./learning-drafts";
+import { MAX_SKILL_DRAFT_CHARS, finishRevision, fitsReview, listAwaitingRevision, withdrawDraft, type DraftFeedback, type LearningDraft, type MayShareEvidence, type MemoryDraftPayload } from "./learning-drafts";
 import { LlmUnavailableError } from "./llm-gateway";
 import { LEARNING_RULES, SKILL_RULES, TEAM_CONTEXT, skillFormatRule } from "./quality";
 import { SAME_REASON_SCORE, cosine, embedOrNull } from "./similarity";
@@ -36,6 +36,7 @@ export interface RevisionDeps {
   readonly complete: Completer;
   /** The model for skill drafts, the one that wrote them (skill-needs.ts); `complete` when not given. */
   readonly completeSkill?: Completer;
+  readonly mayShareEvidence?: MayShareEvidence;
   readonly logger?: Logger;
   readonly now?: () => number;
 }
@@ -69,7 +70,7 @@ export function buildRevisionPrompt(draft: LearningDraft, feedback: readonly Dra
     `Answer with JSON only, the full revised draft: ${shape}`,
     'If the draft cannot become such a lesson (it has no action for this team), answer {"withdraw":true} instead.',
   ].join("\n");
-  const body = JSON.stringify({ title: draft.title, ...draft.payload }, null, 2).slice(0, MAX_DRAFT_CHARS);
+  const body = JSON.stringify({ title: draft.title, ...draft.payload }, null, 2).slice(0, draft.kind === "skill" ? MAX_SKILL_DRAFT_CHARS : MAX_DRAFT_CHARS);
   const notes = feedback
     .filter((f) => f.verdict === "changes_requested")
     .map((f) => `- round ${f.round} (${f.reviewer}): ${f.feedback ?? "(no reason given)"}`)
@@ -117,7 +118,8 @@ export function parseRevision(
   try {
     const name = validateSkillName(skill.name);
     validateSkillContent(skill.content, { name, author: draft.authorAgent });
-    return { title: name, payload: { ...skill, name } };
+    const payload = { ...skill, name };
+    return fitsReview(payload) ? { title: name, payload } : null;
   } catch (error) {
     if (error instanceof ServiceError) return null;
     throw error;
@@ -140,7 +142,10 @@ async function repeatsLastReason(env: RevisionDeps["env"], feedback: readonly Dr
 export async function reviseDrafts(deps: RevisionDeps, agent: string): Promise<RevisionResult> {
   const log = deps.logger ?? rootLogger.child({ component: "superai.revision" });
   const now = deps.now ?? Date.now;
-  const waiting = await listAwaitingRevision(deps.env.DB, agent, MAX_REVISIONS_PER_CYCLE);
+  let waiting = await listAwaitingRevision(deps.env.DB, agent, MAX_REVISIONS_PER_CYCLE);
+  if (waiting.some((item) => item.draft.kind === "skill") && (await deps.mayShareEvidence?.()) === false) {
+    waiting = await listAwaitingRevision(deps.env.DB, agent, MAX_REVISIONS_PER_CYCLE, true);
+  }
   const result = { revised: 0, kept: 0, withdrawn: 0, tokensUsed: 0, stopped: null as RevisionResult["stopped"] };
 
   for (const { draft, feedback } of waiting) {

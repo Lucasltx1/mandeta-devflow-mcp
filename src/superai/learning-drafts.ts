@@ -49,7 +49,17 @@ export interface HoldInput {
   readonly cycleId?: number;
   /** The material it came from, cut to MAX_SOURCE_EXCERPT characters (MAX_SKILL_EVIDENCE for a skill). */
   readonly sourceExcerpt?: string;
+  /** The skill scan that wrote it (skill-needs.ts). */
+  readonly skillScanId?: number;
 }
+
+/** Longest skill draft, as the JSON the reviewer reads: it must see all of what the PR will carry. */
+export const MAX_SKILL_DRAFT_CHARS = 12_000;
+
+export const fitsReview = (skill: SkillProposal): boolean => draftJson("skill", skill.name, skill).length <= MAX_SKILL_DRAFT_CHARS;
+
+/** A draft as the reviewer reads it. */
+export const draftJson = (kind: DraftKind, title: string, payload: object): string => JSON.stringify({ kind, title, ...payload }, null, 2);
 
 /** Longest source excerpt kept with a draft (migration 0022). */
 export const MAX_SOURCE_EXCERPT = 2_000;
@@ -81,6 +91,12 @@ export interface DraftFeedback {
   readonly verdict: ReviewVerdict;
   readonly feedback: string | null;
 }
+
+/**
+ * Whether the evidence kept with skill drafts may still go to a model: the repository can become
+ * private after the scan. Not given: no restriction (the caller has no skill drafts from a scan).
+ */
+export type MayShareEvidence = () => Promise<boolean>;
 
 export interface SettleDeps {
   readonly env: MemoryEnv;
@@ -248,8 +264,8 @@ async function loadDraft(db: D1Database, id: number): Promise<LearningDraft> {
 export async function holdForReview(db: D1Database, input: HoldInput, maxRounds = MAX_REVIEW_ROUNDS): Promise<{ draftId: number; loopId: number }> {
   const row = await db
     .prepare(
-      `INSERT INTO learning_drafts (kind, project_slug, author_agent, title, payload_json, cycle_id, source_excerpt, skill_evidence)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) RETURNING id`,
+      `INSERT INTO learning_drafts (kind, project_slug, author_agent, title, payload_json, cycle_id, source_excerpt, skill_evidence, skill_scan_id)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) RETURNING id`,
     )
     .bind(
       input.kind,
@@ -260,6 +276,7 @@ export async function holdForReview(db: D1Database, input: HoldInput, maxRounds 
       input.cycleId ?? null,
       input.kind === "memory" ? (input.sourceExcerpt?.slice(0, MAX_SOURCE_EXCERPT) ?? null) : null,
       input.kind === "skill" ? (input.sourceExcerpt?.slice(0, MAX_SKILL_EVIDENCE) ?? null) : null,
+      input.skillScanId ?? null,
     )
     .first<{ id: number }>();
   if (row === null) throw new Error("learning_drafts insert returned no row");
@@ -312,7 +329,7 @@ export interface PendingReview {
  * reviewer's own family are left out (it could not review them anyway). Drafts waiting for their
  * author's revision are left out too: reviewing the same text again would waste a round.
  */
-export async function listPendingReviews(db: D1Database, options: { reviewer?: string; limit?: unknown } = {}): Promise<PendingReview[]> {
+export async function listPendingReviews(db: D1Database, options: { reviewer?: string; limit?: unknown; withoutSkills?: boolean } = {}): Promise<PendingReview[]> {
   const limit = reqInt(options.limit ?? 20, "limit", 1, MAX_LIST);
   const { results } = await db
     .prepare(
@@ -326,7 +343,9 @@ export async function listPendingReviews(db: D1Database, options: { reviewer?: s
     .bind(MAX_LIST)
     .all<DraftRow & Record<string, unknown> & { waiting_since: number }>();
   const family = options.reviewer === undefined ? null : agentFamily(options.reviewer);
-  const rows = results.filter((row) => family === null || agentFamily(row.author_agent) !== family).slice(0, limit);
+  const rows = results
+    .filter((row) => (family === null || agentFamily(row.author_agent) !== family) && !(options.withoutSkills === true && row.kind === "skill"))
+    .slice(0, limit);
   const pending: PendingReview[] = [];
   for (const row of rows) {
     const loop = reviewLoopFromRow({
@@ -344,14 +363,15 @@ export async function listPendingReviews(db: D1Database, options: { reviewer?: s
 }
 
 /** The author's drafts that received changes_requested and wait for a revision, oldest first. */
-export async function listAwaitingRevision(db: D1Database, authorAgent: string, limit: number): Promise<{ draft: LearningDraft; feedback: DraftFeedback[] }[]> {
+export async function listAwaitingRevision(db: D1Database, authorAgent: string, limit: number, withoutSkills = false): Promise<{ draft: LearningDraft; feedback: DraftFeedback[] }[]> {
   const { results } = await db
     .prepare(
       `SELECT d.* FROM learning_drafts d JOIN review_loops l ON l.id = d.review_loop_id
        WHERE d.author_agent = ?1 AND d.status = 'pending' AND d.awaiting_revision = 1 AND l.status = 'pending'
+         AND (?3 = 0 OR d.kind <> 'skill')
        ORDER BY d.updated_at, d.id LIMIT ?2`,
     )
-    .bind(authorAgent, reqInt(limit, "limit", 1, MAX_LIST))
+    .bind(authorAgent, reqInt(limit, "limit", 1, MAX_LIST), withoutSkills ? 1 : 0)
     .all<DraftRow>();
   const out: { draft: LearningDraft; feedback: DraftFeedback[] }[] = [];
   for (const row of results) out.push({ draft: draftFromRow(row), feedback: await listFeedback(db, row.id) });

@@ -20,8 +20,9 @@
  * invocation. Every scan is a row in skill_scans with its outcome and reason.
  *
  * Evidence is untrusted text, and it goes to external providers and maybe to a public PR: nothing is
- * read while the repository is private, other repositories' projects are left out, and an item that
- * looks like it has a credential is dropped.
+ * read while the repository is private, and an item that looks like it has a credential is dropped. A
+ * report counts only when its own task has a pull request here, and a pitfall only when it is about
+ * a pull request its project delivered here; other internal records of the project stay out.
  */
 import type { GitHubClient, PrComment } from "../github/client";
 import { containsCredential } from "../indexing/filter";
@@ -40,7 +41,7 @@ export const SCAN_INTERVAL_MS = DAY_MS - 15 * 60 * 1000;
 /** A failed or interrupted scan is tried again after this. */
 export const SCAN_RETRY_MS = 3 * 60 * 60 * 1000;
 const WINDOW_MS = 30 * DAY_MS;
-/** Different pull requests, memories, tasks or workflows that must share a problem. */
+/** Different pull requests or workflows that must share a problem. */
 export const MIN_SOURCES = 3;
 const MAX_CITED = 5;
 const MAX_COMMENT_PAGES = 3;
@@ -56,14 +57,13 @@ const MAX_DETAIL = 1_000;
 const FIND_TOKENS = 1_000;
 const WRITE_TOKENS = 2_000;
 const MIN_BODY_CHARS = 300;
-/** The reviewer reads at most 6,000 characters of a draft, as JSON. */
 const MAX_BODY_CHARS = 4_500;
 const END_MARK = "END";
 
 export type NeedsGitHub = Pick<GitHubClient, "fullName" | "isPublic" | "findOpenIssue" | "listRecentComments">;
 
 export interface Evidence {
-  /** What counts as one source; a memory or report about a pull request counts as that pull request: `PR #12`, `memory #3`, `task #40`, `workflow "Deploy"`. */
+  /** What counts as one source; a memory or report counts as the pull request it is about: `PR #12`, `workflow "Deploy"`. */
   readonly source: string;
   readonly text: string;
 }
@@ -110,34 +110,39 @@ function feedbackEvidence(comment: PrComment): Evidence | null {
 const LOCAL_PROJECTS = `SELECT project_id FROM tasks WHERE pr_url IS NOT NULL GROUP BY project_id
   HAVING min(lower(substr(pr_url, 1, length(?1))) = lower(?1)) = 1`;
 
-/** The pull request a record is about, so a review and the memory saved from it are one source. */
-const recordSource = (text: string, fallback: string): string => {
-  const number = /\bPRs? #(\d+)/.exec(text)?.[1];
-  return number === undefined ? fallback : `PR #${number}`;
-};
+/** The pull request a memory is about, when its project delivered it here; null leaves the memory out. */
+function deliveredPr(text: string, prUrls: string): number | null {
+  const number = Number(/\bPRs? #(\d+)/.exec(text)?.[1]);
+  return (JSON.parse(prUrls) as string[]).some((url) => Number(PR_URL.exec(url)?.[1]) === number) ? number : null;
+}
 
 async function recordedEvidence(db: D1Database, repo: string, since: number): Promise<Evidence[]> {
   const prefix = `https://github.com/${repo}/pull/`;
-  const [pitfalls, blocked] = await db.batch<{ id: number; text: string }>([
+  const [pitfalls, blocked] = await db.batch<{ text: string; pr_urls: string }>([
     // Hermes' own memories come from external news, not from the team's work.
     db
       .prepare(
-        `SELECT id, title || ': ' || content AS text FROM memories
+        `SELECT title || ': ' || content AS text,
+           (SELECT json_group_array(pr_url) FROM tasks t WHERE t.project_id = memories.project_id AND t.pr_url IS NOT NULL) AS pr_urls
+         FROM memories
          WHERE category = 'pitfall' AND author_agent <> 'hermes' AND created_at >= ?2 AND project_id IN (${LOCAL_PROJECTS})
          ORDER BY id DESC LIMIT ?3`,
       )
       .bind(prefix, since, MAX_PITFALL_ITEMS),
     db
       .prepare(
-        `SELECT id, title || ': ' || report AS text FROM tasks
-         WHERE status = 'BLOCKED' AND report IS NOT NULL AND updated_at >= ?2 AND project_id IN (${LOCAL_PROJECTS})
+        `SELECT title || ': ' || report AS text, pr_url AS pr_urls FROM tasks
+         WHERE status = 'BLOCKED' AND pr_url IS NOT NULL AND report IS NOT NULL AND updated_at >= ?2 AND project_id IN (${LOCAL_PROJECTS})
          ORDER BY updated_at DESC LIMIT ?3`,
       )
       .bind(prefix, since, MAX_BLOCKED_ITEMS),
   ]);
   return [
-    ...(pitfalls?.results ?? []).map((row) => ({ source: recordSource(row.text, `memory #${row.id}`), text: oneLine(row.text) })),
-    ...(blocked?.results ?? []).map((row) => ({ source: recordSource(row.text, `task #${row.id}`), text: oneLine(row.text) })),
+    ...(pitfalls?.results ?? []).flatMap((row) => {
+      const number = deliveredPr(row.text, row.pr_urls);
+      return number === null ? [] : [{ source: `PR #${number}`, text: oneLine(row.text) }];
+    }),
+    ...(blocked?.results ?? []).map((row) => ({ source: `PR #${PR_URL.exec(row.pr_urls)?.[1]}`, text: oneLine(row.text) })),
   ];
 }
 
@@ -242,16 +247,19 @@ function parseNeed(text: string, evidence: readonly Evidence[], known: readonly 
   if (typeof description !== "string" || typeof problem !== "string" || description.trim() === "" || !Array.isArray(ids)) {
     return { refused: "the need was incomplete" };
   }
-  const items = ids.map((id) => evidence[id as number]).filter((item): item is Evidence => item !== undefined);
-  // One item per source, the first the model cited.
-  const cited = items.filter((item, index) => items.findIndex((other) => other.source === item.source) === index);
-  if (cited.length < MIN_SOURCES) return { refused: `'${String(name).slice(0, 64)}' cites fewer than ${MIN_SOURCES} different sources` };
-  if (known.some((skill) => skill.name === name)) return { refused: `skill '${String(name)}' already exists or was proposed before; pick another problem or answer {"need":null}` };
+  let skillName: string;
   try {
-    return { need: { name: validateSkillName(name), description: oneLine(description, MAX_PHRASE_CHARS), problem: oneLine(problem, MAX_PHRASE_CHARS), cited: cited.slice(0, MAX_CITED) } };
+    skillName = validateSkillName(name);
   } catch (error) {
     return { refused: reasonOf(error) };
   }
+  // The refusal goes back into the prompt, so it never repeats text the model wrote before it is checked.
+  const items = ids.filter(Number.isSafeInteger).map((id) => evidence[id as number]).filter((item): item is Evidence => item !== undefined);
+  // One item per source, the first the model cited.
+  const cited = items.filter((item, index) => items.findIndex((other) => other.source === item.source) === index);
+  if (cited.length < MIN_SOURCES) return { refused: `'${skillName}' cites fewer than ${MIN_SOURCES} different sources` };
+  if (known.some((skill) => skill.name === skillName)) return { refused: `skill '${skillName}' already exists or was proposed before; pick another problem or answer {"need":null}` };
+  return { need: { name: skillName, description: oneLine(description, MAX_PHRASE_CHARS), problem: oneLine(problem, MAX_PHRASE_CHARS), cited: cited.slice(0, MAX_CITED) } };
 }
 
 /** The SKILL.md for a body the model wrote, or why it cannot be used. */
@@ -291,18 +299,38 @@ const excerptOf = (cited: readonly Evidence[]): string => cited.map((item) => `$
 
 // -------------------------------------------------------------------------------------- scan
 
-/** Takes today's scan, or null when it already ran. One statement, so two runs never both take it. */
+/**
+ * Takes today's scan, or null when it already ran. The insert is one statement, so two runs never
+ * both take it. First it closes scans interrupted before recording their outcome: `held` if the
+ * draft was saved with its review loop, otherwise `failed`, and a draft left without a loop is discarded.
+ */
 async function claimScan(db: D1Database, agent: string, now: number): Promise<number | null> {
-  const row = await db
+  const interrupted = "outcome IS NULL AND agent_id = ?1 AND started_at <= ?2";
+  const draft = "FROM learning_drafts d WHERE d.skill_scan_id = skill_scans.id AND d.review_loop_id IS NOT NULL";
+  const claim = db
     .prepare(
       `INSERT INTO skill_scans (agent_id, started_at) SELECT ?1, ?2
        WHERE NOT EXISTS (SELECT 1 FROM skill_scans WHERE agent_id = ?1
          AND started_at > ?2 - CASE WHEN outcome IS NULL OR outcome = 'failed' THEN ?3 ELSE ?4 END)
        RETURNING id`,
     )
-    .bind(agent, now, SCAN_RETRY_MS, SCAN_INTERVAL_MS)
-    .first<{ id: number }>();
-  return row?.id ?? null;
+    .bind(agent, now, SCAN_RETRY_MS, SCAN_INTERVAL_MS);
+  const results = await db.batch<{ id: number }>([
+    db
+      .prepare(
+        `UPDATE learning_drafts SET status = 'discarded' WHERE review_loop_id IS NULL AND status = 'pending'
+           AND skill_scan_id IN (SELECT id FROM skill_scans WHERE ${interrupted})`,
+      )
+      .bind(agent, now - SCAN_RETRY_MS),
+    db
+      .prepare(
+        `UPDATE skill_scans SET outcome = CASE WHEN EXISTS (SELECT 1 ${draft}) THEN 'held' ELSE 'failed' END,
+           review_loop_id = (SELECT d.review_loop_id ${draft}), detail = 'interrupted', finished_at = ?3 WHERE ${interrupted}`,
+      )
+      .bind(agent, now - SCAN_RETRY_MS, now),
+    claim,
+  ]);
+  return results[2]?.results[0]?.id ?? null;
 }
 
 interface KnownSkill {
@@ -326,7 +354,7 @@ async function knownSkills(db: D1Database, since: number): Promise<KnownSkill[]>
 
 async function findAndWrite(
   deps: ScanDeps,
-  options: { readonly agent: string; readonly projectSlug: string },
+  options: { readonly agent: string; readonly projectSlug: string; readonly scanId: number },
   evidence: readonly Evidence[],
   known: readonly KnownSkill[],
   spend: (tokens: number) => void,
@@ -359,6 +387,7 @@ async function findAndWrite(
       title: need.name,
       payload: { name: need.name, content: made.content, rationale: `${need.problem}\n\nEvidence: ${need.cited.map((item) => item.source).join(", ")}` },
       sourceExcerpt: excerpt,
+      skillScanId: options.scanId,
     },
     deps.maxReviewRounds,
   );
@@ -396,13 +425,15 @@ export async function runSkillScan(deps: ScanDeps, options: { readonly agent: st
       result =
         last?.evidence_hash === hash
           ? { outcome: "unchanged", detail: "same evidence as the last scan", reviewLoop: null }
-          : await findAndWrite(deps, options, evidence, known, (tokens) => (tokensUsed += tokens));
+          : await findAndWrite(deps, { ...options, scanId: id }, evidence, known, (tokens) => (tokensUsed += tokens));
     }
   } catch (error) {
     log.error("superai.skill_scan.failed", { scanId: id, agent: options.agent, error });
     result = { outcome: "failed", detail: error instanceof Error ? error.name : "Error", reviewLoop: null };
   }
   const detail = result.detail.slice(0, MAX_DETAIL);
+  // A refused answer decides nothing about the evidence: without the hash, tomorrow's scan asks again.
+  if (result.outcome === "refused") hash = null;
   await db
     .prepare(
       `UPDATE skill_scans SET finished_at = ?2, outcome = ?3, detail = ?4, evidence_hash = ?5, evidence_count = ?6, tokens_used = ?7,

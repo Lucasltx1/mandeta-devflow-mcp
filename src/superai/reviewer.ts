@@ -19,7 +19,7 @@ import { ServiceError } from "../services/errors";
 import type { ChatRequest, Completer } from "./hermes";
 import { BudgetExceededError } from "./budget";
 import { LlmUnavailableError } from "./llm-gateway";
-import { MAX_FEEDBACK_CHARS, listPendingReviews, parseFeedback, reviewLearning, type PendingReview, type SettleDeps } from "./learning-drafts";
+import { MAX_FEEDBACK_CHARS, MAX_SKILL_DRAFT_CHARS, draftJson, listPendingReviews, parseFeedback, reviewLearning, type MayShareEvidence, type PendingReview, type SettleDeps } from "./learning-drafts";
 import { LEARNING_RULES, SKILL_RULES, TEAM_CONTEXT } from "./quality";
 import type { ReviewVerdict } from "./review-loop";
 
@@ -32,6 +32,7 @@ const MAX_OUTPUT_TOKENS = 1_000;
 
 export interface ReviewerDeps extends SettleDeps {
   readonly complete: Completer;
+  readonly mayShareEvidence?: MayShareEvidence;
 }
 
 export interface ReviewerResult {
@@ -61,7 +62,7 @@ export function buildReviewPrompt(pending: PendingReview, tag = randomTag()): Ch
     "Request changes when the draft is about a package version, file or setting this repo does not have (see the facts above).",
     'Answer with JSON only: {"verdict":"approved"|"changes_requested","reason":"one sentence"}',
   ].join("\n");
-  const body = JSON.stringify({ kind: pending.draft.kind, title: pending.draft.title, ...pending.draft.payload }, null, 2).slice(0, MAX_DRAFT_CHARS);
+  const body = draftJson(pending.draft.kind, pending.draft.title, pending.draft.payload).slice(0, pending.draft.kind === "skill" ? MAX_SKILL_DRAFT_CHARS : MAX_DRAFT_CHARS);
   const earlier = pending.feedback
     .filter((f) => f.verdict === "changes_requested")
     .map((f) => `- round ${f.round} (${f.reviewer}): ${f.feedback ?? "(no reason given)"}`)
@@ -105,7 +106,10 @@ export const parseVerdict = (text: string): ReviewVerdict | null => parseReview(
 /** Reviews up to MAX_REVIEWS_PER_CYCLE drafts as `reviewer`. Never throws for one bad draft. */
 export async function runLearningReview(deps: ReviewerDeps, reviewer = DEFAULT_REVIEWER): Promise<ReviewerResult> {
   const log = deps.logger ?? rootLogger.child({ component: "superai.reviewer" });
-  const pending = await listPendingReviews(deps.env.DB, { reviewer, limit: MAX_REVIEWS_PER_CYCLE });
+  let pending = await listPendingReviews(deps.env.DB, { reviewer, limit: MAX_REVIEWS_PER_CYCLE });
+  if (pending.some((item) => item.draft.kind === "skill") && (await deps.mayShareEvidence?.()) === false) {
+    pending = await listPendingReviews(deps.env.DB, { reviewer, limit: MAX_REVIEWS_PER_CYCLE, withoutSkills: true });
+  }
   const result = { reviewed: 0, approved: 0, changesRequested: 0, promoted: 0, skipped: 0, tokensUsed: 0, stopped: null as string | null };
 
   for (const item of pending) {
