@@ -376,19 +376,22 @@ export function createArtifactStore(bucket: ArtifactBucket, db: D1Database, opti
     /**
      * Continues, across every run, what `release` and `reconcile` do for one: up to RECONCILE_BATCH
      * unconfirmed writes older than RECONCILE_GRACE_MS and up to PURGE_BATCH retired versions. One
-     * that fails stays charged and does not stop the others. With `retentionMs`, it first retires
-     * up to PURGE_BATCH live artifacts written longer ago than that.
+     * that fails stays charged, does not stop the others and goes to the end of the queue. With
+     * `retentionMs`, it first retires up to PURGE_BATCH live artifacts written longer ago than that.
      */
     async sweep(retentionMs: number | null): Promise<SweepResult> {
       const at = now();
       const expired = retentionMs === null ? 0 : await retireOlderThan(db, at - retentionMs, at);
       const result = { expired, settled: 0, released: 0, failed: 0 };
 
+      // Each batch is marked as tried in the statement that picks it, so a run cut short moves on too.
       const uncertain = await db.prepare(`
-        SELECT object_key, reservation_id, reserved_at, run_key, artifact_id FROM v3_artifact_usage
-        WHERE reservation_id IS NOT NULL AND retired_at IS NULL AND reserved_at <= ?1
-        ORDER BY reserved_at LIMIT ?2
-      `).bind(at - RECONCILE_GRACE_MS, RECONCILE_BATCH).all<VersionRow & { run_key: string; artifact_id: string }>();
+        UPDATE v3_artifact_usage SET attempted_at = ?3 WHERE object_key IN (
+          SELECT object_key FROM v3_artifact_usage
+          WHERE reservation_id IS NOT NULL AND retired_at IS NULL AND reserved_at <= ?1
+          ORDER BY COALESCE(attempted_at, reserved_at) LIMIT ?2
+        ) RETURNING object_key, reservation_id, reserved_at, run_key, artifact_id
+      `).bind(at - RECONCILE_GRACE_MS, RECONCILE_BATCH, at).all<VersionRow & { run_key: string; artifact_id: string }>();
       for (const row of uncertain.results) {
         if (row.reservation_id === null) continue;
         try {
@@ -401,9 +404,12 @@ export function createArtifactStore(bucket: ArtifactBucket, db: D1Database, opti
       }
 
       const retired = await db.prepare(`
-        SELECT object_key FROM v3_artifact_usage WHERE retired_at IS NOT NULL ORDER BY retired_at LIMIT ?1
-      `).bind(PURGE_BATCH + 1).all<{ object_key: string }>();
-      const batch = retired.results.slice(0, PURGE_BATCH).map((row) => row.object_key);
+        UPDATE v3_artifact_usage SET attempted_at = ?2 WHERE object_key IN (
+          SELECT object_key FROM v3_artifact_usage WHERE retired_at IS NOT NULL
+          ORDER BY COALESCE(attempted_at, retired_at) LIMIT ?1
+        ) RETURNING object_key
+      `).bind(PURGE_BATCH, at).all<{ object_key: string }>();
+      const batch = retired.results.map((row) => row.object_key);
       let releaseError: { objectKey: string; error: unknown } | null = null;
       for (let start = 0; start < batch.length; start += SWEEP_CHUNK) {
         const emptied: string[] = [];
@@ -422,7 +428,7 @@ export function createArtifactStore(bucket: ArtifactBucket, db: D1Database, opti
       // One is enough to find the cause; the count goes in the result.
       if (releaseError !== null) log.warn("v3.artifacts.release_failed", releaseError);
 
-      const more = expired === PURGE_BATCH || uncertain.results.length === RECONCILE_BATCH || retired.results.length > PURGE_BATCH;
+      const more = expired === PURGE_BATCH || uncertain.results.length === RECONCILE_BATCH || batch.length === PURGE_BATCH;
       return { ...result, more };
     },
   };
