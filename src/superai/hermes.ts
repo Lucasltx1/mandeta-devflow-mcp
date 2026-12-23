@@ -25,7 +25,7 @@ import { logger as rootLogger, type Logger } from "../logger";
 import { ServiceError, agentId as validAgentId, invalid, projectSlug, reqString, withoutCredential } from "../services/errors";
 import { queryMemory, type Memory, type MemoryEnv } from "../services/memory";
 import { validateSkillContent, validateSkillName } from "../services/skill-format";
-import { MAX_SOURCE_EXCERPT, fitsReview, hasOpenDraft, holdForReview, listRecentDraftTitles } from "./learning-drafts";
+import { MAX_SKILL_EVIDENCE, MAX_SOURCE_EXCERPT, fitsReview, hasOpenDraft, holdForReview, listRecentDraftTitles } from "./learning-drafts";
 import { MAX_MESSAGE_CHARS } from "./llm-gateway";
 import { MAX_SOURCES_PER_CYCLE } from "./precheck";
 import { LEARNING_RULES, TEAM_CONTEXT, isGenericTitle, isUpgradeAdvice, skillFormatRule } from "./quality";
@@ -350,6 +350,12 @@ async function finishCycle(
     .run();
 }
 
+/** What a skill of the news cycle came from: an equal share of every item, since the model does not say which it used. */
+function skillSourceFor(material: readonly MaterialItem[]): string {
+  const share = Math.floor(MAX_SKILL_EVIDENCE / material.length) - 1;
+  return material.map((item) => `${item.title}\n${item.content}`.slice(0, share)).join("\n");
+}
+
 /** Validates a drafted skill locally so a malformed draft never reaches GitHub; a string says why it was refused. */
 function validSkill(skill: SkillProposal, agent: string): SkillProposal | string {
   try {
@@ -445,7 +451,11 @@ export async function runIdleLearning(deps: IdleLearningDeps, input: IdleLearnin
     const skill = parsed.skill === null ? null : validSkill(parsed.skill, agent);
     if (held.length > 0 && skill !== null && typeof skill !== "string" && !(await hasOpenDraft(db, slug, "skill", skill.name))) {
       skillReviewLoop = (
-        await holdForReview(db, { kind: "skill", projectSlug: slug, authorAgent: agent, title: skill.name, payload: skill, cycleId }, deps.maxReviewRounds)
+        await holdForReview(
+          db,
+          { kind: "skill", projectSlug: slug, authorAgent: agent, title: skill.name, payload: skill, cycleId, sourceExcerpt: skillSourceFor(material) },
+          deps.maxReviewRounds,
+        )
       ).loopId;
     }
 

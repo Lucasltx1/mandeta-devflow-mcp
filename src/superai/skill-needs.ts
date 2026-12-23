@@ -217,6 +217,7 @@ function parseNeed(text: string, evidence: readonly Evidence[], known: readonly 
   const cited = items.filter((item, index) => items.findIndex((other) => other.source === item.source) === index);
   if (cited.length < MIN_SOURCES) return { refused: `'${skillName}' cites fewer than ${MIN_SOURCES} different sources` };
   if (known.some((skill) => skill.name === skillName)) return { refused: `skill '${skillName}' already exists or was proposed before; pick another problem or answer {"need":null}` };
+  if (repeatsDraft(cited.slice(0, MAX_CITED), known)) return { refused: 'most of the cited sources already led to an earlier proposal; pick another problem or answer {"need":null}' };
   return { need: { name: skillName, description: oneLine(description, MAX_PHRASE_CHARS), problem: oneLine(problem, MAX_PHRASE_CHARS), cited: cited.slice(0, MAX_CITED) } };
 }
 
@@ -298,7 +299,17 @@ interface KnownSkill {
   readonly name: string;
   /** What the model may read about it; null when the skill is not public, so only its name is checked here. */
   readonly shown: string | null;
+  /** The evidence of a draft that reached review, one `source: text` line per item; null otherwise. */
+  readonly evidence: string | null;
 }
+
+/** True when most of `cited` already gave an earlier draft: the same problem under another name. */
+const repeatsDraft = (cited: readonly Evidence[], known: readonly KnownSkill[]): boolean =>
+  known.some(({ evidence }) => {
+    if (evidence === null) return false;
+    const lines = evidence.split("\n");
+    return cited.filter((item) => lines.some((line) => line.startsWith(`${item.source}: `))).length * 2 > cited.length;
+  });
 
 /**
  * Every skill name ever used (a retired name and version cannot be proposed again) and recent drafts.
@@ -307,15 +318,19 @@ interface KnownSkill {
 async function knownSkills(db: D1Database, since: number): Promise<KnownSkill[]> {
   const { results } = await db
     .prepare(
-      `SELECT name, max(CASE WHEN status = 'ACTIVE' THEN description END) AS shown FROM skills GROUP BY name
+      `SELECT name, max(CASE WHEN status = 'ACTIVE' THEN description END) AS shown, NULL AS evidence FROM skills GROUP BY name
        UNION ALL
-       SELECT title, CASE WHEN status = 'promoted' THEN 'proposed before' END FROM learning_drafts WHERE kind = 'skill' AND (created_at >= ?1 OR status IN ('pending', 'promoting'))
+       SELECT title, CASE WHEN status = 'promoted' THEN 'proposed before' END, CASE WHEN review_loop_id IS NOT NULL THEN skill_evidence END FROM learning_drafts WHERE kind = 'skill' AND (created_at >= ?1 OR status IN ('pending', 'promoting'))
        ORDER BY 1, 2`,
     )
     .bind(since)
     .all<KnownSkill>();
   return results;
 }
+
+/** The skills the model is told about. */
+const coveredBy = (known: readonly KnownSkill[]): string =>
+  known.filter((skill) => skill.shown !== null).map((skill) => `- ${skill.name}: ${skill.shown}`).join("\n").slice(0, MAX_COVERED_CHARS);
 
 async function findAndWrite(
   deps: ScanDeps,
@@ -332,7 +347,7 @@ async function findAndWrite(
   };
   const refused = (detail: string) => ({ outcome: "refused" as const, detail, reviewLoop: null });
 
-  const covered = known.filter((skill) => skill.shown !== null).map((skill) => `- ${skill.name}: ${skill.shown}`).join("\n").slice(0, MAX_COVERED_CHARS);
+  const covered = coveredBy(known);
   let parsed = parseNeed(await ask(findNeedPrompt(evidence, covered, null)), evidence, known);
   if ("refused" in parsed) parsed = parseNeed(await ask(findNeedPrompt(evidence, covered, parsed.refused)), evidence, known);
   if ("refused" in parsed) return refused(parsed.refused);
@@ -384,7 +399,8 @@ export async function runSkillScan(deps: ScanDeps, options: { readonly agent: st
       result = { outcome: "too_little_evidence", detail: `${sourcesOf(evidence)} sources`, reviewLoop: null };
     } else {
       const known = await knownSkills(db, startedAt - WINDOW_MS);
-      hash = await sha256Hex(JSON.stringify([evidence, known]));
+      // Only what the model reads: this scan's own draft must not make the same evidence look new tomorrow.
+      hash = await sha256Hex(JSON.stringify([evidence, coveredBy(known)]));
       const last = await db
         .prepare("SELECT evidence_hash FROM skill_scans WHERE agent_id = ?1 AND outcome <> 'failed' ORDER BY id DESC LIMIT 1")
         .bind(options.agent)

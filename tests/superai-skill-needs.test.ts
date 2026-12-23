@@ -83,6 +83,8 @@ beforeEach(async () => {
   await db.prepare("DELETE FROM memories").run();
   await db.prepare("UPDATE external_sources SET enabled = 0").run();
   await db.prepare("UPDATE learning_drafts SET status = 'discarded' WHERE status IN ('pending', 'promoting')").run();
+  // The tests share the database and cite the same pull requests.
+  await db.prepare("UPDATE learning_drafts SET skill_evidence = NULL").run();
 });
 
 describe("collectEvidence", () => {
@@ -196,6 +198,21 @@ describe("runSkillScan", () => {
     expect(await scan(s, [], fakeGitHub(), NOW + 2 * DAY).result).toMatchObject({ outcome: "unchanged" });
   });
 
+  it("does not propose the same evidence again while its own draft waits for review", async () => {
+    const s = await setup();
+    expect(await scan(s, [need(), BODY]).result).toMatchObject({ outcome: "held" });
+    expect(await scan(s, [], fakeGitHub(), NOW + DAY).result).toMatchObject({ outcome: "unchanged", tokensUsed: 0 });
+  });
+
+  it("refuses the same problem under another name, but not another problem that shares one source", async () => {
+    const s = await setup();
+    await scan(s, [need(), BODY]).result;
+    const more = fakeGitHub([...THREE, verdict(4, "d"), verdict(5, "e")]);
+    const again = need({ evidence: [0, 1, 3] });
+    expect(await scan(s, [again, again], more, NOW + DAY).result).toMatchObject({ outcome: "refused", detail: expect.stringContaining("earlier proposal") });
+    expect(await scan(s, [need({ evidence: [2, 3, 4] }), BODY], more, NOW + 2 * DAY).result).toMatchObject({ outcome: "held" });
+  });
+
   it("calls no model with fewer than three sources", async () => {
     const s = await setup();
     const github = fakeGitHub([verdict(1, "a"), verdict(1, "b"), verdict(2, "c")]);
@@ -244,9 +261,10 @@ describe("runSkillScan", () => {
     await db.prepare("UPDATE skill_scans SET outcome = NULL, finished_at = NULL, review_loop_id = NULL").run();
     await db.prepare("UPDATE learning_drafts SET review_loop_id = NULL WHERE author_agent = ?1").bind(s.agent).run();
     await db.prepare("DELETE FROM review_loops WHERE author_agent = ?1").bind(s.agent).run();
-    await scan(s, ['{"need":null}'], fakeGitHub(), NOW + SCAN_RETRY_MS).result;
+    // Never reviewed, so its evidence may be proposed again.
+    expect(await scan(s, [need(), BODY], fakeGitHub(), NOW + SCAN_RETRY_MS).result).toMatchObject({ outcome: "held" });
     expect(await db.prepare("SELECT outcome FROM skill_scans ORDER BY id LIMIT 1").first()).toEqual({ outcome: "failed" });
-    expect(await db.prepare("SELECT status FROM learning_drafts WHERE author_agent = ?1").bind(s.agent).first()).toEqual({ status: "discarded" });
+    expect(await db.prepare("SELECT status FROM learning_drafts WHERE author_agent = ?1 ORDER BY id LIMIT 1").bind(s.agent).first()).toEqual({ status: "discarded" });
   });
 
   it("counts several verdicts on one pull request as one source", async () => {
@@ -540,10 +558,24 @@ describe("a skill draft after the scan", () => {
     expect(review.requests[0]?.messages[1]?.content).toContain("LAST LINE");
   });
 
+  it("is checked step by step against its source only when it has one", async () => {
+    const s = await setup();
+    const { loopId } = await holdForReview(db, { kind: "skill", projectSlug: s.slug, authorAgent: s.agent, title: "old", payload: { name: "old", content: "c", rationale: "r" } });
+    const reviewer = await registerReviewer();
+    const systemOf = async () => {
+      const model = fakeModel(['{"verdict":"changes_requested","reason":"generic"}']);
+      await runLearningReview({ env: s.env, complete: model.complete }, reviewer);
+      return model.requests[0]?.messages[0]?.content;
+    };
+    expect(await systemOf()).not.toContain("against the source block");
+    await db.prepare("UPDATE learning_drafts SET awaiting_revision = 0, skill_evidence = 'PR #1: x' WHERE review_loop_id = ?1").bind(loopId).run();
+    expect(await systemOf()).toContain("against the source block");
+  });
+
   it("asks about the visibility again before each draft it sends", async () => {
     const s = await setup();
     await scan(s, [need(), BODY]).result;
-    await scan(s, [need(), BODY], fakeGitHub([...THREE, verdict(4, "new")]), NOW + DAY).result;
+    await scan(s, [need(), BODY], fakeGitHub([verdict(4, "a"), verdict(5, "b"), verdict(6, "c")]), NOW + DAY).result;
     // One answer for the list, then one per draft.
     const answers = [true, true];
     const model = fakeModel(['{"verdict":"changes_requested","reason":"generic"}']);
