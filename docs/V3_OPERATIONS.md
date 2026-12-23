@@ -201,10 +201,10 @@ O cron continua funcionando sem o token e pode encerrar runs vencidos, mas não 
 
 ### Religar
 
-1. Antes de restaurar o token, confirme:
-   - **A lista de runs ativos está vazia.** Conferir depois de restaurar é tarde para impedir uma etapa.
+1. Antes de restaurar o token, confirme, **nesta ordem**:
    - **O passo 4 está comprovado para todas as chamadas.** Se não estiver, só o responsável pelo fluxo pode decidir religar assim mesmo, encerrando a pausa. O risco é a chamada antiga criar um run depois disso, dentro do limite diário e do orçamento. Se o projeto dessa chamada tiver uma trava que vai continuar ligada, quem a mantém também precisa concordar.
    - **Nenhuma outra pausa ou manutenção depende do token removido ou das travas**, inclusive uma que tenha começado depois da sua parada. Pergunte aos responsáveis e veja os PRs recentes que mudaram `V3_RUNS_ENABLED` ou `V3_ROUTING_CONFIG`. Se houver, não religue: espere ela terminar.
+   - **Por último, a lista de runs ativos está vazia.** Consulte-a de novo agora, mesmo que já tenha vindo vazia antes: uma chamada antiga pode ter criado um run nesse meio-tempo. Se aparecer algum, cancele-o e repita a consulta até ela vir vazia. Só então restaure o token: conferir depois é tarde para impedir uma etapa.
 2. Grave de novo `V3_ORCHESTRATOR_TOKEN` no Worker, com o valor que está no Render. Se gerar outro, troque nos dois lados e espere o Render publicar.
 3. Confira o `/health` do Render (seção 2) e, com as travas ainda ligadas, repita a lista de runs ativos. Se aparecer algum, cancele-o.
 4. Confirme de novo que nenhuma outra pausa depende das travas e desfaça só as **ligadas nesta parada**. As que você anotou como já ligadas antes dela continuam ligadas: desligá-las é outra decisão, de quem as ligou. Se `V3_RUNS_ENABLED` estava em `"true"`, volte a esse valor, publique e espere o deploy. Os projetos com kill switch ligado continuam bloqueados.
@@ -244,7 +244,7 @@ O log do Worker não diz qual das três causas gerou o `503`. Verifique nesta or
 | `Worker refused ... HTTP 401` | `V3_ORCHESTRATOR_TOKEN` diferente nos dois lados | Grave o mesmo valor no Worker e no Render |
 | `Worker refused ...` com outro status | Versões diferentes do Worker e do Render, ou `V3_WORKER_URL` errada | Confira a variável e o último deploy dos dois |
 | `Delivery of run ... ended: not_active` com o run ainda ativo no `run_status` | O Render recebeu `404` ao chamar o Worker. Pode ser `V3_WORKER_URL` com outro endereço, ou o run ainda não estava admitido naquele horário | Compare o projeto, o run e o horário do log com `v3.run.admitted` no Worker e confira a variável |
-| `Worker did not answer ... HTTP 500` | `V3_ORCHESTRATOR_TOKEN` ausente, inválido ou repetido no Worker, ou outro erro no Worker | Procure `v3.orchestrator_auth_not_configured` no log do Worker: `reason` diz o que corrigir. Se não houver, procure o erro no mesmo horário |
+| `Worker did not answer ... HTTP 500` | `V3_ORCHESTRATOR_TOKEN` ausente, inválido ou repetido no Worker, ou outro erro no Worker | Procure `v3.orchestrator_auth_not_configured` no log do Worker: `reason` diz o que corrigir. **Antes de gravar o token no Worker**, pergunte ao responsável pelo fluxo se há uma pausa, porque a parada total o remove de propósito. Se houver, não o grave e siga "Religar", na seção 6. Se o log não aparecer, procure o erro no mesmo horário |
 | `Worker did not answer ...` com outro motivo | Worker indisponível ou `V3_WORKER_URL` errada | Confira a variável e o estado do Worker |
 | `Delivery of run ... failed` com erro de PostgreSQL ou `PoolTimeout` | Banco indisponível | Seção "Supabase pausado" |
 
