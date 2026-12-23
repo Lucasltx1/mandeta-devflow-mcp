@@ -2,7 +2,7 @@
 
 Servidor **MCP (Model Context Protocol)** remoto na **Cloudflare Edge** que evolui o `devflow` para orquestração multiagente (Antigravity, Codex, Claude e subagentes) conectada a **1 repositório no GitHub** (leitura + escrita protegida). Inclui busca semântica no **Cloudflare Vectorize**, memória compartilhada (**ADRs**, armadilhas, convenções), **locks e handoffs atômicos** via Durable Object e **comandos em linguagem padrão**.
 
-Não há site nem painel web: tudo é feito pelas ferramentas MCP, direto do cliente de IA (Claude Code, Codex, Antigravity).
+Não há site nem painel web: tudo é feito pelas ferramentas MCP, direto do cliente de IA (Claude Code, Codex, Antigravity). Para operar o fluxo V3 em produção, veja o [Guia de Operação do V3](docs/V3_OPERATIONS.md).
 
 ---
 
