@@ -68,10 +68,12 @@ Limites operacionais: `runId` tem até 64 caracteres, `taskId` é texto (por exe
      "requestId": "req-teste-v3-001",
      "taskId": "9",
      "agentId": "writer",
-     "runtimeId": "cloudflare-workers-ai",
-     "workerId": "render-orchestrator"
+     "runtimeId": "cloudflare-workers",
+     "workerId": "mandeta-devflow-mcp"
    }
    ```
+   `agentId`, `runtimeId` e `workerId` devem ser os do agente registrado: use os que `route_agent` devolve com `required_capabilities: ["text-generation"]`. Se `runtimeId` ou `workerId` não forem os do agente, `start_run` responde `invalid_input`.
+
    Repetir a chamada com o mesmo `requestId` é idempotente e retorna o mesmo run.
 2. **Acompanhar o status**: chame `run_status` com `version: 3`, `runId`, `requestId` e `project_slug`. Os estados possíveis são `queued`, `running`, `checkpointed`, `succeeded`, `failed` ou `cancelled`.
    - `run_status` devolve apenas o estado, sem o motivo da falha. Para ver o motivo de um `failed`, consulte `v3_runs.failure_code` no D1 ou o log `v3.run.finished`.
@@ -89,7 +91,7 @@ Limites operacionais: `runId` tem até 64 caracteres, `taskId` é texto (por exe
   - Isso bloqueia novos roteamentos (`route_agent` retorna `status: "blocked"`, `reason: "kill_switch_enabled"` em `src/mcp/server.ts`) e impede novos `start_run` no projeto, sem abortar runs já iniciados.
 - **Desligar o fluxo V3**:
   - Altere `V3_RUNS_ENABLED` para `"false"` (ou remova) em `wrangler.jsonc` (`vars`) e publique via PR.
-  - **Parada total imediata**: apague o segredo `V3_ORCHESTRATOR_TOKEN` do Worker (`npx wrangler secret delete V3_ORCHESTRATOR_TOKEN`). Sem ele, nenhuma etapa em andamento consegue avançar no Worker, e o cron encerra os runs no prazo (`README.md`, `ADR-006`).
+  - **Parada total**: apague o segredo `V3_ORCHESTRATOR_TOKEN` do Worker (`npx wrangler secret delete V3_ORCHESTRATOR_TOKEN`). Sem ele, nenhuma etapa em andamento consegue avançar no Worker, e o cron encerra os runs em até 2 horas e meia após a admissão (`README.md`, `ADR-006`).
   - Para cancelar um run específico, use `cancel_run`. O cancelamento **não interrompe** uma geração em andamento: passa a valer quando a etapa atual terminar.
 
 ---
