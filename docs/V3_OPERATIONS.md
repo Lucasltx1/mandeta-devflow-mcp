@@ -174,7 +174,11 @@ Escolha pelo efeito desejado:
    ```
 
 3. **Impeça novos runs.** Publique `V3_RUNS_ENABLED` com `"false"` e espere o deploy terminar. Até lá, `start_run` continua admitindo runs.
-4. **Espere as chamadas antigas terminarem.** Um `start_run` recebido antes do deploy segue as regras antigas e ainda pode criar um run depois dele. Confirme, em cada cliente que usa `start_run`, que toda chamada feita antes do fim do deploy já respondeu ou foi encerrada. Esperar um tempo fixo não substitui essa confirmação.
+4. **Confirme que as chamadas antigas terminaram no Worker.** Um `start_run` recebido antes do fim do deploy segue as regras antigas e ainda pode criar um run depois dele. Para cada chamada feita antes disso, em todos os clientes:
+   - **respondeu com o estado do run ou com um erro da própria ferramenta**: terminou;
+   - **ficou sem resposta, deu timeout, foi cancelada no cliente ou voltou com erro de rede ou de proxy**: isso **não** prova que terminou. Procure a invocação concluída nos Logs do Worker, no horário da chamada.
+
+   Se não der para confirmar alguma, trate a parada como **pendente** e não restaure o token. Esperar um tempo fixo não substitui a confirmação.
 5. **Cancele o que entrou nesse intervalo.** Repita a consulta e o cancelamento até ela não devolver nenhuma linha. Se um run continuar na lista:
    - com `cancel_requested` igual a `1`, havia uma etapa em andamento: repita o `cancel_run` depois de 2 minutos;
    - com `checkpoint` igual a `closing`, o resultado já foi decidido: o cron conclui o encerramento.
@@ -185,7 +189,7 @@ O cron continua funcionando sem o token e pode encerrar runs vencidos, mas não 
 
 ### Religar
 
-1. Confirme que a parada está completa: passo 4 confirmado e lista de runs ativos vazia. Sem isso, não restaure o token.
+1. Confirme que a parada está completa: passo 4 confirmado para todas as chamadas e, depois dele, lista de runs ativos vazia. Sem isso, não restaure o token: conferir a lista depois de restaurar é tarde para impedir uma etapa.
 2. Grave de novo `V3_ORCHESTRATOR_TOKEN` no Worker, com o valor que está no Render. Se gerar outro, troque nos dois lados e espere o Render publicar.
 3. Confira o `/health` do Render (seção 2) e, com as travas ainda ligadas, repita a lista de runs ativos. Se aparecer algum, cancele-o.
 4. Desfaça **todas** as travas que foram ligadas: `V3_RUNS_ENABLED` volta a `"true"` **e** `killSwitchEnabled` volta a `false` em cada projeto. Uma só que fique ligada ainda bloqueia os runs. Publique e espere o deploy.
@@ -199,7 +203,7 @@ O cron continua funcionando sem o token e pode encerrar runs vencidos, mas não 
 
 Um run em `queued` por alguns minutos pode ser só o Render acordando. Antes de esperar, descubra em que ponto a comunicação falhou.
 
-**0. O `start_run` respondeu com erro `not_configured`?** Então a configuração do Worker está ausente ou inválida. Essa chamada não criou run, não reenviou um run existente e **não gerou** `v3.run.delivery_failed`: não procure esse log. Confira, no Worker, `ORCHESTRATOR_URL`, `ORCHESTRATOR_AUTH_TOKEN` (formato e se não repete outro token) e `V3_ROUTING_CONFIG` (seções 1 e 2). Só repita o `start_run` depois de corrigir: nenhum reenvio funciona antes disso.
+**0. O `start_run` respondeu com erro `not_configured`?** Então a configuração do Worker está ausente ou inválida. Essa chamada não criou run, não reenviou um run existente e **não gerou** `v3.run.delivery_failed`: não procure esse log. Confira, no Worker, `ORCHESTRATOR_URL`, `ORCHESTRATOR_AUTH_TOKEN` (formato e se não repete outro token) e `V3_ROUTING_CONFIG` (seções 1 e 2). Só repita o `start_run` depois de corrigir. Se o erro for só no `V3_ROUTING_CONFIG`, o cron ainda pode reenviar runs já admitidos; com `ORCHESTRATOR_URL` ou `ORCHESTRATOR_AUTH_TOKEN` errados, nem ele consegue.
 
 **1. O Worker entregou o run ao Render?** Veja o log do Worker (`src/services/run-delivery.ts`). `v3.run.delivered` significa que o Render **aceitou** o run, não que ele vai avançar: siga para a pergunta 2. Com `v3.run.delivery_failed`:
 
@@ -235,7 +239,7 @@ Esperar não resolve erro de token nem de configuração. O cron passa nos minut
 
 - parado há mais de 5 minutos: reenvia ao Render;
 - não admitido há mais de 10 minutos: pode encerrar com `admission_interrupted`;
-- 2 horas após a admissão: pode encerrar com `deadline_exceeded`. Uma chamada do Render depois desse prazo também encerra o run.
+- 2 horas após a admissão: pode encerrar com `deadline_exceeded`. Uma chamada do Render depois desse prazo também decide esse resultado, mas o run pode ficar em `closing` até outra chamada ou o cron publicar `failed`.
 
 Esses prazos dizem quando o run **pode** ser encerrado, não quando será.
 
@@ -255,7 +259,7 @@ Esses prazos dizem quando o run **pode** ser encerrado, não quando será.
 
 ### Cota de artefatos cheia
 
-- **Sintoma**: o run termina em `failed` com `failure_code` igual a `artifact_quota_exceeded` (`src/services/run-steps.ts`).
+- **Sintoma**: o run termina em `failed` com `failure_code` igual a `artifact_quota_exceeded`. Se a falta de espaço aparecer só na terceira tentativa de gravação, o código é `artifact_write_failed`: procure `v3.run.write_failed` com `reason: "quota_exceeded"` no log do Worker (`src/services/run-steps.ts`).
 - **A cota é global**: 9.000.000.000 bytes somando todos os projetos e runs (`src/services/artifacts.ts`). O que ocupa o espaço pode estar em **outros** runs, não no que falhou. Total em uso:
 
   ```bash
@@ -296,16 +300,33 @@ npx wrangler d1 execute mandeta-devflow-db --remote --command "SELECT CASE WHEN 
 
 `run_key` tem o formato `v3/<projeto>/<run>/`. Cada lista mostra 50 linhas; para ver as seguintes, troque `OFFSET 0` por `OFFSET 50`, `OFFSET 100` e assim por diante, até vir uma página vazia. Depois de liberar algo, recomece do `OFFSET 0`, porque a ordem muda.
 
-**Só passe para a exclusão se o espaço recuperável não bastar.** Some `retirada`, `incerta` e `incerta recente` na primeira consulta e compare com o que falta: uma gravação precisa de até 10.485.760 bytes livres. Se a soma bastar, termine a liberação ou espere, e confira de novo o total em uso, porque uma `incerta` confirmada continua ocupando espaço. O cron faz o mesmo de hora em hora, em lotes. Não altere essas linhas direto no D1.
+O cron faz o mesmo de hora em hora, em lotes. Não altere essas linhas direto no D1.
 
-**2. Se não bastar, exclua artefatos ativos. A exclusão não tem volta.** Os runs que mais ocupam espaço com artefatos ativos:
+**2. Teste antes de excluir qualquer artefato ativo.** A cota cobra o tamanho real do documento, em geral poucos KB, e não o teto de 10 MiB por artefato. Por isso, pouco espaço livre pode bastar.
+
+1. Consulte de novo o total em uso. O espaço livre é 9.000.000.000 menos esse valor. Só as versões `retirada` liberam espaço com certeza; uma `incerta` pode ser confirmada e continuar ocupando.
+2. Se houver algum espaço livre, inicie um run com `runId` e `requestId` novos (seção 5). O run que falhou não continua. Cada teste gasta orçamento e conta no limite de 10 runs por dia.
+3. Se ele terminar em `succeeded`, **pare aqui: não exclua nada**.
+4. Se faltar espaço de novo e ainda houver `retirada`, `incerta` ou `incerta recente`, volte ao passo 1 ou espere a gravação recente completar 1 hora.
+
+Só passe para a exclusão quando não restar nada a liberar e o teste falhar por cota, ou quando não houver nenhum espaço livre para testar.
+
+**3. Se ainda faltar espaço, exclua artefatos ativos. A exclusão não tem volta.** Esta consulta lista os runs que mais ocupam espaço, sem os que ainda estão ativos, com o `request_id` de cada um (para ver mais linhas, aumente o `OFFSET`):
 
 ```bash
-npx wrangler d1 execute mandeta-devflow-db --remote --command "SELECT run_key, COUNT(*) AS artefatos, SUM(stored_bytes) AS bytes FROM v3_artifact_usage WHERE reservation_id IS NULL AND retired_at IS NULL GROUP BY run_key ORDER BY bytes DESC LIMIT 20"
+npx wrangler d1 execute mandeta-devflow-db --remote --command "SELECT u.run_key, r.request_id, datetime(r.finished_at / 1000, 'unixepoch') AS terminou_utc, COUNT(*) AS artefatos, SUM(u.stored_bytes) AS bytes FROM v3_artifact_usage u LEFT JOIN v3_runs r ON u.run_key = 'v3/' || r.project_id || '/' || r.run_id || '/' WHERE u.reservation_id IS NULL AND u.retired_at IS NULL AND (r.run_id IS NULL OR r.finished_at IS NOT NULL) GROUP BY u.run_key ORDER BY bytes DESC, u.run_key LIMIT 50 OFFSET 0"
 ```
 
+`run_status` e `collect_artifacts` exigem `requestId`: use o `request_id` da linha. Se ele vier vazio, o artefato não tem run registrado: `run_status` responde `not_found`, e `collect_artifacts` aceita qualquer `requestId` em formato válido.
+
 1. Confirme o projeto e o run com `collect_artifacts` e leia a lista inteira, seguindo `nextCursor`.
-2. Confirme em `run_status` que o run já terminou e resolva com `reconcile` as gravações incertas dele. A exclusão também remove gravações em andamento ou sem confirmação.
+2. Confirme em `run_status` que o run já terminou. Depois, veja todas as versões dele, inclusive as gravações incertas recentes:
+
+   ```bash
+   npx wrangler d1 execute mandeta-devflow-db --remote --command "SELECT artifact_id, object_key, CASE WHEN retired_at IS NOT NULL THEN 'retirada' WHEN reservation_id IS NOT NULL THEN 'incerta' ELSE 'ativa' END AS situacao FROM v3_artifact_usage WHERE run_key = 'v3/<projeto>/<run>/'"
+   ```
+
+   Se houver alguma `incerta`, resolva com `reconcile` antes de excluir, porque a exclusão também a remove.
 3. Guarde o conteúdo de que ainda precisa, porque `collect_artifacts` não o devolve. Descubra a chave, **anote cada `object_key`** e baixe o objeto:
 
    ```bash
@@ -314,13 +335,13 @@ npx wrangler d1 execute mandeta-devflow-db --remote --command "SELECT run_key, C
    ```
 
    Abra o arquivo e confira o conteúdo antes de seguir.
-4. Exclua o menor escopo que resolve. `delete_artifact` remove um artefato. `delete_run` remove **todos os artefatos do run**, mas mantém o registro do run:
+4. Exclua o mínimo e refaça o teste do passo 2 antes de excluir mais. `delete_artifact` remove um artefato. `delete_run` remove **todos os artefatos do run**, mas mantém o registro do run:
 
    ```json
    { "project_slug": "<projeto>", "run_id": "<run>", "action": "delete_artifact", "artifact_id": "output", "confirm": true }
    ```
 
-**3. Depois de excluir, não repita a exclusão às cegas.** Repetir apaga também o que foi gravado depois.
+**4. Depois de excluir, não repita a exclusão às cegas.** Repetir apaga também o que foi gravado depois.
 
 | Resposta | O que fazer |
 |---|---|
@@ -328,20 +349,14 @@ npx wrangler d1 execute mandeta-devflow-db --remote --command "SELECT run_key, C
 | `more: true` ou erro `release_unconfirmed` | Continue com `action: "release"` no mesmo projeto e run, até `more: false` |
 | Resposta perdida ou outro erro | Confira o que restou, como abaixo, antes de decidir |
 
-Consulte todo o escopo do run:
-
-```bash
-npx wrangler d1 execute mandeta-devflow-db --remote --command "SELECT artifact_id, object_key, CASE WHEN retired_at IS NOT NULL THEN 'retirada' WHEN reservation_id IS NOT NULL THEN 'incerta' ELSE 'ativa' END AS situacao FROM v3_artifact_usage WHERE run_key = 'v3/<projeto>/<run>/'"
-```
+Repita a consulta de todas as versões do run (item 2 do passo 3) e compare com as chaves anotadas.
 
 Em `delete_run`, o alvo são todas as linhas; em `delete_artifact`, as do artefato excluído. Decida **nesta ordem**:
 
 1. **Há alguma linha `incerta` no alvo:** o resultado é indeterminado, mesmo sem linha `ativa`. Não repita a exclusão, porque ela apagaria também essa gravação. Use `reconcile` no artefato, esperando completar 1 hora se for preciso, e consulte de novo.
 2. **Nenhuma linha `ativa` nem `incerta`:** não resta nada a excluir. Se houver linhas `retirada`, continue com `release`.
-3. **Alguma linha `ativa` com `object_key` que você não anotou:** é uma versão nova. Não repita. Volte ao passo 2, guarde o conteúdo novo e decida outra vez o que excluir.
+3. **Alguma linha `ativa` com `object_key` que você não anotou:** é uma versão nova. Não repita. Volte ao item 2 do passo 3, guarde o conteúdo novo e decida outra vez o que excluir.
 4. **Todas as linhas `ativa` têm `object_key` anotada:** a exclusão não foi aplicada a elas. Confirme o alvo e o backup e só então exclua de novo.
-
-**4. Teste a gravação.** O run que falhou não continua. Inicie outro com `runId` e `requestId` novos (seção 5).
 
 **Não apague objetos direto no R2** nem crie regras de expiração no bucket. Os objetos vazios que ficam são marcadores permanentes, que impedem uma gravação atrasada de reaparecer (`README.md`).
 
