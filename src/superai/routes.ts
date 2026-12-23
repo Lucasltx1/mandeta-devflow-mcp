@@ -430,7 +430,12 @@ export async function handleSuperAiRoute(
   // API: learning history & escalated review loops
   if (method === "GET" && pathname === "/superai/api/learning/history") {
     const { results: cycles } = await env.DB.prepare(
-      "SELECT id, started_at, finished_at, mode, agent_id, provider, tokens_used, result_summary FROM learning_cycles ORDER BY started_at DESC, id DESC LIMIT 50",
+      `SELECT * FROM (SELECT id, started_at, finished_at, mode, agent_id, provider, tokens_used, result_summary FROM learning_cycles
+         ORDER BY started_at DESC, id DESC LIMIT 50)
+       UNION ALL
+       SELECT * FROM (SELECT id, started_at, finished_at, 'skill_scan', agent_id, NULL, tokens_used,
+           COALESCE(outcome, 'running') || COALESCE(': ' || detail, '') FROM skill_scans ORDER BY started_at DESC, id DESC LIMIT 10)
+       ORDER BY started_at DESC, id DESC`,
     ).all();
     const escalations = await listEscalated(env.DB, 50);
     return jsonResponse({ success: true, data: { cycles, escalations }, error: null });

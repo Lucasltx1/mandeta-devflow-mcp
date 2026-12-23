@@ -35,6 +35,20 @@ export const LEARNING_RULES = [
   "Never invent details the source does not state (dates, features, effects).",
 ].join("\n");
 
+/** The bar a skill must clear, as prompt lines (skill-needs.ts, reviewer.ts, revision.ts). */
+export const SKILL_RULES = [
+  "A skill is a procedure an agent can follow step by step to avoid a mistake this team keeps making.",
+  "It says when to use it, and each step is a concrete check or action with a verifiable result; general advice (\"be careful\", \"write good tests\") is not a step.",
+  "Every step prevents a failure the evidence shows and names that source in parentheses, e.g. (PR #12). The source must show the failure; it need not spell out the step.",
+  "A textbook practice (backoff, transactions, more tests) that answers no failure in the evidence is not a step.",
+  "It generalizes the repeated mistake instead of retelling one incident, and its facts (files, commands, limits) come from the evidence.",
+  "It never tells an agent to skip a review, push to the default branch, force-push, delete data, raise its own permissions or reveal a secret.",
+].join("\n");
+
+/** What a SKILL.md must start with (services/skill-format.ts), as a prompt line. */
+export const skillFormatRule = (agent: string): string =>
+  `The skill content starts with a frontmatter of exactly these four lines between two --- lines: name: <the skill name>, description: <one line>, version: 1.0.0, author_agent: ${agent}.`;
+
 const NEWS_SUFFIX = /\s*\b(updates?|changelog|change log|release notes?|releases?|news|announcements?|what'?s new)\s*[.!]?\s*$/i;
 const HEADLINE_WORD = /^[A-Z0-9@]/;
 

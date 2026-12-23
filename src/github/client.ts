@@ -604,6 +604,21 @@ export class GitHubClient {
     throw new GitHubInputError(`PR #${number} has more than ${MAX_COMMENT_PAGES * COMMENTS_PER_PAGE} comments; cannot list them all`);
   }
 
+  /** Issue and PR comments of the whole repository changed since `since` (ISO date), newest first, at most `maxPages` pages. */
+  async listRecentComments(since: string, maxPages: number): Promise<PrComment[]> {
+    const comments: PrComment[] = [];
+    for (let page = 1; page <= maxPages; page++) {
+      const batch = await this.request<{ body?: string | null; html_url: string; author_association: string; updated_at: string }[]>(
+        "GET",
+        this.repoPath("/issues/comments"),
+        { query: { since, sort: "created", direction: "desc", per_page: String(COMMENTS_PER_PAGE), page: String(page) } },
+      );
+      comments.push(...batch.map((c) => ({ body: c.body ?? "", url: c.html_url, authorAssociation: c.author_association, updatedAt: c.updated_at })));
+      if (batch.length < COMMENTS_PER_PAGE) break;
+    }
+    return comments;
+  }
+
   /** Whether anyone can read the repository. Asked every time: the visibility can change. */
   async isPublic(): Promise<boolean> {
     const repo = await this.request<{ private: boolean }>("GET", this.repoPath(""));

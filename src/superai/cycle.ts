@@ -18,6 +18,8 @@
  * (revision.ts), using the reviewers' feedback, so the next round reviews a new version.
  * While Hermes is paused by the operator or its daily budget ran out (FR 4), the cycle stops after
  * the reviewer: no source fetch and no model call until the 00:00 UTC reset.
+ * Two fixed slots a day are not a cycle but the search for a skill the MCP needs (skill-needs.ts;
+ * the second only repeats a failed first), so it costs the usual cycles no query or subrequest.
  * Overlapping runs are skipped: a cycle of the same agent still open for less than
  * IN_FLIGHT_WINDOW_MS means the previous run has not finished.
  */
@@ -33,6 +35,7 @@ import { reviseDrafts } from "./revision";
 import { buildProviders, buildReviewerProviders, completeChat, type GatewayEnv, type LlmProvider } from "./llm-gateway";
 import { markSourceSeen, precheck, type Fetcher } from "./precheck";
 import { summarizeChanges, type ScoutResult } from "./scout";
+import { runSkillScan, type NeedsGitHub, type ScanResult } from "./skill-needs";
 
 /** Every 30 minutes. Must match wrangler.jsonc `triggers.crons`. */
 export const SUPER_AI_CRON = "*/30 * * * *";
@@ -40,6 +43,9 @@ export const SUPER_AI_CRON = "*/30 * * * *";
 export const DEFAULT_LEARNING_PROJECT = "super-ai-model";
 /** Longer than any bounded cycle (sources and model calls have their own timeouts). */
 export const IN_FLIGHT_WINDOW_MS = 20 * 60 * 1000;
+
+/** Drafts settled per cycle: a promoted memory takes six D1 calls, and Workers Free allows 50 per invocation. */
+const MAX_SETTLED_PER_CYCLE = 3;
 
 export type CycleEnv = MemoryEnv & GatewayEnv & { readonly SUPER_AI_PROJECT_SLUG?: string };
 
@@ -52,6 +58,10 @@ export interface CycleDeps {
   readonly proposeSkill?: SkillProposer;
   /** Reads the daily MCP diagnosis; without it the cycle learns only from external sources. */
   readonly healthGitHub?: () => HealthGitHub;
+  /** Reads the evidence for the daily skill scan and the repository's visibility; without it there is no scan. */
+  readonly skillNeeds?: () => NeedsGitHub;
+  /** This run is a skill scan slot (isSkillScanTime), not a learning cycle. */
+  readonly skillScanSlot?: boolean;
   readonly logger?: Logger;
   readonly now?: () => number;
 }
@@ -60,6 +70,8 @@ export type CycleResult =
   | { readonly action: "skipped"; readonly reason: "in_flight" }
   /** FR 4: the agent is paused by the operator or out of budget until 00:00 UTC; nothing fetched. */
   | { readonly action: "paused"; readonly reason: BudgetBlock; readonly review: ReviewerResult | null }
+  /** A skill scan slot; null when today's scan already ran or the agent is paused or out of budget. */
+  | { readonly action: "skill_scan"; readonly scan: ScanResult | null }
   | { readonly action: "task"; readonly cycleId: number; readonly readyTasks: number; readonly review: ReviewerResult | null }
   | {
       readonly action: "learn" | "noop";
@@ -92,9 +104,9 @@ async function recordTaskCycle(db: D1Database, agent: string, readyTasks: number
 
 /** The gateway as Hermes, the Scout and the reviewer see it. Providers are built on first use. */
 function gatewayCompleter(deps: CycleDeps, providers: () => readonly LlmProvider[], dailyTokenLimit: number, log: Logger): Completer {
-  return async (agent, request) => {
+  return async (agent, request, maySend) => {
     const result = await completeChat(
-      { db: deps.env.DB, providers: providers(), dailyTokenLimit, logger: log, ...(deps.now === undefined ? {} : { now: deps.now }) },
+      { db: deps.env.DB, providers: providers(), dailyTokenLimit, logger: log, ...(maySend === undefined ? {} : { maySend }), ...(deps.now === undefined ? {} : { now: deps.now }) },
       agent,
       request,
     );
@@ -113,6 +125,18 @@ async function readDiagnosis(deps: CycleDeps, agent: string, log: Logger): Promi
   }
 }
 
+/** Asks GitHub every time, since the visibility can change between two model calls. Unknown counts as private. */
+function evidenceGate(github: () => NeedsGitHub, log: Logger): () => Promise<boolean> {
+  return async () => {
+    try {
+      return await github().isPublic();
+    } catch (error) {
+      log.warn("superai.cycle.visibility_unknown", { error });
+      return false;
+    }
+  };
+}
+
 /** Runs one cycle for `agent`. Errors propagate after Hermes has recorded them. */
 export async function runSuperAiCycle(deps: CycleDeps, agent = DEFAULT_LEARNER): Promise<CycleResult> {
   const now = deps.now ?? Date.now;
@@ -125,24 +149,36 @@ export async function runSuperAiCycle(deps: CycleDeps, agent = DEFAULT_LEARNER):
     return { action: "skipped", reason: "in_flight" };
   }
 
-  const settled = await settleDrafts({
-    env: deps.env,
-    logger: log,
-    now,
-    ...(deps.proposeSkill === undefined ? {} : { proposeSkill: deps.proposeSkill }),
-  });
-  if (settled.promoted + settled.discarded + settled.failed > 0) log.info("superai.cycle.drafts_settled", { agent, ...settled });
-
   let built: readonly LlmProvider[] | null = null;
   const providers = (): readonly LlmProvider[] => (built ??= deps.providers ?? buildProviders(deps.env, deps.fetcher));
+  const complete = gatewayCompleter(deps, providers, config.dailyTokenLimit, log);
   // The reviewer has its own model; Hermes' chain is only its fallback.
   const reviewerProviders = (): readonly LlmProvider[] => deps.providers ?? buildReviewerProviders(deps.env, deps.fetcher);
   const reviewerComplete = gatewayCompleter(deps, reviewerProviders, config.dailyTokenLimit, log);
+  const learningProject = deps.env.SUPER_AI_PROJECT_SLUG?.trim() || DEFAULT_LEARNING_PROJECT;
+
+  if (deps.skillNeeds !== undefined && deps.skillScanSlot === true) {
+    if ((await budgetBlock(db, agent, now(), config.dailyTokenLimit)) !== null) return { action: "skill_scan", scan: null };
+    const scan = await runSkillScan(
+      { env: deps.env, github: deps.skillNeeds, complete: reviewerComplete, maxReviewRounds: config.reviewMaxRounds, logger: log, now },
+      { agent, projectSlug: learningProject },
+    );
+    return { action: "skill_scan", scan };
+  }
+
+  const settled = await settleDrafts(
+    { env: deps.env, logger: log, now, ...(deps.proposeSkill === undefined ? {} : { proposeSkill: deps.proposeSkill }) },
+    MAX_SETTLED_PER_CYCLE,
+  );
+  const sharing = deps.skillNeeds === undefined ? {} : { mayShareEvidence: evidenceGate(deps.skillNeeds, log) };
+  if (settled.promoted + settled.discarded + settled.failed > 0) log.info("superai.cycle.drafts_settled", { agent, ...settled });
+
   let review: ReviewerResult | null = null;
   try {
     review = await runLearningReview({
       env: deps.env,
       complete: reviewerComplete,
+      ...sharing,
       logger: log,
       now,
       ...(deps.proposeSkill === undefined ? {} : { proposeSkill: deps.proposeSkill }),
@@ -158,9 +194,8 @@ export async function runSuperAiCycle(deps: CycleDeps, agent = DEFAULT_LEARNER):
     return { action: "paused", reason: blocked, review };
   }
 
-  const complete = gatewayCompleter(deps, providers, config.dailyTokenLimit, log);
   // Drafts the reviewer sent back are revised before new learning, so the next round sees them.
-  const revision = await reviseDrafts({ env: deps.env, complete, logger: log, now }, agent);
+  const revision = await reviseDrafts({ env: deps.env, complete, completeSkill: reviewerComplete, ...sharing, logger: log, now }, agent);
   if (revision.revised + revision.kept + revision.withdrawn > 0 || revision.stopped !== null) log.info("superai.cycle.drafts_revised", { agent, ...revision });
 
   const pre = await precheck({ db, ...(deps.fetcher === undefined ? {} : { fetcher: deps.fetcher }), now }, agent);
@@ -183,7 +218,7 @@ export async function runSuperAiCycle(deps: CycleDeps, agent = DEFAULT_LEARNER):
   const learning = await runIdleLearning(
     { env: deps.env, complete, logger: log, now, maxReviewRounds: config.reviewMaxRounds },
     {
-      projectSlug: deps.env.SUPER_AI_PROJECT_SLUG?.trim() || DEFAULT_LEARNING_PROJECT,
+      projectSlug: learningProject,
       agentId: agent,
       material: fits,
       ...(scout === null ? {} : { noopSummary: scoutNoopSummary(scout, pre.changes.length) }),

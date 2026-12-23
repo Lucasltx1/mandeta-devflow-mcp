@@ -21,6 +21,7 @@ import type { CoordinatorApi } from "./services/workflow";
 import { handleScheduled, SUPER_AI_CRON } from "./superai/cycle";
 import { githubSkillProposer } from "./superai/learning-drafts";
 import { handleSuperAiRoute } from "./superai/routes";
+import { isSkillScanTime } from "./superai/skill-needs";
 
 export { AgentCoordinatorDO } from "./do/coordinator";
 export { ProviderCircuitDO } from "./do/provider-circuit";
@@ -126,6 +127,6 @@ export default {
     }
     // Apart from the cycle: neither waits for the other nor hides its failure.
     if (controller.cron === SUPER_AI_CRON && isWatchTime(controller.scheduledTime)) ctx.waitUntil(watchOrchestrator(env).then(() => undefined));
-    ctx.waitUntil(handleScheduled(controller.cron, { env, proposeSkill: githubSkillProposer(env), healthGitHub: () => new GitHubClient(env) }).then(() => undefined));
+    ctx.waitUntil(handleScheduled(controller.cron, { env, proposeSkill: githubSkillProposer(env), healthGitHub: () => new GitHubClient(env), skillNeeds: () => new GitHubClient(env), skillScanSlot: isSkillScanTime(controller.scheduledTime) }).then(() => undefined));
   },
 } satisfies ExportedHandler<AppEnv>;

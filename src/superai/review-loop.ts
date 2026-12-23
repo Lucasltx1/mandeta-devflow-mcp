@@ -64,8 +64,9 @@ export async function getReviewLoop(db: D1Database, loopId: unknown): Promise<Re
 /**
  * Opens a loop for a target. `maxRounds` defaults to the configured value and can only lower the
  * hard limit of 3. Throws conflict while another loop for the same target is still pending.
+ * `alongside` runs in the same transaction, after the loop exists.
  */
-export async function openReviewLoop(db: D1Database, input: OpenReviewInput, configuredMaxRounds = MAX_REVIEW_ROUNDS): Promise<ReviewLoop> {
+export async function openReviewLoop(db: D1Database, input: OpenReviewInput, configuredMaxRounds = MAX_REVIEW_ROUNDS, alongside: readonly D1PreparedStatement[] = []): Promise<ReviewLoop> {
   const draft = parseReviewLoop({
     targetType: oneOf(input.targetType, "targetType", REVIEW_TARGET_TYPES),
     targetId: input.targetId,
@@ -75,14 +76,15 @@ export async function openReviewLoop(db: D1Database, input: OpenReviewInput, con
   const author = draft.authorAgent as string;
   await requireRegistered(db, author, "authorAgent");
   try {
-    const row = await db
+    const insert = db
       .prepare(
         `INSERT INTO review_loops (target_type, target_id, max_rounds, author_agent)
          VALUES (?1, ?2, ?3, ?4) RETURNING *`,
       )
-      .bind(draft.targetType, draft.targetId, draft.maxRounds, author)
-      .first();
-    if (row === null) throw new Error("insert returned no row");
+      .bind(draft.targetType, draft.targetId, draft.maxRounds, author);
+    const [inserted] = await db.batch<Record<string, unknown>>([insert, ...alongside]);
+    const row = inserted?.results[0];
+    if (row === undefined) throw new Error("insert returned no row");
     return reviewLoopFromRow(row);
   } catch (error) {
     if (error instanceof Error && /UNIQUE/i.test(error.message)) {

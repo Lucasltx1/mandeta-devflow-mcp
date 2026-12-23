@@ -188,6 +188,8 @@ describe("skill drafts", () => {
     const result = await runIdleLearning({ env: h.env, complete: llm.complete }, { projectSlug: slug, agentId: agent, material: MATERIAL });
     expect(result.skillReviewLoop).not.toBeNull();
     expect(await draftOf(result.skillReviewLoop ?? undefined)).toMatchObject({ kind: "skill", title: name, author_agent: agent, status: "pending" });
+    // The reviewer checks the skill against what it came from.
+    expect(String((await draftOf(result.skillReviewLoop ?? undefined))?.skill_evidence)).toContain(MATERIAL[0]?.title);
     expect(await loopRow(result.skillReviewLoop ?? undefined)).toMatchObject({ target_type: "skill", status: "pending" });
     expect(String((await cycleRow(result.cycleId))?.result_summary)).toContain(`skill loop ${result.skillReviewLoop}`);
   });

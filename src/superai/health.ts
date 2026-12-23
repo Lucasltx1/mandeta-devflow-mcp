@@ -15,7 +15,7 @@ import { sha256Hex } from "./precheck";
 
 /** Must match ISSUE_TITLE in scripts/mcp-health.mjs. */
 export const HEALTH_ISSUE_TITLE = "Autodiagnóstico do MCP: limites ultrapassados";
-const HEALTH_ISSUE_AUTHOR = "github-actions[bot]";
+export const HEALTH_ISSUE_AUTHOR = "github-actions[bot]";
 const MAX_FINDINGS_PER_CYCLE = 5;
 const MAX_PULLS_PER_FAMILY = 3;
 const MAX_FEEDBACK_CHARS = 500;
@@ -70,6 +70,16 @@ async function familyCauses(db: D1Database, github: HealthGitHub, family: string
     if (feedback !== null) causes.push(`PR #${number}: ${feedback}`);
   }
   return causes;
+}
+
+/** Failing workflows of a diagnosis that have a recorded cause. */
+export function workflowFindings(issueBody: string): { readonly key: string; readonly line: string; readonly cause: string }[] {
+  const lines = issueBody.split(/\r?\n/);
+  return lines.flatMap((line, index) => {
+    const key = WORKFLOW_FINDING.exec(line)?.[1]?.slice(0, MAX_FINDING_KEY);
+    const cause = CAUSE_LINE.exec(lines[index + 1] ?? "")?.[1];
+    return key === undefined || cause === undefined ? [] : [{ key, line: line.slice(2), cause }];
+  });
 }
 
 /** Findings of the open diagnosis whose cause Hermes has not learned from yet. */
