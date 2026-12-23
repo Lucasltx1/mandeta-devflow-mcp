@@ -5,7 +5,7 @@ import worker from "../src/index";
 import { listOperatorNotices } from "../src/services/operator-notices";
 import { fetchOrchestratorStatus, orchestratorConfig, type StatusFetcher } from "../src/services/orchestrator-client";
 import {
-  MAX_ATTEMPTS, NOTICE_DATABASE, NOTICE_SWEEP, NOTICE_UNAVAILABLE, RETRY_PAUSE_MS, watchOrchestrator, type WatchEnv,
+  MAX_ATTEMPTS, NOTICE_DATABASE, NOTICE_SWEEP, NOTICE_UNAVAILABLE, RETRY_PAUSE_MS, SWEEP_PAUSE_MS, WATCH_BUDGET_MS, watchOrchestrator, type WatchEnv,
 } from "../src/services/orchestrator-watch";
 import { configureAgentProfile } from "../src/services/rebalancer";
 import { SUPER_AI_CRON } from "../src/superai/cycle";
@@ -150,7 +150,36 @@ describe("a service that is starting", () => {
     const fetcher = service(json(status(null, 450_000_000)), refuse);
     expect(await check(fetcher)).toBe("checked");
     expect(fetcher).toHaveBeenCalledTimes(MAX_ATTEMPTS);
-    expect(await open()).toEqual([NOTICE_DATABASE]);
+    expect(await open()).toEqual([NOTICE_DATABASE, NOTICE_SWEEP]);
+  });
+
+  /** A clock that only the pauses move, and a first sweep that ends with `result` at `endsAfter`. */
+  function slowSweep(endsAfter: number, result: Sweep) {
+    let elapsed = 0;
+    const fetcher = vi.fn<StatusFetcher>(async () => Response.json(status(elapsed >= endsAfter ? result : null)));
+    const deps = { fetcher, now: () => NOON + elapsed, sleep: async (ms: number) => { elapsed += ms; } };
+    return { fetcher, run: () => watchOrchestrator(watchEnv, deps), elapsed: () => elapsed };
+  }
+
+  it.each<[number, Sweep, string[]]>([
+    [120_000, "failed", [NOTICE_SWEEP]],
+    [120_000, "succeeded", []],
+    [WATCH_BUDGET_MS, "failed", [NOTICE_SWEEP]],
+  ])("waits for a first sweep that takes %i ms and ends as %s", async (endsAfter, result, notices) => {
+    const slow = slowSweep(endsAfter, result);
+    expect(await slow.run()).toBe("checked");
+    expect(slow.elapsed()).toBe(endsAfter);
+    expect(await open()).toEqual(notices);
+  });
+
+  it("warns about a first sweep that never ends, within the time and requests of one invocation", async () => {
+    const slow = slowSweep(Number.POSITIVE_INFINITY, "failed");
+    expect(await slow.run()).toBe("checked");
+    expect(slow.elapsed()).toBeLessThanOrEqual(WATCH_BUDGET_MS);
+    expect(slow.fetcher).toHaveBeenCalledTimes(1 + WATCH_BUDGET_MS / SWEEP_PAUSE_MS);
+    const notices = await listOperatorNotices(env);
+    expect(notices).toMatchObject([{ kind: NOTICE_SWEEP, resolvedAt: null }]);
+    expect(notices[0]?.message).toContain("não informou o resultado");
   });
 
   it("is not asked again about a sweep when retention is off, nor after refusing the token", async () => {
