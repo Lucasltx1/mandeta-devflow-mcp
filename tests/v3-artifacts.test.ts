@@ -125,6 +125,27 @@ describe("V3 artifact store with local R2", () => {
     expect(ExecutionGatewaySchemas.collect_artifacts.response.parse(page)).toEqual({ ...scope, artifacts: [artifact] });
   });
 
+  it("filters by artifactId without nextCursor, returns empty when inactive, and rejects cursor", async () => {
+    const filterScope = { ...scope, runId: "filter-id" };
+    const req = { ...filterScope, requestId: "request-filter" };
+    const a1 = await store.put(filterScope, "alpha", mediaType, body);
+    await store.put(filterScope, "beta", mediaType, body);
+
+    const found = await store.list({ ...req, artifactId: "alpha" });
+    expect(found).toEqual({ ...filterScope, artifacts: [a1] });
+    expect(found.nextCursor).toBeUndefined();
+
+    expect(await store.list({ ...req, artifactId: "missing" })).toEqual({ ...filterScope, artifacts: [] });
+
+    await strandedPut(filterScope, "unconfirmed", body);
+    expect(await store.list({ ...req, artifactId: "unconfirmed" })).toEqual({ ...filterScope, artifacts: [] });
+
+    await store.delete(filterScope, "alpha");
+    expect(await store.list({ ...req, artifactId: "alpha" })).toEqual({ ...filterScope, artifacts: [] });
+
+    await expect(store.list({ ...req, artifactId: "beta", cursor: "alpha" })).rejects.toMatchObject({ code: "invalid_input" });
+  });
+
   it("accepts the size limit and rejects an additional byte before writing", async () => {
     const sizeScope = { ...scope, runId: "size" };
     await expect(store.put(sizeScope, "limit", mediaType, new Uint8Array(MAX_ARTIFACT_BYTES)))

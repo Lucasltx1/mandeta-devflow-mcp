@@ -773,7 +773,7 @@ export function buildMcpServer({ env, coord, readOnly, waitUntil, agent: boundAg
   tools.registerTool(
     "collect_artifacts",
     {
-      description: "Lista metadados de artefatos V3 de um run. O operador informa project_slug e o agente usa o projeto da sua concessão. Para continuar, passe nextCursor como cursor.",
+      description: "Lista metadados de artefatos V3 de um run (ou de um único artefato se artifactId for informado, sem cursor). O operador informa project_slug e o agente usa o projeto da sua concessão. Para continuar a listagem, passe nextCursor como cursor.",
       inputSchema: ExecutionGatewaySchemas.collect_artifacts.request.omit({ projectId: true }).extend({
         project_slug: project.optional(),
       }),

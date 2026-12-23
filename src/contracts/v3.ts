@@ -87,7 +87,10 @@ export const ExecutionGatewaySchemas = {
     response: runStatus,
   },
   collect_artifacts: {
-    request: runRequest.extend({ cursor: identifier.optional() }),
+    request: runRequest.extend({
+      cursor: identifier.optional(),
+      artifactId: identifier.optional(),
+    }),
     response: runScope.extend({
       artifacts: z.array(artifact).max(100),
       nextCursor: identifier.optional(),

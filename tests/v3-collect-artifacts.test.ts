@@ -128,6 +128,27 @@ describe("collect_artifacts via authenticated MCP", () => {
     expect(second.nextCursor).toBeUndefined();
   });
 
+  it("filters by artifactId within the authorized scope and rejects artifactId with cursor", async () => {
+    await Promise.all([
+      put(ownProject, input.runId, "report-a"),
+      put(ownProject, input.runId, "report-b"),
+      put(ownProject, "run-other", "other-run"),
+      put(otherProject, input.runId, "other-project"),
+    ]);
+    const found = resultData(await call(scopedEnv, AGENT_FIXTURE, { ...input, artifactId: "report-a" }));
+    expect(found).toEqual({
+      version: CONTRACT_VERSION,
+      projectId: ownProject,
+      runId: input.runId,
+      artifacts: [{ artifactId: "report-a", mediaType, sizeBytes: payload.length }],
+    });
+    expect(found.nextCursor).toBeUndefined();
+
+    expect(resultData(await call(scopedEnv, AGENT_FIXTURE, { ...input, artifactId: "other-run" })).artifacts).toEqual([]);
+    expect(resultData(await call(scopedEnv, AGENT_FIXTURE, { ...input, artifactId: "other-project" })).artifacts).toEqual([]);
+    expectToolError(await call(scopedEnv, AGENT_FIXTURE, { ...input, artifactId: "report-a", cursor: "report-a" }), /^invalid_input:/);
+  });
+
   it("validates the V3 request and rejects a caller-supplied contract project ID", async () => {
     const invalidInputs = [
       { ...input, version: 2 },
