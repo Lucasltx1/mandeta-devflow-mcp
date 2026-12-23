@@ -126,6 +126,6 @@ export default {
     }
     // Apart from the cycle: neither waits for the other nor hides its failure.
     if (controller.cron === SUPER_AI_CRON && isWatchTime(controller.scheduledTime)) ctx.waitUntil(watchOrchestrator(env).then(() => undefined));
-    ctx.waitUntil(handleScheduled(controller.cron, { env, proposeSkill: githubSkillProposer(env), healthGitHub: () => new GitHubClient(env) }).then(() => undefined));
+    ctx.waitUntil(handleScheduled(controller.cron, { env, proposeSkill: githubSkillProposer(env), healthGitHub: () => new GitHubClient(env), skillNeeds: () => new GitHubClient(env) }).then(() => undefined));
   },
 } satisfies ExportedHandler<AppEnv>;

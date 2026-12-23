@@ -47,12 +47,14 @@ export interface HoldInput {
   readonly title: string;
   readonly payload: MemoryDraftPayload | SkillProposal;
   readonly cycleId?: number;
-  /** The material the learning came from (at most MAX_SOURCE_EXCERPT characters). */
+  /** The material it came from, cut to MAX_SOURCE_EXCERPT characters (MAX_SKILL_EVIDENCE for a skill). */
   readonly sourceExcerpt?: string;
 }
 
 /** Longest source excerpt kept with a draft (migration 0022). */
 export const MAX_SOURCE_EXCERPT = 2_000;
+/** Longest evidence kept with a skill draft (migration 0031): it comes from several incidents. */
+export const MAX_SKILL_EVIDENCE = 7_000;
 
 export interface LearningDraft {
   readonly id: number;
@@ -68,7 +70,7 @@ export interface LearningDraft {
   readonly revision: number;
   /** True between a changes_requested verdict and the author's revision. */
   readonly awaitingRevision: boolean;
-  /** The material the learning came from (untrusted text); null for skills and older drafts. */
+  /** The material the learning came from (untrusted text); null for older drafts and skills without evidence. */
   readonly sourceExcerpt: string | null;
 }
 
@@ -105,6 +107,7 @@ interface DraftRow {
   readonly revision: number;
   readonly awaiting_revision: number;
   readonly source_excerpt?: string | null;
+  readonly skill_evidence?: string | null;
 }
 
 function draftFromRow(row: DraftRow): LearningDraft {
@@ -120,7 +123,7 @@ function draftFromRow(row: DraftRow): LearningDraft {
     promotedRef: row.promoted_ref,
     revision: row.revision,
     awaitingRevision: row.awaiting_revision === 1,
-    sourceExcerpt: row.source_excerpt ?? null,
+    sourceExcerpt: row.skill_evidence ?? row.source_excerpt ?? null,
   });
 }
 
@@ -245,8 +248,8 @@ async function loadDraft(db: D1Database, id: number): Promise<LearningDraft> {
 export async function holdForReview(db: D1Database, input: HoldInput, maxRounds = MAX_REVIEW_ROUNDS): Promise<{ draftId: number; loopId: number }> {
   const row = await db
     .prepare(
-      `INSERT INTO learning_drafts (kind, project_slug, author_agent, title, payload_json, cycle_id, source_excerpt)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) RETURNING id`,
+      `INSERT INTO learning_drafts (kind, project_slug, author_agent, title, payload_json, cycle_id, source_excerpt, skill_evidence)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) RETURNING id`,
     )
     .bind(
       input.kind,
@@ -255,7 +258,8 @@ export async function holdForReview(db: D1Database, input: HoldInput, maxRounds 
       input.title,
       JSON.stringify(input.payload),
       input.cycleId ?? null,
-      input.sourceExcerpt === undefined ? null : input.sourceExcerpt.slice(0, MAX_SOURCE_EXCERPT),
+      input.kind === "memory" ? (input.sourceExcerpt?.slice(0, MAX_SOURCE_EXCERPT) ?? null) : null,
+      input.kind === "skill" ? (input.sourceExcerpt?.slice(0, MAX_SKILL_EVIDENCE) ?? null) : null,
     )
     .first<{ id: number }>();
   if (row === null) throw new Error("learning_drafts insert returned no row");

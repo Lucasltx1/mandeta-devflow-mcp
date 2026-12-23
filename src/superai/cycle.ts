@@ -18,6 +18,8 @@
  * (revision.ts), using the reviewers' feedback, so the next round reviews a new version.
  * While Hermes is paused by the operator or its daily budget ran out (FR 4), the cycle stops after
  * the reviewer: no source fetch and no model call until the 00:00 UTC reset.
+ * Once a day the cycle is instead the search for a skill the MCP needs (skill-needs.ts), alone so it
+ * stays within the queries and subrequests of one invocation.
  * Overlapping runs are skipped: a cycle of the same agent still open for less than
  * IN_FLIGHT_WINDOW_MS means the previous run has not finished.
  */
@@ -33,6 +35,7 @@ import { reviseDrafts } from "./revision";
 import { buildProviders, buildReviewerProviders, completeChat, type GatewayEnv, type LlmProvider } from "./llm-gateway";
 import { markSourceSeen, precheck, type Fetcher } from "./precheck";
 import { summarizeChanges, type ScoutResult } from "./scout";
+import { runSkillScan, type NeedsGitHub, type ScanResult } from "./skill-needs";
 
 /** Every 30 minutes. Must match wrangler.jsonc `triggers.crons`. */
 export const SUPER_AI_CRON = "*/30 * * * *";
@@ -52,6 +55,8 @@ export interface CycleDeps {
   readonly proposeSkill?: SkillProposer;
   /** Reads the daily MCP diagnosis; without it the cycle learns only from external sources. */
   readonly healthGitHub?: () => HealthGitHub;
+  /** Reads the evidence for the daily skill scan; without it there is no scan. */
+  readonly skillNeeds?: () => NeedsGitHub;
   readonly logger?: Logger;
   readonly now?: () => number;
 }
@@ -60,6 +65,8 @@ export type CycleResult =
   | { readonly action: "skipped"; readonly reason: "in_flight" }
   /** FR 4: the agent is paused by the operator or out of budget until 00:00 UTC; nothing fetched. */
   | { readonly action: "paused"; readonly reason: BudgetBlock; readonly review: ReviewerResult | null }
+  /** The daily skill scan took this cycle. */
+  | { readonly action: "skill_scan"; readonly scan: ScanResult }
   | { readonly action: "task"; readonly cycleId: number; readonly readyTasks: number; readonly review: ReviewerResult | null }
   | {
       readonly action: "learn" | "noop";
@@ -125,6 +132,22 @@ export async function runSuperAiCycle(deps: CycleDeps, agent = DEFAULT_LEARNER):
     return { action: "skipped", reason: "in_flight" };
   }
 
+  let built: readonly LlmProvider[] | null = null;
+  const providers = (): readonly LlmProvider[] => (built ??= deps.providers ?? buildProviders(deps.env, deps.fetcher));
+  const complete = gatewayCompleter(deps, providers, config.dailyTokenLimit, log);
+  // The reviewer has its own model; Hermes' chain is only its fallback.
+  const reviewerProviders = (): readonly LlmProvider[] => deps.providers ?? buildReviewerProviders(deps.env, deps.fetcher);
+  const reviewerComplete = gatewayCompleter(deps, reviewerProviders, config.dailyTokenLimit, log);
+  const learningProject = deps.env.SUPER_AI_PROJECT_SLUG?.trim() || DEFAULT_LEARNING_PROJECT;
+
+  if (deps.skillNeeds !== undefined && (await budgetBlock(db, agent, now(), config.dailyTokenLimit)) === null) {
+    const scan = await runSkillScan(
+      { env: deps.env, github: deps.skillNeeds, complete: reviewerComplete, maxReviewRounds: config.reviewMaxRounds, logger: log, now },
+      { agent, projectSlug: learningProject },
+    );
+    if (scan !== null) return { action: "skill_scan", scan };
+  }
+
   const settled = await settleDrafts({
     env: deps.env,
     logger: log,
@@ -133,11 +156,6 @@ export async function runSuperAiCycle(deps: CycleDeps, agent = DEFAULT_LEARNER):
   });
   if (settled.promoted + settled.discarded + settled.failed > 0) log.info("superai.cycle.drafts_settled", { agent, ...settled });
 
-  let built: readonly LlmProvider[] | null = null;
-  const providers = (): readonly LlmProvider[] => (built ??= deps.providers ?? buildProviders(deps.env, deps.fetcher));
-  // The reviewer has its own model; Hermes' chain is only its fallback.
-  const reviewerProviders = (): readonly LlmProvider[] => deps.providers ?? buildReviewerProviders(deps.env, deps.fetcher);
-  const reviewerComplete = gatewayCompleter(deps, reviewerProviders, config.dailyTokenLimit, log);
   let review: ReviewerResult | null = null;
   try {
     review = await runLearningReview({
@@ -158,9 +176,8 @@ export async function runSuperAiCycle(deps: CycleDeps, agent = DEFAULT_LEARNER):
     return { action: "paused", reason: blocked, review };
   }
 
-  const complete = gatewayCompleter(deps, providers, config.dailyTokenLimit, log);
   // Drafts the reviewer sent back are revised before new learning, so the next round sees them.
-  const revision = await reviseDrafts({ env: deps.env, complete, logger: log, now }, agent);
+  const revision = await reviseDrafts({ env: deps.env, complete, completeSkill: reviewerComplete, logger: log, now }, agent);
   if (revision.revised + revision.kept + revision.withdrawn > 0 || revision.stopped !== null) log.info("superai.cycle.drafts_revised", { agent, ...revision });
 
   const pre = await precheck({ db, ...(deps.fetcher === undefined ? {} : { fetcher: deps.fetcher }), now }, agent);
@@ -183,7 +200,7 @@ export async function runSuperAiCycle(deps: CycleDeps, agent = DEFAULT_LEARNER):
   const learning = await runIdleLearning(
     { env: deps.env, complete, logger: log, now, maxReviewRounds: config.reviewMaxRounds },
     {
-      projectSlug: deps.env.SUPER_AI_PROJECT_SLUG?.trim() || DEFAULT_LEARNING_PROJECT,
+      projectSlug: learningProject,
       agentId: agent,
       material: fits,
       ...(scout === null ? {} : { noopSummary: scoutNoopSummary(scout, pre.changes.length) }),

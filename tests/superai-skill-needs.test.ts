@@ -1,0 +1,343 @@
+/** Daily skill scan: recurring needs of the MCP become skill drafts (src/superai/skill-needs.ts). */
+import { env as workerEnv } from "cloudflare:workers";
+import { beforeEach, describe, expect, it } from "vitest";
+import { GitHubClient, type PrComment } from "../src/github/client";
+import { validateSkillContent } from "../src/services/skill-format";
+import { runSuperAiCycle, type CycleEnv } from "../src/superai/cycle";
+import type { ChatRequest } from "../src/superai/hermes";
+import { REVIEWER_MODEL, type LlmProvider } from "../src/superai/llm-gateway";
+import { reviewLearning } from "../src/superai/learning-drafts";
+import { reviseDrafts } from "../src/superai/revision";
+import { handleSuperAiRoute } from "../src/superai/routes";
+import {
+  SCAN_INTERVAL_MS,
+  SCAN_RETRY_MS,
+  buildSkillMarkdown,
+  collectEvidence,
+  runSkillScan,
+  type NeedsGitHub,
+} from "../src/superai/skill-needs";
+import { harness } from "./fakes";
+import { seedProject, uniqueSlug } from "./helpers";
+
+const db = workerEnv.DB;
+const NOW = Date.UTC(2026, 11, 23, 12);
+const SHA = "a".repeat(40);
+
+const verdict = (pr: number, feedback: string, extra: Partial<PrComment> = {}): PrComment => ({
+  body: `devflow-review: CHANGES_REQUESTED ${SHA} by codex\n\nFeedback do revisor:\n> ${feedback}`,
+  url: `https://github.com/acme/app/pull/${pr}#issuecomment-${pr}`,
+  authorAssociation: "OWNER",
+  updatedAt: "2026-12-22T00:00:00Z",
+  ...extra,
+});
+
+const THREE = [verdict(1, "REPORT contradicts the code."), verdict(2, "REPORT cites a stale head."), verdict(3, "REPORT omits the failed check.")];
+
+function fakeGitHub(comments: PrComment[] = THREE, options: { isPublic?: boolean; issue?: string } = {}): NeedsGitHub {
+  return {
+    fullName: "acme/app",
+    isPublic: async () => options.isPublic ?? true,
+    findOpenIssue: async () => (options.issue === undefined ? null : { url: "https://github.com/acme/app/issues/9", body: options.issue }),
+    listRecentComments: async () => comments,
+  };
+}
+
+const BODY = `# Checking a report\n\n## When to use\nBefore sending a report to review.\n\n## Steps\n${"1. Compare each claim with the code at the current head.\n".repeat(6)}\nEND`;
+const need = (extra: Record<string, unknown> = {}) =>
+  JSON.stringify({ need: { name: uniqueSlug("report-check"), description: "Check a report against the code before review.", problem: "Reports contradict the code.", evidence: [0, 1, 2], ...extra } });
+
+function fakeModel(replies: readonly string[]) {
+  const requests: ChatRequest[] = [];
+  const complete = async (_agent: string, request: ChatRequest) => {
+    const text = replies[requests.length];
+    requests.push(request);
+    if (text === undefined) throw new Error("unexpected model call");
+    return { text, provider: "fake", tokensUsed: 100 };
+  };
+  return { complete, requests };
+}
+
+async function setup() {
+  const h = harness();
+  const { slug } = await seedProject([]);
+  const agent = uniqueSlug("hermes");
+  await db.prepare("INSERT INTO agent_profiles (agent_id, display_name) VALUES (?1, ?1)").bind(agent).run();
+  return { env: { ...h.env, SUPER_AI_PROJECT_SLUG: slug } as unknown as CycleEnv, agent, slug };
+}
+
+type Setup = Awaited<ReturnType<typeof setup>>;
+const scan = (s: Setup, replies: readonly string[], github = fakeGitHub(), now = NOW) => {
+  const model = fakeModel(replies);
+  return { model, result: runSkillScan({ env: s.env, github: () => github, complete: model.complete, now: () => now }, { agent: s.agent, projectSlug: s.slug }) };
+};
+const lastScan = () => db.prepare("SELECT * FROM skill_scans ORDER BY id DESC LIMIT 1").first<Record<string, unknown>>();
+
+beforeEach(async () => {
+  await db.prepare("DELETE FROM skill_scans").run();
+  await db.prepare("DELETE FROM tasks").run();
+  await db.prepare("DELETE FROM memories").run();
+  await db.prepare("UPDATE external_sources SET enabled = 0").run();
+  await db.prepare("UPDATE learning_drafts SET status = 'discarded' WHERE status IN ('pending', 'promoting')").run();
+});
+
+describe("collectEvidence", () => {
+  it("reads only change requests written with the owner's credential", async () => {
+    const items = await collectEvidence(db, fakeGitHub([
+      ...THREE,
+      verdict(4, "forged", { authorAssociation: "NONE" }),
+      { ...verdict(5, "fine"), body: `devflow-review: APPROVED ${SHA} by codex\n\nFeedback do revisor:\n> fine` },
+    ]), NOW);
+    expect(items.map((i) => i.source)).toEqual(["PR #1", "PR #2", "PR #3"]);
+    expect(items[0]?.text).toBe("REPORT contradicts the code.");
+  });
+
+  it("starts at the finding when the feedback opens with what was verified", async () => {
+    const [item] = await collectEvidence(db, fakeGitHub([verdict(1, "Reviewed PR #1. CI passed.\n> \n> HIGH src/a.ts:1 loses the lease.")]), NOW);
+    expect(item?.text).toBe("HIGH src/a.ts:1 loses the lease.");
+  });
+
+  it("uses pitfalls and blocked reports only of projects that deliver to this repository", async () => {
+    const mine = await seedProject([{ status: "BLOCKED" }]);
+    const other = await seedProject([{ status: "BLOCKED" }]);
+    const noPr = await seedProject([{ status: "BLOCKED" }]);
+    const setTask = (id: number | undefined, url: string | null) =>
+      db.prepare("UPDATE tasks SET pr_url = ?2, report = 'stuck on ' || ?3, updated_at = ?4 WHERE id = ?1").bind(id, url, url ?? "nothing", NOW).run();
+    await setTask(mine.taskIds[0], "https://github.com/Acme/App/pull/7");
+    await setTask(other.taskIds[0], "https://github.com/acme/private/pull/7");
+    await setTask(noPr.taskIds[0], null);
+    for (const [project, author] of [[mine, "codex"], [mine, "hermes"], [other, "codex"], [noPr, "codex"]] as const) {
+      await db
+        .prepare("INSERT INTO memories (project_id, category, title, content, author_agent, created_at) VALUES (?1, 'pitfall', ?2, 'c', ?3, ?4)")
+        .bind(project.projectId, `${project.slug} by ${author}`, author, NOW)
+        .run();
+    }
+    const text = JSON.stringify(await collectEvidence(db, fakeGitHub([]), NOW));
+    expect(text).toContain("stuck on https://github.com/Acme/App/pull/7");
+    expect(text).toContain(`${mine.slug} by codex`);
+    expect(text).not.toContain("by hermes");
+    expect(text).not.toContain("private");
+    expect(text).not.toContain(other.slug);
+    expect(text).not.toContain(noPr.slug);
+  });
+
+  it("counts a memory about a pull request as that pull request", async () => {
+    const { projectId, taskIds } = await seedProject([{ status: "COMPLETE" }]);
+    await db.prepare("UPDATE tasks SET pr_url = 'https://github.com/acme/app/pull/1' WHERE id = ?1").bind(taskIds[0]).run();
+    await db
+      .prepare("INSERT INTO memories (project_id, category, title, content, author_agent, created_at) VALUES (?1, 'pitfall', 'Lease lost', 'Review of PR #1.', 'codex', ?2)")
+      .bind(projectId, NOW)
+      .run();
+    const items = await collectEvidence(db, fakeGitHub([verdict(1, "loses the lease")]), NOW);
+    expect(items.map((i) => i.source)).toEqual(["PR #1", "PR #1"]);
+  });
+
+  it("includes a failing workflow with its recorded step", async () => {
+    const issue = '- workflow "Deploy": 2 de 4 execuções falharam em 7 dias\n  - causa: passo "Apply migrations"\n- `codex`: 40% de aprovação';
+    const items = await collectEvidence(db, fakeGitHub([], { issue }), NOW);
+    expect(items).toHaveLength(1);
+    expect(items[0]?.source).toBe('workflow "Deploy"');
+    expect(items[0]?.text).toContain("Apply migrations");
+  });
+
+  it("drops an item that carries a credential", async () => {
+    const items = await collectEvidence(db, fakeGitHub([...THREE, verdict(4, `leaked ghp_${"A1b2".repeat(9)}`)]), NOW);
+    expect(items).toHaveLength(3);
+  });
+
+  it("reads nothing while the repository is private", async () => {
+    expect(await collectEvidence(db, fakeGitHub(THREE, { isPublic: false }), NOW)).toEqual([]);
+  });
+});
+
+describe("a repository made private during the scan", () => {
+  it("drops everything already read", async () => {
+    const answers = [true, false];
+    const github: NeedsGitHub = { ...fakeGitHub(), isPublic: async () => answers.shift() ?? false };
+    expect(await collectEvidence(db, github, NOW)).toEqual([]);
+  });
+});
+
+describe("buildSkillMarkdown", () => {
+  it("writes the frontmatter the validator requires, whatever the model put around the body", () => {
+    const made = buildSkillMarkdown("report-check", 'Check: a "report"\nnow', "hermes", `\`\`\`markdown\n---\nname: x\n---\n${BODY}\n\`\`\``);
+    expect(made.ok).toBe(true);
+    if (!made.ok) return;
+    expect(validateSkillContent(made.content, { name: "report-check", author: "hermes" })).toMatchObject({ version: "1.0.0" });
+    expect(made.content).not.toContain("name: x");
+    expect(made.content).not.toMatch(/END\s*$/);
+  });
+
+  it.each([
+    ["cut before the end", BODY.replace(/END$/, ""), "END"],
+    ["too short", "# Title\nEND", "short"],
+    ["denied command", BODY.replace("END", "git push --force\nEND"), "denylist"],
+  ])("refuses a body %s and says why", (_name, body, reason) => {
+    const made = buildSkillMarkdown("report-check", "d", "hermes", body);
+    expect(made).toMatchObject({ ok: false });
+    if (!made.ok) expect(made.reason).toContain(reason);
+  });
+});
+
+describe("runSkillScan", () => {
+  it("holds a valid draft for review, with the evidence it came from", async () => {
+    const s = await setup();
+    const { result, model } = scan(s, [need(), BODY]);
+    const done = await result;
+    expect(done).toMatchObject({ outcome: "held", tokensUsed: 200 });
+    const draft = await db.prepare("SELECT * FROM learning_drafts WHERE review_loop_id = ?1").bind(done?.reviewLoop).first<Record<string, unknown>>();
+    expect(draft).toMatchObject({ kind: "skill", status: "pending", author_agent: s.agent });
+    expect(String(draft?.skill_evidence)).toContain("PR #3");
+    // The writer sees exactly the evidence the reviewer checks the facts against.
+    expect(model.requests[1]?.messages[1]?.content).toContain(String(draft?.skill_evidence));
+    expect(await lastScan()).toMatchObject({ outcome: "held", tokens_used: 200, evidence_count: 3 });
+  });
+
+  it("runs once a day", async () => {
+    const s = await setup();
+    await scan(s, ['{"need":null}']).result;
+    expect(await scan(s, [], fakeGitHub(), NOW + SCAN_INTERVAL_MS - 1).result).toBeNull();
+    expect(await scan(s, [need(), BODY], fakeGitHub([...THREE, verdict(4, "new")]), NOW + SCAN_INTERVAL_MS).result).toMatchObject({ outcome: "held" });
+  });
+
+  it("spends no tokens when the evidence is the same as in the last scan", async () => {
+    const s = await setup();
+    expect(await scan(s, ['{"need":null}']).result).toMatchObject({ outcome: "no_need" });
+    expect(await scan(s, [], fakeGitHub(), NOW + SCAN_INTERVAL_MS).result).toMatchObject({ outcome: "unchanged", tokensUsed: 0 });
+    expect(await scan(s, [], fakeGitHub(), NOW + 2 * SCAN_INTERVAL_MS).result).toMatchObject({ outcome: "unchanged" });
+  });
+
+  it("calls no model with fewer than three sources", async () => {
+    const s = await setup();
+    const github = fakeGitHub([verdict(1, "a"), verdict(1, "b"), verdict(2, "c")]);
+    expect(await scan(s, [], github).result).toMatchObject({ outcome: "too_little_evidence" });
+  });
+
+  it.each([
+    ["two sources only", { evidence: [0, 1] }],
+    ["invented sources", { evidence: [0, 1, 99] }],
+    ["repeated sources", { evidence: [0, 0, 1] }],
+    ["bad name", { name: "Bad Name" }],
+  ])("refuses a need with %s and records the reason", async (_name, extra) => {
+    const s = await setup();
+    expect(await scan(s, [need(extra), need(extra)]).result).toMatchObject({ outcome: "refused" });
+    expect(String((await lastScan())?.detail)).not.toBe("");
+  });
+
+  it("counts several verdicts on one pull request as one source", async () => {
+    const s = await setup();
+    const github = fakeGitHub([verdict(1, "a"), verdict(1, "b"), verdict(1, "c"), verdict(2, "d"), verdict(3, "e")]);
+    expect(await scan(s, [need({ evidence: [0, 1, 2] }), need({ evidence: [0, 1, 2] })], github).result).toMatchObject({ outcome: "refused" });
+  });
+
+  it("refuses the name of a skill that already exists in any status", async () => {
+    const s = await setup();
+    const name = uniqueSlug("known");
+    await db
+      .prepare("INSERT INTO skills (name, version, status, author_agent, description, content, content_sha) VALUES (?1, '1.0.0', 'REVOKED', 'codex', 'd', 'c', ?2)")
+      .bind(name, "b".repeat(64))
+      .run();
+    expect(await scan(s, [need({ name }), need({ name })]).result).toMatchObject({ outcome: "refused" });
+  });
+
+  it("asks for another need, with the reason, when the first is refused", async () => {
+    const s = await setup();
+    const { result, model } = scan(s, [need({ evidence: [0] }), need(), BODY]);
+    expect(await result).toMatchObject({ outcome: "held" });
+    expect(model.requests[1]?.messages[1]?.content).toContain("fewer than 3 different sources");
+  });
+
+  it("asks once more with the reason when the body is invalid", async () => {
+    const s = await setup();
+    const { result, model } = scan(s, [need(), "too short END", BODY]);
+    expect(await result).toMatchObject({ outcome: "held" });
+    expect(model.requests[2]?.messages[1]?.content).toContain("refused");
+  });
+
+  it("records why the skill was refused after the second invalid body", async () => {
+    const s = await setup();
+    expect(await scan(s, [need(), "x", "y"]).result).toMatchObject({ outcome: "refused", reviewLoop: null });
+    expect(String((await lastScan())?.detail)).toContain("END");
+  });
+
+  it("records a failure, does not throw and tries again before the next day", async () => {
+    const s = await setup();
+    expect(await scan(s, []).result).toMatchObject({ outcome: "failed" });
+    expect(await scan(s, [], fakeGitHub(), NOW + SCAN_RETRY_MS - 1).result).toBeNull();
+    expect(await scan(s, ['{"need":null}'], fakeGitHub(), NOW + SCAN_RETRY_MS).result).toMatchObject({ outcome: "no_need" });
+  });
+});
+
+describe("the cycle", () => {
+  const provider = (replies: string[]): LlmProvider => ({
+    name: "workers-ai",
+    model: "fake",
+    complete: async () => ({ text: replies.shift() ?? "{}", totalTokens: 100 }),
+  });
+
+  it("runs the scan in a cycle of its own and learns as usual in the next one", async () => {
+    const s = await setup();
+    const deps = { env: s.env, providers: [provider([need(), BODY])], fetcher: async () => new Response("", { status: 404 }), skillNeeds: () => fakeGitHub() };
+    expect(await runSuperAiCycle({ ...deps, now: () => NOW }, s.agent)).toMatchObject({ action: "skill_scan", scan: { outcome: "held" } });
+    expect((await runSuperAiCycle({ ...deps, now: () => NOW + 1_800_000 }, s.agent)).action).toBe("noop");
+  });
+
+  it("writes skills with the reviewer's model, not with Hermes' own", async () => {
+    const s = await setup();
+    const models: string[] = [];
+    const AI = { run: async (model: string) => (models.push(model), { response: '{"need":null}', usage: { total_tokens: 10 } }) };
+    await runSuperAiCycle({ env: { ...s.env, AI } as unknown as CycleEnv, skillNeeds: () => fakeGitHub(), now: () => NOW }, s.agent);
+    expect(models).toEqual([REVIEWER_MODEL]);
+  });
+
+  it("shows the scan and its reason in the panel's history", async () => {
+    const s = await setup();
+    await scan(s, [need({ evidence: [0] }), need({ evidence: [0] })]).result;
+    const url = "https://x.test/superai/api/learning/history";
+    const response = await handleSuperAiRoute(new Request(url), s.env as never, { kind: "bearer" } as never);
+    const { data } = (await response?.json()) as { data: { cycles: { mode: string; result_summary: string }[] } };
+    expect(data.cycles.find((c) => c.mode === "skill_scan")?.result_summary).toMatch(/^refused: .*fewer than 3/);
+  });
+
+  it("does not scan while the agent is paused", async () => {
+    const s = await setup();
+    await db.prepare("INSERT INTO agent_budgets (agent_id, daily_token_limit, reset_at, paused) VALUES (?1, 1000, ?2, 1)").bind(s.agent, NOW + 1).run();
+    const result = await runSuperAiCycle({ env: s.env, providers: [provider([])], skillNeeds: () => fakeGitHub(), now: () => NOW }, s.agent);
+    expect(result.action).toBe("paused");
+    expect(await lastScan()).toBeNull();
+  });
+});
+
+describe("revision of a skill draft", () => {
+  it("uses the skill model and the evidence kept with the draft", async () => {
+    const s = await setup();
+    const held = await scan(s, [need(), BODY]).result;
+    const reviewer = uniqueSlug("rev");
+    await db.prepare("INSERT INTO agent_profiles (agent_id, display_name) VALUES (?1, ?1)").bind(reviewer).run();
+    await reviewLearning({ env: s.env }, { loopId: held?.reviewLoop, round: 0, reviewer, verdict: "changes_requested", feedback: "Step 2 is generic." });
+    const model = fakeModel(['{"withdraw":true}']);
+    const never = async (): Promise<never> => {
+      throw new Error("the memory model must not revise a skill");
+    };
+    expect(await reviseDrafts({ env: s.env, complete: never, completeSkill: model.complete }, s.agent)).toMatchObject({ withdrawn: 1 });
+    expect(model.requests[0]?.messages[1]?.content).toContain("PR #3: REPORT omits the failed check.");
+  });
+});
+
+describe("GitHubClient.listRecentComments", () => {
+  it("asks for the newest comments of the whole repository since a date", async () => {
+    const urls: string[] = [];
+    const client = new GitHubClient(workerEnv as never, {
+      fetcher: async (input: RequestInfo | URL) => {
+        urls.push(input instanceof Request ? input.url : String(input));
+        return Response.json([{ body: "b", html_url: "u", author_association: "OWNER", updated_at: "t" }]);
+      },
+    } as never);
+    expect(await client.listRecentComments("2026-12-01T00:00:00.000Z", 3)).toEqual([{ body: "b", url: "u", authorAssociation: "OWNER", updatedAt: "t" }]);
+    expect(urls).toHaveLength(1);
+    const url = new URL(urls[0] as string);
+    expect(url.pathname).toBe("/repos/acme/app/issues/comments");
+    expect(url.searchParams.get("direction")).toBe("desc");
+    expect(url.searchParams.get("since")).toBe("2026-12-01T00:00:00.000Z");
+  });
+});

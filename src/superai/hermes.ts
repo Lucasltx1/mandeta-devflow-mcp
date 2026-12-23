@@ -28,7 +28,7 @@ import { validateSkillContent, validateSkillName } from "../services/skill-forma
 import { MAX_SOURCE_EXCERPT, hasOpenDraft, holdForReview, listRecentDraftTitles } from "./learning-drafts";
 import { MAX_MESSAGE_CHARS } from "./llm-gateway";
 import { MAX_SOURCES_PER_CYCLE } from "./precheck";
-import { LEARNING_RULES, TEAM_CONTEXT, isGenericTitle, isUpgradeAdvice } from "./quality";
+import { LEARNING_RULES, TEAM_CONTEXT, isGenericTitle, isUpgradeAdvice, skillFormatRule } from "./quality";
 import { foreignVersion } from "./repo-facts";
 import { NEAR_DUPLICATE_SCORE, closest, embedOrNull } from "./similarity";
 
@@ -205,7 +205,7 @@ function compactContext(memories: readonly Memory[]): string {
   return text === "" ? "(none)" : text;
 }
 
-export function buildPrompt(material: readonly MaterialItem[], context: string, tag = randomTag()): ChatRequest {
+export function buildPrompt(material: readonly MaterialItem[], context: string, tag = randomTag(), agent = DEFAULT_LEARNER): ChatRequest {
   const system = [
     "You are Hermes, a learning agent for a software team.",
     TEAM_CONTEXT,
@@ -214,6 +214,7 @@ export function buildPrompt(material: readonly MaterialItem[], context: string, 
     LEARNING_RULES,
     'When nothing in the material qualifies, answer {"learnings":[],"skill":null}: that is a good answer.',
     "Optionally draft one skill only if the learnings justify a reusable procedure.",
+    skillFormatRule(agent),
     "Answer with JSON only, no prose:",
     '{"learnings":[{"category":"pitfall|convention|adr","title":"...","content":"...","tags":["..."],"source":<index of the material item>}],',
     '"skill":null or {"name":"kebab-case","content":"full SKILL.md with frontmatter","rationale":"..."}}',
@@ -346,14 +347,15 @@ async function finishCycle(
     .run();
 }
 
-/** Validates a drafted skill locally so a malformed draft never reaches GitHub. */
-function validSkill(skill: SkillProposal, agent: string): SkillProposal | null {
+/** Validates a drafted skill locally so a malformed draft never reaches GitHub; a string says why it was refused. */
+function validSkill(skill: SkillProposal, agent: string): SkillProposal | string {
   try {
     const name = validateSkillName(skill.name);
     validateSkillContent(skill.content, { name, author: agent });
     return { ...skill, name };
-  } catch {
-    return null;
+  } catch (error) {
+    if (!(error instanceof ServiceError)) throw error;
+    return error.message;
   }
 }
 
@@ -392,7 +394,7 @@ export async function runIdleLearning(deps: IdleLearningDeps, input: IdleLearnin
     const recentTitles = await listRecentDraftTitles(db, slug, "memory", now() - RECENT_DRAFTS_WINDOW_MS, MAX_RECENT_DRAFTS);
     const memories = compactContext(await queryMemory(deps.env, { project_slug: slug, query, limit: MAX_CONTEXT_MEMORIES }));
     const context = knownContext(memories, recentTitles);
-    const reply = await deps.complete(agent, buildPrompt(material, context));
+    const reply = await deps.complete(agent, buildPrompt(material, context, undefined, agent));
     tokensUsed = reply.tokensUsed;
     provider = reply.provider;
 
@@ -438,13 +440,15 @@ export async function runIdleLearning(deps: IdleLearningDeps, input: IdleLearnin
 
     let skillReviewLoop: number | null = null;
     const skill = parsed.skill === null ? null : validSkill(parsed.skill, agent);
-    if (held.length > 0 && skill !== null && !(await hasOpenDraft(db, slug, "skill", skill.name))) {
+    if (held.length > 0 && skill !== null && typeof skill !== "string" && !(await hasOpenDraft(db, slug, "skill", skill.name))) {
       skillReviewLoop = (
         await holdForReview(db, { kind: "skill", projectSlug: slug, authorAgent: agent, title: skill.name, payload: skill, cycleId }, deps.maxReviewRounds)
       ).loopId;
     }
 
-    const summary = `held for review ${held.length}, duplicates ${duplicates}, rejected ${rejected}, skill ${skillReviewLoop === null ? "none" : `loop ${skillReviewLoop}`}`;
+    const skillOutcome =
+      skillReviewLoop !== null ? `loop ${skillReviewLoop}` : skill === null ? "none" : `refused (${typeof skill === "string" ? skill : "no new learning or already under review"})`;
+    const summary = `held for review ${held.length}, duplicates ${duplicates}, rejected ${rejected}, skill ${skillOutcome}`;
     await finishCycle(db, cycleId, { finishedAt: now(), provider, tokensUsed, summary });
     log.info("superai.idle_learning.done", { cycleId, agent, held: held.length, duplicates, rejected, skillHeld: skillReviewLoop !== null });
     return {
