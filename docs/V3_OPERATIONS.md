@@ -89,6 +89,8 @@ O início de novos runs V3 é controlado por `V3_RUNS_ENABLED` (`src/env.ts`), q
 
 **Limites** (`src/services/runs.ts`): 1 run ativo por projeto e 10 por dia (UTC) no total. `runId` tem até 64 caracteres. `taskId` é o número, em texto, de uma tarefa que existe no projeto.
 
+**Antes de qualquer teste**, inclusive ao religar o fluxo, rode a consulta de espaço ("Cota de artefatos cheia", passo 2, na seção 7). Com `livres` igual a zero, não inicie: o run falharia ao gravar, depois de gerar o texto. Siga aquela seção.
+
 1. **Iniciar o run**: chame `start_run` com `runId` e `requestId` **nunca usados**:
 
    ```json
@@ -109,7 +111,7 @@ O início de novos runs V3 é controlado por `V3_RUNS_ENABLED` (`src/env.ts`), q
    | Situação | O que fazer |
    |---|---|
    | A resposta se perdeu, ou o run está parado | Repita a chamada **idêntica**, com a mesma credencial. Ela continua o mesmo run e o entrega de novo ao Render, se não houver etapa em andamento |
-   | O run terminou em `succeeded` | Não inicie outro: siga para o item 3. Um run novo gera e cobra de novo. Só gere os dois IDs de novo para um teste novo, por exemplo ao religar o fluxo |
+   | O run terminou em `succeeded` | Não inicie outro: siga para o item 3. Um run novo gera e cobra de novo. Se `output` não estiver na lista, veja se alguém o excluiu antes de decidir por outro run. Só gere os dois IDs de novo para um teste novo, por exemplo ao religar o fluxo |
    | O run terminou em `failed` ou `cancelled` | A chamada idêntica só devolve esse resultado. Corrija a causa e, se ainda precisar do run, gere **os dois** IDs de novo |
    | `conflict` com `reason: "request_mismatch"` | O `runId` ou o `requestId` já foi usado no mesmo projeto em um pedido diferente: mudou o outro ID, a tarefa, o agente, o runtime, o worker ou a família da credencial. Repita com os dados originais ou gere os dois IDs de novo |
    | Erro `not_configured` | O Worker recusou o pedido antes de consultar ou criar o run. Veja "O run não avança", na seção 7 |
@@ -188,7 +190,7 @@ Escolha pelo efeito desejado:
      Se a consulta vier vazia e **nenhuma trava anotada** bloquear o projeto (`V3_RUNS_ENABLED` estava em `"true"` e o kill switch dele, desligado), crie esse registro você mesmo, **com o token do passo 1 ainda removido**, para que o run não gere nada. Cada registro ocupa uma das 10 vagas de runs do dia, mesmo depois de cancelado. As vagas são somadas entre todos os projetos, e o dia é contado em UTC:
 
      1. Publique `V3_RUNS_ENABLED` com `"true"` e espere o deploy. Não mude nenhum kill switch.
-     2. Repita o `start_run` idêntico, com os mesmos IDs, até a consulta acima mostrar o run. Se a resposta for `run_active`, cancele antes o run ativo do projeto.
+     2. Repita o `start_run` idêntico, com os mesmos IDs e uma credencial da mesma família da chamada original, até a consulta acima mostrar o run. Se a resposta for `run_active`, cancele antes o run ativo do projeto.
      3. Cancele-o com `cancel_run`.
      4. Depois de fazer isso para todas as chamadas, volte ao passo 3 e refaça este passo para as que chegaram enquanto os runs estavam liberados.
 
@@ -207,7 +209,7 @@ O cron continua funcionando sem o token e pode encerrar runs vencidos, mas não 
 2. Grave de novo `V3_ORCHESTRATOR_TOKEN` no Worker, com o valor que está no Render. Se gerar outro, troque nos dois lados e espere o Render publicar.
 3. Confira o `/health` do Render (seção 2) e, com as travas ainda ligadas, repita a lista de runs ativos. Se aparecer algum, cancele-o.
 4. Desfaça só as travas **ligadas nesta parada**. As que você anotou como já ligadas antes dela continuam ligadas: desligá-las é outra decisão, de quem as ligou. Se `V3_RUNS_ENABLED` estava em `"true"`, volte a esse valor, publique e espere o deploy. Os projetos com kill switch ligado continuam bloqueados.
-5. Faça um run de teste com IDs novos (seção 5), em um projeto sem trava ligada. O exemplo da seção 5 é do projeto `mandeta-devflow-v3-operation`: em outro, troque `project_slug`, use em `taskId` o número de uma tarefa desse projeto e, em `agentId`, `runtimeId` e `workerId`, o que `route_agent` devolver para ele. Troque também o projeto nas consultas. Se todos continuarem bloqueados, não há teste a fazer agora. O run precisa cumprir todos os critérios: `succeeded`, artefato `output` na lista e orçamento `settled`. Se falhar, siga a seção 7. O `/health` sozinho não prova que o fluxo voltou.
+5. Faça um run de teste com IDs novos (seção 5), em um projeto sem trava ligada. O exemplo da seção 5 é do projeto `mandeta-devflow-v3-operation`: em outro, troque `project_slug`, use em `taskId` o número de uma tarefa desse projeto e, em `agentId`, `runtimeId` e `workerId`, o que `route_agent` devolver para ele. A resposta precisa ter `status: "selected"` e um modelo que `start_run` aceite (seção 3). Troque também o projeto nas consultas. Se todos continuarem bloqueados, não há teste a fazer agora. O run precisa cumprir todos os critérios: `succeeded`, artefato `output` na lista e orçamento `settled`. Se falhar, siga a seção 7. O `/health` sozinho não prova que o fluxo voltou.
 
 ---
 
@@ -249,7 +251,7 @@ O log do Worker não diz qual das três causas gerou o `503`. Verifique nesta or
 
 **Depois de corrigir**, veja o `run_status`. Siga pela resposta:
 
-- **`succeeded`**: o run original já concluiu e o resultado existe. **Não inicie outro**, porque ele geraria e cobraria de novo.
+- **`succeeded`**: o run original já concluiu. **Não inicie outro**, porque ele geraria e cobraria de novo. Confira o `output` com `collect_artifacts`; se ele não estiver na lista, veja se alguém o excluiu antes de decidir por outro run.
 - **ainda ativo, ou `not_found`**: repita o `start_run` idêntico, com os mesmos IDs.
 - **`failed` ou `cancelled`**: só inicie outro, com os dois IDs novos, se o resultado ainda for necessário.
 
@@ -336,13 +338,13 @@ O cron faz o mesmo de hora em hora, em lotes. Não altere essas linhas direto no
    | Resultado | O que fazer |
    |---|---|
    | `pendencias` maior que zero | Não teste ainda: volte ao passo 1 desta seção. Se for `incerta recente`, espere completar 1 hora e use `reconcile` |
-   | `livres` zero, sem pendências | **Não teste**: o run geraria o texto, cobraria e só então falharia ao gravar. Artefatos ativos ocupam toda a cota, e esperar não libera espaço. Siga para "Sem espaço", abaixo |
-   | `livres` maior que zero, sem pendências | Inicie logo em seguida um run com `runId` e `requestId` novos (seção 5). O run que falhou não continua. Cada teste gasta orçamento e conta no limite de 10 runs por dia |
+   | `livres` zero, sem pendências | **Não teste**: o run geraria o texto, cobraria e só então falharia ao gravar. Artefatos ativos ocupam toda a cota. Siga para "Sem espaço", abaixo |
+   | `livres` maior que zero, sem pendências | Se `V3_RUNS_ENABLED` ou o kill switch do projeto estiver bloqueando runs, **deixe o teste para quando a trava for retirada**: não a retire só para testar. Sem trava, inicie logo em seguida um run com `runId` e `requestId` novos (seção 5). O run que falhou não continua. Cada teste gasta orçamento e conta no limite de 10 runs por dia |
 
 3. Se o teste terminar em `succeeded`, **pare aqui: não exclua nada**.
 4. Se ele falhar por cota, volte ao item 1 e refaça o teste **uma vez**, só se a consulta permitir. Se falhar de novo, pare de testar, porque cada tentativa é cobrada, e siga para "Sem espaço".
 
-**Sem espaço:** cada run novo é cobrado antes de falhar. Se `V3_RUNS_ENABLED` estiver em `"true"`, publique `"false"` (seção 6) até abrir espaço pelo passo 3; depois, volte a `"true"`, espere o deploy e recomece do item 1. Se já estava em `"false"`, deixe como está. **Um teste que falhou não prova que é preciso excluir**, mesmo com `livres` igual antes e depois: outra gravação pode ter ocupado o espaço só naquele momento.
+**Sem espaço:** decida entre deixar o fluxo sem gravar por enquanto e abrir espaço pelo passo 3. Nenhum dos dois exige mudar `V3_RUNS_ENABLED` nem kill switch. Enquanto isso, os runs de outros clientes também podem falhar por cota, dentro do limite diário e do orçamento. **Um teste que falhou não prova que é preciso excluir**, mesmo com `livres` igual antes e depois: outra gravação pode ter ocupado o espaço só naquele momento, ou o documento pode ser maior que o saldo.
 
 Se uma pendência não se resolver, procure `v3.artifacts.settle_failed` ou `v3.artifacts.release_failed` no log do Worker. É uma falha a corrigir, não um motivo para excluir.
 
@@ -377,7 +379,7 @@ npx wrangler d1 execute mandeta-devflow-db --remote --command "SELECT u.run_key,
    ```
 
    Em cada arquivo, confira que o tamanho em bytes é igual a `stored_bytes` e que o conteúdo abre. Guarde as cópias em um local permanente e privado, nunca neste repositório, que é público.
-4. **Imediatamente antes de cada exclusão**, rode de novo a consulta do item 2 e a consulta de espaço. Só exclua se todas as linhas `ativa` do alvo tiverem a `object_key` que você copiou, se não houver nenhuma `incerta` no alvo e se `pendencias` for zero. Senão, volte ao item 2 ou ao passo 1 desta seção.
+4. **Imediatamente antes de cada exclusão**, rode de novo a consulta do item 2 e a consulta de espaço. Só exclua se todas as linhas `ativa` do alvo tiverem a `object_key` que você copiou, se não houver nenhuma `incerta` no alvo e se `pendencias` for zero. Senão, volte ao item 2 ou ao passo 1 desta seção. Se `livres` tiver aumentado desde a última leitura, não exclua: refaça o passo 2, porque talvez já caiba.
 5. Exclua o mínimo. Se souber o tamanho do próximo documento, escolha o menor alvo que cubra o que falta; se não, exclua um alvo por vez. Depois de cada exclusão, refaça o passo 2 desde o início. `delete_artifact` remove um artefato. `delete_run` remove **todos os artefatos do run**, mas mantém o registro do run:
 
    ```json
