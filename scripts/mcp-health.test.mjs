@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { diagnose, failedSteps, githubApi, ISSUE_TITLE, readAgentStats, readLearningDrafts, readRuns, safeMessage, syncIssue } from "./mcp-health.mjs";
+import { diagnose, failedSteps, githubApi, ISSUE_TITLE, readAgentStats, readLearningDrafts, readPipelineFailures, readRuns, safeMessage, syncIssue } from "./mcp-health.mjs";
 
 const now = Date.parse("2026-12-22T12:00:00Z");
 const daysAgo = (n) => new Date(now - n * 86_400_000).toISOString();
@@ -120,6 +120,24 @@ test("learning drafts are reported only after waiting too long for a reviewer", 
   assert.deepEqual(calls[0], { name: "list_learning_reviews", arguments: { limit: 100, include_own: true } });
   await assert.rejects(readLearningDrafts(client({ isError: true, content: [{ type: "text", text: "[]" }] })));
   await assert.rejects(readLearningDrafts(client({ content: [{ type: "text", text: '[{"loopId":1}]' }] })));
+});
+
+test("failed indexing and a failed skill scan are reported, one line each", async () => {
+  const indexing = { failedRuns: 2, lastCommitSha: "0e545c3".padEnd(40, "0"), lastFailedAt: now, reason: "workers_ai_quota" };
+  const skillScan = { startedAt: Date.parse("2026-12-23T15:00:29Z"), reason: "models_unavailable" };
+  assert.deepEqual(check({ pipeline: { indexing: null, skillScan: null } }), []);
+  assert.deepEqual(check({ pipeline: { indexing, skillScan } }), [
+    "indexação: 2 com erro, a última no commit 0e545c3 (cota diária do Workers AI esgotada); rode `trigger_reindex` (incremental)",
+    "varredura de skills: a última, de 2026-12-23 15:00 UTC, falhou (nenhum modelo respondeu)",
+  ]);
+  assert.match(check({ pipeline: { indexing: { ...indexing, lastCommitSha: null }, skillScan: null } })[0], /^indexação: 2 com erro \(/);
+
+  const answer = (value, extra = {}) => ({ callTool: async () => ({ content: [{ type: "text", text: JSON.stringify(value) }], ...extra }) });
+  assert.deepEqual(await readPipelineFailures(answer({ indexing, skillScan })), { indexing, skillScan });
+  const bad = [null, {}, { indexing, skillScan: undefined }, { indexing: { ...indexing, reason: "raw server message" }, skillScan: null },
+    { indexing: { ...indexing, lastCommitSha: "x" }, skillScan: null }, { indexing: null, skillScan: { startedAt: 9e15, reason: "other" } }];
+  for (const value of bad) await assert.rejects(readPipelineFailures(answer(value)), /pipeline_failures returned an unexpected answer/);
+  await assert.rejects(readPipelineFailures(answer({ indexing, skillScan }, { isError: true })), /pipeline_failures failed/);
 });
 
 test("only messages written by the script reach the log", async () => {

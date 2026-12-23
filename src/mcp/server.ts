@@ -45,6 +45,7 @@ import { listOperatorNotices } from "../services/operator-notices";
 import { pollExecutor, AGENT_CAPABILITIES, configureAgentProfile, listAgentProfiles, recommendAgents, rebalanceTasks, setAgentQuota, setAgentTier } from "../services/rebalancer";
 import { reviewTask } from "../services/review";
 import { routeSpecialist, SPECIALIST_FAMILIES } from "../services/specialist-routing";
+import { pipelineFailures } from "../services/pipeline-failures";
 import { agentStats } from "../services/stats";
 import { PROTOCOL_SKILL, getSkill, listSkills, proposeSkill, reviewSkill, revokeSkill } from "../services/skills";
 import { MAX_SUBTASKS, splitTask } from "../services/split";
@@ -662,6 +663,16 @@ export function buildMcpServer({ env, coord, readOnly, waitUntil, agent: boundAg
       annotations: READ,
     },
     (a) => run(() => agentStats(env, a)),
+  );
+  tools.registerTool(
+    "pipeline_failures",
+    {
+      description:
+        "Falhas em segundo plano ainda abertas: indexações com erro sem um trigger_reindex concluído depois, e a última varredura de skills se falhou ou foi interrompida. Traz só o tipo do erro; null = sem falha.",
+      inputSchema: {},
+      annotations: READ,
+    },
+    () => run(() => pipelineFailures(env)),
   );
   tools.registerTool(
     "list_agent_profiles",

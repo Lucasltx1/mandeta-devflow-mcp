@@ -286,7 +286,11 @@ O workflow **MCP health** (`.github/workflows/mcp-health.yml`) roda todo dia às
 - família com menos de 50% de aprovação na 1ª rodada, a partir de 5 revisões;
 - workflow com mais de 30% de falhas em 7 dias, a partir de 3 execuções e 2 falhas, sem contar as de PR;
 - PR aberto há mais de 3 dias sem atividade;
-- rascunho de aprendizado há mais de 3 dias sem veredito.
+- rascunho de aprendizado há mais de 3 dias sem veredito;
+- indexação com erro, até um `trigger_reindex` concluir depois dela: o próximo merge só indexa os arquivos dele e não repara a falha;
+- última varredura de skills com falha ou interrompida.
+
+Os dois últimos vêm da ferramenta `pipeline_failures`, que devolve só o tipo do erro, porque a issue é pública.
 
 Uma vez por dia, às 03:00 UTC, o Hermes também procura uma skill que falta ao MCP (`src/superai/skill-needs.ts`). Às 15:00 UTC ele tenta de novo, só se a primeira varredura falhou ou não rodou. Esses dois horários ficam sem o ciclo normal. Ele lê os últimos 30 dias de pareceres `CHANGES_REQUESTED` nos PRs e workflows com falha, ou seja, só o que já é público no GitHub: memórias e relatórios do D1 ficam de fora. Se pelo menos 3 fontes diferentes mostram a mesma causa e nenhuma skill a cobre, ele escreve um rascunho. O caminho até ACTIVE não muda: revisão do `argus`, PR, `review_skill` de outra família e merge. Cada varredura fica em `skill_scans` com o resultado e o motivo (`held`, `no_need`, `refused`, `unchanged`, `too_little_evidence` ou `failed`) e aparece no painel `/superai`. Com o repositório privado, nada é lido.
 
