@@ -13,7 +13,6 @@ import { runLearningReview } from "../src/superai/reviewer";
 import { reviseDrafts } from "../src/superai/revision";
 import { handleSuperAiRoute } from "../src/superai/routes";
 import {
-  SCAN_INTERVAL_MS,
   SCAN_RETRY_MS,
   buildSkillMarkdown,
   collectEvidence,
@@ -26,6 +25,7 @@ import { seedProject, uniqueSlug } from "./helpers";
 
 const db = workerEnv.DB;
 const NOW = Date.UTC(2026, 11, 23, 12);
+const DAY = 86_400_000;
 const SHA = "a".repeat(40);
 
 const verdict = (pr: number, feedback: string, extra: Partial<PrComment> = {}): PrComment => ({
@@ -185,15 +185,15 @@ describe("runSkillScan", () => {
   it("runs once a day", async () => {
     const s = await setup();
     await scan(s, ['{"need":null}']).result;
-    expect(await scan(s, [], fakeGitHub(), NOW + SCAN_INTERVAL_MS - 1).result).toBeNull();
-    expect(await scan(s, [need(), BODY], fakeGitHub([...THREE, verdict(4, "new")]), NOW + SCAN_INTERVAL_MS).result).toMatchObject({ outcome: "held" });
+    expect(await scan(s, [], fakeGitHub(), Date.UTC(2026, 11, 23, 23, 59)).result).toBeNull();
+    expect(await scan(s, [need(), BODY], fakeGitHub([...THREE, verdict(4, "new")]), NOW + DAY).result).toMatchObject({ outcome: "held" });
   });
 
   it("spends no tokens when the evidence is the same as in the last scan", async () => {
     const s = await setup();
     expect(await scan(s, ['{"need":null}']).result).toMatchObject({ outcome: "no_need" });
-    expect(await scan(s, [], fakeGitHub(), NOW + SCAN_INTERVAL_MS).result).toMatchObject({ outcome: "unchanged", tokensUsed: 0 });
-    expect(await scan(s, [], fakeGitHub(), NOW + 2 * SCAN_INTERVAL_MS).result).toMatchObject({ outcome: "unchanged" });
+    expect(await scan(s, [], fakeGitHub(), NOW + DAY).result).toMatchObject({ outcome: "unchanged", tokensUsed: 0 });
+    expect(await scan(s, [], fakeGitHub(), NOW + 2 * DAY).result).toMatchObject({ outcome: "unchanged" });
   });
 
   it("calls no model with fewer than three sources", async () => {
@@ -226,7 +226,7 @@ describe("runSkillScan", () => {
   it("asks again the next day after a refusal, even with the same evidence", async () => {
     const s = await setup();
     expect(await scan(s, [need(), "x", "y"]).result).toMatchObject({ outcome: "refused" });
-    expect(await scan(s, [need(), BODY], fakeGitHub(), NOW + SCAN_INTERVAL_MS).result).toMatchObject({ outcome: "held" });
+    expect(await scan(s, [need(), BODY], fakeGitHub(), NOW + DAY).result).toMatchObject({ outcome: "held" });
   });
 
   it("closes a scan interrupted after saving its draft as held", async () => {
@@ -294,7 +294,7 @@ describe("runSkillScan", () => {
 });
 
 describe("what the model reads about other skills", () => {
-  it("shows ACTIVE skills and names from earlier scans, never an unpublished proposal", async () => {
+  it("shows ACTIVE skills and promoted drafts, never an unpublished proposal", async () => {
     const s = await setup();
     const [active, proposed, news] = [uniqueSlug("active"), uniqueSlug("proposed"), uniqueSlug("news")];
     for (const [name, status] of [[active, "ACTIVE"], [proposed, "PROPOSED"]] as const) {
@@ -304,13 +304,21 @@ describe("what the model reads about other skills", () => {
         .run();
     }
     await holdForReview(db, { kind: "skill", projectSlug: s.slug, authorAgent: s.agent, title: news, payload: { name: news, content: "c", rationale: "r" } });
-    const { model, result } = scan(s, [need({ name: proposed }), need({ name: news })]);
+    // An earlier scan's draft still under review, and one whose pull request was opened.
+    const [waiting, promoted] = [uniqueSlug("waiting"), uniqueSlug("promoted")];
+    for (const [i, title] of [waiting, promoted].entries()) {
+      const { draftId } = await holdForReview(db, { kind: "skill", projectSlug: s.slug, authorAgent: s.agent, title, payload: { name: title, content: "c", rationale: "r" }, skillScanId: 900_000 + i });
+      if (title === promoted) await db.prepare("UPDATE learning_drafts SET status = 'promoted', promoted_ref = 'https://github.com/acme/app/pull/9' WHERE id = ?1").bind(draftId).run();
+    }
+    const { model, result } = scan(s, [need({ name: proposed }), need({ name: waiting })]);
     // The names are still taken, though the model was not told about them.
     expect(await result).toMatchObject({ outcome: "refused" });
     const first = model.requests[0]?.messages[1]?.content;
     expect(first).toContain(`${active} description`);
     expect(first).not.toContain(proposed);
     expect(first).not.toContain(news);
+    expect(first).not.toContain(waiting);
+    expect(first).toContain(`${promoted}: proposed before`);
   });
 });
 
@@ -394,12 +402,49 @@ describe("the scan slots", () => {
 
   it("scan again in the second one only after a failure", async () => {
     const s = await setup();
-    const second = NOW + 12 * 3_600_000;
-    await scan(s, ['{"need":null}']).result;
+    const [first, second] = [Date.UTC(2026, 11, 23, 3), Date.UTC(2026, 11, 23, 15)];
+    await scan(s, ['{"need":null}'], fakeGitHub(), first).result;
     expect(await scan(s, [], fakeGitHub(), second).result).toBeNull();
     await db.prepare("DELETE FROM skill_scans").run();
-    expect(await scan(s, []).result).toMatchObject({ outcome: "failed" });
+    expect(await scan(s, [], fakeGitHub(), first).result).toMatchObject({ outcome: "failed" });
     expect(await scan(s, ['{"need":null}'], fakeGitHub(), second).result).toMatchObject({ outcome: "no_need" });
+  });
+});
+
+describe("two days of slots", () => {
+  it("start at 03:00 again after a day recovered at 15:00, with 15:00 left for a retry", async () => {
+    const s = await setup();
+    const at = (day: number, hour: number) => Date.UTC(2026, 11, day, hour);
+    const run = (replies: string[], now: number) => scan(s, replies, fakeGitHub([...THREE, verdict(now % 1_000_003, "new")]), now).result;
+    expect(await run([], at(21, 3))).toMatchObject({ outcome: "failed" });
+    expect(await run(['{"need":null}'], at(21, 15))).toMatchObject({ outcome: "no_need" });
+    expect(await run([], at(22, 3))).toMatchObject({ outcome: "failed" });
+    expect(await run(['{"need":null}'], at(22, 15))).toMatchObject({ outcome: "no_need" });
+    expect(await run(['{"need":null}'], at(23, 3))).toMatchObject({ outcome: "no_need" });
+    expect(await run([], at(23, 15))).toBeNull();
+  });
+});
+
+describe("a scan whose draft was saved but the database's answer was lost", () => {
+  it("is recorded as held, with its review, and does not run again that day", async () => {
+    const s = await setup();
+    const lossy = {
+      prepare: (sql: string) => db.prepare(sql),
+      batch: async (statements: D1PreparedStatement[]) => {
+        const results = await db.batch(statements);
+        // Two statements: the review loop and its link to the draft.
+        if (statements.length === 2) throw new Error("network lost");
+        return results;
+      },
+    } as unknown as D1Database;
+    const model = fakeModel([need(), BODY]);
+    const github = fakeGitHub();
+    const result = await runSkillScan({ env: { DB: lossy }, github: () => github, complete: model.complete, now: () => NOW }, { agent: s.agent, projectSlug: s.slug });
+    const draft = await db.prepare("SELECT review_loop_id FROM learning_drafts WHERE author_agent = ?1").bind(s.agent).first<{ review_loop_id: number }>();
+    expect(draft?.review_loop_id).toEqual(expect.any(Number));
+    expect(result).toMatchObject({ outcome: "held", reviewLoop: draft?.review_loop_id });
+    expect(await lastScan()).toMatchObject({ outcome: "held", review_loop_id: draft?.review_loop_id });
+    expect(await scan(s, [], fakeGitHub(), NOW + SCAN_RETRY_MS).result).toBeNull();
   });
 });
 
@@ -498,7 +543,7 @@ describe("a skill draft after the scan", () => {
   it("asks about the visibility again before each draft it sends", async () => {
     const s = await setup();
     await scan(s, [need(), BODY]).result;
-    await scan(s, [need(), BODY], fakeGitHub([...THREE, verdict(4, "new")]), NOW + SCAN_INTERVAL_MS).result;
+    await scan(s, [need(), BODY], fakeGitHub([...THREE, verdict(4, "new")]), NOW + DAY).result;
     // One answer for the list, then one per draft.
     const answers = [true, true];
     const model = fakeModel(['{"verdict":"changes_requested","reason":"generic"}']);

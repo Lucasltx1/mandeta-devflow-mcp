@@ -37,8 +37,6 @@ import { SKILL_RULES, TEAM_CONTEXT } from "./quality";
 const DAY_MS = 24 * 60 * 60 * 1000;
 /** 03:00 and 15:00 UTC. The second slot scans only when the first failed or did not run. */
 const SCAN_HOURS_UTC: readonly number[] = [3, 15];
-/** Under a day, so a run some minutes earlier than yesterday's still counts as the next day. */
-export const SCAN_INTERVAL_MS = DAY_MS - 15 * 60 * 1000;
 /** A failed or interrupted scan is tried again after this. */
 export const SCAN_RETRY_MS = 3 * 60 * 60 * 1000;
 const WINDOW_MS = 30 * DAY_MS;
@@ -260,7 +258,9 @@ const excerptOf = (cited: readonly Evidence[]): string => cited.map((item) => `$
 // -------------------------------------------------------------------------------------- scan
 
 /**
- * Takes today's scan, or null when it already ran. The insert is one statement, so two runs never
+ * Takes today's scan (UTC day), or null when one already finished today or was tried less than
+ * SCAN_RETRY_MS ago. By day, not by time since the last: a scan recovered at 15:00 must not make
+ * the next day skip 03:00. The insert is one statement, so two runs never
  * both take it. First it closes scans interrupted before recording their outcome: `held` if
  * the draft was saved with its review loop, otherwise `failed`, and a draft left without a loop is
  * discarded.
@@ -272,10 +272,10 @@ async function claimScan(db: D1Database, agent: string, now: number): Promise<nu
     .prepare(
       `INSERT INTO skill_scans (agent_id, started_at) SELECT ?1, ?2
        WHERE NOT EXISTS (SELECT 1 FROM skill_scans WHERE agent_id = ?1
-         AND started_at > ?2 - CASE WHEN outcome IS NULL OR outcome = 'failed' THEN ?3 ELSE ?4 END)
+         AND CASE WHEN outcome IS NULL OR outcome = 'failed' THEN started_at > ?2 - ?3 ELSE started_at >= ?4 END)
        RETURNING id`,
     )
-    .bind(agent, now, SCAN_RETRY_MS, SCAN_INTERVAL_MS);
+    .bind(agent, now, SCAN_RETRY_MS, Math.floor(now / DAY_MS) * DAY_MS);
   const results = await db.batch<{ id: number }>([
     db
       .prepare(
@@ -302,14 +302,14 @@ interface KnownSkill {
 
 /**
  * Every skill name ever used (a retired name and version cannot be proposed again) and recent drafts.
- * Shown to the model: ACTIVE skills, which are in main, and names an earlier scan made from public evidence.
+ * Shown to the model: ACTIVE skills, which are in main, and promoted drafts, whose pull request was opened.
  */
 async function knownSkills(db: D1Database, since: number): Promise<KnownSkill[]> {
   const { results } = await db
     .prepare(
       `SELECT name, max(CASE WHEN status = 'ACTIVE' THEN description END) AS shown FROM skills GROUP BY name
        UNION ALL
-       SELECT title, CASE WHEN skill_scan_id IS NOT NULL THEN 'proposed before' END FROM learning_drafts WHERE kind = 'skill' AND (created_at >= ?1 OR status IN ('pending', 'promoting'))
+       SELECT title, CASE WHEN status = 'promoted' THEN 'proposed before' END FROM learning_drafts WHERE kind = 'skill' AND (created_at >= ?1 OR status IN ('pending', 'promoting'))
        ORDER BY 1, 2`,
     )
     .bind(since)
@@ -401,13 +401,17 @@ export async function runSkillScan(deps: ScanDeps, options: { readonly agent: st
   const detail = result.detail.slice(0, MAX_DETAIL);
   // A refused answer decides nothing about the evidence: without the hash, tomorrow's scan asks again.
   if (result.outcome === "refused") hash = null;
-  await db
+  // A failure after the draft was saved with its review (D1's answer was lost) is still `held`.
+  const saved = "(SELECT d.review_loop_id FROM learning_drafts d WHERE d.skill_scan_id = ?1 AND d.review_loop_id IS NOT NULL)";
+  const recorded = await db
     .prepare(
-      `UPDATE skill_scans SET finished_at = ?2, outcome = ?3, detail = ?4, evidence_hash = ?5, evidence_count = ?6, tokens_used = ?7,
-         review_loop_id = ?8 WHERE id = ?1`,
+      `UPDATE skill_scans SET finished_at = ?2, outcome = CASE WHEN ${saved} IS NULL THEN ?3 ELSE 'held' END, detail = ?4,
+         evidence_hash = ?5, evidence_count = ?6, tokens_used = ?7, review_loop_id = ${saved} WHERE id = ?1
+       RETURNING outcome, review_loop_id`,
     )
-    .bind(id, now(), result.outcome, detail, hash, evidenceCount, tokensUsed, result.reviewLoop)
-    .run();
+    .bind(id, now(), result.outcome, detail, hash, evidenceCount, tokensUsed)
+    .first<{ outcome: ScanOutcome; review_loop_id: number | null }>();
+  if (recorded !== null) result = { ...result, outcome: recorded.outcome, reviewLoop: recorded.review_loop_id };
   log.info("superai.skill_scan.done", { scanId: id, agent: options.agent, outcome: result.outcome, detail, evidence: evidenceCount, tokensUsed });
   return Object.freeze({ ...result, detail, tokensUsed });
 }
