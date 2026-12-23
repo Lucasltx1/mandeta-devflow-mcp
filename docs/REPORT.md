@@ -422,11 +422,11 @@ Escopo: tarefas 1 a 9 do projeto devflow-cloud `mandeta-devflow-v3-operation`, q
 | 6 Orcamento autoritativo | #220 | claude | codex |
 | 7 Run V3 no Worker | #226, #241 | claude | codex (2 rodadas) |
 | 8 Grafo no orchestrator | #228, #230 | claude | codex |
-| 9 Guia de operacao | #246 | antigravity e claude | codex, **sem aprovacao ate esta secao** |
+| 9 Guia de operacao | #246, #251 | antigravity e claude | codex (13 rodadas) |
 
-As tarefas 1 a 8 estao COMPLETE. A tarefa 9 esta em REVIEW: o #246 foi mergeado por decisao do operador antes do veredito do codex sobre o head final `71fec70`, conferido ate aqui so pela familia que o escreveu.
+As tarefas 1 a 9 estao COMPLETE. O #246 foi mergeado por decisao do operador antes do veredito do codex, que depois pediu mudancas. As correcoes entraram pelo #251, aprovado no head `08ee704` antes do merge. No #251 o operador definiu que o custo de runs dentro do limite diario nao bloqueia e, na ultima rodada, limitou a revisao as correcoes daquela rodada: o que foi achado no resto do guia ficou para uma tarefa separada (risco 3).
 
-Base validada: main em `618babf`. O PR desta tarefa muda so este arquivo.
+Base validada: main em `618babf`. Depois dela entrou so o #251 (`868ce13`), que muda apenas `docs/V3_OPERATIONS.md`; nele, os testes rodaram no CI e nao foram repetidos localmente. O PR desta tarefa muda so este arquivo.
 
 ### Verificacao executada
 - `npm run typecheck`: passou.
@@ -461,14 +461,14 @@ Consulta so de leitura em 2026-12-23, pelo MCP e pelos logs do Worker. Horarios 
 | RF6 Orcamento autoritativo | Atendido | `src/services/run-budget.ts` e migration 0026: a checagem do saldo e a reserva ficam na mesma instrucao SQL. Teste com 12 reservas simultaneas. |
 | RF7 Fluxo no Worker | Atendido | `start_run`, `run_status` e `cancel_run`. O run real passou por rota, reserva, geracao, artefato e liquidacao. **Lacuna:** cancelamento e falhas so foram exercitados em testes. |
 | RF8 Fluxo no orchestrator | Atendido | `orchestrator/app/graphs/dev_graph.py`. Os testes interrompem o servico em cada chamada e confirmam uma unica geracao, inclusive com PostgreSQL. **Lacuna:** a retomada apos reinicio nao foi observada no Render. |
-| RF9 Operacao documentada | Parcial | `docs/V3_OPERATIONS.md` na main. **Lacuna:** falta o veredito do codex sobre o head final, e nenhum comando do guia foi executado em producao na versao final. |
+| RF9 Operacao documentada | Atendido | `docs/V3_OPERATIONS.md` na main, aprovado pelo codex no #251. As consultas SQL e os exemplos JSON foram validados localmente pelo codex. **Lacuna:** nenhum comando do guia foi executado em producao na versao final, nenhum operador o seguiu do inicio ao fim, e ha pontos em aberto no risco 3. |
 | RNF Custo zero | Verificado em parte | O painel da Cloudflare indica Workers Free, e o `render.yaml` declara `plan: free`. Os planos do Render e do Supabase nao foram conferidos nos paineis. A cota gratuita de IA e um limite real: ver Riscos. |
 | RNF Render dorme | Atendido | Timeout e tentativas limitadas nos dois sentidos; o estado do run fica no D1. No run real, a entrega recusada foi refeita pelo cron. |
 | RNF Kill switch e projeto pela credencial | Atendido | Ver Revisao de seguranca. O kill switch nao foi acionado em producao. |
 | RNF Segredos | Atendido | GitGuardian passou nos PRs das tarefas 1 a 8 consultados; busca por formatos comuns de token nos arquivos versionados so achou valores ficticios de teste. |
 | RNF Tombstones do R2 | Atendido no codigo | A limpeza esvazia o objeto e nunca o apaga. As regras de ciclo de vida do bucket nao foram conferidas. |
 | RNF Contratos e migrations | Atendido | Mudanca aditiva em `src/contracts/v3.ts`. Desde `5c5f62e` ha so arquivos novos em `migrations/` (0026 a 0031). |
-| RNF Branch, PR e revisao antes do merge | **Parcial** | Todos os PRs tiveram base main. A revisao por outra familia veio **depois** do merge em #218, #219, #220, #222, #223, #226, #228 e #230, e o #246 ainda a espera. Os PRs de apoio #229 (cadastro de agente V3), #232 e #234 (configuracao e ativacao), #237 (`GET /mcp`) e #240 (arquivos da tarefa no prompt) foram mergeados sem revisao de outra familia registrada. |
+| RNF Branch, PR e revisao antes do merge | **Parcial** | Todos os PRs tiveram base main. A revisao por outra familia veio **depois** do merge em #218, #219, #220, #222, #223, #226, #228 e #230, e tambem no #246, cujas correcoes (#251) foram aprovadas antes do merge. Os PRs de apoio #229 (cadastro de agente V3), #232 e #234 (configuracao e ativacao), #237 (`GET /mcp`) e #240 (arquivos da tarefa no prompt) foram mergeados sem revisao de outra familia registrada. |
 | RNF Testes | Atendido | Vitest e pytest com sucesso, falha e concorrencia. |
 
 ### Revisao de seguranca
@@ -489,10 +489,16 @@ Dos riscos da secao anterior, estao resolvidos o 2 (orcamento estatico), o 3 (ta
 Continuam abertos:
 1. **Cota diaria do Workers AI.** Runs, busca semantica, memorias e SuperAI dividem os mesmos 10.000 Neurons por dia, e ela acabou em 2026-12-23. Ate a renovacao, as 21:00 de Brasilia, a geracao de um run falha. Falta descobrir quem consome a cota e avisar o operador; o erro chega ao cliente so como `internal_error`.
 2. **Um unico run real**, em versao anterior a atual. Repetir exige nova autorizacao do operador.
-3. **Guia da tarefa 9** sem veredito do codex sobre o head final.
+3. **Pontos do guia deixados para uma tarefa separada**, todos em `docs/V3_OPERATIONS.md`:
+   - consultar `run_status` antes de repetir um `start_run` sem resposta ou com `503`, porque a repeticao pode criar o primeiro registro;
+   - conferir se ha uma pausa antes de regravar o token por causa de um `401` antigo;
+   - alinhar a regra de pendencias da cota entre as secoes 5 e 7;
+   - tratar o log `mcp.artifacts_delete` como pista, porque ele sai antes da exclusao;
+   - dizer que os logs do run trazem `runId`, mas nao substituem a consulta ao D1;
+   - aumentar o orcamento so depois de confirmar falta de saldo.
 4. **PRs sem revisao de outra familia:** #229, #232, #234, #237 e #240.
 5. **Primeira execucao da vigilancia do #242**, em 2026-12-24 as 06:00.
 6. **ADR-007** (retencao de artefatos) segue com status Proposto; a expiracao por idade continua desligada por padrao.
 7. **`hono`**: atualizar o lock para 4.13.26 ou superior.
 
-Conclusao: typecheck, Vitest, testes Node e pytest passam, com a ressalva do teste que excedeu o tempo em paralelo, e cada requisito foi conferido com a evidencia acima. O V3 completou um run real em producao, com orcamento liquidado e artefato listavel. Isso nao demonstra operacao continua: a versao atual ainda nao executou nenhum run, e RF9 e a regra de revisao antes do merge ficam Parciais.
+Conclusao: typecheck, Vitest, testes Node e pytest passam, com a ressalva do teste que excedeu o tempo em paralelo, e cada requisito foi conferido com a evidencia acima. O V3 completou um run real em producao, com orcamento liquidado e artefato listavel. Isso nao demonstra operacao continua: a versao atual ainda nao executou nenhum run, e a regra de revisao antes do merge fica Parcial.
