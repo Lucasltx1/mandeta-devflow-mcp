@@ -27,7 +27,11 @@ export default defineConfig(async () => {
           // wrangler.jsonc binds ROUTER to the deployed extensao-mcp Worker, which does not exist
           // locally. Tests that need the router inject their own fake; this stub only lets the
           // runtime start and answers like an unavailable router.
-          serviceBindings: { ROUTER: () => new Response("router not available in tests", { status: 503 }) },
+          // REDIRECTOR shows how the runtime itself treats a redirect (tests/orchestrator-watch.test.ts).
+          serviceBindings: {
+            ROUTER: () => new Response("router not available in tests", { status: 503 }),
+            REDIRECTOR: () => new Response(null, { status: 302, headers: { location: "https://evil.example/" } }),
+          },
         },
       }),
     ],

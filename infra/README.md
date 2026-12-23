@@ -70,13 +70,15 @@ first daily check that finds it gone.
 
 | Notice | Meaning | What to check |
 |---|---|---|
-| `orchestrator_unavailable` | No valid answer after up to 5 attempts, or the token was refused | Open `/health`. If it fails, read the deploy and logs in Render. In both cases look for a paused project in the Supabase dashboard and resume it as described above. If the token was refused, store the same value in Render and in the Worker |
-| `orchestrator_sweep_failed` | The latest retention sweep failed, entirely or for some threads | Find the retention error in the Render logs. A restart runs a new sweep |
+| `orchestrator_unavailable` | The check ended without a valid answer (up to 5 failed attempts in a row), or the token was refused | Open `/health`. If it fails, read the deploy and logs in Render. In both cases look for a paused project in the Supabase dashboard and resume it as described above. If the token was refused, store the same value in Render and in the Worker |
+| `orchestrator_sweep_failed` | The latest retention sweep failed, entirely or for some threads, or the service did not report the result of its first sweep during the check | Find the retention error, or a sweep that is still running, in the Render logs. A restart runs a new sweep |
 | `orchestrator_database_size` | The database is above 80% of the 500 MB of the Free plan | Compare `checkpoint_schema_size_bytes` with the total from `/status`, then review the retention period before the limit is reached |
 
-The other two notices keep their state while the service is unavailable. The
-sweep notice also keeps it when the first sweep after a cold start has not
-finished within the attempts. The check queries the database, which counts as
+While the service is unavailable the sweep notice keeps its state, and so does
+the database notice unless the service answered earlier in the same check. The
+result of a sweep is only in the memory of the service, so the check waits up
+to 12 minutes for the first sweep after a cold start, asking once a minute. The
+check queries the database, which counts as
 activity, but it does not guarantee that Supabase keeps the project running.
 
 ## Rollback

@@ -10,9 +10,13 @@ import {
   type OrchestratorConfig, type OrchestratorEnv, type OrchestratorStatus, type StatusFailure, type StatusFetcher, type StatusResult,
 } from "./orchestrator-client";
 
-/** At most 5 x 90 s of requests and 4 x 20 s of pauses: under the 15 minutes of a Cron Trigger. */
+/** Failed attempts in a row before the service counts as unavailable. */
 export const MAX_ATTEMPTS = 5;
 export const RETRY_PAUSE_MS = 20_000;
+/** While the first sweep runs. Shorter than the 15 idle minutes after which Render Free stops the service. */
+export const SWEEP_PAUSE_MS = 60_000;
+/** The last request starts by then and takes at most 90 s: under the 15 minutes of a Cron Trigger. */
+export const WATCH_BUDGET_MS = 12 * 60_000;
 export const DATABASE_LIMIT_BYTES = 500_000_000;
 export const DATABASE_WARNING_RATIO = 0.8;
 const DAY_MS = 86_400_000;
@@ -69,17 +73,33 @@ function sweepPending(status: OrchestratorStatus): boolean {
   return status.retention.days !== null && status.retention.last_sweep === null;
 }
 
-/** Repeats while the service is starting. Keeps the last good answer if a later attempt fails. */
-async function readStatus(config: OrchestratorConfig, deps: WatchDeps): Promise<StatusResult> {
+interface Reading {
+  /** The last attempt: whether the service is available now. */
+  readonly latest: StatusResult;
+  /** The last valid answer, which a later failure does not undo. */
+  readonly status: OrchestratorStatus | null;
+}
+
+/**
+ * Repeats while the service is starting or its first sweep runs: the outcome of a sweep is only in
+ * the memory of the service, so it is lost if nobody asks before Render stops it.
+ */
+async function readStatus(config: OrchestratorConfig, deps: WatchDeps): Promise<Reading> {
+  const now = deps.now ?? Date.now;
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms); }));
-  let result = await fetchOrchestratorStatus(config, deps.fetcher);
-  for (let attempt = 1; attempt < MAX_ATTEMPTS; attempt += 1) {
-    if (result.ok ? !sweepPending(result.status) : result.reason === "unauthorized") break;
-    await sleep(RETRY_PAUSE_MS);
-    const next = await fetchOrchestratorStatus(config, deps.fetcher);
-    if (next.ok || !result.ok) result = next;
+  const deadline = now() + WATCH_BUDGET_MS;
+  let latest = await fetchOrchestratorStatus(config, deps.fetcher);
+  let status = latest.ok ? latest.status : null;
+  let failures = latest.ok ? 0 : 1;
+  while (failures < MAX_ATTEMPTS && (latest.ok ? sweepPending(latest.status) : latest.reason !== "unauthorized")) {
+    const pause = latest.ok ? SWEEP_PAUSE_MS : RETRY_PAUSE_MS;
+    if (now() + pause > deadline) break;
+    await sleep(pause);
+    latest = await fetchOrchestratorStatus(config, deps.fetcher);
+    failures = latest.ok ? 0 : failures + 1;
+    if (latest.ok) status = latest.status;
   }
-  return result;
+  return { latest, status };
 }
 
 function unavailableMessage(result: Extract<StatusResult, { ok: false }>): string {
@@ -91,10 +111,12 @@ function unavailableMessage(result: Extract<StatusResult, { ok: false }>): strin
 function sweepNotice(env: WatchEnv, status: OrchestratorStatus, now: number): D1PreparedStatement[] {
   const { days, last_sweep: sweep } = status.retention;
   if (days === null || sweep?.status === "succeeded") return [resolveNotice(env, NOTICE_SWEEP, now)];
-  // Still running, or another instance held the lock: nothing is known, so an open notice stays.
-  if (sweep === null || sweep.status === "skipped_locked") return [];
-  const extent = sweep.status === "failed" ? "falhou" : "terminou com falhas em algumas threads";
-  return [openNotice(env, NOTICE_SWEEP, `A última varredura de retenção do orchestrator ${extent}. Como conferir: ${GUIDE}.`, now)];
+  // Another instance held the lock: nothing is known, so an open notice stays.
+  if (sweep?.status === "skipped_locked") return [];
+  const problem = sweep === null
+    ? "O orchestrator não informou o resultado da varredura de retenção durante a verificação diária"
+    : `A última varredura de retenção do orchestrator ${sweep.status === "failed" ? "falhou" : "terminou com falhas em algumas threads"}`;
+  return [openNotice(env, NOTICE_SWEEP, `${problem}. Como conferir: ${GUIDE}.`, now)];
 }
 
 function databaseNotice(env: WatchEnv, status: OrchestratorStatus, now: number): D1PreparedStatement {
@@ -115,13 +137,17 @@ export async function watchOrchestrator(env: WatchEnv, deps: WatchDeps = {}): Pr
   }
   if (!(await claimDay(env.DB, now()))) return "already_checked";
 
-  const result = await readStatus(config, deps);
-  if (!result.ok) {
-    log.warn("orchestrator.watch.unavailable", { reason: result.reason, httpStatus: result.httpStatus });
-    await openNotice(env, NOTICE_UNAVAILABLE, unavailableMessage(result), now()).run();
+  const { latest, status: lastStatus } = await readStatus(config, deps);
+  if (!latest.ok) {
+    log.warn("orchestrator.watch.unavailable", { reason: latest.reason, httpStatus: latest.httpStatus });
+    await env.DB.batch([
+      openNotice(env, NOTICE_UNAVAILABLE, unavailableMessage(latest), now()),
+      // An earlier answer still tells the size. It had no sweep result, or the check would have ended there.
+      ...(lastStatus === null ? [] : [databaseNotice(env, lastStatus, now())]),
+    ]);
     return "unavailable";
   }
-  const { status } = result;
+  const { status } = latest;
   await env.DB.batch([
     resolveNotice(env, NOTICE_UNAVAILABLE, now()),
     ...sweepNotice(env, status, now()),
