@@ -109,14 +109,14 @@ describe("request", () => {
     const [url, init] = fetcher.mock.calls[0] ?? [];
     expect(url).toBe(config.statusUrl);
     expect(new Headers(init?.headers).get("authorization")).toBe(`Bearer ${TOKEN}`);
-    expect(new Request(config.statusUrl, init as RequestInit).redirect).toBe("error");
+    // The real runtime must accept these options; it refuses redirect: "error".
+    expect(new Request(config.statusUrl, init as RequestInit).redirect).toBe("manual");
   });
 
-  it("lets the runtime refuse a redirect, so the bearer stays on its host", async () => {
+  it("does not follow a redirect in the real runtime, so the bearer stays on its host", async () => {
     const { REDIRECTOR } = env as unknown as { REDIRECTOR: Fetcher };
     const redirected = vi.fn<StatusFetcher>((url, init) => REDIRECTOR.fetch(url, init));
-    expect((await REDIRECTOR.fetch(config.statusUrl, { redirect: "manual" })).status).toBe(302);
-    expect(await fetchOrchestratorStatus(config, redirected)).toEqual({ ok: false, reason: "unreachable", httpStatus: null });
+    expect(await fetchOrchestratorStatus(config, redirected)).toEqual({ ok: false, reason: "http_error", httpStatus: 302 });
     expect(redirected).toHaveBeenCalledTimes(1);
   });
 
