@@ -2,7 +2,7 @@
 
 Servidor **MCP (Model Context Protocol)** remoto na **Cloudflare Edge** que evolui o `devflow` para orquestração multiagente (Antigravity, Codex, Claude e subagentes) conectada a **1 repositório no GitHub** (leitura + escrita protegida). Inclui busca semântica no **Cloudflare Vectorize**, memória compartilhada (**ADRs**, armadilhas, convenções), **locks e handoffs atômicos** via Durable Object e **comandos em linguagem padrão**.
 
-Não há site nem painel web: tudo é feito pelas ferramentas MCP, direto do cliente de IA (Claude Code, Codex, Antigravity).
+Não há site nem painel web: tudo é feito pelas ferramentas MCP, direto do cliente de IA (Claude Code, Codex, Antigravity). Para operar o fluxo V3 em produção, veja o [Guia de Operação do V3](docs/V3_OPERATIONS.md).
 
 ---
 
@@ -323,7 +323,7 @@ O código nasce desligado ([ADR-006](docs/adr/ADR-006-first-v3-run.md)). O Worke
 2. `"V3_RUNS_ENABLED": "true"` já está em `vars` do `wrangler.jsonc`; mude por PR.
 3. Com a ferramenta de operador `register_v3_agent`, registre no projeto um agente com a capacidade `text-generation`, provedor `workers-ai` e modelo `granite-4.0-h-micro`; ela cria o runtime e o worker que você nomear. O `agentId` e o projeto precisam ser os de `V3_ROUTING_CONFIG`, no `wrangler.jsonc` ([guia](docs/V3_ROUTING_CONFIG.md)): hoje, `writer` em `mandeta-devflow-v3-operation`.
 
-Use `start_run`, `run_status` e `cancel_run`. O motivo de uma falha fica em `v3_runs.failure_code` e no log `v3.run.finished`. Para impedir novos runs, desligue `V3_RUNS_ENABLED` ou ative o kill switch do projeto; os que já começaram terminam. Para parar tudo, apague o segredo `V3_ORCHESTRATOR_TOKEN`: nenhuma etapa avança e o cron encerra os runs em até 2 horas e meia após a admissão.
+Use `start_run`, `run_status` e `cancel_run`. O motivo de uma falha fica em `v3_runs.failure_code` e no log `v3.run.finished`. Para impedir novos runs, desligue `V3_RUNS_ENABLED` ou ative o kill switch do projeto; os que já começaram terminam. Para parar tudo, apague o segredo `V3_ORCHESTRATOR_TOKEN`: o Render deixa de iniciar etapas, mas uma etapa já iniciada termina, uma chamada já autenticada ainda pode iniciar outra, e um run que ainda estiver ativo pode voltar a executar quando o segredo for restaurado. Siga a parada total em [`docs/V3_OPERATIONS.md`](docs/V3_OPERATIONS.md#parada-total).
 
 ### Blue/green do Vectorize
 Mudanças que afetam o banco vetorial (modelo de embedding, dimensões, metadados) nunca alteram o índice ativo no lugar. O índice ativo (`VECTORIZE`) continua servindo todas as buscas enquanto um índice candidato (`VECTORIZE_NEXT`) é preenchido e avaliado.

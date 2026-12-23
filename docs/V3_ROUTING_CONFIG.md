@@ -2,7 +2,7 @@
 
 O binding `V3_ROUTING_CONFIG` define as concessões de acesso por família de agente, as políticas de orçamento, o limite de orçamento e as estimativas usadas pelo roteamento V3 (`route_agent`) e pela coleta de artefatos (`collect_artifacts`).
 
-A fonte da verdade do schema e das regras de acesso está em [`src/mcp/access.ts`](../src/mcp/access.ts) (`routingConfig`, `readRoutingConfig`, `resolveArtifactProject`, `resolveRoutingContext`) e [`src/contracts/v3.ts`](../src/contracts/v3.ts) (`BudgetPolicySchema`, `AgentProfileSchema`).
+A fonte da verdade do schema e das regras de acesso está em [`src/mcp/access.ts`](../src/mcp/access.ts) (`routingConfig`, `readRoutingConfig`, `resolveArtifactProject`, `resolveRoutingContext`) e [`src/contracts/v3.ts`](../src/contracts/v3.ts) (`BudgetPolicySchema`, `AgentProfileSchema`). Para o passo a passo completo de ativação e operação do V3 em produção, veja [`docs/V3_OPERATIONS.md`](V3_OPERATIONS.md).
 
 ## Estrutura
 
