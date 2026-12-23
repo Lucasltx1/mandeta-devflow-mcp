@@ -149,6 +149,7 @@ export async function reviseDrafts(deps: RevisionDeps, agent: string): Promise<R
   const result = { revised: 0, kept: 0, withdrawn: 0, tokensUsed: 0, stopped: null as RevisionResult["stopped"] };
 
   for (const { draft, feedback } of waiting) {
+    if (draft.kind === "skill" && (await deps.mayShareEvidence?.()) === false) continue;
     // The reviewer asked twice for the same missing thing: the author has no source to add it from
     // (it would invent details), so the draft is withdrawn without spending a model call.
     if (await repeatsLastReason(deps.env, feedback, log)) {

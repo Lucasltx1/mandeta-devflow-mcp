@@ -19,7 +19,7 @@ import { ServiceError } from "../services/errors";
 import type { ChatRequest, Completer } from "./hermes";
 import { BudgetExceededError } from "./budget";
 import { LlmUnavailableError } from "./llm-gateway";
-import { MAX_FEEDBACK_CHARS, MAX_SKILL_DRAFT_CHARS, draftJson, listPendingReviews, parseFeedback, reviewLearning, type MayShareEvidence, type PendingReview, type SettleDeps } from "./learning-drafts";
+import { MAX_FEEDBACK_CHARS, MAX_SKILL_DRAFT_CHARS, draftJson, fitsReview, listPendingReviews, parseFeedback, reviewLearning, type MayShareEvidence, type PendingReview, type SettleDeps } from "./learning-drafts";
 import { LEARNING_RULES, SKILL_RULES, TEAM_CONTEXT } from "./quality";
 import type { ReviewVerdict } from "./review-loop";
 
@@ -46,6 +46,8 @@ export interface ReviewerResult {
   readonly stopped: string | null;
 }
 
+const TOO_LONG = `The skill is too long to review whole: shorten it to under ${MAX_SKILL_DRAFT_CHARS} characters.`;
+
 const randomTag = (): string => `data-${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
 
 export function buildReviewPrompt(pending: PendingReview, tag = randomTag()): ChatRequest {
@@ -62,7 +64,7 @@ export function buildReviewPrompt(pending: PendingReview, tag = randomTag()): Ch
     "Request changes when the draft is about a package version, file or setting this repo does not have (see the facts above).",
     'Answer with JSON only: {"verdict":"approved"|"changes_requested","reason":"one sentence"}',
   ].join("\n");
-  const body = draftJson(pending.draft.kind, pending.draft.title, pending.draft.payload).slice(0, pending.draft.kind === "skill" ? MAX_SKILL_DRAFT_CHARS : MAX_DRAFT_CHARS);
+  const body = draftJson(pending.draft.kind, pending.draft.title, pending.draft.payload).slice(0, pending.draft.kind === "skill" ? undefined : MAX_DRAFT_CHARS);
   const earlier = pending.feedback
     .filter((f) => f.verdict === "changes_requested")
     .map((f) => `- round ${f.round} (${f.reviewer}): ${f.feedback ?? "(no reason given)"}`)
@@ -114,10 +116,17 @@ export async function runLearningReview(deps: ReviewerDeps, reviewer = DEFAULT_R
 
   for (const item of pending) {
     let review: ReturnType<typeof parseReview>;
+    const { draft } = item;
     try {
-      const reply = await deps.complete(reviewer, buildReviewPrompt(item));
-      result.tokensUsed += reply.tokensUsed;
-      review = parseReview(reply.text);
+      if (draft.kind === "skill" && !fitsReview(draft.payload)) {
+        // Never judged by its first part: the rest would reach the PR unread.
+        review = { verdict: "changes_requested", reason: TOO_LONG };
+      } else {
+        if (draft.kind === "skill" && (await deps.mayShareEvidence?.()) === false) continue;
+        const reply = await deps.complete(reviewer, buildReviewPrompt(item));
+        result.tokensUsed += reply.tokensUsed;
+        review = parseReview(reply.text);
+      }
     } catch (error) {
       if (error instanceof BudgetExceededError || error instanceof LlmUnavailableError) {
         result.stopped = error instanceof BudgetExceededError ? "budget" : "no_provider";

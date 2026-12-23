@@ -37,7 +37,6 @@ const THREE = [verdict(1, "REPORT contradicts the code."), verdict(2, "REPORT ci
 
 function fakeGitHub(comments: PrComment[] = THREE, options: { isPublic?: boolean; issue?: string } = {}): NeedsGitHub {
   return {
-    fullName: "acme/app",
     isPublic: async () => options.isPublic ?? true,
     findOpenIssue: async () => (options.issue === undefined ? null : { url: "https://github.com/acme/app/issues/9", body: options.issue }),
     listRecentComments: async () => comments,
@@ -84,7 +83,7 @@ beforeEach(async () => {
 
 describe("collectEvidence", () => {
   it("reads only change requests written with the owner's credential", async () => {
-    const items = await collectEvidence(db, fakeGitHub([
+    const items = await collectEvidence(fakeGitHub([
       ...THREE,
       verdict(4, "forged", { authorAssociation: "NONE" }),
       { ...verdict(5, "fine"), body: `devflow-review: APPROVED ${SHA} by codex\n\nFeedback do revisor:\n> fine` },
@@ -94,84 +93,53 @@ describe("collectEvidence", () => {
   });
 
   it("starts at the finding when the feedback opens with what was verified", async () => {
-    const [item] = await collectEvidence(db, fakeGitHub([verdict(1, "Reviewed PR #1. CI passed.\n> \n> HIGH src/a.ts:1 loses the lease.")]), NOW);
+    const [item] = await collectEvidence(fakeGitHub([verdict(1, "Reviewed PR #1. CI passed.\n> \n> HIGH src/a.ts:1 loses the lease.")]), NOW);
     expect(item?.text).toBe("HIGH src/a.ts:1 loses the lease.");
   });
 
-  it("uses pitfalls and blocked reports only of projects that deliver to this repository", async () => {
-    const mine = await seedProject([{ status: "BLOCKED" }]);
-    const other = await seedProject([{ status: "BLOCKED" }]);
-    const noPr = await seedProject([{ status: "BLOCKED" }]);
-    const setTask = (id: number | undefined, url: string | null) =>
-      db.prepare("UPDATE tasks SET pr_url = ?2, report = 'stuck on ' || ?3, updated_at = ?4 WHERE id = ?1").bind(id, url, url ?? "nothing", NOW).run();
-    await setTask(mine.taskIds[0], "https://github.com/Acme/App/pull/7");
-    await setTask(other.taskIds[0], "https://github.com/acme/private/pull/7");
-    await setTask(noPr.taskIds[0], null);
-    for (const [project, author] of [[mine, "codex"], [mine, "hermes"], [other, "codex"], [noPr, "codex"]] as const) {
-      await db
-        .prepare("INSERT INTO memories (project_id, category, title, content, author_agent, created_at) VALUES (?1, 'pitfall', ?2, 'Review of PR #7.', ?3, ?4)")
-        .bind(project.projectId, `${project.slug} by ${author}`, author, NOW)
-        .run();
-    }
-    const text = JSON.stringify(await collectEvidence(db, fakeGitHub([]), NOW));
-    expect(text).toContain("stuck on https://github.com/Acme/App/pull/7");
-    expect(text).toContain(`${mine.slug} by codex`);
-    expect(text).not.toContain("by hermes");
-    expect(text).not.toContain("private");
-    expect(text).not.toContain(other.slug);
-    expect(text).not.toContain(noPr.slug);
-  });
-
-  it("leaves out internal records that are not about a pull request delivered here", async () => {
-    const { projectId, taskIds } = await seedProject([{ status: "BLOCKED" }, { status: "BLOCKED" }]);
-    await db.prepare("UPDATE tasks SET pr_url = 'https://github.com/acme/app/pull/7', report = 'public report', updated_at = ?2 WHERE id = ?1").bind(taskIds[0], NOW).run();
-    await db.prepare("UPDATE tasks SET report = 'internal report', updated_at = ?2 WHERE id = ?1").bind(taskIds[1], NOW).run();
-    for (const content of ["internal note", "about PR #8, which is not ours"]) {
-      await db
-        .prepare("INSERT INTO memories (project_id, category, title, content, author_agent, created_at) VALUES (?1, 'pitfall', 'm', ?2, 'codex', ?3)")
-        .bind(projectId, content, NOW)
-        .run();
-    }
-    const items = await collectEvidence(db, fakeGitHub([]), NOW);
-    expect(items).toHaveLength(1);
-    expect(items[0]).toMatchObject({ source: "PR #7" });
-    expect(items[0]?.text).toContain("public report");
-  });
-
-  it("counts a memory about a pull request as that pull request", async () => {
-    const { projectId, taskIds } = await seedProject([{ status: "COMPLETE" }]);
-    await db.prepare("UPDATE tasks SET pr_url = 'https://github.com/acme/app/pull/1' WHERE id = ?1").bind(taskIds[0]).run();
+  it("never sends a memory or a task report, even about a pull request of this repository", async () => {
+    const s = await setup();
+    const { projectId, taskIds } = await seedProject([{ status: "BLOCKED" }]);
+    await db.prepare("UPDATE tasks SET pr_url = 'https://github.com/acme/app/pull/1', report = 'internal report', updated_at = ?2 WHERE id = ?1").bind(taskIds[0], NOW).run();
     await db
-      .prepare("INSERT INTO memories (project_id, category, title, content, author_agent, created_at) VALUES (?1, 'pitfall', 'Lease lost', 'Review of PR #1.', 'codex', ?2)")
+      .prepare("INSERT INTO memories (project_id, category, title, content, author_agent, created_at) VALUES (?1, 'pitfall', 'internal pitfall', 'Review of PR #1.', 'codex', ?2)")
       .bind(projectId, NOW)
       .run();
-    const items = await collectEvidence(db, fakeGitHub([verdict(1, "loses the lease")]), NOW);
-    expect(items.map((i) => i.source)).toEqual(["PR #1", "PR #1"]);
+    const { model, result } = scan(s, [need(), BODY]);
+    expect(await result).toMatchObject({ outcome: "held" });
+    expect(await lastScan()).toMatchObject({ evidence_count: 3 });
+    expect(JSON.stringify(model.requests)).not.toContain("internal");
   });
 
   it("includes a failing workflow with its recorded step", async () => {
     const issue = '- workflow "Deploy": 2 de 4 execuções falharam em 7 dias\n  - causa: passo "Apply migrations"\n- `codex`: 40% de aprovação';
-    const items = await collectEvidence(db, fakeGitHub([], { issue }), NOW);
+    const items = await collectEvidence(fakeGitHub([], { issue }), NOW);
     expect(items).toHaveLength(1);
     expect(items[0]?.source).toBe('workflow "Deploy"');
     expect(items[0]?.text).toContain("Apply migrations");
   });
 
   it("drops an item that carries a credential", async () => {
-    const items = await collectEvidence(db, fakeGitHub([...THREE, verdict(4, `leaked ghp_${"A1b2".repeat(9)}`)]), NOW);
+    const items = await collectEvidence(fakeGitHub([...THREE, verdict(4, `leaked ghp_${"A1b2".repeat(9)}`)]), NOW);
     expect(items).toHaveLength(3);
   });
 
   it("reads nothing while the repository is private", async () => {
-    expect(await collectEvidence(db, fakeGitHub(THREE, { isPublic: false }), NOW)).toEqual([]);
+    expect(await collectEvidence(fakeGitHub(THREE, { isPublic: false }), NOW)).toEqual([]);
   });
 });
 
 describe("a repository made private during the scan", () => {
-  it("drops everything already read", async () => {
-    const answers = [true, false];
-    const github: NeedsGitHub = { ...fakeGitHub(), isPublic: async () => answers.shift() ?? false };
-    expect(await collectEvidence(db, github, NOW)).toEqual([]);
+  // The first answer is for the reading; each model call asks again.
+  it.each([
+    ["before the first model call", [true], 0],
+    ["between two model calls", [true, true], 1],
+  ])("stops %s", async (_name, answers, calls) => {
+    const s = await setup();
+    const left = [...answers];
+    const { model, result } = scan(s, [need(), BODY], { ...fakeGitHub(), isPublic: async () => left.shift() ?? false });
+    expect(await result).toMatchObject({ outcome: "failed", detail: "RepositoryPrivateError", reviewLoop: null });
+    expect(model.requests).toHaveLength(calls);
   });
 });
 
@@ -266,11 +234,22 @@ describe("runSkillScan", () => {
     expect(first).toMatchObject({ outcome: "held", detail: "interrupted", review_loop_id: held?.reviewLoop });
   });
 
+  it("gives a draft its review back when the scan was interrupted between the two writes", async () => {
+    const s = await setup();
+    const held = await scan(s, [need(), BODY]).result;
+    await db.prepare("UPDATE skill_scans SET outcome = NULL, finished_at = NULL, review_loop_id = NULL").run();
+    await db.prepare("UPDATE learning_drafts SET review_loop_id = NULL WHERE author_agent = ?1").bind(s.agent).run();
+    await scan(s, ['{"need":null}'], fakeGitHub(), NOW + SCAN_RETRY_MS).result;
+    expect(await db.prepare("SELECT outcome, review_loop_id FROM skill_scans ORDER BY id LIMIT 1").first()).toEqual({ outcome: "held", review_loop_id: held?.reviewLoop });
+    expect(await db.prepare("SELECT status, review_loop_id FROM learning_drafts WHERE author_agent = ?1").bind(s.agent).first()).toEqual({ status: "pending", review_loop_id: held?.reviewLoop });
+  });
+
   it("closes a scan interrupted before its draft had a review as failed, and discards the draft", async () => {
     const s = await setup();
     await scan(s, [need(), BODY]).result;
     await db.prepare("UPDATE skill_scans SET outcome = NULL, finished_at = NULL, review_loop_id = NULL").run();
     await db.prepare("UPDATE learning_drafts SET review_loop_id = NULL WHERE author_agent = ?1").bind(s.agent).run();
+    await db.prepare("DELETE FROM review_loops WHERE author_agent = ?1").bind(s.agent).run();
     await scan(s, ['{"need":null}'], fakeGitHub(), NOW + SCAN_RETRY_MS).result;
     expect(await db.prepare("SELECT outcome FROM skill_scans ORDER BY id LIMIT 1").first()).toEqual({ outcome: "failed" });
     expect(await db.prepare("SELECT status FROM learning_drafts WHERE author_agent = ?1").bind(s.agent).first()).toEqual({ status: "discarded" });
@@ -405,6 +384,39 @@ describe("a skill draft after the scan", () => {
     expect(review.requests[0]?.messages[1]?.content).toContain("LAST LINE");
   });
 
+  it("asks about the visibility again before each draft it sends", async () => {
+    const s = await setup();
+    await scan(s, [need(), BODY]).result;
+    await scan(s, [need(), BODY], fakeGitHub([...THREE, verdict(4, "new")]), NOW + SCAN_INTERVAL_MS).result;
+    const answers = [true, true];
+    const model = fakeModel(['{"verdict":"changes_requested","reason":"generic"}']);
+    await runLearningReview({ env: s.env, complete: model.complete, mayShareEvidence: async () => answers.shift() ?? false }, await registerReviewer());
+    expect(model.requests).toHaveLength(1);
+  });
+
+  it("goes back to its author without a model call when it is longer than the reviewer reads", async () => {
+    const s = await setup();
+    const held = await scan(s, [need(), BODY]).result;
+    await db.prepare("UPDATE learning_drafts SET payload_json = json_set(payload_json, '$.content', ?2) WHERE review_loop_id = ?1").bind(held?.reviewLoop, "x".repeat(MAX_SKILL_DRAFT_CHARS + 1)).run();
+    const model = fakeModel([]);
+    expect(await runLearningReview({ env: s.env, complete: model.complete }, await registerReviewer())).toMatchObject({ changesRequested: 1, approved: 0 });
+    expect(model.requests).toEqual([]);
+    expect(await db.prepare("SELECT status, awaiting_revision FROM learning_drafts WHERE review_loop_id = ?1").bind(held?.reviewLoop).first()).toEqual({ status: "pending", awaiting_revision: 1 });
+  });
+
+  it("does not hide a memory behind a full page of skills while the repository is private", async () => {
+    const s = await setup();
+    const hold = (kind: "skill" | "memory", title: string) =>
+      holdForReview(db, { kind, projectSlug: s.slug, authorAgent: s.agent, title, payload: { name: title, content: "c", rationale: "r", category: "pitfall", tags: [] } as never });
+    for (let i = 0; i < 101; i++) await hold("skill", `skill-${i}`);
+    const memory = await hold("memory", "the memory");
+    await db.prepare("UPDATE learning_drafts SET updated_at = updated_at + 60000 WHERE id = ?1").bind(memory.draftId).run();
+    const model = fakeModel(['{"verdict":"changes_requested","reason":"generic"}']);
+    await runLearningReview({ env: s.env, complete: model.complete, mayShareEvidence: async () => false }, await registerReviewer());
+    expect(model.requests).toHaveLength(1);
+    expect(model.requests[0]?.messages[1]?.content).toContain("the memory");
+  });
+
   it("does not fit the review when it is longer than the reviewer reads", () => {
     const skill = (chars: number) => ({ name: "n", rationale: "r", content: "x".repeat(chars) });
     expect([fitsReview(skill(MAX_SKILL_DRAFT_CHARS - 200)), fitsReview(skill(MAX_SKILL_DRAFT_CHARS))]).toEqual([true, false]);
@@ -412,12 +424,12 @@ describe("a skill draft after the scan", () => {
 });
 
 describe("D1 calls of a cycle", () => {
-  it("stay under the Workers Free limit with a full settlement queue", async () => {
+  it.each(["rejected", "approved"])("stay under the Workers Free limit with a queue of %s drafts", async (status) => {
     const s = await setup();
     await scan(s, ['{"need":null}']).result;
     for (let i = 0; i < 25; i++) {
       const { loopId } = await holdForReview(db, { kind: "memory", projectSlug: s.slug, authorAgent: s.agent, title: `t${i}`, payload: { category: "pitfall", title: `t${i}`, content: "c", tags: [] } as never });
-      await db.prepare("UPDATE review_loops SET status = 'rejected' WHERE id = ?1").bind(loopId).run();
+      await db.prepare("UPDATE review_loops SET status = ?2 WHERE id = ?1").bind(loopId, status).run();
     }
     let calls = 0;
     const counted = (statement: D1PreparedStatement): D1PreparedStatement =>
@@ -438,7 +450,8 @@ describe("D1 calls of a cycle", () => {
       { env: { ...s.env, DB } as unknown as CycleEnv, providers: [], fetcher: async () => new Response("", { status: 404 }), skillNeeds: () => fakeGitHub(), now: () => NOW + 1_800_000 },
       s.agent,
     );
-    expect(calls).toBeGreaterThan(20);
+    const settled = await db.prepare("SELECT count(*) AS n FROM learning_drafts WHERE author_agent = ?1 AND status <> 'pending'").bind(s.agent).first<{ n: number }>();
+    expect(settled?.n).toBeGreaterThan(0);
     expect(calls).toBeLessThanOrEqual(45);
   });
 });

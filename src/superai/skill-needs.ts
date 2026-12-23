@@ -2,7 +2,6 @@
  * Daily search for a skill the MCP needs. The idle learning cycle reads external news, which rarely
  * justifies a procedure; here Hermes reads where the team's own work went wrong in the last 30 days:
  *   - reviewers' CHANGES_REQUESTED feedback on this repository's pull requests;
- *   - pitfalls and blocked-task reports of the projects that deliver to this repository;
  *   - failing workflows recorded by the daily diagnosis (health.ts).
  *
  * One scan picks one problem that at least MIN_SOURCES different sources share and no skill covers,
@@ -19,10 +18,10 @@
  * A scan takes a cycle of its own: Workers Free allows 50 subrequests and 50 D1 queries per
  * invocation. Every scan is a row in skill_scans with its outcome and reason.
  *
- * Evidence is untrusted text, and it goes to external providers and maybe to a public PR: nothing is
- * read while the repository is private, and an item that looks like it has a credential is dropped. A
- * report counts only when its own task has a pull request here, and a pitfall only when it is about
- * a pull request its project delivered here; other internal records of the project stay out.
+ * Evidence is untrusted text, and it goes to external providers and maybe to a public PR. So it is only
+ * what GitHub already shows to anyone: memories and task reports in D1 are internal and never read
+ * here. Nothing is read while the repository is private, the visibility is asked again before every
+ * model call, and an item that looks like it has a credential is dropped.
  */
 import type { GitHubClient, PrComment } from "../github/client";
 import { containsCredential } from "../indexing/filter";
@@ -31,7 +30,7 @@ import { ServiceError } from "../services/errors";
 import { validateSkillContent, validateSkillName } from "../services/skill-format";
 import { workflowFindings, HEALTH_ISSUE_AUTHOR, HEALTH_ISSUE_TITLE } from "./health";
 import type { ChatRequest, Completer } from "./hermes";
-import { MAX_SKILL_EVIDENCE, holdForReview } from "./learning-drafts";
+import { DRAFT_TARGET_PREFIX, MAX_SKILL_EVIDENCE, holdForReview } from "./learning-drafts";
 import { sha256Hex } from "./precheck";
 import { SKILL_RULES, TEAM_CONTEXT } from "./quality";
 
@@ -46,8 +45,6 @@ export const MIN_SOURCES = 3;
 const MAX_CITED = 5;
 const MAX_COMMENT_PAGES = 3;
 const MAX_FEEDBACK_ITEMS = 30;
-const MAX_PITFALL_ITEMS = 20;
-const MAX_BLOCKED_ITEMS = 5;
 /** An item in the list of all the evidence, and when it is cited to write the skill. */
 const MAX_LISTED_CHARS = 380;
 const MAX_ITEM_CHARS = 1_300;
@@ -60,10 +57,10 @@ const MIN_BODY_CHARS = 300;
 const MAX_BODY_CHARS = 4_500;
 const END_MARK = "END";
 
-export type NeedsGitHub = Pick<GitHubClient, "fullName" | "isPublic" | "findOpenIssue" | "listRecentComments">;
+export type NeedsGitHub = Pick<GitHubClient, "isPublic" | "findOpenIssue" | "listRecentComments">;
 
 export interface Evidence {
-  /** What counts as one source; a memory or report counts as the pull request it is about: `PR #12`, `workflow "Deploy"`. */
+  /** What counts as one source: `PR #12`, `workflow "Deploy"`. */
   readonly source: string;
   readonly text: string;
 }
@@ -106,59 +103,15 @@ function feedbackEvidence(comment: PrComment): Evidence | null {
   return { source: `PR #${number}`, text: oneLine(text.slice(finding)) };
 }
 
-/** Projects whose pull requests are all in this repository (projects.repo_* defaults to it, so it proves nothing). */
-const LOCAL_PROJECTS = `SELECT project_id FROM tasks WHERE pr_url IS NOT NULL GROUP BY project_id
-  HAVING min(lower(substr(pr_url, 1, length(?1))) = lower(?1)) = 1`;
-
-/** The pull request a memory is about, when its project delivered it here; null leaves the memory out. */
-function deliveredPr(text: string, prUrls: string): number | null {
-  const number = Number(/\bPRs? #(\d+)/.exec(text)?.[1]);
-  return (JSON.parse(prUrls) as string[]).some((url) => Number(PR_URL.exec(url)?.[1]) === number) ? number : null;
-}
-
-async function recordedEvidence(db: D1Database, repo: string, since: number): Promise<Evidence[]> {
-  const prefix = `https://github.com/${repo}/pull/`;
-  const [pitfalls, blocked] = await db.batch<{ text: string; pr_urls: string }>([
-    // Hermes' own memories come from external news, not from the team's work.
-    db
-      .prepare(
-        `SELECT title || ': ' || content AS text,
-           (SELECT json_group_array(pr_url) FROM tasks t WHERE t.project_id = memories.project_id AND t.pr_url IS NOT NULL) AS pr_urls
-         FROM memories
-         WHERE category = 'pitfall' AND author_agent <> 'hermes' AND created_at >= ?2 AND project_id IN (${LOCAL_PROJECTS})
-         ORDER BY id DESC LIMIT ?3`,
-      )
-      .bind(prefix, since, MAX_PITFALL_ITEMS),
-    db
-      .prepare(
-        `SELECT title || ': ' || report AS text, pr_url AS pr_urls FROM tasks
-         WHERE status = 'BLOCKED' AND pr_url IS NOT NULL AND report IS NOT NULL AND updated_at >= ?2 AND project_id IN (${LOCAL_PROJECTS})
-         ORDER BY updated_at DESC LIMIT ?3`,
-      )
-      .bind(prefix, since, MAX_BLOCKED_ITEMS),
-  ]);
-  return [
-    ...(pitfalls?.results ?? []).flatMap((row) => {
-      const number = deliveredPr(row.text, row.pr_urls);
-      return number === null ? [] : [{ source: `PR #${number}`, text: oneLine(row.text) }];
-    }),
-    ...(blocked?.results ?? []).map((row) => ({ source: `PR #${PR_URL.exec(row.pr_urls)?.[1]}`, text: oneLine(row.text) })),
-  ];
-}
-
 /** Where the team's work went wrong lately, newest first per kind. Empty while the repository is private. */
-export async function collectEvidence(db: D1Database, github: NeedsGitHub, now: number): Promise<Evidence[]> {
+export async function collectEvidence(github: NeedsGitHub, now: number): Promise<Evidence[]> {
   if (!(await github.isPublic())) return [];
-  const since = now - WINDOW_MS;
-  const comments = await github.listRecentComments(new Date(since).toISOString(), MAX_COMMENT_PAGES);
+  const comments = await github.listRecentComments(new Date(now - WINDOW_MS).toISOString(), MAX_COMMENT_PAGES);
   const issue = await github.findOpenIssue(HEALTH_ISSUE_TITLE, HEALTH_ISSUE_AUTHOR);
   const items = [
     ...comments.map(feedbackEvidence).filter((item): item is Evidence => item !== null).slice(0, MAX_FEEDBACK_ITEMS),
-    ...(await recordedEvidence(db, github.fullName, since)),
     ...workflowFindings(issue?.body ?? "").map((finding) => ({ source: finding.key, text: oneLine(`${finding.line} ${finding.cause}`) })),
   ];
-  // Comments written after a switch to private must not leave: drop everything if it happened meanwhile.
-  if (!(await github.isPublic())) return [];
   return items.filter((item) => item.text !== "" && !containsCredential(item.text));
 }
 
@@ -294,6 +247,11 @@ export function buildSkillMarkdown(
   }
 }
 
+/** The repository became private during the scan: what was read must not be sent. */
+class RepositoryPrivateError extends Error {
+  override readonly name = "RepositoryPrivateError";
+}
+
 /** The cited evidence, whole: the writer, the reviewer and the revision read the same text. */
 const excerptOf = (cited: readonly Evidence[]): string => cited.map((item) => `${item.source}: ${item.text}`).join("\n").slice(0, MAX_SKILL_EVIDENCE);
 
@@ -301,8 +259,9 @@ const excerptOf = (cited: readonly Evidence[]): string => cited.map((item) => `$
 
 /**
  * Takes today's scan, or null when it already ran. The insert is one statement, so two runs never
- * both take it. First it closes scans interrupted before recording their outcome: `held` if the
- * draft was saved with its review loop, otherwise `failed`, and a draft left without a loop is discarded.
+ * both take it. First it closes scans interrupted before recording their outcome: a draft whose
+ * review loop was opened gets it back and the scan is `held`; otherwise the scan is `failed` and a
+ * draft left without a loop is discarded.
  */
 async function claimScan(db: D1Database, agent: string, now: number): Promise<number | null> {
   const interrupted = "outcome IS NULL AND agent_id = ?1 AND started_at <= ?2";
@@ -318,6 +277,13 @@ async function claimScan(db: D1Database, agent: string, now: number): Promise<nu
   const results = await db.batch<{ id: number }>([
     db
       .prepare(
+        `UPDATE learning_drafts SET review_loop_id =
+             (SELECT max(l.id) FROM review_loops l WHERE l.target_type = 'skill' AND l.target_id = ?3 || learning_drafts.id)
+           WHERE review_loop_id IS NULL AND status = 'pending' AND skill_scan_id IN (SELECT id FROM skill_scans WHERE ${interrupted})`,
+      )
+      .bind(agent, now - SCAN_RETRY_MS, DRAFT_TARGET_PREFIX),
+    db
+      .prepare(
         `UPDATE learning_drafts SET status = 'discarded' WHERE review_loop_id IS NULL AND status = 'pending'
            AND skill_scan_id IN (SELECT id FROM skill_scans WHERE ${interrupted})`,
       )
@@ -330,7 +296,7 @@ async function claimScan(db: D1Database, agent: string, now: number): Promise<nu
       .bind(agent, now - SCAN_RETRY_MS, now),
     claim,
   ]);
-  return results[2]?.results[0]?.id ?? null;
+  return results[3]?.results[0]?.id ?? null;
 }
 
 interface KnownSkill {
@@ -354,12 +320,14 @@ async function knownSkills(db: D1Database, since: number): Promise<KnownSkill[]>
 
 async function findAndWrite(
   deps: ScanDeps,
+  github: NeedsGitHub,
   options: { readonly agent: string; readonly projectSlug: string; readonly scanId: number },
   evidence: readonly Evidence[],
   known: readonly KnownSkill[],
   spend: (tokens: number) => void,
 ): Promise<Omit<ScanResult, "tokensUsed">> {
   const ask = async (prompt: ChatRequest): Promise<string> => {
+    if (!(await github.isPublic())) throw new RepositoryPrivateError();
     const reply = await deps.complete(options.agent, prompt);
     spend(reply.tokensUsed);
     return reply.text;
@@ -411,7 +379,8 @@ export async function runSkillScan(deps: ScanDeps, options: { readonly agent: st
   let hash: string | null = null;
   let result: Omit<ScanResult, "tokensUsed">;
   try {
-    const evidence = await collectEvidence(db, deps.github(), startedAt);
+    const github = deps.github();
+    const evidence = await collectEvidence(github, startedAt);
     evidenceCount = evidence.length;
     if (sourcesOf(evidence) < MIN_SOURCES) {
       result = { outcome: "too_little_evidence", detail: `${sourcesOf(evidence)} sources`, reviewLoop: null };
@@ -425,7 +394,7 @@ export async function runSkillScan(deps: ScanDeps, options: { readonly agent: st
       result =
         last?.evidence_hash === hash
           ? { outcome: "unchanged", detail: "same evidence as the last scan", reviewLoop: null }
-          : await findAndWrite(deps, { ...options, scanId: id }, evidence, known, (tokens) => (tokensUsed += tokens));
+          : await findAndWrite(deps, github, { ...options, scanId: id }, evidence, known, (tokens) => (tokensUsed += tokens));
     }
   } catch (error) {
     log.error("superai.skill_scan.failed", { scanId: id, agent: options.agent, error });

@@ -31,7 +31,7 @@ export type DraftKind = (typeof DRAFT_KINDS)[number];
 export type DraftStatus = "pending" | "promoting" | "promoted" | "discarded";
 /** A 'promoting' claim older than this is considered abandoned and taken over. */
 export const PROMOTION_LEASE_MS = 10 * 60 * 1000;
-const DRAFT_TARGET_PREFIX = "draft:";
+export const DRAFT_TARGET_PREFIX = "draft:";
 const MAX_LIST = 100;
 
 export interface MemoryDraftPayload {
@@ -56,7 +56,7 @@ export interface HoldInput {
 /** Longest skill draft, as the JSON the reviewer reads: it must see all of what the PR will carry. */
 export const MAX_SKILL_DRAFT_CHARS = 12_000;
 
-export const fitsReview = (skill: SkillProposal): boolean => draftJson("skill", skill.name, skill).length <= MAX_SKILL_DRAFT_CHARS;
+export const fitsReview = (skill: { readonly name?: unknown }): boolean => draftJson("skill", String(skill.name), skill).length <= MAX_SKILL_DRAFT_CHARS;
 
 /** A draft as the reviewer reads it. */
 export const draftJson = (kind: DraftKind, title: string, payload: object): string => JSON.stringify({ kind, title, ...payload }, null, 2);
@@ -94,7 +94,7 @@ export interface DraftFeedback {
 
 /**
  * Whether the evidence kept with skill drafts may still go to a model: the repository can become
- * private after the scan. Not given: no restriction (the caller has no skill drafts from a scan).
+ * private after the scan, so it is asked before every such call. Not given: no restriction (the caller has no skill drafts from a scan).
  */
 export type MayShareEvidence = () => Promise<boolean>;
 
@@ -338,13 +338,14 @@ export async function listPendingReviews(db: D1Database, options: { reviewer?: s
               max(l.updated_at, d.updated_at) AS waiting_since
        FROM learning_drafts d JOIN review_loops l ON l.id = d.review_loop_id
        WHERE d.status = 'pending' AND d.awaiting_revision = 0 AND l.status = 'pending'
+         AND (?2 = 0 OR d.kind <> 'skill')
        ORDER BY waiting_since, l.id LIMIT ?1`,
     )
-    .bind(MAX_LIST)
+    .bind(MAX_LIST, options.withoutSkills === true ? 1 : 0)
     .all<DraftRow & Record<string, unknown> & { waiting_since: number }>();
   const family = options.reviewer === undefined ? null : agentFamily(options.reviewer);
   const rows = results
-    .filter((row) => (family === null || agentFamily(row.author_agent) !== family) && !(options.withoutSkills === true && row.kind === "skill"))
+    .filter((row) => family === null || agentFamily(row.author_agent) !== family)
     .slice(0, limit);
   const pending: PendingReview[] = [];
   for (const row of rows) {

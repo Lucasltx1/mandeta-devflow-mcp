@@ -44,8 +44,8 @@ export const DEFAULT_LEARNING_PROJECT = "super-ai-model";
 /** Longer than any bounded cycle (sources and model calls have their own timeouts). */
 export const IN_FLIGHT_WINDOW_MS = 20 * 60 * 1000;
 
-/** Drafts settled per cycle: two D1 calls each, and Workers Free allows 50 per invocation. */
-const MAX_SETTLED_PER_CYCLE = 10;
+/** Drafts settled per cycle: a promoted memory takes six D1 calls, and Workers Free allows 50 per invocation. */
+const MAX_SETTLED_PER_CYCLE = 3;
 
 export type CycleEnv = MemoryEnv & GatewayEnv & { readonly SUPER_AI_PROJECT_SLUG?: string };
 
@@ -123,16 +123,16 @@ async function readDiagnosis(deps: CycleDeps, agent: string, log: Logger): Promi
   }
 }
 
-/** Asks GitHub at most once per cycle, and only when needed. An unknown visibility counts as private. */
+/** Asks GitHub every time, since the visibility can change between two model calls. Unknown counts as private. */
 function evidenceGate(github: () => NeedsGitHub, log: Logger): () => Promise<boolean> {
-  let answer: Promise<boolean> | null = null;
-  return () =>
-    (answer ??= github()
-      .isPublic()
-      .catch((error: unknown) => {
-        log.warn("superai.cycle.visibility_unknown", { error });
-        return false;
-      }));
+  return async () => {
+    try {
+      return await github().isPublic();
+    } catch (error) {
+      log.warn("superai.cycle.visibility_unknown", { error });
+      return false;
+    }
+  };
 }
 
 /** Runs one cycle for `agent`. Errors propagate after Hermes has recorded them. */
