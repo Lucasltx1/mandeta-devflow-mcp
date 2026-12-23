@@ -16,6 +16,7 @@ import {
 import { ConfigError } from "../src/env";
 import { parseGoldenQueries, scoreHits, vectorEval } from "../src/indexing/eval";
 import { LEASE_MS, MAX_CONSUMER_WALL_MS, PathBusyError } from "../src/indexing/path-lease";
+import { pipelineFailures } from "../src/services/pipeline-failures";
 import { codeVectorIds, getIndexStatus, SearchInputError, semanticSearch } from "../src/indexing/search";
 import { parseTargetName } from "../src/indexing/targets";
 import { backfillMemoryVectors, saveMemory } from "../src/services/memory";
@@ -312,7 +313,11 @@ describe("indexing pipeline", () => {
     const h = harness(files);
     await enqueueReindex(h.env, "full", h.github);
     await processIndexJob(h.env, h.github, h.sent[0]!);
+    await h.env.DB.prepare(`INSERT INTO sync_runs ("trigger", status, error_message) VALUES ('webhook', 'error', 'boom')`).run();
+    expect((await pipelineFailures(h.env)).indexing).toMatchObject({ failedRuns: 1 });
     expect((await enqueueReindex(h.env, "incremental", h.github)).syncRunId).toBeNull();
+    // Nothing left to index: the check itself is recorded, and the earlier failure counts as repaired.
+    expect((await pipelineFailures(h.env)).indexing).toBeNull();
 
     const before = h.vectors.size;
     delete files["src/a.ts"]; // deletes are reconciled at HEAD: the file must really be gone

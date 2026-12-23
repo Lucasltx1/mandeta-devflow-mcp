@@ -388,6 +388,14 @@ export async function enqueueReindex(
   const changes: FileChanges = { upserts, deletes: tree.truncated ? [] : deletes };
   const total = changes.upserts.length + changes.deletes.length;
   if (total === 0) {
+    // The active index matches the head: record it, so earlier failed runs count as repaired (pipeline_failures).
+    if (mode === "incremental" && targetName === "active" && !tree.truncated) {
+      await env.DB.prepare(
+        `INSERT INTO sync_runs ("trigger", commit_sha, status, finished_at) VALUES ('manual', ?1, 'done', ?2)`,
+      )
+        .bind(head.sha, Date.now())
+        .run();
+    }
     return { syncRunId: null, commitSha: head.sha, upserts: 0, deletes: 0, messages: 0, treeTruncated: tree.truncated };
   }
 

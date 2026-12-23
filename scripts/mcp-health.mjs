@@ -1,6 +1,6 @@
 /**
  * Daily MCP self-diagnosis (.github/workflows/mcp-health.yml). Reads agent_stats, the learning drafts
- * waiting for review and the GitHub API, applies the fixed limits below and keeps one issue open while
+ * waiting for review, the open background failures and the GitHub API, applies the fixed limits below and keeps one issue open while
  * any of them is exceeded. No LLM and no write to devflow-cloud. A failed or malformed read fails the job: missing data is never reported as healthy.
  */
 import { appendFileSync } from "node:fs";
@@ -22,6 +22,7 @@ export const LIMITS = Object.freeze({
 const BOT = "github-actions[bot]";
 const FAILED = new Set(["failure", "timed_out", "startup_failure"]);
 const DAY_MS = 86_400_000;
+const MAX_DATE_MS = 8.64e15; // beyond it toISOString throws
 const PAGE = 100;
 const MAX_PAGES = 10;
 const TIMEOUT_MS = 20_000;
@@ -88,8 +89,23 @@ function draftFindings(drafts, now) {
   return stale === 0 ? [] : [`rascunhos de aprendizado: ${stale} sem veredito há mais de ${LIMITS.staleDraftDays} dias`];
 }
 
-export function diagnose({ stats, runs, pulls, drafts = [], causes = new Map() }, now) {
-  return [...agentFindings(stats), ...workflowFindings(runs, now, causes), ...pullFindings(pulls, now), ...draftFindings(drafts, now)];
+const INDEX_REASONS = new Map([["workers_ai_quota", "cota diária do Workers AI esgotada"], ["other", "motivo em `index_status` ou nos logs do Worker"]]);
+const SCAN_REASONS = new Map([["models_unavailable", "nenhum modelo respondeu"], ["interrupted", "interrompida antes de terminar"], ["other", "motivo no painel `/superai`"]]);
+
+function pipelineFindings({ indexing, skillScan }) {
+  const findings = [];
+  if (indexing !== null) {
+    const commit = indexing.lastCommitSha === null ? "" : `, a última no commit ${indexing.lastCommitSha.slice(0, 7)}`;
+    findings.push(`indexação: ${indexing.failedRuns} com erro${commit} (${INDEX_REASONS.get(indexing.reason)}); rode \`trigger_reindex\` (incremental)`);
+  }
+  if (skillScan !== null) {
+    findings.push(`varredura de skills: a última, de ${new Date(skillScan.startedAt).toISOString().slice(0, 16).replace("T", " ")} UTC, falhou (${SCAN_REASONS.get(skillScan.reason)})`);
+  }
+  return findings;
+}
+
+export function diagnose({ stats, runs, pulls, drafts = [], causes = new Map(), pipeline = { indexing: null, skillScan: null } }, now) {
+  return [...agentFindings(stats), ...workflowFindings(runs, now, causes), ...pullFindings(pulls, now), ...draftFindings(drafts, now), ...pipelineFindings(pipeline)];
 }
 
 /** Opens, updates or closes the single issue; an unchanged diagnosis writes nothing. */
@@ -163,6 +179,20 @@ export async function readLearningDrafts(client) {
   return drafts;
 }
 
+function validPipeline(p) {
+  const { indexing, skillScan } = p ?? {};
+  const indexingOk = indexing === null || (Number.isSafeInteger(indexing?.failedRuns) && indexing.failedRuns > 0 && INDEX_REASONS.has(indexing.reason)
+    && (indexing.lastCommitSha === null || /^[0-9a-f]{40}$/.test(indexing.lastCommitSha)));
+  const scanOk = skillScan === null || (Number.isSafeInteger(skillScan?.startedAt) && Math.abs(skillScan.startedAt) <= MAX_DATE_MS && SCAN_REASONS.has(skillScan.reason));
+  return indexingOk && scanOk;
+}
+
+export async function readPipelineFailures(client) {
+  const pipeline = await readTool(client, "pipeline_failures", {});
+  if (!validPipeline(pipeline)) throw new HealthError("pipeline_failures returned an unexpected answer");
+  return pipeline;
+}
+
 export async function readAgentStats(client) {
   const stats = await readTool(client, "agent_stats", {});
   if (!Array.isArray(stats) || stats.length === 0 || !stats.every(validStats)) throw new HealthError("agent_stats returned an unexpected answer");
@@ -184,13 +214,14 @@ async function main() {
     await client.connect(new StreamableHTTPClientTransport(new URL(required("DEVFLOW_MCP_URL")), {
       requestInit: { headers: { Authorization: `Bearer ${token}` }, redirect: "error" },
     }), { timeout: TIMEOUT_MS });
-    const [stats, drafts, runs, pulls] = await Promise.all([
+    const [stats, drafts, pipeline, runs, pulls] = await Promise.all([
       readAgentStats(client),
       readLearningDrafts(client),
+      readPipelineFailures(client),
       readRuns(api, now),
       api.list("/pulls?state=open"),
     ]);
-    const findings = diagnose({ stats, runs, pulls, drafts, causes: await failedSteps(api, runs, now) }, now);
+    const findings = diagnose({ stats, runs, pulls, drafts, pipeline, causes: await failedSteps(api, runs, now) }, now);
     const outcome = process.env.DRY_RUN === "true" ? "dry run" : await syncIssue(api, findings);
     const lines = findings.length === 0 ? ["Nenhum limite ultrapassado."] : findings.map((f) => `- ${f}`);
     const summary = [`Famílias: ${stats.length}. Execuções: ${runs.length}. PRs abertos: ${pulls.length}. Issue: ${outcome}.`, "", ...lines, ""].join("\n");

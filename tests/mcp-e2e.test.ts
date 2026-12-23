@@ -268,6 +268,7 @@ describe("/mcp protocol surface", () => {
         "list_skills",
         "get_skill",
         "agent_stats",
+        "pipeline_failures",
       ]),
     );
     expect(tools.every((t) => t.inputSchema !== undefined)).toBe(true);
