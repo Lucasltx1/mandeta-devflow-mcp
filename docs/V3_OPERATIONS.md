@@ -89,10 +89,21 @@ O início de novos runs V3 é controlado por `V3_RUNS_ENABLED` (`src/env.ts`), q
 
 **Limites** (`src/services/runs.ts`): 1 run ativo por projeto e 10 por dia (UTC) no total. `runId` tem até 64 caracteres. `taskId` é o número, em texto, de uma tarefa que existe no projeto.
 
-**Antes de iniciar qualquer run** — um teste, um run com IDs novos ou a repetição de uma chamada que deu `not_found` — confira, nesta ordem:
+**Antes de iniciar qualquer run** — um teste, um run com IDs novos ou a repetição de uma chamada cujo run está em `not_found` ou `queued` — confira, nesta ordem:
 
-- **Travas:** `V3_RUNS_ENABLED` está em `"true"` e o kill switch do projeto está desligado. Se houver trava, espere: quem a mantém decide quando retirá-la (seção 6). Não a retire só para iniciar o run.
-- **Espaço:** a consulta de espaço ("Cota de artefatos cheia", passo 2, na seção 7) mostra `livres` maior que zero. Se mostrar zero, não inicie: o run falharia ao gravar, depois de gerar o texto. Siga aquela seção.
+- **Travas:** `V3_RUNS_ENABLED` está em `"true"`, o kill switch do projeto está desligado e não há parada total em curso: pergunte ao responsável pelo fluxo, porque ela começa antes de a trava ser publicada. Se houver trava ou parada, espere: quem a mantém decide quando retirá-la (seção 6). Não a retire só para iniciar o run.
+- **Espaço:** a consulta de espaço ("Cota de artefatos cheia", passo 2, na seção 7) mostra `pendencias` igual a zero **e** `livres` maior que zero. Sem as duas condições, não inicie: o run pode gerar o texto, gastar orçamento e só então falhar ao gravar. Siga aquela seção.
+
+**Antes de repetir um `start_run`** — porque a resposta se perdeu ou o run está parado — chame `run_status` (item 2, abaixo) e siga pelo resultado. **Risco:** a repetição pode criar ou admitir um run, que gasta orçamento se chegar à geração, ou entregar de novo ao Render um run já admitido, mesmo com uma trava ligada (`startRun` e `admitRun`, em `src/services/runs.ts`).
+
+| `run_status` | O que fazer |
+|---|---|
+| `not_found` ou `queued` | Refaça as duas checagens acima; a consulta sozinha não as substitui. Só com as duas em ordem, repita a chamada **idêntica**, com a mesma credencial |
+| `running` | Não repita: há uma etapa em andamento. Consulte de novo depois |
+| `checkpointed` | Confirme que não há trava nem parada total em curso (seção 6) e só então repita a chamada **idêntica**, com a mesma credencial |
+| `succeeded`, `failed` ou `cancelled` | O run terminou: siga a tabela do item 1 |
+
+Se uma checagem falhar, não repita. Quando o impedimento acabar, consulte `run_status` de novo e volte a esta tabela, **com os mesmos IDs**: IDs novos são só para um teste novo ou para substituir um run que terminou em `failed` ou `cancelled`. Esperar não segura um run já admitido: o cron ainda pode entregá-lo ao Render. Se ele não deve avançar, cancele-o com `cancel_run`. Com `not_found` não há o que cancelar, mas a chamada original ainda pode estar em andamento e criar o run: consulte de novo depois.
 
 1. **Iniciar o run**: chame `start_run` com `runId` e `requestId` **nunca usados**:
 
@@ -113,10 +124,10 @@ O início de novos runs V3 é controlado por `V3_RUNS_ENABLED` (`src/env.ts`), q
 
    | Situação | O que fazer |
    |---|---|
-   | A resposta se perdeu, ou o run está parado | Repita a chamada **idêntica**, com a mesma credencial. Ela continua o mesmo run e o entrega de novo ao Render, se não houver etapa em andamento |
-   | O run terminou em `succeeded` | Não inicie outro: siga para o item 3. Um run novo gera e cobra de novo. Se `output` não estiver na lista, veja se ele foi excluído (log `mcp.artifacts_delete` no Worker, ou a expiração automática, se estiver ligada) antes de decidir por outro run. Só gere os dois IDs de novo para um teste novo, por exemplo ao religar o fluxo |
+   | A resposta se perdeu, ou o run está parado | Não repita ainda: siga "Antes de repetir um `start_run`", acima |
+   | O run terminou em `succeeded` | Não inicie outro: siga para o item 3. Um run novo gera e cobra de novo. Se `output` não estiver na lista, siga "`output` fora da lista", no item 3, antes de decidir por outro run. Só gere os dois IDs de novo para um teste novo, por exemplo ao religar o fluxo |
    | O run terminou em `failed` ou `cancelled` | A chamada idêntica só devolve esse resultado. Corrija a causa e, se ainda precisar do run, gere **os dois** IDs de novo |
-   | `conflict` com `reason: "request_mismatch"` | O `runId` ou o `requestId` já foi usado no mesmo projeto em um pedido diferente: mudou o outro ID, a tarefa, o agente, o runtime, o worker ou a família da credencial. Repita com os dados originais ou gere os dois IDs de novo |
+   | `conflict` com `reason: "request_mismatch"` | O `runId` ou o `requestId` já foi usado no mesmo projeto em um pedido diferente: mudou o outro ID, a tarefa, o agente, o runtime, o worker ou a família da credencial. **Não gere IDs novos ainda**: o run original pode ter concluído, e outro geraria e cobraria de novo. Localize-o no D1 pelo `runId` ou pelo `requestId` (consulta do passo 4 de "Parada total", na seção 6), veja o estado e siga "Antes de repetir um `start_run`", com os dados e a credencial originais. IDs novos só para um pedido que seja mesmo outro, ou para substituir um run que terminou em `failed` ou `cancelled` |
    | Erro `not_configured` | O Worker recusou o pedido antes de consultar ou criar o run. Veja "O run não avança", na seção 7 |
 
 2. **Acompanhar**: chame `run_status` com `version`, `project_slug`, `runId` e `requestId`. O campo `state` pode ser `queued`, `running`, `checkpointed`, `succeeded`, `failed` ou `cancelled`. **O teste só passa com `succeeded`.** O motivo de uma falha não vem na resposta: veja `failureCode` no log `v3.run.finished` (`npx wrangler tail`, ou Logs do Worker no painel da Cloudflare) ou consulte o D1:
@@ -125,7 +136,11 @@ O início de novos runs V3 é controlado por `V3_RUNS_ENABLED` (`src/env.ts`), q
    npx wrangler d1 execute mandeta-devflow-db --remote --command "SELECT run_id, checkpoint, outcome, failure_code, finished_at FROM v3_runs WHERE project_id = 'mandeta-devflow-v3-operation' ORDER BY created_at DESC LIMIT 5"
    ```
 
+   Os logs `v3.run.*` trazem `runId` e ajudam a localizar o run, mas **não substituem a consulta ao D1**, que guarda o estado oficial. Nem todo run criado gera um log, então a falta dele não prova que o run não existe. Decida pelo `run_status` ou pelo D1.
+
 3. **Conferir o artefato**: chame `collect_artifacts` com `version`, `project_slug`, `runId`, `requestId` e, se quiser, `artifactId: "output"`. **O teste só passa se `output` estiver na lista.** A resposta traz só os metadados, sem o conteúdo.
+
+   **`output` fora da lista** em um run `succeeded`: confirme no D1, com a consulta de versões do run ("Cota de artefatos cheia", item 2 do passo 3, na seção 7). Sem linha `ativa` para `output`, ele não está mais disponível. O motivo pode ser uma exclusão ou a expiração automática, se estiver ligada. O log `mcp.artifacts_delete` no Worker é só uma **pista**: ele sai antes da exclusão (`manageArtifacts`, em `src/mcp/server.ts`) e aparece mesmo que ela falhe. Não conclua por ele que o artefato foi excluído.
 
 4. **Conferir o orçamento**: o registro oficial é a tabela `v3_budget_runs` ([ADR-005](adr/ADR-005-authoritative-budget.md)).
 
@@ -163,11 +178,14 @@ Escolha pelo efeito desejado:
 | Objetivo | Ação | Quando vale |
 |---|---|---|
 | Cancelar um run | `cancel_run` com `version`, `project_slug`, `runId` e `requestId` | Na hora, se nenhuma etapa estiver em andamento; senão, quando ela terminar |
-| Impedir novos runs de um projeto | `projects.<slug>.policy.killSwitchEnabled = true` em `V3_ROUTING_CONFIG` | Depois do PR, do CI e do deploy |
-| Impedir novos runs em todos os projetos | `V3_RUNS_ENABLED` com `"false"` | Depois do PR, do CI e do deploy |
+| Impedir novos runs de um projeto | `projects.<slug>.policy.killSwitchEnabled = true` em `V3_ROUTING_CONFIG` | Para as chamadas que começarem depois do PR, do CI e do deploy |
+| Impedir novos runs em todos os projetos | `V3_RUNS_ENABLED` com `"false"` | Para as chamadas que começarem depois do PR, do CI e do deploy |
 | Impedir que o Render inicie novas etapas, em todos os runs | `npx wrangler secret delete V3_ORCHESTRATOR_TOKEN` | Para as chamadas que chegarem depois da remoção |
 
-- **Kill switch:** `route_agent` responde `status: "blocked"` com `reason: "kill_switch_enabled"`, e `start_run` responde `conflict` com o mesmo `reason`. Os runs já admitidos continuam ([ADR-004](adr/ADR-004-kill-switch.md)).
+- **Kill switch:** `route_agent` responde `status: "blocked"` com `reason: "kill_switch_enabled"`, e `start_run` recusa a **criação** de um run com `conflict` e o mesmo `reason`, se `V3_RUNS_ENABLED` permitir runs. Repetir a chamada de um run que já existe não segue essa regra: sem admissão, ele pode terminar em `failed`; já admitido, continua ([ADR-004](adr/ADR-004-kill-switch.md)).
+- **A trava sozinha não confirma uma parada.** Isso vale para o kill switch e para `V3_RUNS_ENABLED`:
+  - **Risco:** uma chamada de `start_run` que já estava em andamento quando a trava entrou em vigor ainda pode criar e admitir um run. Repetir a chamada de um run já admitido pode provocar nova tentativa de entrega ao Render, e o cron também pode tentar (`startRun`, em `src/services/runs.ts`; `sweepRuns`, em `src/services/run-delivery.ts`).
+  - **O que fazer:** com a trava ligada, não repita nenhum `start_run`. Para parar um run conhecido, use `cancel_run` e confira o resultado em `run_status`. Para confirmar que nada mais vai executar, siga "Parada total", abaixo, até o fim.
 - **Etapa em andamento:** nenhuma dessas ações a interrompe. Remover o token também não barra uma chamada do Render que o Worker já autenticou: ela ainda pode **iniciar** uma etapa logo depois. Uma geração já iniciada termina e é cobrada. Se uma gravação já tiver começado quando você cancelar, o run ainda pode terminar em `succeeded`.
 
 ### Parada total
@@ -184,7 +202,7 @@ Escolha pelo efeito desejado:
 3. **Impeça novos runs.** Publique `V3_RUNS_ENABLED` com `"false"` e espere o deploy terminar. Até lá, `start_run` continua admitindo runs.
 4. **Comprove que as chamadas antigas não podem mais criar runs.** Um `start_run` recebido antes do fim do deploy segue as regras antigas e ainda pode criar um run depois dele. Para cada chamada feita antes disso, em todos os clientes:
    - **respondeu com o estado do run ou com um erro da própria ferramenta**: não cria mais nada;
-   - **ficou sem resposta, deu timeout, foi cancelada no cliente ou voltou com erro de rede ou de proxy**: isso **não** prova nada: ela ainda pode estar em andamento. Os Logs do Worker também não provam: eles não mostram a ferramenta nem o `runId`. A única prova aceita aqui é já existir em `v3_runs` um run do mesmo projeto com o `runId` ou o `requestId` dela. Os dois são únicos por projeto, então a chamada antiga não consegue mais criar um run, mesmo que ainda esteja em andamento e mesmo que esse run já esteja cancelado:
+   - **ficou sem resposta, deu timeout, foi cancelada no cliente ou voltou com erro de rede ou de proxy**: isso **não** prova nada: ela ainda pode estar em andamento. Os Logs do Worker também não provam: os `v3.run.*` trazem `runId`, mas um run pode ser criado sem gerar nenhum deles, e a falta do log não mostra que a chamada terminou. A única prova aceita aqui é já existir em `v3_runs` um run do mesmo projeto com o `runId` ou o `requestId` dela. Os dois são únicos por projeto, então a chamada antiga não consegue mais criar um run, mesmo que ainda esteja em andamento e mesmo que esse run já esteja cancelado:
 
      ```bash
      npx wrangler d1 execute mandeta-devflow-db --remote --command "SELECT project_id, run_id, request_id, outcome, finished_at FROM v3_runs WHERE project_id = '<projeto>' AND (run_id = '<run>' OR request_id = '<request>')"
@@ -218,7 +236,7 @@ O cron continua funcionando sem o token e pode encerrar runs vencidos, mas não 
 
 Um run em `queued` por alguns minutos pode ser só o Render acordando. Antes de esperar, descubra em que ponto a comunicação falhou.
 
-**0. O `start_run` respondeu com erro `not_configured`?** Então a configuração do Worker está ausente ou inválida. Essa chamada não criou run, não reenviou um run existente e **não gerou** `v3.run.delivery_failed`: não procure esse log. Confira, no Worker, `ORCHESTRATOR_URL`, `ORCHESTRATOR_AUTH_TOKEN` (formato e se não repete outro token) e `V3_ROUTING_CONFIG` (seções 1 e 2). Só repita o `start_run` depois de corrigir. Se o erro for só no `V3_ROUTING_CONFIG`, o cron ainda pode reenviar runs já admitidos; com `ORCHESTRATOR_URL` ou `ORCHESTRATOR_AUTH_TOKEN` errados, nem ele consegue.
+**0. O `start_run` respondeu com erro `not_configured`?** Então a configuração do Worker está ausente ou inválida. Essa chamada não criou run, não reenviou um run existente e **não gerou** `v3.run.delivery_failed`: não procure esse log. Confira, no Worker, `ORCHESTRATOR_URL`, `ORCHESTRATOR_AUTH_TOKEN` (formato e se não repete outro token) e `V3_ROUTING_CONFIG` (seções 1 e 2). Corrija primeiro e só então siga "Depois de corrigir", abaixo, antes de repetir o `start_run`. Se o erro for só no `V3_ROUTING_CONFIG`, o cron ainda pode reenviar runs já admitidos; com `ORCHESTRATOR_URL` ou `ORCHESTRATOR_AUTH_TOKEN` errados, nem ele consegue.
 
 **1. O Worker entregou o run ao Render?** Veja o log do Worker (`src/services/run-delivery.ts`). `v3.run.delivered` significa que o Render **aceitou** o run, não que ele vai avançar: siga para a pergunta 2. Com `v3.run.delivery_failed`:
 
@@ -226,7 +244,7 @@ Um run em `queued` por alguns minutos pode ser só o Render acordando. Antes de 
 |---|---|---|---|
 | `not_configured` | vazio | O cron tentou reenviar um run existente, mas, no Worker, falta `ORCHESTRATOR_URL` ou `ORCHESTRATOR_AUTH_TOKEN`, o valor é inválido ou o token repete outro | Corrija no Worker (seção 2) |
 | `timeout` ou `unreachable` | vazio | Render acordando ou fora do ar | Abra `/health`. Sem `200`, veja o deploy e os logs no Render e a seção "Supabase pausado" |
-| `invalid_response` | `202` | Quem respondeu não foi a versão esperada do serviço, ou foi uma página do Render durante a partida | Abra `/health` e repita. Se persistir, confira `ORCHESTRATOR_URL` e se o último deploy do Render terminou |
+| `invalid_response` | `202` | Quem respondeu não foi a versão esperada do serviço, ou foi uma página do Render durante a partida | Abra `/health` e siga "Depois de corrigir", abaixo. Se persistir, confira `ORCHESTRATOR_URL` e se o último deploy do Render terminou |
 | `http_status` | `401` | `ORCHESTRATOR_AUTH_TOKEN` diferente nos dois lados | Grave o mesmo valor no Worker e no Render |
 | `http_status` | `503` | Três causas com o mesmo status: Render indisponível, runs desligados ou limite de 10 entregas simultâneas | Veja a lista abaixo |
 | `http_status` | outro | Endereço errado ou versões diferentes do Worker e do Render | Confira `ORCHESTRATOR_URL` e o último deploy dos dois |
@@ -235,13 +253,13 @@ O log do Worker não diz qual das três causas gerou o `503`. Verifique nesta or
 
 1. `/health` não responde `200`: o Render está indisponível ou acordando.
 2. `/health` responde `200` e o log do Render tem `V3 runs are off` desde a última partida: faltam `V3_WORKER_URL` ou `V3_ORCHESTRATOR_TOKEN` no Render.
-3. `/health` responde `200` e essa mensagem não aparece: o Render estava acordando na hora ou no limite de entregas. Repita o `start_run` idêntico.
+3. `/health` responde `200` e essa mensagem não aparece: o Render estava acordando na hora ou no limite de entregas. Siga "Depois de corrigir", abaixo.
 
 **2. O Render conseguiu chamar o Worker de volta?** Veja o log do Render:
 
 | Mensagem no Render | Causa provável | Ação |
 |---|---|---|
-| `Worker refused ... HTTP 401` | `V3_ORCHESTRATOR_TOKEN` diferente nos dois lados | Grave o mesmo valor no Worker e no Render |
+| `Worker refused ... HTTP 401` | O Worker recusou a credencial naquele horário: em geral, `V3_ORCHESTRATOR_TOKEN` diferente nos dois lados | **Antes de gravar o token no Worker**, veja o horário do log e pergunte ao responsável pelo fluxo se há uma pausa ou parada total. O `401` pode ser anterior a uma parada, que remove esse token de propósito: regravá-lo reabre as chamadas do Render ao Worker, e runs ainda ativos podem voltar a avançar, mesmo com as travas ligadas. Se houver, não o grave e siga "Religar", na seção 6. Só com a confirmação explícita de que não há, grave o mesmo valor no Worker e no Render |
 | `Worker refused ...` com outro status | Versões diferentes do Worker e do Render, ou `V3_WORKER_URL` errada | Confira a variável e o último deploy dos dois |
 | `Delivery of run ... ended: not_active` com o run ainda ativo no `run_status` | O Render recebeu `404` ao chamar o Worker. Pode ser `V3_WORKER_URL` com outro endereço, ou o run ainda não estava admitido naquele horário | Compare o projeto, o run e o horário do log com `v3.run.admitted` no Worker e confira a variável |
 | `Worker did not answer ... HTTP 500` | `V3_ORCHESTRATOR_TOKEN` ausente, inválido ou repetido no Worker, ou outro erro no Worker | Procure `v3.orchestrator_auth_not_configured` no log do Worker: `reason` diz o que corrigir. **Antes de gravar o token no Worker**, pergunte ao responsável pelo fluxo se há uma pausa, porque a parada total o remove de propósito. Se houver, não o grave e siga "Religar", na seção 6. Se o log não aparecer, procure o erro no mesmo horário |
@@ -250,9 +268,8 @@ O log do Worker não diz qual das três causas gerou o `503`. Verifique nesta or
 
 **Depois de corrigir**, veja o `run_status`. Siga pela resposta:
 
-- **`succeeded`**: o run original já concluiu. **Não inicie outro**, porque ele geraria e cobraria de novo. Confira o `output` com `collect_artifacts`; se ele não estiver na lista, veja se ele foi excluído (log `mcp.artifacts_delete` no Worker, ou a expiração automática, se estiver ligada) antes de decidir por outro run.
-- **ainda ativo**: repita o `start_run` idêntico, com os mesmos IDs.
-- **`not_found`**: confira as condições da seção 5 e repita o `start_run` idêntico, com os mesmos IDs.
+- **`succeeded`**: o run original já concluiu. **Não inicie outro**, porque ele geraria e cobraria de novo. Confira o `output` com `collect_artifacts`; se ele não estiver na lista, siga "`output` fora da lista" (seção 5, item 3) antes de decidir por outro run.
+- **`not_found`, `queued`, `running` ou `checkpointed`**: siga "Antes de repetir um `start_run`", na seção 5. Em `not_found` e `queued`, isso inclui refazer as checagens de travas e de espaço.
 - **`failed` ou `cancelled`**: só inicie outro, com os dois IDs novos, se o resultado ainda for necessário e as condições da seção 5 permitirem.
 
 O problema só está resolvido quando o run original, ou o que o substituiu, termina em `succeeded`.
@@ -275,9 +292,14 @@ Esses prazos dizem quando o run **pode** ser encerrado, não quando será.
 
 ### Orçamento esgotado
 
-- **Sintoma** (`src/services/runs.ts`): `start_run` responde `conflict` com `reason: "no_route"`, ou o run termina em `failed` com `failure_code` igual a `budget_exceeded`. `no_route` também ocorre com agente desativado, sem estimativa ou com o provedor temporariamente bloqueado por falhas. Confira o saldo com a consulta da seção 5.
+- **Sintoma** (`src/services/runs.ts`): `start_run` responde `conflict` com `reason: "no_route"`, ou o run termina em `failed` com `failure_code` igual a `budget_exceeded`. `no_route` sozinho não prova falta de saldo: também ocorre com agente desativado, com estimativa ausente ou acima dos limites por run da política, ou com o provedor temporariamente bloqueado por falhas.
 - **Atenção**: `route_agent` compara o saldo com `estimates`, não com a reserva do run (52.160 tokens e 1.276 milionésimos de dólar). Ele pode responder `selected` e o run ainda falhar.
-- **Ação**: aumente `projects.<slug>.remainingBudget` em `V3_ROUTING_CONFIG`, por PR. O valor é o limite total acumulado e não se renova. Depois do deploy, confira as condições de "Antes de iniciar qualquer run" (seção 5) e só então inicie outro run, com `runId` e `requestId` novos. Aumentar o limite não retira nenhuma trava.
+- **Antes de aumentar, confirme a falta de saldo** com a consulta do total comprometido (seção 5, item 4). Ela traz o projeto `mandeta-devflow-v3-operation`: **troque pelo projeto do incidente** e compare com o `remainingBudget` desse mesmo projeto. **Risco:** aumentar sem confirmar não corrige as outras causas e ainda autoriza mais gasto. Confira nas **duas** medidas, tokens e custo:
+  - **`budget_exceeded`**: falta saldo se ele for menor que a reserva do run em qualquer uma delas.
+  - **`no_route`**: primeiro, veja se a estimativa do agente em `estimates` cabe nos limites por run da política (`maxTokensPerRun` e `maxCostUsdMicrosPerRun`). Se não couber, aumentar o saldo não resolve: corrija a estimativa ou a política. Se couber, falta saldo se ele for menor que a estimativa em qualquer uma delas, ou se o saldo de tokens for zero (`src/services/agent-router.ts`). Para o run ser admitido, o saldo também precisa cobrir a reserva.
+  - **Se não falta saldo**, não aumente: em `no_route`, procure as outras causas; em `budget_exceeded`, o saldo pode ter voltado depois da falha.
+  - **Se falta**, veja se há reserva sem fechar (`outcome` vazio): ela pode devolver parte do saldo ao fechar ou vencer. Se `expires_at` estiver vencendo agora, repita a consulta alguns segundos depois, antes de decidir.
+- **Ação, só com a falta de saldo confirmada**: aumente `projects.<slug>.remainingBudget` em `V3_ROUTING_CONFIG`, por PR. O valor é o limite total acumulado e não se renova. Depois do deploy, confira as condições de "Antes de iniciar qualquer run" (seção 5) e só então inicie outro run, com `runId` e `requestId` novos. Aumentar o limite não retira nenhuma trava.
 
 ### Cota de artefatos cheia
 
@@ -339,7 +361,7 @@ O cron faz o mesmo de hora em hora, em lotes. Não altere essas linhas direto no
    |---|---|
    | `pendencias` maior que zero | Não teste ainda: volte ao passo 1 desta seção. Se for `incerta recente`, espere completar 1 hora e use `reconcile` |
    | `livres` zero, sem pendências | **Não teste**: o run geraria o texto, cobraria e só então falharia ao gravar. Artefatos ativos ocupam toda a cota. Siga para "Sem espaço", abaixo |
-   | `livres` maior que zero, sem pendências | Se `V3_RUNS_ENABLED` ou o kill switch do projeto estiver bloqueando runs, **deixe o teste para quando a trava for retirada**: não a retire só para testar. Sem trava, inicie logo em seguida um run com `runId` e `requestId` novos (seção 5). O run que falhou não continua. Cada teste gasta orçamento e conta no limite de 10 runs por dia |
+   | `livres` maior que zero, sem pendências | Se `V3_RUNS_ENABLED` ou o kill switch do projeto estiver bloqueando runs, **deixe o teste para quando a trava for retirada**: não a retire só para testar. Sem trava, siga conforme o motivo que trouxe você aqui. **Repetição de um `start_run` em `not_found` ou `queued`:** volte a "Antes de repetir um `start_run`" (seção 5), com os mesmos IDs. **Run que terminou em `failed` por cota, ou teste novo:** inicie logo em seguida um run com `runId` e `requestId` novos (seção 5), porque o run que falhou não continua. Cada teste gasta orçamento e conta no limite de 10 runs por dia |
 
 3. Se o teste terminar em `succeeded`, **pare aqui: não exclua nada**.
 4. Se ele falhar por cota, volte ao item 1 e refaça o teste **uma vez**, só se a consulta permitir. Se falhar de novo, pare de testar, porque cada tentativa é cobrada, e siga para "Sem espaço".
