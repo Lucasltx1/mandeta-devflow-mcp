@@ -3,6 +3,8 @@ name: CI
 
 on:
   pull_request:
+    # ready_for_review: a green run is what triggers the merge of an approved PR (auto-merge-reviewed.yml).
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_call:
 
 permissions:

@@ -3,13 +3,15 @@
  *
  * 1. Verifies `X-Hub-Signature-256` (HMAC-SHA256 of the raw body with GITHUB_WEBHOOK_SECRET) in
  *    constant time via WebCrypto; missing/invalid signature → 401, before any parsing.
- * 2. `ping` → 200. Events other than `push` → 202 ignored.
+ * 2. `ping` → 200. Events other than `push` and `workflow_run` → 202 ignored.
  * 3. `push` to the configured repository's default branch: collapses added/modified/removed files
  *    across commits (last action per path wins), records a `sync_runs` row (trigger=webhook) and
  *    publishes IndexJobMessage batches to INDEX_QUEUE.
+ * 4. `workflow_run` of a production deploy: a failure creates a correction task, a success ends it.
  */
 import { ConfigError, requireSecret, requireVar } from "../env";
 import { logger } from "../logger";
+import { recordDeployFailure, recordDeploySuccess } from "../services/deploy-failures";
 import { activateSkillsFromPush, type SkillFileReader } from "../services/skills";
 import { indexableFileRequests, validateRepoPath } from "./client";
 import { GitHubInputError, type IndexJobMessage } from "./types";
@@ -70,6 +72,44 @@ function hexToBytes(hex: string): Uint8Array {
   const bytes = new Uint8Array(hex.length / 2);
   for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
   return bytes;
+}
+
+const DEPLOY_WORKFLOWS: ReadonlySet<unknown> = new Set([".github/workflows/deploy.yml", ".github/workflows/recover-deploy.yml"]);
+/** What starts a deploy. A fork's pull_request run could copy the workflow path and the branch name. */
+const DEPLOY_EVENTS: ReadonlySet<unknown> = new Set(["push", "repository_dispatch", "workflow_dispatch"]);
+const DEPLOY_FAILURES: ReadonlySet<unknown> = new Set(["failure", "timed_out", "startup_failure"]);
+
+interface WorkflowRunPayload {
+  readonly action?: unknown;
+  readonly repository?: { readonly full_name?: unknown } | null;
+  readonly workflow_run?: {
+    readonly id?: unknown;
+    readonly path?: unknown;
+    readonly event?: unknown;
+    readonly head_branch?: unknown;
+    readonly head_sha?: unknown;
+    readonly conclusion?: unknown;
+    readonly head_commit?: { readonly message?: unknown } | null;
+  } | null;
+}
+
+async function handleWorkflowRun(env: WebhookEnv, payload: WorkflowRunPayload): Promise<Response> {
+  const repo = `${requireVar(env, "GITHUB_REPO_OWNER")}/${requireVar(env, "GITHUB_REPO_NAME")}`;
+  const fullName = payload.repository?.full_name;
+  if (typeof fullName !== "string" || fullName.toLowerCase() !== repo.toLowerCase()) return json(202, { ignored: "repository_mismatch" });
+  const run = payload.workflow_run;
+  if (payload.action !== "completed" || !run || !DEPLOY_WORKFLOWS.has(run.path) || !DEPLOY_EVENTS.has(run.event) ||
+      run.head_branch !== requireVar(env, "GITHUB_DEFAULT_BRANCH")) {
+    return json(202, { ignored: "not_a_production_deploy" });
+  }
+  const failed = DEPLOY_FAILURES.has(run.conclusion);
+  if (!failed && run.conclusion !== "success") return json(202, { ignored: "no_deploy_result" });
+  if (typeof run.id !== "number" || !Number.isSafeInteger(run.id) || run.id <= 0 || typeof run.head_sha !== "string" || !/^[0-9a-f]{40}$/i.test(run.head_sha)) {
+    return json(400, null, "invalid_payload");
+  }
+  const message = run.head_commit?.message;
+  const deploy = { id: run.id, headSha: run.head_sha.toLowerCase(), commitMessage: typeof message === "string" ? message : "" };
+  return json(202, failed ? await recordDeployFailure(env, deploy) : await recordDeploySuccess(env, deploy));
 }
 
 /** Constant-time check of `sha256=<hex>` against HMAC-SHA256(secret, body). */
@@ -317,7 +357,7 @@ export async function handleGithubWebhook(
 
     const event = request.headers.get("X-GitHub-Event");
     if (event === "ping") return json(200, { pong: true });
-    if (event !== "push") return json(202, { ignored: `event:${event ?? "unknown"}` });
+    if (event !== "push" && event !== "workflow_run") return json(202, { ignored: `event:${event ?? "unknown"}` });
 
     let payload: PushPayload;
     try {
@@ -326,6 +366,7 @@ export async function handleGithubWebhook(
       return json(400, null, "invalid_json");
     }
     if (typeof payload !== "object" || payload === null) return json(400, null, "invalid_payload");
+    if (event === "workflow_run") return await handleWorkflowRun(env, payload as WorkflowRunPayload);
     return await handlePush(env, payload, skillFiles, defer, reconcile);
   } catch (error) {
     if (error instanceof ConfigError) {
