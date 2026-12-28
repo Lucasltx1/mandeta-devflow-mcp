@@ -8,7 +8,8 @@
  * simply skipped by the gateway. Values never appear in errors or logs.
  *
  * Optional vars (strings, defaults in code):
- *   SUPER_AI_DAILY_TOKEN_LIMIT  per-agent daily token budget (0..100000000, default 200000)
+ *   SUPER_AI_DAILY_TOKEN_LIMIT  per-agent daily token budget (0..100000000, default 60000),
+ *                               copied to agent_budgets on first use: later changes need an UPDATE there
  *   SUPER_AI_REVIEW_MAX_ROUNDS  cross-review rounds before escalation (1..3, default 3)
  * Optional secrets:
  *   GROQ_API_KEY, OPENROUTER_API_KEY
@@ -16,7 +17,12 @@
 import { ConfigError, MIN_SECRET_LENGTH } from "../env";
 import { MAX_DAILY_TOKEN_LIMIT, MAX_REVIEW_ROUNDS } from "./models";
 
-export const DEFAULT_DAILY_TOKEN_LIMIT = 200_000;
+/**
+ * Workers Free gives the whole account 10,000 Neurons a day, shared with indexing and search. On
+ * 2026-12-23 it ran out. At the list prices of that date, Hermes and argus at 60,000 tokens each use
+ * about 5,200 (estimate: 12% output for Hermes, 20% for argus).
+ */
+export const DEFAULT_DAILY_TOKEN_LIMIT = 60_000;
 const MAX_SECRET_LENGTH = 4096;
 const DIGITS_RE = /^\d{1,12}$/;
 // Printable ASCII only: provider keys never contain spaces or control characters.

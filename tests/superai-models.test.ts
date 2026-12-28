@@ -238,8 +238,32 @@ describe("D1 tables (migration 0014)", () => {
   });
 });
 
+describe("daily token limit (migration 0033)", () => {
+  it("lowers only the super-ai agents still on the old default", async () => {
+    const migration = env.TEST_MIGRATIONS?.find((candidate) => candidate.name.startsWith("0033_"));
+    if (migration === undefined) throw new Error("migration 0033 missing");
+    const migrate = () => env.DB.batch(migration.queries.map((query) => env.DB.prepare(query.replaceAll("agent_budgets", "budgets_copy"))));
+    const limits = async () =>
+      (await env.DB.prepare("SELECT agent_id, daily_token_limit AS n, tokens_used_today AS used FROM budgets_copy ORDER BY agent_id").all()).results;
+    await env.DB.prepare("CREATE TABLE budgets_copy (agent_id TEXT PRIMARY KEY, daily_token_limit INTEGER, tokens_used_today INTEGER)").run();
+    await env.DB.prepare("INSERT INTO budgets_copy VALUES ('hermes', 200000, 10102), ('argus', 200000, 0), ('codex', 200000, 7)").run();
+
+    await migrate();
+    expect(await limits()).toEqual([
+      { agent_id: "argus", n: DEFAULT_DAILY_TOKEN_LIMIT, used: 0 },
+      { agent_id: "codex", n: 200_000, used: 7 },
+      { agent_id: "hermes", n: DEFAULT_DAILY_TOKEN_LIMIT, used: 10_102 },
+    ]);
+
+    await env.DB.prepare("UPDATE budgets_copy SET daily_token_limit = 90000 WHERE agent_id = 'hermes'").run();
+    await migrate();
+    expect(await limits()).toContainEqual({ agent_id: "hermes", n: 90_000, used: 10_102 });
+  });
+});
+
 describe("super-ai config", () => {
   it("uses defaults with an empty environment", () => {
+    expect(DEFAULT_DAILY_TOKEN_LIMIT).toBe(60_000);
     expect(loadSuperAiConfig({})).toEqual({
       dailyTokenLimit: DEFAULT_DAILY_TOKEN_LIMIT,
       reviewMaxRounds: 3,
