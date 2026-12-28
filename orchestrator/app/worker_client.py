@@ -21,8 +21,9 @@ logger = logging.getLogger(__name__)
 WORKER_URL_ENV = "V3_WORKER_URL"
 WORKER_TOKEN_ENV = "V3_ORCHESTRATOR_TOKEN"
 CHECKPOINT_TIMEOUT_SECONDS = 15
-# Longer than the 60 s the Worker gives the model.
-RESUME_TIMEOUT_SECONDS = 90
+# Longer than the 100 s the Worker gives the model (MODEL_TIMEOUT_MS in src/services/run-steps.ts),
+# shorter than the 120 s it holds the step.
+RESUME_TIMEOUT_SECONDS = 115
 RETRY_DELAYS_SECONDS = (2, 8)
 
 ErrorCode = Literal["worker_unavailable", "worker_rejected", "worker_invalid_response"]

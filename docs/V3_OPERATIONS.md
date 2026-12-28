@@ -136,6 +136,8 @@ Se uma checagem falhar, não repita. Quando o impedimento acabar, consulte `run_
    npx wrangler d1 execute mandeta-devflow-db --remote --command "SELECT run_id, checkpoint, outcome, failure_code, finished_at FROM v3_runs WHERE project_id = 'mandeta-devflow-v3-operation' ORDER BY created_at DESC LIMIT 5"
    ```
 
+   Com `failure_code` igual a `generation_failed`, o motivo de cada tentativa está no log `model_gateway.provider_failed` do Worker, cujo `requestId` é `<runId>:generation-1` ou `<runId>:generation-2`. Em `reason`, `timed out` quer dizer que o modelo passou de 100 segundos (`MODEL_TIMEOUT_MS`, em `src/services/run-steps.ts`), e `call failed`, que o Workers AI recusou ou interrompeu a chamada, por exemplo sem cota. Uma resposta vazia do modelo não gera esse log. Não repita com IDs novos sem saber o motivo: cada tentativa que falha é cobrada pelo valor máximo.
+
    Os logs `v3.run.*` trazem `runId` e ajudam a localizar o run, mas **não substituem a consulta ao D1**, que guarda o estado oficial. Nem todo run criado gera um log, então a falta dele não prova que o run não existe. Decida pelo `run_status` ou pelo D1.
 
 3. **Conferir o artefato**: chame `collect_artifacts` com `version`, `project_slug`, `runId`, `requestId` e, se quiser, `artifactId: "output"`. **O teste só passa se `output` estiver na lista.** A resposta traz só os metadados, sem o conteúdo.

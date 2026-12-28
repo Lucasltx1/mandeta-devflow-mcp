@@ -92,8 +92,8 @@ Se a chamada ao modelo falhar ou o Worker cair no meio, o custo máximo continua
 | Cliente → Worker | `/mcp`: `start`, `status`, `cancel` | Operador ou agente com concessão no projeto. A credencial somente leitura não acessa. | O do cliente | O cliente repete com o mesmo `requestId` |
 | Worker → orchestrator | `POST /v3/runs/start` | `ORCHESTRATOR_AUTH_TOKEN`, igual nos dois lados | 25 s no `start`; 90 s no cron | Repetir o `start` ou o cron de 30 min, até o prazo do run |
 | Orchestrator → Worker | `POST /v3/orchestrator/checkpoint` | `V3_ORCHESTRATOR_TOKEN`, diferente de todas as outras | 15 s | 3 tentativas, com espera de 2 s e 8 s |
-| Orchestrator → Worker | `POST /v3/orchestrator/resume` | `V3_ORCHESTRATOR_TOKEN` | 90 s | 3 tentativas, com espera de 2 s e 8 s; se o estado for `running` ou a etapa não avançar, espera 15 s e tenta de novo, até 12 vezes por entrega |
-| Worker → Workers AI | binding `AI`, pelo Model Gateway | Binding | 60 s, passado em `timeoutMs` (o padrão é 30 s) | Até 2 gerações por run, cada uma em um `resume` |
+| Orchestrator → Worker | `POST /v3/orchestrator/resume` | `V3_ORCHESTRATOR_TOKEN` | 115 s: mais que a geração, menos que a posse da etapa | 3 tentativas, com espera de 2 s e 8 s; se o estado for `running` ou a etapa não avançar, espera 15 s e tenta de novo, até 12 vezes por entrega |
+| Worker → Workers AI | binding `AI`, pelo Model Gateway | Binding | 100 s, passado em `timeoutMs` (o padrão é 30 s). Eram 60 s, e o run `teste-20261228-1`, com o prompt quase no limite, falhou nas duas tentativas | Até 2 gerações por run, cada uma em um `resume` |
 | Worker → R2 | binding `V3_ARTIFACTS` | Binding | Prazo da etapa (120 s) | Até 3 gravações por run, cada uma em um `resume` |
 
 Regras comuns:
