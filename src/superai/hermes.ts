@@ -34,6 +34,8 @@ import { NEAR_DUPLICATE_SCORE, closest, embedOrNull } from "./similarity";
 
 export const DEFAULT_LEARNER = "hermes";
 export const NOOP_SUMMARY = "noop: no new material";
+/** Recorded when the model's reply was off-schema, so it is not mistaken for a valid "nothing to learn". */
+export const UNUSABLE_REPLY_SUMMARY = "unusable reply: not the expected JSON with a learnings list";
 /** Cosine score at or above which a learning repeats an existing memory. */
 export const DUPLICATE_SCORE = 0.9;
 export const MAX_LEARNINGS_PER_CYCLE = 5;
@@ -461,9 +463,11 @@ export async function runIdleLearning(deps: IdleLearningDeps, input: IdleLearnin
 
     const skillOutcome =
       skillReviewLoop !== null ? `loop ${skillReviewLoop}` : skill === null ? "none" : `refused (${typeof skill === "string" ? skill : "no new learning or already under review"})`;
-    const summary = `held for review ${held.length}, duplicates ${duplicates}, rejected ${rejected}, skill ${skillOutcome}`;
+    const summary = parsed.usable
+      ? `held for review ${held.length}, duplicates ${duplicates}, rejected ${rejected}, skill ${skillOutcome}`
+      : UNUSABLE_REPLY_SUMMARY;
     await finishCycle(db, cycleId, { finishedAt: now(), provider, tokensUsed, summary });
-    log.info("superai.idle_learning.done", { cycleId, agent, held: held.length, duplicates, rejected, skillHeld: skillReviewLoop !== null });
+    log.info("superai.idle_learning.done", { cycleId, agent, usableReply: parsed.usable, held: held.length, duplicates, rejected, skillHeld: skillReviewLoop !== null });
     return {
       cycleId,
       mode: "idle_learning",
