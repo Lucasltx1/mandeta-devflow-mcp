@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import type { ChatRequest, Completer } from "../src/superai/hermes";
 import { buildPrompt, parseMaterial, parseReply } from "../src/superai/hermes";
 import { holdForReview, listPendingReviews, withdrawDraft } from "../src/superai/learning-drafts";
-import { LEARNING_RULES, TEAM_CONTEXT, isGenericTitle } from "../src/superai/quality";
+import { DRAFT_RULES, LEARNING_RULES, TEAM_CONTEXT, isGenericTitle } from "../src/superai/quality";
 import { buildReviewPrompt } from "../src/superai/reviewer";
 import { buildRevisionPrompt, parseRevision, reviseDrafts, WITHDRAW } from "../src/superai/revision";
 import { buildSummaryPrompt } from "../src/superai/scout";
@@ -63,6 +63,8 @@ describe("prompts share the team context and the bar", () => {
     expect(text).toContain(TEAM_CONTEXT);
     expect(text).toContain(LEARNING_RULES);
     expect(text).toContain('{"learnings":[],"skill":null}');
+    expect(text).toContain(DRAFT_RULES);
+    expect(text).toContain("a skill is only for a procedure that prevents a repeated failure");
     expect(TEAM_CONTEXT).toContain("@cf/baai/bge-m3");
   });
 
@@ -83,6 +85,8 @@ describe("prompts share the team context and the bar", () => {
     const text = system(buildReviewPrompt(pending!, "data-c"));
     expect(text).toContain(LEARNING_RULES);
     expect(text).toContain("never ask to remove them");
+    // How the author writes a draft, not a stricter bar for approving one.
+    expect(text).not.toContain(DRAFT_RULES);
   });
 
   it("the revision prompt offers withdrawal", async () => {
@@ -98,6 +102,11 @@ describe("prompts share the team context and the bar", () => {
     );
     expect(text).toContain(LEARNING_RULES);
     expect(text).toContain('{"withdraw":true}');
+    expect(text).toContain(DRAFT_RULES);
+  });
+
+  it("a draft states its source, condition, effect and action", () => {
+    for (const part of ["the source", "when it applies", "the effect on DevFlow", "the action"]) expect(DRAFT_RULES).toContain(part);
   });
 });
 

@@ -370,6 +370,30 @@ describe("buildPrompt", () => {
     expect(prompt).toContain("expires after 900 seconds without a heartbeat");
   });
 
+  it("tells the agent to check what was applied before repeating a write", () => {
+    const prompt = buildPrompt(config, {});
+    expect(prompt).toContain("may still have been applied");
+    expect(prompt).toContain('project_status with {"project_slug": "cloud-agents-nemotron-pilot"}');
+    expect(prompt).toContain("Repeat only the step that is missing");
+    expect(prompt).toContain('"expected_head_sha" set to the commitSha');
+    expect(prompt).toContain('"checkpoint": {"step": "<what is done>", "next_steps": "<the exact next action>"}');
+  });
+
+  it("names the only final statuses and what each report says", () => {
+    const prompt = buildPrompt(config, {});
+    expect(prompt).toContain("PARTIAL does not exist");
+    expect(prompt).toContain("each acceptance criterion and how the change meets it");
+    expect(prompt).toContain("the tool you called, the exact error, what is already done and what would unblock it");
+    expect(prompt).toContain("do not look for another way around it");
+  });
+
+  it("mentions only tools the agent may call", () => {
+    const prompt = buildPrompt(config, {});
+    for (const tool of ["query_memory", "acquire_file_lock", "handoff_task", "review_task", "save_memory"]) {
+      expect(prompt).not.toContain(tool);
+    }
+  });
+
   it("adds the task number when given", () => {
     expect(buildPrompt(config, { task: 5 })).toContain('"agent": "hermes", "task": 5}');
   });
