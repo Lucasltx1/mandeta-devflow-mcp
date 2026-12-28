@@ -35,6 +35,12 @@ export const LEARNING_RULES = [
   "Never invent details the source does not state (dates, features, effects).",
 ].join("\n");
 
+/** What the author puts in each learning, so a reviewer can decide in one round. Not part of argus' bar. */
+export const DRAFT_RULES = [
+  "In the content of each learning state: the source (the PR, file, version or release the material names); when it applies;",
+  "the effect on DevFlow; and the action, with the check that shows it worked. Leave a learning out if the material does not support all of these.",
+].join("\n");
+
 /** The bar a skill must clear, as prompt lines (skill-needs.ts, reviewer.ts, revision.ts). */
 export const SKILL_RULES = [
   "A skill is a procedure an agent can follow step by step to avoid a mistake this team keeps making.",
