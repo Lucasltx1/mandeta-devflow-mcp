@@ -141,7 +141,7 @@ export function agentLoad(tasks: readonly Task[], profiles: readonly AgentProfil
   return load;
 }
 
-function routingAvailable(profile: AgentProfile): boolean {
+export function routingAvailable(profile: AgentProfile): boolean {
   return profile.routingEnabled && profile.quotaStatus === "available";
 }
 

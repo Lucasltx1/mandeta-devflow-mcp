@@ -210,9 +210,9 @@ No repositório alvo, em **Settings → Webhooks → Add webhook**:
 - **Payload URL**: `https://<seu-worker>.workers.dev/webhooks/github`
 - **Content type**: `application/json`
 - **Secret**: o mesmo valor de `GITHUB_WEBHOOK_SECRET`
-- **Events**: `Just the push event`
+- **Events**: `Let me select individual events` → `Pushes` e `Workflow runs`
 
-Cada `push` na branch padrão valida `X-Hub-Signature-256` e enfileira na `INDEX_QUEUE` apenas os arquivos adicionados, modificados ou removidos.
+Cada `push` na branch padrão valida `X-Hub-Signature-256` e enfileira na `INDEX_QUEUE` apenas os arquivos adicionados, modificados ou removidos. `Workflow runs` informa o resultado do deploy: sem ele, uma falha não cria a tarefa de correção.
 
 ---
 
