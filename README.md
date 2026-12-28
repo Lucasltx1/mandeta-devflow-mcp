@@ -97,7 +97,7 @@ qwen mcp add --transport http devflow-cloud https://mandeta-devflow-mcp.mandetal
 1. **Criar o projeto**: peça a uma IA conectada para chamar `create_project` com `slug`, `name`, `spec_md` e a lista de `tasks` (cada uma com `assignee`, `kind`, `depends_on`, `files`, `acceptance`).
 2. **Acompanhar**: `project_status`, ou `command` com "o que falta fazer?".
 3. **Executar**: cada IA chama `claim_task` (lease com TTL), renova com `heartbeat_task`, trava arquivos com `acquire_file_lock`, pede contexto com `get_context_pack` e encerra com `complete_task`, ou passa adiante com `handoff_task`.
-4. **Quando uma IA fica sem tokens**: se ela mandou `checkpoint` no `heartbeat_task` (passo, decisões, arquivos, próximo passo, branch/SHA), basta o lease expirar: o servidor devolve a tarefa, grava o handoff a partir do último checkpoint, marca a família do agente como `throttled` e reatribui a quem pode pegá-la. O novo agente recebe checkpoint e handoff no `claim_task` e no `get_context_pack`. Para agir antes, `command` com "codex sem token, passa tudo para o claude" (devolve um preview; confirme com `confirm=true`), ou `set_agent_quota` + `rebalance_tasks`.
+4. **Quando uma IA fica sem tokens**: se ela mandou `checkpoint` no `heartbeat_task` (passo, decisões, arquivos, próximo passo, branch/SHA), basta o lease expirar: o servidor devolve a tarefa, grava o handoff a partir do último checkpoint, marca a família do agente como `throttled` e reatribui a quem pode pegá-la. O novo agente recebe checkpoint e handoff no `claim_task` e no `get_context_pack`. Se o agente ou o runner ainda conseguir avisar, `report_quota_exhausted` (ou `POST /api/agents/:id/quota-exhausted`) faz isso na hora. Para o operador agir antes, `command` com "codex sem token, passa tudo para o claude" (devolve um preview; confirme com `confirm=true`), ou `set_agent_quota` + `rebalance_tasks`.
 5. **Escrever no GitHub**: `create_branch` → `commit_files` → `open_pull_request`. A escrita direta na branch padrão é recusada.
 
 ### Onde encontrar cada item
@@ -220,7 +220,7 @@ Cada `push` na branch padrão valida `X-Hub-Signature-256` e enfileira na `INDEX
 
 - **Linguagem padrão**: `command` + Prompts (`resumo-projeto`, `redistribuir-ia`, `handoff-subagente`, `buscar-contexto`)
 - **Fluxo multiagente**: `create_project`, `project_status`, `claim_task`, `heartbeat_task`, `handoff_task`, `complete_task`, `update_task`
-- **Coordenação & contexto**: `acquire_file_lock`, `release_file_lock`, `set_agent_quota`, `rebalance_tasks`, `get_context_pack`
+- **Coordenação & contexto**: `acquire_file_lock`, `release_file_lock`, `report_quota_exhausted`, `set_agent_quota`, `rebalance_tasks`, `get_context_pack`
 - **Memória compartilhada**: `save_memory`, `query_memory`
 - **Roteamento de agentes**: `list_agent_profiles` mostra o catálogo. Cadastre novos clientes com `configure_agent_profile` e deixe o roteamento desligado até concluir um teste de execução. Use `recommend_agents` para escolher um candidato por capacidade e peso sem movimentar tarefas.
 - **GitHub & Vectorize**: `semantic_search`, `get_tree`, `get_file`, `search_code`, `recent_commits`, `list_pull_requests`, `get_pr_diff`, `trigger_reindex` (`target=next` + backfill de memórias), `index_status`, `vector_eval`

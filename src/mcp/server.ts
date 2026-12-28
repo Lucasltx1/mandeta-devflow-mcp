@@ -43,6 +43,7 @@ import {
 } from "../services/operator-actions";
 import { listOperatorNotices } from "../services/operator-notices";
 import { pollExecutor, AGENT_CAPABILITIES, configureAgentProfile, listAgentProfiles, recommendAgents, rebalanceTasks, setAgentQuota, setAgentTier } from "../services/rebalancer";
+import { MAX_QUOTA_ERROR_INPUT, reportQuotaExhausted } from "../services/quota-exhausted";
 import { reviewTask } from "../services/review";
 import { routeSpecialist, SPECIALIST_FAMILIES } from "../services/specialist-routing";
 import { pipelineFailures } from "../services/pipeline-failures";
@@ -635,6 +636,20 @@ export function buildMcpServer({ env, coord, readOnly, waitUntil, agent: boundAg
     "release_file_lock",
     { description: "Libera um lock que o agente detém.", inputSchema: { path: text(PATH_MAX), agent }, annotations: WRITE },
     (a) => run(() => workflow.releaseTaskFileLock(coord, a)),
+  );
+  tools.registerTool(
+    "report_quota_exhausted",
+    {
+      description:
+        "Informa que a família do agente ficou sem tokens até cooldown_until. Devolve à fila as tarefas que ela detém, em todos os projetos, e reatribui as pendentes a agentes elegíveis; sem agente disponível, ficam na fila dela.",
+      inputSchema: {
+        agent,
+        cooldown_until: z.number().int().positive().describe("Horário estimado do reset, em ms desde 1970 (até 31 dias à frente)"),
+        error: text(MAX_QUOTA_ERROR_INPUT).optional().describe("Mensagem de limite do provedor; só a categoria é guardada"),
+      },
+      annotations: WRITE,
+    },
+    (a) => run(() => reportQuotaExhausted(env, coord, a)),
   );
   tools.registerTool(
     "set_agent_quota",
