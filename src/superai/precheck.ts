@@ -219,7 +219,7 @@ export async function checkSource(fetcher: Fetcher, source: ExternalSource & { r
 }
 
 /** Records that a source was looked at (always) without touching its ETag/hash. */
-async function touchSource(db: D1Database, id: number, now: number): Promise<void> {
+export async function touchSource(db: D1Database, id: number, now: number): Promise<void> {
   await db.prepare("UPDATE external_sources SET last_checked_at = ?2 WHERE id = ?1").bind(id, now).run();
 }
 
