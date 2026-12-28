@@ -14,6 +14,7 @@ import { DurableObject } from "cloudflare:workers";
 import type { AppEnv } from "../env";
 import { logger } from "../logger";
 import { MAX_PER_SWEEP, recoverExpiredLease, recoverExpiredLeases, type LeaseRecovery } from "../services/lease-recovery";
+import { agentFamily } from "../services/tiers";
 
 export const COORDINATOR_INSTANCE_NAME = "global";
 
@@ -57,6 +58,8 @@ export interface TaskLease {
 export type ClaimTaskResult =
   | { readonly ok: true; readonly lease: TaskLease }
   | { readonly ok: false; readonly reason: "not_found" | "not_claimable"; readonly status?: string }
+  /** The family reported exhausted quota (report_quota_exhausted) and its cooldown has not ended. */
+  | { readonly ok: false; readonly reason: "quota_exhausted"; readonly cooldownUntil: number }
   /** The task had another agent's expired lease: it was just recovered (handoff, rerouting); claim again. */
   | { readonly ok: false; readonly reason: "lease_recovered"; readonly previousHolder: string }
   | {
@@ -212,9 +215,10 @@ export class AgentCoordinatorDO extends DurableObject<AppEnv> {
             OR (status = 'IN_PROGRESS'
                 AND (claimed_by IS NULL OR claimed_by = ?1 OR lease_expires_at IS NULL))
           )
+          AND NOT EXISTS (SELECT 1 FROM agent_profiles WHERE agent_id = ?7 AND quota_status = 'exhausted' AND cooldown_until > ?3)
        RETURNING id, claimed_by, lease_expires_at, status`,
     )
-      .bind(agent, expiresAt, now, taskId, input.expectedAssignee === undefined ? 0 : 1, input.expectedAssignee ?? null)
+      .bind(agent, expiresAt, now, taskId, input.expectedAssignee === undefined ? 0 : 1, input.expectedAssignee ?? null, agentFamily(agent))
       .first<{ id: number; claimed_by: string; lease_expires_at: number; status: string }>();
 
     if (claimed !== null) {
@@ -246,6 +250,12 @@ export class AgentCoordinatorDO extends DurableObject<AppEnv> {
     if (current.status === "IN_PROGRESS" && current.claimed_by !== null && current.lease_expires_at !== null) {
       return { ok: false, reason: "already_claimed", claimedBy: current.claimed_by, leaseExpiresAt: current.lease_expires_at };
     }
+    const cooling = await this.env.DB.prepare(
+      "SELECT cooldown_until FROM agent_profiles WHERE agent_id = ?1 AND quota_status = 'exhausted' AND cooldown_until > ?2",
+    )
+      .bind(agentFamily(agent), now)
+      .first<{ cooldown_until: number }>();
+    if (cooling !== null) return { ok: false, reason: "quota_exhausted", cooldownUntil: cooling.cooldown_until };
     return { ok: false, reason: "not_claimable", status: current.status };
   }
 

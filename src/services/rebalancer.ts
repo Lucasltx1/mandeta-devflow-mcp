@@ -37,7 +37,6 @@ export interface AgentProfile {
   readonly routingEnabled: boolean;
   /** When a reported quota resets (ms); null when nobody reported it. */
   readonly cooldownUntil?: number | null;
-  readonly lastQuotaError?: string | null;
   readonly updatedAt: number;
 }
 
@@ -58,7 +57,6 @@ interface ProfileRow {
   priority_order: number;
   routing_enabled: number;
   cooldown_until: number | null;
-  last_quota_error: string | null;
   updated_at: number;
 }
 
@@ -72,7 +70,6 @@ const toProfile = (r: ProfileRow): AgentProfile => ({
   priorityOrder: r.priority_order,
   routingEnabled: r.routing_enabled === 1,
   cooldownUntil: r.cooldown_until,
-  lastQuotaError: r.last_quota_error,
   updatedAt: r.updated_at,
 });
 
@@ -128,7 +125,7 @@ export interface TaskMove {
 
 export interface RebalancePlan {
   readonly moves: TaskMove[];
-  /** Tasks that needed a new agent but no available agent has the capability. */
+  /** Tasks that needed a new agent but no available agent has the capability, or whose PR ties them to their owner. */
   readonly unassignable: { taskId: number; seq: number; kind: TaskKind; from: string | null }[];
 }
 
@@ -292,7 +289,9 @@ export function planRebalance(
   const unassignable: RebalancePlan["unassignable"] = [];
   for (const t of tasks.filter(needsMove)) {
     const from = t.assignee === null ? null : rootAgent(t.assignee);
-    const target = pickTarget(t, profiles, load, options.toAgent);
+    // Only the owner's family can write on the PR's branch; an explicit to_agent is the operator's call.
+    const boundToPr = t.prUrl !== null && from !== null && options.toAgent === undefined;
+    const target = boundToPr ? undefined : pickTarget(t, profiles, load, options.toAgent);
     if (target === undefined) {
       unassignable.push({ taskId: t.id, seq: t.seq, kind: t.kind, from });
       continue;
@@ -319,7 +318,7 @@ async function loadOpenTasks(env: WorkflowEnv, projectId: number | null): Promis
 
 /**
  * Applies moves with an optimistic guard (still unclaimed, PENDING/BLOCKED, same assignee as
- * planned) and records a handoff for each move that actually happened.
+ * planned, target still available for routing) and records a handoff for each move that actually happened.
  */
 async function applyMoves(env: WorkflowEnv, moves: readonly TaskMove[], reason: string): Promise<TaskMove[]> {
   const applied: TaskMove[] = [];
@@ -331,6 +330,7 @@ async function applyMoves(env: WorkflowEnv, moves: readonly TaskMove[], reason: 
         `UPDATE tasks SET assignee = ?1, updated_at = ?2, auto_routed = CASE WHEN ?5 IS NULL THEN 0 ELSE auto_routed END
           WHERE id = ?3 AND claimed_by IS NULL AND status IN ('PENDING', 'BLOCKED') AND assignee IS ?4
             AND (?5 IS NULL OR (auto_routed = 1 AND status = 'PENDING' AND updated_at = ?5 AND pr_url IS NULL))
+            AND EXISTS (SELECT 1 FROM agent_profiles p WHERE p.agent_id = ?1 AND p.routing_enabled = 1 AND p.quota_status = 'available')
             AND NOT EXISTS (SELECT 1 FROM tasks c WHERE c.parent_task_id = ?3 AND c.status <> 'COMPLETE') RETURNING id`,
       ).bind(move.to, now, move.taskId, move.from, move.expectedUpdate ?? null),
       env.DB.prepare(
@@ -350,6 +350,8 @@ async function applyMoves(env: WorkflowEnv, moves: readonly TaskMove[], reason: 
 export interface RebalanceResult {
   readonly dryRun: boolean;
   readonly moved: TaskMove[];
+  /** Planned moves not applied because the task or its target changed meanwhile. */
+  readonly skipped: number;
   readonly unassignable: RebalancePlan["unassignable"];
 }
 
@@ -372,11 +374,11 @@ export async function rebalanceTasks(
     ...(toAgent === undefined ? {} : { toAgent }),
     ...(input.unassigned_only === true ? { unassignedOnly: true } : {}),
   });
-  if (input.dry_run === true) return { dryRun: true, moved: plan.moves, unassignable: plan.unassignable };
+  if (input.dry_run === true) return { dryRun: true, moved: plan.moves, skipped: 0, unassignable: plan.unassignable };
   const reason = fromAgent === undefined ? "Redistribuição automática por cota/capacidade" : `Redistribuição: tarefas de '${fromAgent}'`;
   const moved = await applyMoves(env, plan.moves, reason);
   log.info("rebalance.applied", { moved: moved.length, planned: plan.moves.length, unassignable: plan.unassignable.length });
-  return { dryRun: false, moved, unassignable: plan.unassignable };
+  return { dryRun: false, moved, skipped: plan.moves.length - moved.length, unassignable: plan.unassignable };
 }
 
 /** Reassigns one task: to `to_agent` if given, otherwise to the best available agent. */

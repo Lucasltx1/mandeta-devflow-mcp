@@ -465,6 +465,11 @@ export async function claimTask(
         leaseExpiresAt: result.leaseExpiresAt,
       });
     }
+    if (result.reason === "quota_exhausted") {
+      throw new ServiceError("conflict", `'${agent}' reported exhausted quota and cannot claim until ${new Date(result.cooldownUntil).toISOString()}`, {
+        cooldownUntil: result.cooldownUntil,
+      });
+    }
     if (result.reason === "lease_recovered") {
       throw new ServiceError("conflict", `task ${task.seq}: the lease of '${result.previousHolder}' had expired and was just handed off; call claim_task again`, {
         previousHolder: result.previousHolder,

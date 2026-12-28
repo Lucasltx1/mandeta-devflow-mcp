@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import worker from "../src/index";
 import { ServiceError } from "../src/services/errors";
 import { MAX_COOLDOWN_MS, MAX_QUOTA_ERROR, OMITTED_QUOTA_ERROR, reportQuotaExhausted } from "../src/services/quota-exhausted";
-import { getAgentProfile, setAgentQuota } from "../src/services/rebalancer";
+import { getAgentProfile, listAgentProfiles, setAgentQuota } from "../src/services/rebalancer";
 import * as wf from "../src/services/workflow";
 import { harness, type Harness } from "./fakes";
 import { readTask, testSecrets, uniqueSlug } from "./helpers";
@@ -32,6 +32,8 @@ async function project(tasks: wf.NewTaskInput[]): Promise<{ slug: string; ids: n
   const created = await wf.createProject(h.env, { slug, name: "Quota", tasks });
   return { slug, ids: created.tasks.map((t) => t.id) };
 }
+const storedError = async (): Promise<string | null | undefined> =>
+  (await env.DB.prepare("SELECT last_quota_error AS e FROM agent_profiles WHERE agent_id = 'claude'").first<{ e: string | null }>())?.e;
 const claim = (slug: string, task: number, agent: string) => wf.claimTask(h.env, h.coord, { project_slug: slug, task, agent });
 
 describe("reportQuotaExhausted", () => {
@@ -43,7 +45,8 @@ describe("reportQuotaExhausted", () => {
 
     const result = await reportQuotaExhausted(h.env, h.coord, { agent: "claude", cooldown_until: cooldown, error: "429 usage limit" });
 
-    expect(result.profile).toMatchObject({ agentId: "claude", quotaStatus: "exhausted", cooldownUntil: cooldown, lastQuotaError: "429 usage limit" });
+    expect(result.profile).toMatchObject({ agentId: "claude", quotaStatus: "exhausted", cooldownUntil: cooldown });
+    expect(await storedError()).toBe("429 usage limit");
     expect(result.releasedTaskIds).toEqual(ids);
     expect(result.moved).toMatchObject([{ taskId: ids[0], from: "claude", to: "codex" }]);
     expect(await readTask(ids[0]!)).toEqual({ status: "PENDING", assignee: "codex", claimed_by: null, lease_expires_at: null });
@@ -90,12 +93,14 @@ describe("reportQuotaExhausted", () => {
   });
 
   it("frees the holder's file locks and refuses its later completion", async () => {
-    const { slug } = await project([{ title: "A", assignee: "claude" }]);
+    const { slug, ids } = await project([{ title: "A", assignee: "claude" }]);
     await claim(slug, 1, "claude");
     await wf.acquireTaskFileLock(h.env, h.coord, { project_slug: slug, task: 1, agent: "claude", path: "src/quota.ts" });
     await reportQuotaExhausted(h.env, h.coord, { agent: "claude", cooldown_until: Date.now() + HOUR });
     expect(await h.coord.listFileLocks({ agent: "claude" })).toEqual([]);
     await expect(wf.heartbeatTask(h.env, h.coord, { project_slug: slug, task: 1, agent: "claude" })).rejects.toEqual(withCode("conflict"));
+    await expect(wf.completeTask(h.env, h.coord, { project_slug: slug, task: 1, agent: "claude", status: "COMPLETE", report: "late" })).rejects.toBeInstanceOf(ServiceError);
+    expect((await wf.getTaskById(h.env, ids[0]!)).status).toBe("PENDING");
   });
 
   it("can be repeated: the newest cooldown wins and nothing is moved twice", async () => {
@@ -104,7 +109,8 @@ describe("reportQuotaExhausted", () => {
     await reportQuotaExhausted(h.env, h.coord, { agent: "claude", cooldown_until: Date.now() + HOUR });
     const later = Date.now() + 2 * HOUR;
     const again = await reportQuotaExhausted(h.env, h.coord, { agent: "claude", cooldown_until: later });
-    expect(again).toMatchObject({ releasedTaskIds: [], moved: [], profile: { cooldownUntil: later, lastQuotaError: null } });
+    expect(again).toMatchObject({ releasedTaskIds: [], moved: [], profile: { cooldownUntil: later } });
+    expect(await storedError()).toBeNull();
   });
 
   it("leaves tasks in review alone", async () => {
@@ -115,11 +121,14 @@ describe("reportQuotaExhausted", () => {
   });
 
   it("never stores a credential from the provider message and bounds its length", async () => {
-    const report = (error: string) => reportQuotaExhausted(h.env, h.coord, { agent: "claude", cooldown_until: Date.now() + HOUR, error });
+    const stored = async (error: string) => {
+      await reportQuotaExhausted(h.env, h.coord, { agent: "claude", cooldown_until: Date.now() + HOUR, error });
+      return storedError();
+    };
     for (const leaked of [`limit for ghp_${"a".repeat(36)}`, `${"x".repeat(MAX_QUOTA_ERROR)} ${testSecrets.MCP_AUTH_TOKEN}`]) {
-      expect((await report(leaked)).profile.lastQuotaError).toBe(OMITTED_QUOTA_ERROR);
+      expect(await stored(leaked)).toBe(OMITTED_QUOTA_ERROR);
     }
-    expect((await report("y".repeat(MAX_QUOTA_ERROR + 50))).profile.lastQuotaError).toHaveLength(MAX_QUOTA_ERROR);
+    expect(await stored("y".repeat(MAX_QUOTA_ERROR + 50))).toHaveLength(MAX_QUOTA_ERROR);
   });
 
   it.each([
@@ -136,7 +145,95 @@ describe("reportQuotaExhausted", () => {
   it("set_agent_quota replaces the reported cooldown", async () => {
     await reportQuotaExhausted(h.env, h.coord, { agent: "claude", cooldown_until: Date.now() + HOUR, error: "429" });
     const { profile } = await setAgentQuota(h.env, { agent_id: "claude", quota_status: "exhausted" });
-    expect(profile).toMatchObject({ quotaStatus: "exhausted", cooldownUntil: null, lastQuotaError: null });
+    expect(profile).toMatchObject({ quotaStatus: "exhausted", cooldownUntil: null });
+    expect(await storedError()).toBeNull();
+  });
+});
+
+describe("review findings on the quota fallback", () => {
+  const report = (agent = "claude", target: Harness = h) =>
+    reportQuotaExhausted(target.env, target.coord, { agent, cooldown_until: Date.now() + HOUR });
+
+  it("a family cannot claim during its reported cooldown, even when the claim had already read the task", async () => {
+    await setAgentQuota(h.env, { agent_id: "codex", quota_status: "exhausted" });
+    const { slug, ids } = await project([{ title: "A", assignee: "claude" }]);
+    await claim(slug, 1, "claude");
+    const { profile } = await report();
+
+    // Straight to the coordinator: what a claim that passed the service checks before the report does.
+    expect(await h.coord.claimTask({ taskId: ids[0]!, agent: "claude:tests", expectedAssignee: "claude" })).toEqual({
+      ok: false, reason: "quota_exhausted", cooldownUntil: profile.cooldownUntil,
+    });
+    await expect(claim(slug, 1, "claude")).rejects.toEqual(withCode("conflict"));
+    expect((await readTask(ids[0]!)).status).toBe("PENDING");
+
+    await env.DB.prepare("UPDATE agent_profiles SET cooldown_until = ?1 WHERE agent_id = 'claude'").bind(Date.now() - 1).run();
+    expect((await claim(slug, 1, "claude")).task.status).toBe("IN_PROGRESS");
+  });
+
+  it("keeps a task whose PR is open with the family that owns the branch", async () => {
+    const { slug, ids } = await project([{ title: "Rework", assignee: "claude" }, { title: "Held rework", assignee: "claude" }, { title: "No PR", assignee: "claude" }]);
+    await env.DB.prepare("UPDATE tasks SET pr_url = 'https://github.com/acme/app/pull/12' WHERE id IN (?1, ?2)").bind(ids[0], ids[1]).run();
+    await claim(slug, 2, "claude");
+
+    const result = await report();
+
+    expect(result.moved.map((m) => m.taskId)).toEqual([ids[2]]);
+    expect(result.waiting.map((w) => w.taskId)).toEqual([ids[0], ids[1]]);
+    for (const id of [ids[0]!, ids[1]!]) expect(await readTask(id)).toMatchObject({ status: "PENDING", assignee: "claude" });
+  });
+
+  it("stores the provider message but never returns it", async () => {
+    const opaque = "limit reached for service credential Zx81-opaque-value";
+    const result = await reportQuotaExhausted(h.env, h.coord, { agent: "claude", cooldown_until: Date.now() + HOUR, error: opaque });
+    expect(await storedError()).toBe(opaque);
+    expect(JSON.stringify([result, await listAgentProfiles(h.env), await getAgentProfile(h.env, "claude")])).not.toContain("Zx81");
+  });
+
+  it("does not hand a task to a family that ran out after being chosen, and picks another one", async () => {
+    const { slug, ids } = await project([{ title: "Light", assignee: "claude", weight: "light" }]);
+    await claim(slug, 1, "claude");
+    let raced = false;
+    // Exhausts the chosen family right before the first reassignment is written.
+    const DB = new Proxy(env.DB, {
+      get(db, key) {
+        if (key === "prepare") {
+          return (sql: string) => {
+            if (sql.includes("'rebalance'")) raced = true;
+            return db.prepare(sql);
+          };
+        }
+        if (key === "batch") {
+          return async (statements: D1PreparedStatement[]) => {
+            if (raced) await db.prepare("UPDATE agent_profiles SET quota_status = 'exhausted' WHERE agent_id = 'codex'").run();
+            return db.batch(statements);
+          };
+        }
+        const value: unknown = Reflect.get(db, key, db);
+        return typeof value === "function" ? value.bind(db) : value;
+      },
+    });
+
+    const result = await report("claude", { ...h, env: { ...h.env, DB } });
+
+    expect(raced).toBe(true);
+    expect(result.moved.map((m) => m.to)).not.toContain("codex");
+    expect((await readTask(ids[0]!)).assignee).toBe("antigravity");
+  });
+
+  it("reports a failed lock cleanup, and repeating the report frees the files for the new holder", async () => {
+    const { slug } = await project([{ title: "A", assignee: "claude" }]);
+    await claim(slug, 1, "claude");
+    const lock = (agent: string) => wf.acquireTaskFileLock(h.env, h.coord, { project_slug: slug, task: 1, agent, path: "src/quota.ts" });
+    await lock("claude");
+    const coord = { ...h.coord, releaseTaskFileLocks: async () => { throw new Error("rpc down"); } };
+
+    expect((await reportQuotaExhausted(h.env, coord, { agent: "claude", cooldown_until: Date.now() + HOUR })).locksReleased).toBe(false);
+    await claim(slug, 1, "codex");
+    expect(await lock("codex")).toMatchObject({ ok: false, reason: "conflict", conflict: { holderAgent: "claude" } });
+
+    expect((await report()).locksReleased).toBe(true);
+    expect(await lock("codex")).toMatchObject({ ok: true });
   });
 });
 
