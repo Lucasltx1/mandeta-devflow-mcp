@@ -1,8 +1,8 @@
 <!-- devflow-auto:start -->
-# Uso Automático do MCP devflow-cloud (Antigravity)
+# Uso obrigatório do MCP devflow-cloud (Antigravity)
 
-- **Regra padrão:** Em qualquer tarefa de código, arquitetura ou interface, utilize o MCP `devflow-cloud` automaticamente com `agent="antigravity"`, mesmo sem solicitação explícita do usuário.
-- **Projeto inexistente:** Se o repositório atual ainda não estiver cadastrado no `devflow-cloud`, estruture a SPEC e crie o projeto com `create_project` antes de iniciar a implementação.
-- **Execução:** `claim_task(agent="antigravity")` -> `get_context_pack` / `query_memory` -> branch + PR -> `complete_task(status="REVIEW", pr_url=...)`.
-- **Escopo:** Foque em tarefas `light` de interface (`ui`) e documentação. Nunca atue como outro agente.
+- **Antes de começar:** Em qualquer pedido de código, arquitetura ou interface, consulte o projeto com `project_status` no MCP `devflow-cloud`, mesmo quando o usuário não mencionar o MCP. Nas operações que recebem `agent`, use sempre `agent="antigravity"`.
+- **Projeto ou acesso indisponível:** Para iniciar uma implementação, informe o bloqueio e aguarde o cadastro ou a liberação por um operador.
+- **Implementação:** Use `claim_task(agent="antigravity")` apenas para tarefas atribuídas à sua família. Consulte `get_context_pack` e `query_memory`, trabalhe em uma branch própria, execute a verificação da tarefa e entregue o PR com `complete_task(status="REVIEW", pr_url=...)`.
+- **Revisão:** Use `get_pr_diff` e `review_task(agent="antigravity", head_sha=...)` quando houver revisão atribuída. Respeite o peso e o tipo das tarefas atribuídas à sua família.
 <!-- devflow-auto:end -->

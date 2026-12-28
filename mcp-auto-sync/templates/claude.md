@@ -1,8 +1,8 @@
 <!-- devflow-auto:start -->
-# Uso Automático do MCP devflow-cloud (Claude Code)
+# Uso obrigatório do MCP devflow-cloud (Claude Code)
 
-- **Regra padrão:** Em qualquer tarefa de código, revisão ou testes, utilize o MCP `devflow-cloud` automaticamente com `agent="claude"`, mesmo sem solicitação explícita do usuário.
-- **Projeto inexistente:** Se o repositório atual ainda não existir no `devflow-cloud`, coordene a criação do projeto ou solicite o `create_project` antes de implementar.
-- **Execução:** `claim_task(agent="claude")` -> `get_context_pack` -> branch + PR -> `complete_task(status="REVIEW", pr_url=...)`.
-- **Revisão:** Revise PRs de `codex` e `antigravity` via `review_task`.
+- **Antes de começar:** Em qualquer pedido de código, revisão ou testes, consulte o projeto com `project_status` no MCP `devflow-cloud`, mesmo quando o usuário não mencionar o MCP. Nas operações que recebem `agent`, use sempre `agent="claude"`.
+- **Projeto ou acesso indisponível:** Para iniciar uma implementação, informe o bloqueio e aguarde o cadastro ou a liberação por um operador.
+- **Implementação:** Use `claim_task(agent="claude")` apenas para tarefas atribuídas à sua família. Consulte `get_context_pack` e `query_memory`, trabalhe em uma branch própria, execute a verificação da tarefa e entregue o PR com `complete_task(status="REVIEW", pr_url=...)`.
+- **Revisão:** Use `get_pr_diff` e `review_task(agent="claude", head_sha=...)` para as revisões atribuídas de Codex e Antigravity.
 <!-- devflow-auto:end -->
