@@ -14,6 +14,8 @@ const log = logger.child({ component: "deploy-failures" });
 /** Corrections created between two successful deploys, whatever tasks they came from. */
 export const MAX_DEPLOY_CORRECTIONS = 3;
 const NOTICE = "deploy_failed";
+/** Failures no later deploy has fixed. */
+const OPEN = "run_id > (SELECT last_success_run_id FROM deploy_state)";
 /** GitHub ends a squash title with the PR number, and starts a merge commit with it. */
 const MERGED_PR = /^Merge pull request #(\d+) |\(#(\d+)\)$/;
 
@@ -41,6 +43,19 @@ async function sourceTask(env: WorkflowEnv, repoUrl: string, run: DeployRun): Pr
   ).bind(`${repoUrl}/pull/${number}`).first<Source>();
 }
 
+/**
+ * Records the failure once per commit. Changes no row for a repeated event or one that arrives after
+ * a newer success; a commit that failed, was deployed and fails again counts as a new failure.
+ */
+function recordFailure(env: WorkflowEnv, run: DeployRun, now: number): D1PreparedStatement {
+  return env.DB.prepare(
+    `INSERT INTO deploy_failures (head_sha, run_id, created_at)
+     SELECT ?1, ?2, ?3 WHERE ?2 > (SELECT last_success_run_id FROM deploy_state)
+     ON CONFLICT (head_sha) DO UPDATE SET run_id = excluded.run_id, corrected = 0, task_id = NULL, created_at = excluded.created_at
+      WHERE deploy_failures.run_id <= (SELECT last_success_run_id FROM deploy_state)`,
+  ).bind(run.headSha, run.id, now);
+}
+
 /** One transaction: the commit is recorded once and creates at most one correction, within the limit. */
 async function createCorrection(env: WorkflowEnv, source: Source, repoUrl: string, run: DeployRun, now: number): Promise<{ id: number; seq: number } | null> {
   const short = run.headSha.slice(0, 7);
@@ -50,23 +65,22 @@ async function createCorrection(env: WorkflowEnv, source: Source, repoUrl: strin
     "não altere código: conclua como BLOCKED explicando o que o operador precisa fazer.";
   const acceptance = ["Causa da falha identificada no relatório", "Correção em PR com CI verde, sem desativar testes nem etapas do deploy"];
   const [, inserted] = await env.DB.batch<{ id: number; seq_num: number }>([
-    env.DB.prepare("INSERT INTO deploy_failures (head_sha, run_id, created_at) VALUES (?1, ?2, ?3) ON CONFLICT (head_sha) DO NOTHING")
-      .bind(run.headSha, run.id, now),
+    recordFailure(env, run, now),
     env.DB.prepare(
       `INSERT INTO tasks (project_id, seq_num, title, description, kind, weight, assignee, acceptance_json, verify_cmd,
                           auto_created_from_deploy_failure, deploy_attempt)
        SELECT ?1, (SELECT COALESCE(MAX(seq_num), 0) + 1 FROM tasks WHERE project_id = ?1), ?2, ?3, 'build', 'heavy', ?4, ?5, 'npm test', 1,
-              (SELECT COUNT(task_id) + 1 FROM deploy_failures WHERE recovered_at IS NULL)
+              (SELECT COUNT(*) + 1 FROM deploy_failures WHERE corrected = 1 AND ${OPEN})
         WHERE changes() > 0
-          AND (SELECT COUNT(task_id) FROM deploy_failures WHERE recovered_at IS NULL) < ?6
-          AND NOT EXISTS (SELECT 1 FROM deploy_failures f JOIN tasks t ON t.id = f.task_id WHERE f.recovered_at IS NULL AND t.status <> 'COMPLETE')
+          AND (SELECT COUNT(*) FROM deploy_failures WHERE corrected = 1 AND ${OPEN}) < ?6
+          AND NOT EXISTS (SELECT 1 FROM deploy_failures f JOIN tasks t ON t.id = f.task_id WHERE f.${OPEN} AND t.status <> 'COMPLETE')
           AND (SELECT COUNT(*) FROM tasks WHERE project_id = ?1) < ?7
        RETURNING id, seq_num`,
     ).bind(
       source.project_id, `Corrigir falha no deploy de ${short}`, description, source.owner === null ? null : rootAgent(source.owner),
       JSON.stringify(acceptance), MAX_DEPLOY_CORRECTIONS, MAX_TASKS_PER_PROJECT,
     ),
-    env.DB.prepare("UPDATE deploy_failures SET task_id = last_insert_rowid() WHERE head_sha = ?1 AND changes() > 0").bind(run.headSha),
+    env.DB.prepare("UPDATE deploy_failures SET corrected = 1, task_id = last_insert_rowid() WHERE head_sha = ?1 AND changes() > 0").bind(run.headSha),
   ]);
   const task = inserted?.results[0];
   return task === undefined ? null : { id: task.id, seq: task.seq_num };
@@ -86,9 +100,9 @@ async function routeCorrection(env: WorkflowEnv, taskId: number, owner: string |
 
 async function noticeMessage(env: WorkflowEnv, repoUrl: string, run: DeployRun): Promise<string | null> {
   const row = await env.DB.prepare(
-    `SELECT COUNT(task_id) AS corrections, MAX(head_sha = ?1) AS open,
+    `SELECT COALESCE(SUM(corrected), 0) AS corrections, MAX(head_sha = ?1) AS open,
             MAX(CASE WHEN task_id IS NOT NULL AND (SELECT status FROM tasks WHERE id = task_id) <> 'COMPLETE' THEN 1 ELSE 0 END) AS correcting
-       FROM deploy_failures WHERE recovered_at IS NULL`,
+       FROM deploy_failures WHERE ${OPEN}`,
   ).bind(run.headSha).first<{ corrections: number; open: number | null; correcting: number | null }>();
   // Recovered meanwhile, or a repeated event of an old failure.
   if (row === null || row.open !== 1) return null;
@@ -105,8 +119,7 @@ export async function recordDeployFailure(env: WorkflowEnv, run: DeployRun, now 
   const source = await sourceTask(env, repoUrl, run);
   let correction: { id: number; seq: number } | null = null;
   if (source === null) {
-    await env.DB.prepare("INSERT INTO deploy_failures (head_sha, run_id, created_at) VALUES (?1, ?2, ?3) ON CONFLICT (head_sha) DO NOTHING")
-      .bind(run.headSha, run.id, now).run();
+    await recordFailure(env, run, now).run();
   } else {
     correction = await createCorrection(env, source, repoUrl, run, now);
   }
@@ -120,16 +133,17 @@ export async function recordDeployFailure(env: WorkflowEnv, run: DeployRun, now 
 
 /** Ends the failures up to this run and closes corrections nobody started: there is nothing left to fix. */
 export async function recordDeploySuccess(env: WorkflowEnv, run: DeployRun, now = Date.now()): Promise<{ readonly deploy: "recovered" | "ok" }> {
-  const [, recovered] = await env.DB.batch<{ head_sha: string }>([
+  const [fixed] = await env.DB.batch<{ head_sha: string }>([
+    env.DB.prepare(`SELECT head_sha FROM deploy_failures WHERE ${OPEN} AND run_id <= ?1 LIMIT 1`).bind(run.id),
     env.DB.prepare(
       `UPDATE tasks SET status = 'COMPLETE', report = ?2, updated_at = ?3
         WHERE status = 'PENDING' AND claimed_by IS NULL AND pr_url IS NULL
-          AND id IN (SELECT task_id FROM deploy_failures WHERE recovered_at IS NULL AND run_id <= ?1)`,
+          AND id IN (SELECT task_id FROM deploy_failures WHERE ${OPEN} AND run_id <= ?1)`,
     ).bind(run.id, `Encerrada pelo sistema sem correção: o deploy do commit ${run.headSha.slice(0, 7)} concluiu com sucesso antes de alguém iniciar a tarefa.`, now),
-    env.DB.prepare("UPDATE deploy_failures SET recovered_at = ?2 WHERE recovered_at IS NULL AND run_id <= ?1 RETURNING head_sha").bind(run.id, now),
+    env.DB.prepare("UPDATE deploy_state SET last_success_run_id = ?1 WHERE last_success_run_id < ?1").bind(run.id),
   ]);
-  if ((recovered?.results.length ?? 0) === 0) return { deploy: "ok" };
-  const open = await env.DB.prepare("SELECT 1 AS n FROM deploy_failures WHERE recovered_at IS NULL LIMIT 1").first();
+  if ((fixed?.results.length ?? 0) === 0) return { deploy: "ok" };
+  const open = await env.DB.prepare(`SELECT 1 AS n FROM deploy_failures WHERE ${OPEN} LIMIT 1`).first();
   if (open === null) await resolveNotice(env, NOTICE, now).run();
   log.info("deploy.recovered", { headSha: run.headSha, runId: run.id });
   return { deploy: "recovered" };

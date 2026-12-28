@@ -21,7 +21,7 @@ const resetQuotas = async () => {
 
 beforeEach(async () => {
   await env.DB.batch([
-    env.DB.prepare("DELETE FROM deploy_failures"), env.DB.prepare("DELETE FROM projects"), env.DB.prepare("DELETE FROM operator_notices"),
+    env.DB.prepare("DELETE FROM deploy_failures"), env.DB.prepare("UPDATE deploy_state SET last_success_run_id = 0"), env.DB.prepare("DELETE FROM projects"), env.DB.prepare("DELETE FROM operator_notices"),
   ]);
   await resetQuotas();
   h = harness();
@@ -155,6 +155,42 @@ describe("deploy success", () => {
     await deliver({ id: 900, head_sha: sha(9) });
     expect((await notice())?.resolvedAt).not.toBeNull();
     expect(await fixes()).toHaveLength(1);
+  });
+});
+
+describe("late or missing records", () => {
+  it("does not reopen a failure that arrives after a newer deploy succeeded", async () => {
+    await deliver({ id: 700, conclusion: "success" });
+    expect((await deliver({ id: 699 })).data).toMatchObject({ correctionTask: null });
+    expect(await fixes()).toEqual([]);
+    expect(await notice()).toBeUndefined();
+
+    expect((await deliver({ id: 701 })).data).toMatchObject({ correctionTask: 2 });
+  });
+
+  it("keeps an older success from lowering the newest one", async () => {
+    await deliver({ id: 700, conclusion: "success" });
+    await deliver({ id: 650, conclusion: "success" });
+    expect((await deliver({ id: 699 })).data).toMatchObject({ correctionTask: null });
+  });
+
+  it("treats a commit that was deployed and fails again as a new failure", async () => {
+    await deliver({ id: 700, head_sha: sha(9) });
+    await deliver({ id: 701, head_sha: sha(9), conclusion: "success" });
+    expect((await deliver({ id: 702, head_sha: sha(9) })).data).toMatchObject({ correctionTask: 3 });
+    expect((await notice())?.resolvedAt).toBeNull();
+  });
+
+  it("counts corrections whose project was deleted", async () => {
+    for (const seq of [2, 3, 4]) {
+      await deliver();
+      await finish(seq, seq + 10);
+    }
+    await env.DB.prepare("DELETE FROM projects").run();
+    await wf.createProject(h.env, { slug, name: "Again", tasks: [{ title: "Feature", assignee: "claude" }] });
+    await finish(1, 7);
+    expect((await deliver()).data).toMatchObject({ correctionTask: null });
+    expect((await notice())?.message).toContain("limite de 3");
   });
 });
 
