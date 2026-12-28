@@ -49,9 +49,10 @@ const MAX_SETTLED_PER_CYCLE = 3;
 /**
  * Changed sources the Scout summarizes per cycle (about 4,500 tokens each); the others wait for the
  * next cycle. Sources are marked seen only after Hermes learned, so summarizing them all could spend
- * the day's budget before learning, and again every following day.
+ * the day's budget before learning, and again every following day. Each one also takes four D1 calls
+ * or more, and Workers Free allows 50 per invocation: with 15 sources, 5 at a time went over it.
  */
-const MAX_SUMMARIES_PER_CYCLE = 5;
+const MAX_SUMMARIES_PER_CYCLE = 3;
 
 export type CycleEnv = MemoryEnv & GatewayEnv & { readonly SUPER_AI_PROJECT_SLUG?: string };
 
