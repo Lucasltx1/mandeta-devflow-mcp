@@ -7,6 +7,7 @@ import { MAX_SOURCES_PER_CYCLE } from "../src/superai/precheck";
 import {
   DEFAULT_LEARNER,
   MAX_MATERIAL_ITEMS,
+  UNUSABLE_REPLY_SUMMARY,
   buildPrompt,
   fitMaterial,
   parseMaterial,
@@ -121,6 +122,28 @@ describe("runIdleLearning", () => {
     expect(await cycleRow(result.cycleId)).toMatchObject({ mode: "idle_learning", tokens_used: 321, provider: "workers-ai" });
     expect(String((await cycleRow(result.cycleId))?.result_summary)).toContain("held for review 1");
     expect(llm.calls[0]?.agent).toBe(agent);
+  });
+
+  it.each([
+    ["prose without JSON", "Sorry, here is what I found"],
+    ["JSON cut off by the token limit", '{"learnings":[{"category":'],
+    ["JSON without a learnings list", '{"skill":null}'],
+  ])("records an unusable reply as such: %s", async (_case, reply) => {
+    const { h, slug, agent } = await setup();
+    const llm = fakeComplete(reply);
+    const result = await runIdleLearning({ env: h.env, complete: llm.complete, now: () => NOW }, { projectSlug: slug, agentId: agent, material: MATERIAL });
+
+    expect(result).toMatchObject({ mode: "idle_learning", usableReply: false, heldForReview: [], tokensUsed: 321 });
+    expect(await cycleRow(result.cycleId)).toMatchObject({ tokens_used: 321, provider: "workers-ai", result_summary: UNUSABLE_REPLY_SUMMARY });
+  });
+
+  it("does not report a valid reply with nothing to learn as unusable", async () => {
+    const { h, slug, agent } = await setup();
+    const llm = fakeComplete({ learnings: [], skill: null });
+    const result = await runIdleLearning({ env: h.env, complete: llm.complete, now: () => NOW }, { projectSlug: slug, agentId: agent, material: MATERIAL });
+
+    expect(result).toMatchObject({ usableReply: true, heldForReview: [] });
+    expect(await cycleRow(result.cycleId)).toMatchObject({ result_summary: "held for review 0, duplicates 0, rejected 0, skill none" });
   });
 
   it("sends existing memories as compact context", async () => {
