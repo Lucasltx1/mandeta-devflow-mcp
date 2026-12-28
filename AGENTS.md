@@ -23,7 +23,7 @@ Stack: TypeScript, Cloudflare Workers, Durable Objects, Cloudflare D1, Cloudflar
 ## Fluxo de trabalho (MCP devflow)
 1. next_task(project="mandeta-devflow-mcp", agent="<seu agente>") devolve so a sua proxima tarefa
 2. Implemente somente essa tarefa e rode a verificacao indicada
-3. complete_task(...) com status COMPLETE, PARTIAL ou BLOCKED e relatorio curto
+3. complete_task(...) com relatorio curto e status COMPLETE, PARTIAL ou BLOCKED. No devflow-cloud os status sao outros: REVIEW (ha PR ou revisao exigida), COMPLETE (sem revisao exigida) ou BLOCKED; PARTIAL nao existe la
 3a. Mudanca de codigo sempre em branch + PR. Com CI verde, um operador ou agente autorizado pode fazer merge. O deploy roda automaticamente apos o merge em main e exige CI verde no commit publicado e procedencia por PR, sem aprovacao manual recorrente.
 3b. Mudanca que afete o Vectorize (chunker, embedding, metadados, dimensoes): blue/green com indice novo, nunca alterar o indice ativo no lugar.
 4. Sem o MCP disponivel: leia docs/PLAN.md e docs/SPEC.md e siga a ordem do plano

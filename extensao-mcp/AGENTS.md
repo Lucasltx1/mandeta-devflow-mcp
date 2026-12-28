@@ -20,7 +20,7 @@ Stack: TypeScript, Cloudflare Workers (wrangler), Cloudflare D1, Cloudflare KV, 
 ## Fluxo de trabalho (MCP devflow)
 1. next_task(project="extensao-mcp", agent="<seu agente>") devolve so a sua proxima tarefa
 2. Implemente somente essa tarefa e rode a verificacao indicada
-3. complete_task(...) com status COMPLETE, PARTIAL ou BLOCKED e relatorio curto
+3. complete_task(...) com relatorio curto e status COMPLETE, PARTIAL ou BLOCKED. No devflow-cloud os status sao outros: REVIEW (ha PR ou revisao exigida), COMPLETE (sem revisao exigida) ou BLOCKED; PARTIAL nao existe la
 4. Sem o MCP disponivel: leia docs/PLAN.md e docs/SPEC.md e siga a ordem do plano
 
 ## Publicacao (repositorio de destino)
