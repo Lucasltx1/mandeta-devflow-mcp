@@ -616,6 +616,25 @@ describe("/mcp full workflow", () => {
     expect(gh.writes()).toEqual([]);
   });
 
+  it("commit_files returns what each file lost, and still succeeds when that cannot be read", async () => {
+    const args = { branch: "feature/x", message: "x", files: [{ path: "a.md", content: "new\n" }] };
+    gh.commit.enabled = true;
+    gh.commit.files = [{ filename: "a.md", status: "modified", additions: 1, deletions: 1, patch: "@@ -1 +1 @@\n-old\n+new" }];
+    const out = await tool("commit_files", args);
+    expect(out.isError).toBe(false);
+    expect(out.data).toMatchObject({
+      commitSha: gh.commit.sha,
+      parentSha: PR_HEAD_SHA,
+      filesChanged: 1,
+      diff: [{ path: "a.md", additions: 1, deletions: 1, removedLines: ["old"], removedLinesTruncated: false }],
+    });
+
+    gh.commit.files = null;
+    const unread = await tool("commit_files", args);
+    expect(unread.isError).toBe(false);
+    expect(unread.data).toMatchObject({ commitSha: gh.commit.sha, diff: null, diffError: expect.stringContaining("do not commit again") });
+  });
+
   it("validates commit_files input shape", async () => {
     const out = await tool("commit_files", { branch: "feature/x", message: "x", files: [{ path: "a.ts" }] });
     expect(out.isError).toBe(true);

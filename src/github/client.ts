@@ -9,6 +9,7 @@
  */
 import { requireSecret, requireVar } from "../env";
 import { logger } from "../logger";
+import { summarizeCommitFiles, type GitHubCommitFile } from "./commit-diff";
 import {
   GitHubApiError,
   GitHubInputError,
@@ -17,6 +18,7 @@ import {
   type BranchResult,
   type CodeSearchHit,
   type CommentResult,
+  type CommitDiff,
   type CommitFilesInput,
   type CommitResult,
   type CommitSummary,
@@ -724,6 +726,21 @@ export class GitHubClient {
     });
     log.info("github.commit_created", { branch, commitSha: commit.sha, filesChanged: treeEntries.length });
     return { branch, commitSha: commit.sha, parentSha, url: commit.html_url, filesChanged: treeEntries.length };
+  }
+
+  /**
+   * What `commitSha` changed in each file. Never throws: it runs after the commit was applied, and an
+   * error there would read as a failed commit and invite a repeated write.
+   */
+  async commitDiff(commitSha: string): Promise<CommitDiff> {
+    try {
+      const commit = await this.request<{ files?: GitHubCommitFile[] }>("GET", this.repoPath(`/commits/${commitSha}`));
+      if (!Array.isArray(commit.files)) throw new GitHubApiError(502, "commit has no files", "/commits");
+      return { diff: summarizeCommitFiles(commit.files) };
+    } catch (error) {
+      log.warn("github.commit_diff_failed", { commitSha, error });
+      return { diff: null, diffError: "the commit was applied, but its diff could not be read; do not commit again, compare the files with get_file" };
+    }
   }
 
   async openPullRequest(input: {

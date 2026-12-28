@@ -107,6 +107,8 @@ export function fakeGitHub(options: { defaultBranch?: string; files?: Record<str
     onGet: null as (() => Promise<void>) | null,
   };
   const prComments: { number: number; body: string }[] = [];
+  /** Set to let commit_files succeed: `files` is what GitHub reports for the commit, null fails that read. */
+  const commit = { sha: "e".repeat(40), enabled: false, files: [] as unknown[] | null };
   const json = (body: unknown, status = 200): Response =>
     new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
   const fetcher = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
@@ -140,6 +142,15 @@ export function fakeGitHub(options: { defaultBranch?: string; files?: Record<str
       prComments.push({ number: Number(comment[1]), body });
       return json({ id: prComments.length, html_url: `https://github.com/acme/app/pull/${comment[1]}#issuecomment-${prComments.length}` }, 201);
     }
+    if (commit.enabled) {
+      const route = `${request.method} ${url.pathname.slice("/repos/acme/app".length)}`;
+      if (route.startsWith("GET /git/ref/heads/")) return json({ object: { sha: PR_HEAD_SHA } });
+      if (route === `GET /git/commits/${PR_HEAD_SHA}`) return json({ tree: { sha: "a".repeat(40) } });
+      if (route === "POST /git/trees") return json({ sha: "f".repeat(40) }, 201);
+      if (route === "POST /git/commits") return json({ sha: commit.sha, html_url: "https://github.com/acme/app/commit/e" }, 201);
+      if (route.startsWith("PATCH /git/refs/heads/")) return json({});
+      if (route === `GET /commits/${commit.sha}`) return commit.files === null ? json({ message: "boom" }, 500) : json({ files: commit.files });
+    }
     if (url.pathname.startsWith("/repos/acme/app/git/trees/")) {
       const tree = Object.entries(files).map(([path, content], i) => ({
         path,
@@ -151,5 +162,5 @@ export function fakeGitHub(options: { defaultBranch?: string; files?: Record<str
     }
     return json({ message: "Not Found" }, 404);
   };
-  return { fetcher, calls, pr, prComments, writes: () => calls.filter((c) => c.method !== "GET") };
+  return { fetcher, calls, pr, prComments, commit, writes: () => calls.filter((c) => c.method !== "GET") };
 }

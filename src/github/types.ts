@@ -140,6 +140,25 @@ export interface CommitResult {
   readonly filesChanged: number;
 }
 
+/** What a commit did to one file, compared with its parent commit. */
+export interface CommitDiffFile {
+  readonly path: string;
+  readonly status: string;
+  readonly previousPath?: string;
+  readonly additions: number;
+  readonly deletions: number;
+  /** Text of the lines the commit removed or rewrote. Empty for a deleted file. */
+  readonly removedLines: readonly string[];
+  /** True when `removedLines` leaves out some of the `deletions` (size limit, or GitHub sent no patch). */
+  readonly removedLinesTruncated: boolean;
+}
+
+export interface CommitDiff {
+  /** Null when GitHub did not return the diff. The commit exists all the same. */
+  readonly diff: readonly CommitDiffFile[] | null;
+  readonly diffError?: string;
+}
+
 export interface BranchResult {
   readonly branch: string;
   readonly sha: string;
