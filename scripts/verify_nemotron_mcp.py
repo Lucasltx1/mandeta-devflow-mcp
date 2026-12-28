@@ -6,12 +6,14 @@ MCP_AUTH_TOKEN is also accepted for the DevFlow credential.
 
 import json
 import os
+import re
 import sys
+from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
-MODEL = "nvidia/nemotron-3-ultra-550b-a55b"
+HERMES_CONFIG = Path(__file__).resolve().parent.parent / "cloud-agents" / "hermes" / "hermes-config.yaml"
 NIM_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 MCP_URL = "https://mandeta-devflow-mcp.mandetalucas.workers.dev/mcp"
 
@@ -46,13 +48,21 @@ def post(url, headers, payload, *, notification=False):
         raise VerificationError("invalid JSON response") from None
 
 
+def configured_model():
+    """The model Hermes runs with (model.default), so this check never tests another one."""
+    match = re.search(r'^model:[ \t]*\n(?:[ \t]+.*\n)*?[ \t]+default:[ \t]*"([^"\n]+)"', HERMES_CONFIG.read_text(encoding="utf-8"), re.M)
+    if match is None:
+        raise VerificationError("hermes-config.yaml has no model.default")
+    return match.group(1)
+
+
 def verify_nim():
     key = os.environ.get("NVIDIA_API_KEY")
     if not key:
         raise VerificationError("NVIDIA_API_KEY is missing")
     expected_args = {"city": "Sao Paulo"}
     response, _ = post(NIM_URL, {"Authorization": f"Bearer {key}"}, {
-        "model": MODEL,
+        "model": configured_model(),
         "messages": [{"role": "user", "content": "Call get_weather for Sao Paulo."}],
         "tools": [{
             "type": "function",
