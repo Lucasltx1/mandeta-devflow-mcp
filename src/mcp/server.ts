@@ -645,7 +645,7 @@ export function buildMcpServer({ env, coord, readOnly, waitUntil, agent: boundAg
       inputSchema: {
         agent,
         cooldown_until: z.number().int().positive().describe("Horário estimado do reset, em ms desde 1970 (até 31 dias à frente)"),
-        error: text(MAX_QUOTA_ERROR_INPUT).optional().describe("Mensagem de limite do provedor, sem segredos"),
+        error: text(MAX_QUOTA_ERROR_INPUT).optional().describe("Mensagem de limite do provedor; só a categoria é guardada"),
       },
       annotations: WRITE,
     },

@@ -3,9 +3,7 @@
  * tasks go back to the queue and everything it still owes moves to an eligible agent, or waits for
  * it when there is none. Unlike a lease expiry, nothing has to time out first.
  */
-import { configuredBearers } from "../auth";
 import type { AppEnv } from "../env";
-import { containsCredential } from "../indexing/filter";
 import { logger } from "../logger";
 import { agentId, invalid, optString, reqInt } from "./errors";
 import { ensureAgentProfiles, getAgentProfile, rebalanceTasks, type AgentProfile, type RebalanceResult, type TaskMove } from "./rebalancer";
@@ -16,32 +14,35 @@ const log = logger.child({ component: "quota-exhausted" });
 
 /** Longest provider quota period is monthly; anything later is a unit mistake. */
 export const MAX_COOLDOWN_MS = 31 * 24 * 60 * 60 * 1000;
-export const MAX_QUOTA_ERROR = 500;
 export const MAX_QUOTA_ERROR_INPUT = 20_000;
 /** Attempts to place tasks whose chosen agent became unavailable before the move was written. */
 const MAX_REROUTE_ROUNDS = 3;
-export const OMITTED_QUOTA_ERROR = "[omitted: the message contained a credential]";
+/** What last_quota_error may hold, by the first pattern the provider message matches. */
+const QUOTA_ERROR_PATTERNS = [
+  ["usage_limit", /usage limit|quota|billing/i],
+  ["rate_limit", /rate.?limit|too many requests|\b429\b/i],
+] as const;
+export type QuotaErrorCategory = (typeof QUOTA_ERROR_PATTERNS)[number][0] | "unknown";
 
 export interface QuotaExhaustedReport {
   readonly profile: AgentProfile;
   /** Tasks the family was working on, now PENDING. */
   readonly releasedTaskIds: number[];
   readonly moved: RebalanceResult["moved"];
-  /** Tasks no available agent can take, or tied to the family by their PR: they stay queued for it. */
+  /** Tasks left in the family's queue: no available agent, tied to it by their PR, or every re-routing attempt lost a race. */
   readonly waiting: RebalanceResult["unassignable"];
   /** False when old file locks may still block the new holders: repeat the report to retry. */
   readonly locksReleased: boolean;
 }
 
 /**
- * A provider message is not under the agent's control, so a credential in it is dropped, not
- * refused. The filter only knows some formats: last_quota_error must never be returned by a tool.
+ * Only a category is kept: a provider message may carry a credential in a format no filter knows,
+ * and whatever is stored also stays in the database backups.
  */
-function storableError(env: AppEnv, value: unknown): string | null {
+function quotaErrorCategory(value: unknown): QuotaErrorCategory | null {
   const message = optString(value, "error", MAX_QUOTA_ERROR_INPUT)?.trim() ?? "";
   if (message === "") return null;
-  if (containsCredential(message) || configuredBearers(env).some((bearer) => message.includes(bearer))) return OMITTED_QUOTA_ERROR;
-  return message.slice(0, MAX_QUOTA_ERROR);
+  return QUOTA_ERROR_PATTERNS.find(([, pattern]) => pattern.test(message))?.[0] ?? "unknown";
 }
 
 /**
@@ -63,11 +64,15 @@ async function releaseFamilyLocks(coord: CoordinatorApi, family: string): Promis
 
 async function rerouteTasks(env: AppEnv, family: string): Promise<Pick<QuotaExhaustedReport, "moved" | "waiting">> {
   const moved: TaskMove[] = [];
-  for (let round = 1; ; round += 1) {
+  for (let round = 1; round <= MAX_REROUTE_ROUNDS; round += 1) {
     const result = await rebalanceTasks(env, { from_agent: family });
     moved.push(...result.moved);
-    if (result.skipped === 0 || round === MAX_REROUTE_ROUNDS) return { moved, waiting: result.unassignable };
+    if (result.skipped === 0) return { moved, waiting: result.unassignable };
   }
+  // Out of attempts: whatever could still move is also waiting. A repeated report tries again.
+  const left = await rebalanceTasks(env, { from_agent: family, dry_run: true });
+  const movable = left.moved.map(({ taskId, seq, kind, from }) => ({ taskId, seq, kind, from }));
+  return { moved, waiting: [...left.unassignable, ...movable] };
 }
 
 export async function reportQuotaExhausted(
@@ -79,7 +84,7 @@ export async function reportQuotaExhausted(
   if (family === "") throw invalid("agent must name a family");
   const now = Date.now();
   const cooldownUntil = reqInt(input.cooldown_until, "cooldown_until (ms)", now + 1, now + MAX_COOLDOWN_MS);
-  const quotaError = storableError(env, input.error);
+  const quotaError = quotaErrorCategory(input.error);
   await ensureAgentProfiles(env);
 
   const heldByFamily = "status = 'IN_PROGRESS' AND (claimed_by = ?1 OR substr(claimed_by, 1, length(?1) + 1) IN (?1 || ':', ?1 || '.'))";

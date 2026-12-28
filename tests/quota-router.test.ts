@@ -4,8 +4,8 @@ import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import worker from "../src/index";
 import { ServiceError } from "../src/services/errors";
-import { MAX_COOLDOWN_MS, MAX_QUOTA_ERROR, OMITTED_QUOTA_ERROR, reportQuotaExhausted } from "../src/services/quota-exhausted";
-import { getAgentProfile, listAgentProfiles, setAgentQuota } from "../src/services/rebalancer";
+import { MAX_COOLDOWN_MS, reportQuotaExhausted } from "../src/services/quota-exhausted";
+import { getAgentProfile, setAgentQuota } from "../src/services/rebalancer";
 import * as wf from "../src/services/workflow";
 import { harness, type Harness } from "./fakes";
 import { readTask, testSecrets, uniqueSlug } from "./helpers";
@@ -46,7 +46,7 @@ describe("reportQuotaExhausted", () => {
     const result = await reportQuotaExhausted(h.env, h.coord, { agent: "claude", cooldown_until: cooldown, error: "429 usage limit" });
 
     expect(result.profile).toMatchObject({ agentId: "claude", quotaStatus: "exhausted", cooldownUntil: cooldown });
-    expect(await storedError()).toBe("429 usage limit");
+    expect(await storedError()).toBe("usage_limit");
     expect(result.releasedTaskIds).toEqual(ids);
     expect(result.moved).toMatchObject([{ taskId: ids[0], from: "claude", to: "codex" }]);
     expect(await readTask(ids[0]!)).toEqual({ status: "PENDING", assignee: "codex", claimed_by: null, lease_expires_at: null });
@@ -120,15 +120,18 @@ describe("reportQuotaExhausted", () => {
     expect(await readTask(ids[0]!)).toMatchObject({ status: "REVIEW", assignee: "claude" });
   });
 
-  it("never stores a credential from the provider message and bounds its length", async () => {
-    const stored = async (error: string) => {
-      await reportQuotaExhausted(h.env, h.coord, { agent: "claude", cooldown_until: Date.now() + HOUR, error });
-      return storedError();
-    };
-    for (const leaked of [`limit for ghp_${"a".repeat(36)}`, `${"x".repeat(MAX_QUOTA_ERROR)} ${testSecrets.MCP_AUTH_TOKEN}`]) {
-      expect(await stored(leaked)).toBe(OMITTED_QUOTA_ERROR);
-    }
-    expect(await stored("y".repeat(MAX_QUOTA_ERROR + 50))).toHaveLength(MAX_QUOTA_ERROR);
+  it.each([
+    ["You've hit your usage limit. Try again at 1:22 PM.", "usage_limit"],
+    ["429 insufficient_quota: check your billing details", "usage_limit"],
+    ["Rate limit reached for requests", "rate_limit"],
+    ["429 Too Many Requests", "rate_limit"],
+    ["limit reached for service credential Zx81-opaque-value", "unknown"],
+    [`usage limit for ghp_${"a".repeat(36)}`, "usage_limit"],
+    ["  ", null],
+  ])("stores only the category of the provider message %j", async (error, category) => {
+    const result = await reportQuotaExhausted(h.env, h.coord, { agent: "claude", cooldown_until: Date.now() + HOUR, error });
+    expect(await storedError()).toBe(category);
+    if (category !== null) expect(JSON.stringify(result)).not.toContain(error);
   });
 
   it.each([
@@ -183,42 +186,64 @@ describe("review findings on the quota fallback", () => {
     for (const id of [ids[0]!, ids[1]!]) expect(await readTask(id)).toMatchObject({ status: "PENDING", assignee: "claude" });
   });
 
-  it("stores the provider message but never returns it", async () => {
-    const opaque = "limit reached for service credential Zx81-opaque-value";
-    const result = await reportQuotaExhausted(h.env, h.coord, { agent: "claude", cooldown_until: Date.now() + HOUR, error: opaque });
-    expect(await storedError()).toBe(opaque);
-    expect(JSON.stringify([result, await listAgentProfiles(h.env), await getAgentProfile(h.env, "claude")])).not.toContain("Zx81");
-  });
-
-  it("does not hand a task to a family that ran out after being chosen, and picks another one", async () => {
-    const { slug, ids } = await project([{ title: "Light", assignee: "claude", weight: "light" }]);
-    await claim(slug, 1, "claude");
-    let raced = false;
-    // Exhausts the chosen family right before the first reassignment is written.
-    const DB = new Proxy(env.DB, {
-      get(db, key) {
+  /** Codex runs out right before each reassignment is written; with `restore` it is back right after. */
+  function racingDb(restore: boolean): { db: D1Database; attempts: () => number } {
+    let writing = false;
+    let attempts = 0;
+    const setCodex = (status: string) => env.DB.prepare("UPDATE agent_profiles SET quota_status = ?1 WHERE agent_id = 'codex'").bind(status).run();
+    const db = new Proxy(env.DB, {
+      get(target, key) {
         if (key === "prepare") {
           return (sql: string) => {
-            if (sql.includes("'rebalance'")) raced = true;
-            return db.prepare(sql);
+            if (sql.includes("'rebalance'")) writing = true;
+            return target.prepare(sql);
           };
         }
         if (key === "batch") {
           return async (statements: D1PreparedStatement[]) => {
-            if (raced) await db.prepare("UPDATE agent_profiles SET quota_status = 'exhausted' WHERE agent_id = 'codex'").run();
-            return db.batch(statements);
+            if (!writing) return target.batch(statements);
+            writing = false;
+            attempts += 1;
+            await setCodex("exhausted");
+            const results = await target.batch(statements);
+            if (restore) await setCodex("available");
+            return results;
           };
         }
-        const value: unknown = Reflect.get(db, key, db);
-        return typeof value === "function" ? value.bind(db) : value;
+        const value: unknown = Reflect.get(target, key, target);
+        return typeof value === "function" ? value.bind(target) : value;
       },
     });
+    return { db, attempts: () => attempts };
+  }
 
-    const result = await report("claude", { ...h, env: { ...h.env, DB } });
+  it("does not hand a task to a family that ran out after being chosen, and picks another one", async () => {
+    const { slug, ids } = await project([{ title: "Light", assignee: "claude", weight: "light" }]);
+    await claim(slug, 1, "claude");
+    const race = racingDb(false);
 
-    expect(raced).toBe(true);
-    expect(result.moved.map((m) => m.to)).not.toContain("codex");
+    const result = await report("claude", { ...h, env: { ...h.env, DB: race.db } });
+
+    expect(race.attempts()).toBeGreaterThan(1);
+    expect(result.moved.map((m) => m.to)).toEqual(["antigravity"]);
     expect((await readTask(ids[0]!)).assignee).toBe("antigravity");
+  });
+
+  it("reports as waiting a task that every re-routing attempt failed to move", async () => {
+    const { slug, ids } = await project([{ title: "Heavy", assignee: "claude", weight: "heavy" }, { title: "With PR", assignee: "claude" }]);
+    await env.DB.prepare("UPDATE tasks SET pr_url = 'https://github.com/acme/app/pull/12' WHERE id = ?1").bind(ids[1]).run();
+    await claim(slug, 1, "claude");
+    const race = racingDb(true);
+
+    const result = await report("claude", { ...h, env: { ...h.env, DB: race.db } });
+
+    expect(race.attempts()).toBe(3);
+    expect(result.moved).toEqual([]);
+    expect([...result.waiting].sort((a, b) => a.seq - b.seq)).toEqual([
+      { taskId: ids[0], seq: 1, kind: "build", from: "claude" },
+      { taskId: ids[1], seq: 2, kind: "build", from: "claude" },
+    ]);
+    expect(await readTask(ids[0]!)).toMatchObject({ status: "PENDING", assignee: "claude" });
   });
 
   it("reports a failed lock cleanup, and repeating the report frees the files for the new holder", async () => {
