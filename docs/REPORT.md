@@ -434,7 +434,7 @@ Base da execucao local: main em `618babf`. Ate 2026-12-28 entraram depois dela:
 O #252 corrige a versao do #249 e muda so este arquivo. Depois de `618babf` a suite completa rodou so no CI.
 
 ### Verificacao executada
-No CI, a suite inteira passou nos quatro heads revisados do #252. O CI testa o merge do PR com a main daquele momento:
+No CI, a suite inteira passou nos cinco heads revisados do #252. O CI testa o merge do PR com a main daquele momento:
 
 | Head do #252 | Main | Vitest (55 arquivos) | Node | pytest | Run |
 |---|---|---|---|---|---|
@@ -442,8 +442,9 @@ No CI, a suite inteira passou nos quatro heads revisados do #252. O CI testa o m
 | `b305f1c` | `27ba410` (merge testado: `be8205c`) | 1481 de 1481 | 20 | 157 | [52286416088](https://github.com/Lucasltx1/mandeta-devflow-mcp/actions/runs/52286416088) |
 | `ae94fa4` | `27ba410` (merge testado: `413067f`) | 1481 de 1481 | 20 | 157 | [52287799343](https://github.com/Lucasltx1/mandeta-devflow-mcp/actions/runs/52287799343) |
 | `4f31290` | `27ba410` (merge testado: `318175a`) | 1481 de 1481 | 20 | 157 | [52289022502](https://github.com/Lucasltx1/mandeta-devflow-mcp/actions/runs/52289022502) |
+| `a3017e6` | `27ba410` (merge testado: `37b50cb`) | 1481 de 1481 | 20 | 157 | [52290011261](https://github.com/Lucasltx1/mandeta-devflow-mcp/actions/runs/52290011261) |
 
-Os 4 testes a mais vem do #254. Typecheck passou nas quatro; o pytest usa Python 3.12 e PostgreSQL 17. Os commits seguintes do #252 mudam so este arquivo, e o resultado deles esta nos checks do PR.
+Os 4 testes a mais vem do #254. Typecheck passou nas cinco; o pytest usa Python 3.12 e PostgreSQL 17. Os commits seguintes do #252 mudam so este arquivo, e o resultado deles esta nos checks do PR.
 
 Os itens abaixo sao a execucao local do claude, em 2026-12-23, sobre `618babf`.
 - `npm run typecheck`: passou.
@@ -508,7 +509,7 @@ Onze protecoes foram desligadas uma a uma pelo claude, cada uma trocando uma con
 
 **Projeto pela credencial:** o isolamento demonstrado e o das familias de agentes no MCP (`src/mcp/access.ts`; teste "limits agents to their grant and hides the tools from the read-only credential", em `tests/v3-runs.test.ts`). Duas credenciais nao seguem a redacao literal da SPEC, "nunca do corpo":
 - **Operador:** escolhe o projeto em `project_slug`, no pedido.
-- **`V3_ORCHESTRATOR_TOKEN`:** e um so para todos os projetos. Nas duas rotas que ele abre, `projectId` e `runId` do corpo localizam um run ativo; agente, modelo e limites vem do D1. A ADR-006 preve isso. Quem tiver esse token pode avancar qualquer run ativo, de qualquer projeto.
+- **`V3_ORCHESTRATOR_TOKEN`:** e um so para todos os projetos. Nas duas rotas que ele abre, `projectId` e `runId` do corpo escolhem o run; agente, modelo e limites vem do D1. A ADR-006 preve isso. **Risco:** quem tiver esse token alcanca runs ja admitidos e ainda nao encerrados de qualquer projeto. As condicoes estao em `src/services/run-steps.ts`.
 
 **Limites do kill switch:** ele impede criar ou admitir runs nas chamadas de `start_run` que comecam depois de a trava estar em vigor. Ligar a trava, sozinho, nao confirma uma parada:
 - **Chamada em andamento:** `start_run` le a politica uma vez, no comeco (`src/mcp/server.ts`), e usa essa leitura ate admitir o run (`blockReason`, em `src/services/runs.ts`). Uma chamada que leu a politica antiga ainda pode criar e admitir um run depois de a trava ser ligada. Esse intervalo foi visto no codigo e nao tem teste.
@@ -519,7 +520,7 @@ Para confirmar uma parada e preciso seguir "Parada total", na secao 6 do guia. D
 2. cancelar o que entrou nesse intervalo, ate a lista de runs ativos ficar vazia.
 
 **Segredos:**
-- **Repositorio:** o check `GitGuardian Security Checks` passou no head final dos PRs das tarefas 1 a 9 e do #249, consultados em 2026-12-28: #218 `8bcf71a`, #219 `1ce7a68`, #220 `0ba051e`, #222 `6ca2d89`, #223 `4400bd6`, #226 `7144472`, #228 `9ca268f`, #230 `ad38a12`, #241 `2bee0dc`, #242 `469b62d`, #243 `3a00e43`, #244 `7b414fe`, #245 `ef66b2a`, #246 `71fec70`, #249 `305641b` e #251 `08ee704`. No #252, passou em `3b33fe7`, `b305f1c`, `ae94fa4` e `4f31290`. Uma busca do claude por formatos comuns de token nos arquivos versionados so achou valores ficticios de teste.
+- **Repositorio:** o check `GitGuardian Security Checks` passou no head final dos PRs das tarefas 1 a 9 e do #249, consultados em 2026-12-28: #218 `8bcf71a`, #219 `1ce7a68`, #220 `0ba051e`, #222 `6ca2d89`, #223 `4400bd6`, #226 `7144472`, #228 `9ca268f`, #230 `ad38a12`, #241 `2bee0dc`, #242 `469b62d`, #243 `3a00e43`, #244 `7b414fe`, #245 `ef66b2a`, #246 `71fec70`, #249 `305641b` e #251 `08ee704`. No #252, passou em `3b33fe7`, `b305f1c`, `ae94fa4`, `4f31290` e `a3017e6`. Uma busca do claude por formatos comuns de token nos arquivos versionados so achou valores ficticios de teste.
 - **Local de cadastro, conferido so nos arquivos:** no `render.yaml`, `ORCHESTRATOR_DATABASE_URL`, `ORCHESTRATOR_AUTH_TOKEN` e `V3_ORCHESTRATOR_TOKEN` estao com `sync: false`, sem valor. O guia manda cadastrar os dois tokens do Worker com `wrangler secret put`.
 - **Logs e avisos, por testes:**
   - driver do PostgreSQL: `test_status.py` confere que endereco, usuario e banco nao saem no log quando a conexao nao abre ou se perde;
@@ -532,12 +533,12 @@ Para confirmar uma parada e preciso seguir "Parada total", na secao 6 do guia. D
 Dos riscos da secao anterior, estao resolvidos o 2 (orcamento estatico), o 3 (tamanho do banco e varredura), o 5 (manutencao sem acionador) e o 6 (consulta isolada). O 1 (ponta a ponta) foi demonstrado por um run. No 4 (pausa do Supabase), agora ha aviso, mas nada impede a pausa.
 
 Continuam abertos:
-1. **Cota diaria do Workers AI.** Runs, busca semantica, memorias e SuperAI dividem os mesmos 10.000 Neurons por dia, e ela acabou em 2026-12-23. Ate a renovacao, as 21:00 de Brasilia, a geracao de um run falha. Se as 2 tentativas se esgotarem sem gerar o texto, ele termina com `generation_failed`, a menos que um cancelamento ou o prazo o encerre antes. A segunda tentativa pode dar certo, por exemplo depois da renovacao, e sem rota disponivel a tentativa e adiada. Esses caminhos so foram exercitados em testes. O `internal_error` foi observado em `query_memory`, nao em um run. Falta descobrir quem consome a cota e avisar o operador. A volta do servico depois da renovacao nao foi conferida para este relatorio.
+1. **Cota diaria do Workers AI.** Runs, busca semantica, memorias e SuperAI dividem os mesmos 10.000 Neurons por dia, e ela acabou em 2026-12-23. Sem cota, um run pode falhar; as regras de encerramento estao em `stopReason`, em `src/services/runs.ts`. A cota renova as 21:00 de Brasilia. Falhas de geracao so foram exercitadas em testes. O `internal_error` foi observado em `query_memory`, nao em um run. Falta descobrir quem consome a cota e avisar o operador. A volta do servico depois da renovacao nao foi conferida para este relatorio.
 2. **Um unico run real**, em versao anterior a atual, e com conteudo inventado. A correcao do #240 nao foi testada com o modelo real. Ate haver evidencia, uma pessoa precisa revisar todo documento gerado, e nenhum comando ou local de segredo citado nele deve ser usado sem conferir na documentacao do projeto. Repetir o run exige nova autorizacao do operador.
 3. **Instrucoes do guia a corrigir em uma tarefa separada**, todas em `docs/V3_OPERATIONS.md`. As tres primeiras mantem o RF9 Parcial:
    - **`401` antigo (secao 7):** o guia manda regravar `V3_ORCHESTRATOR_TOKEN` sem perguntar se ha uma pausa. Se o `401` for anterior a uma parada total, que remove esse token de proposito, regrava-lo desfaz a parada, e runs ainda ativos podem voltar a avancar. Ate a correcao, conferir antes se ha uma pausa.
-   - **Resposta de `start_run` perdida (secao 5):** a tabela da secao manda repetir a chamada identica, sem consultar `run_status` antes. Se a primeira nao chegou a gravar o run, a repeticao pode cria-lo e admiti-lo. O inicio da secao exige as checagens para repetir uma chamada que deu `not_found`, mas quem segue so a tabela nao descobre que esta nesse caso e as pula. O mesmo vale se a primeira gravou o run e parou antes de admiti-lo: `run_status` responde `queued`, igual a um run ja admitido que ainda nao gerou, e a repeticao retoma a admissao. Se nao houver trava e o saldo cobrir a reserva, o run e admitido e o Worker tenta entrega-lo ao Render; sem saldo, ele termina com `budget_exceeded`, sem entrega. Ate a correcao: consultar `run_status` e, se responder `not_found` ou `queued`, refazer as checagens da secao 5 antes de repetir. A consulta sozinha nao as substitui.
-     - O `503` de `v3.run.delivery_failed` (secao 7) e outro caso: e a entrega ao Render que falhou, depois de o run ser admitido e o orcamento reservado. Repetir a chamada identica nao cria outro run.
+   - **Resposta de `start_run` perdida (secao 5):** a tabela da secao manda repetir a chamada identica sem consultar `run_status` antes. **Risco:** a repeticao pode criar ou admitir um run, que e cobrado, sem as checagens da secao 5. O ramo "ainda ativo" da secao 7 tem o mesmo risco quando o run esta em `queued`. Ate a correcao: consultar `run_status` e, se responder `not_found` ou `queued`, refazer as checagens da secao 5 antes de repetir. A consulta sozinha nao as substitui. As regras estao em `startRun` e `admitRun`, em `src/services/runs.ts`.
+     - O `503` de `v3.run.delivery_failed` (secao 7) e outro caso: a entrega ao Render falhou depois de o run ser admitido.
    - **Pendencias de artefatos (secao 5):** a secao 7 manda esperar as pendencias antes de testar de novo, mas a secao 5 exige so `livres` maior que zero. Quem segue so a secao 5 pode iniciar um run, que e cobrado, com pendencias em aberto. Ate a correcao, conferir tambem `pendencias` igual a zero.
    - tratar o log `mcp.artifacts_delete` como pista, porque ele sai antes da exclusao;
    - dizer que os logs do run trazem `runId`, mas nao substituem a consulta ao D1;
