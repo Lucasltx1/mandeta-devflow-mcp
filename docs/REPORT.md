@@ -422,31 +422,32 @@ Escopo: tarefas 1 a 9 do projeto devflow-cloud `mandeta-devflow-v3-operation`, q
 | 6 Orcamento autoritativo | #220 | claude | codex |
 | 7 Run V3 no Worker | #226, #241 | claude | codex (2 rodadas) |
 | 8 Grafo no orchestrator | #228, #230 | claude | codex |
-| 9 Guia de operacao | #246, #251 | antigravity e claude | codex (13 rodadas) |
+| 9 Guia de operacao | #246, #251 | antigravity e claude | codex (11 pareceres) e claude (2) |
 
-As tarefas 1 a 9 estao COMPLETE. O #246 foi mergeado por decisao do operador antes do veredito do codex, que depois pediu mudancas. As correcoes entraram pelo #251, aprovado no head `08ee704` antes do merge. No #251 o operador definiu que o custo de runs dentro do limite diario nao bloqueia e, na ultima rodada, limitou a revisao as correcoes daquela rodada: o que foi achado no resto do guia ficou para uma tarefa separada (risco 3).
+As tarefas 1 a 9 estao COMPLETE. O #246 foi mergeado por decisao do operador antes do veredito do codex sobre o head final `71fec70`; os pareceres anteriores, sobre outros heads, pediam mudancas, e o do head final tambem pediu. As correcoes entraram pelo #251, aprovado no head `08ee704` antes do merge. No #251 o operador definiu que o custo de runs dentro do limite diario nao bloqueia e, na ultima rodada, limitou a revisao as correcoes daquela rodada: o que foi achado no resto do guia ficou para uma tarefa separada (risco 3).
 
-Base validada: main em `618babf`. Depois dela entrou so o #251 (`868ce13`), que muda apenas `docs/V3_OPERATIONS.md`; nele, os testes rodaram no CI e nao foram repetidos localmente. A primeira versao desta secao entrou pelo #249, mergeado pelo operador antes da revisao do codex e antes da atualizacao sobre a tarefa 9. Esta versao a corrige, em um PR que muda so este arquivo.
+Base validada: main em `618babf`. Depois dela entraram so dois PRs de documentacao: o #251 (`868ce13`), que muda `docs/V3_OPERATIONS.md`, e o #249 (`29950c7`), com a primeira versao desta secao, mergeado pelo operador antes da revisao do codex. O #252 corrige essa versao e muda so este arquivo. Nesses PRs a suite rodou no CI, sem repeticao local.
 
 ### Verificacao executada
+No CI, a suite inteira passou no head `3b33fe7` do #252: typecheck, 1477 de 1477 testes Vitest em 55 arquivos, 20 testes Node e 157 testes pytest com Python 3.12 e PostgreSQL 17 ([run 51400780924](https://github.com/Lucasltx1/mandeta-devflow-mcp/actions/runs/51400780924)). Os itens abaixo sao a execucao local do claude, em 2026-12-23, sobre `618babf`.
 - `npm run typecheck`: passou.
 - Vitest completo, em tres partes simultaneas: 55 arquivos e 1477 testes; 1476 passaram na primeira execucao. O caso `reconcileAll pages through every active skill, past any single page` (`tests/skills.test.ts`) passou do limite de 20 s com as partes em paralelo. O arquivo sozinho passou inteiro, com 80 de 80. O caso nao e do V3, mas pode voltar a falhar em maquina carregada.
 - Testes Node do `npm test`: 20 de 20 passaram.
 - Orchestrator: 157 testes passaram com `python -m pytest`, um arquivo por processo.
   - Rodou em Python 3.15.2 com as versoes de `requirements.lock`, em copias cujo `conftest.py` aponta para um PostgreSQL 19 local descartavel, porque o Docker nao estava ativo.
   - O job `verify-orchestrator` roda a suite sem alteracao, em Python 3.12 e PostgreSQL 17, e passou no commit `618babf`.
-- Workflow Deploy do commit `618babf`: `verify`, `verify-orchestrator`, `verify-extensao-mcp`, `verify-hermes-cloud-agent`, `release-gate` e `deploy` passaram.
+- Workflow Deploy do commit `618babf` ([run 51370593063](https://github.com/Lucasltx1/mandeta-devflow-mcp/actions/runs/51370593063)): `verify`, `verify-orchestrator`, `verify-extensao-mcp`, `verify-hermes-cloud-agent`, `release-gate` e `deploy` passaram.
 - `pip-audit --require-hashes -r requirements.lock`: nenhuma vulnerabilidade conhecida.
-- `npm audit`: **uma vulnerabilidade de severidade baixa**, tambem com `--omit=dev`: `hono` anterior a 4.13.26 (GHSA-fchq-xxfc-3c5m), trazido por dependencia. O aviso trata dos adaptadores de AWS Lambda, e nenhum codigo de `src/` importa `hono`.
+- `npm audit`: **uma vulnerabilidade de severidade baixa**, tambem com `--omit=dev`: `hono` anterior a 4.13.26 (GHSA-fchq-xxfc-3c5m), trazido por dependencia; o lock tem 4.13.23. O aviso trata dos adaptadores de AWS Lambda, e nenhum codigo de `src/` importa `hono`.
 
 ### Producao
-Consulta so de leitura em 2026-12-23, pelo MCP e pelos logs do Worker. Horarios de Brasilia.
+Consulta so de leitura feita pelo claude em 2026-12-23, pelas ferramentas do MCP e pelos logs do Worker no painel da Cloudflare. O codex nao teve acesso a esses dados, entao **esta subsecao nao tem conferencia independente**. Horarios de Brasilia.
 - **Run real `first-run-20261222`:** `run_status` devolve `succeeded` e `collect_artifacts` devolve um artefato, `output`, `text/markdown`, 2290 bytes. Com `artifactId` inexistente a lista vem vazia.
-  - Pelos registros feitos em 2026-12-22: 1 geracao, 1 gravacao, 947 tokens e 79 milionesimos de dolar. Esses numeros nao foram lidos de novo nesta validacao.
-  - O run ficou 24 minutos na fila (13:43 a 14:07): uma entrega foi recusada pelo orchestrator com 401, e a do cron das 14:07 foi aceita.
+  - Pelos registros feitos em 2026-12-22: 1 geracao, 1 gravacao, 947 tokens e 79 milionesimos de dolar. O valor em dolar e contabil, calculado pelo preco de tabela; a cobranca na conta nao foi conferida. Esses numeros nao foram lidos de novo nesta validacao.
+  - O run ficou 24 minutos na fila (13:43 a 14:07): uma entrega foi recusada pelo orchestrator com 401, e a do cron das 14:07 foi aceita. Isso mostra a reentrega depois de um erro de credencial, nao um despertar do Render.
   - **Ele e anterior aos PRs #240, #241, #243 e #245.** Nenhum run foi executado com a versao atual; a autorizacao do operador cobria um so.
 - **Roteamento:** `route_agent` devolve `selected`, com o agente `writer`, Workers AI e `granite-4.0-h-micro`.
-- **Vigilancia diaria:** rodou as 06:00 com varredura `succeeded`, banco com 11.384.499 bytes (2,3% de 500 MB) e 212.992 bytes no schema de checkpoints. Rodou antes do deploy do #242; a versao atual roda pela primeira vez em 2026-12-24.
+- **Vigilancia diaria:** rodou as 06:00 com varredura `succeeded`, banco com 11.384.499 bytes (2,3% de 500 MB) e 212.992 bytes no schema de checkpoints. Rodou antes do deploy do #242. A primeira execucao da versao atual estava prevista para 2026-12-24 e nao foi consultada para este relatorio.
 - **Manutencao de artefatos:** 24 execucoes em 24 horas, todas no minuto 17. A das 12:17, posterior ao deploy do #245, terminou com `failed: 0` e sem trabalho pendente. Nenhuma liberacao real foi observada.
 - **Cota do Workers AI esgotada:** as 12:48 o Worker registrou o erro 4006, com os 10.000 Neurons gratuitos do dia usados. `query_memory` com texto respondeu `internal_error`. O consumidor da cota nao foi identificado.
 
@@ -454,51 +455,69 @@ Consulta so de leitura em 2026-12-23, pelo MCP e pelos logs do Worker. Horarios 
 | Requisito | Estado | Evidencia e lacuna |
 |---|---|---|
 | RF1 Estado do orchestrator | Atendido | `GET /status` com Bearer, em `orchestrator/app/main.py`; 11 testes em `test_status.py`. Em producao, a vigilancia leu tamanho e varredura. O log sem dados de conexao (#243) foi testado com o pool real, nao com o Supabase fora do ar. |
-| RF2 Vigilancia diaria | Atendido | `src/services/orchestrator-watch.ts`: uma vez por dia, com avisos para servico sem resposta, varredura com falha e banco acima de 80% de 500 MB. Execucao observada em producao. **Lacuna:** nenhum aviso foi disparado em producao, e a versao do #242 ainda nao rodou. |
+| RF2 Vigilancia diaria | Atendido | `src/services/orchestrator-watch.ts`: uma vez por dia, com avisos para servico sem resposta, varredura com falha e banco acima de 80% de 500 MB. Execucao observada em producao. **Lacuna:** nenhum aviso foi disparado em producao, e falta evidencia da execucao da versao do #242. |
 | RF3 Consulta de um artefato | Atendido | `artifactId` opcional, recusado junto de `cursor`; `CONTRACT_VERSION` continua 3. Conferido em producao com ID inexistente; com ID existente, so nos testes. |
 | RF4 Manutencao de artefatos | Atendido | `manage_artifacts`, so do operador, e limpeza de hora em hora com lease e no maximo 43 consultas D1, medidas na revisao do #245. **Lacuna:** exclusao, liberacao e reconciliacao so foram exercitadas em testes. |
 | RF5 Primeiro fluxo definido | Atendido | ADR-006, aprovada pelo operador em 2026-12-22 na versao `fc6b25f`, antes do merge. |
-| RF6 Orcamento autoritativo | Atendido | `src/services/run-budget.ts` e migration 0026: a checagem do saldo e a reserva ficam na mesma instrucao SQL. Teste com 12 reservas simultaneas. |
-| RF7 Fluxo no Worker | Atendido | `start_run`, `run_status` e `cancel_run`. O run real passou por rota, reserva, geracao, artefato e liquidacao. **Lacuna:** cancelamento e falhas so foram exercitados em testes. |
-| RF8 Fluxo no orchestrator | Atendido | `orchestrator/app/graphs/dev_graph.py`. Os testes interrompem o servico em cada chamada e confirmam uma unica geracao, inclusive com PostgreSQL. **Lacuna:** a retomada apos reinicio nao foi observada no Render. |
-| RF9 Operacao documentada | Atendido | `docs/V3_OPERATIONS.md` na main, aprovado pelo codex no #251. As consultas SQL e os exemplos JSON foram validados localmente pelo codex. **Lacuna:** nenhum comando do guia foi executado em producao na versao final, nenhum operador o seguiu do inicio ao fim, e ha pontos em aberto no risco 3. |
-| RNF Custo zero | Verificado em parte | O painel da Cloudflare indica Workers Free, e o `render.yaml` declara `plan: free`. Os planos do Render e do Supabase nao foram conferidos nos paineis. A cota gratuita de IA e um limite real: ver Riscos. |
-| RNF Render dorme | Atendido | Timeout e tentativas limitadas nos dois sentidos; o estado do run fica no D1. No run real, a entrega recusada foi refeita pelo cron. |
+| RF6 Orcamento autoritativo | Atendido | `src/services/run-budget.ts` e migration 0026: a checagem do saldo e a reserva ficam na mesma instrucao SQL. Testes em `tests/v3-run-budget.test.ts`: de 12 reservas simultaneas, so as 3 que cabem no limite sao aceitas; a liquidacao troca a reserva pelo uso real e devolve a sobra; repetir reserva, liquidacao ou liberacao nao cobra duas vezes; projetos diferentes nao dividem saldo, mesmo com o mesmo ID de run. **Limite do controle:** ele limita as reservas, nao o gasto. O uso real pode passar da reserva e do teto; nesse caso e gravado inteiro, o saldo vai a zero e novas reservas sao recusadas (ADR-005). |
+| RF7 Fluxo no Worker | Atendido | `start_run`, `run_status` e `cancel_run`. O run real passou por rota, reserva, geracao, artefato e liquidacao. **Lacuna:** cancelamento e falhas terminais (`generation_failed`, `artifact_write_failed`, `deadline_exceeded`) so foram exercitados em testes. Em producao houve so uma entrega recusada, refeita depois. |
+| RF8 Fluxo no orchestrator | Atendido | `orchestrator/app/graphs/dev_graph.py`. Em `orchestrator/tests/test_runs.py`, um teste interrompe o servico antes e depois de cada chamada ao Worker, com e sem o checkpoint preservado, e confirma uma unica geracao; ele usa checkpoints em memoria (`InMemorySaver`). Com PostgreSQL ha um ensaio de reinicio, em um ponto so: depois da geracao e antes da gravacao. **Lacuna:** os outros pontos de interrupcao nao foram testados com PostgreSQL, e a retomada apos reinicio nao foi observada no Render. |
+| RF9 Operacao documentada | **Parcial** | `docs/V3_OPERATIONS.md` cobre ativar, verificar, parar e recuperar. O #251 foi aprovado pelo codex com a ultima revisao limitada as correcoes daquela rodada; em rodada anterior, ele validou localmente as 13 consultas SQL e os 6 exemplos JSON. **Falta:** corrigir as instrucoes de recuperacao do risco 3, que podem desfazer uma parada ou iniciar um run sem as checagens. Nenhum comando do guia foi executado em producao na versao final, e nenhum operador o seguiu do inicio ao fim. |
+| RNF Custo zero | Verificado em parte | O painel da Cloudflare indica Workers Free, e o `render.yaml` declara `plan: free`. O run so usa o adaptador do Workers AI, sem provedor pago de reserva (`callModel`, em `src/services/run-steps.ts`). Os planos do Render e do Supabase nao foram conferidos nos paineis, nem a CPU por etapa contra os 10 ms do Workers Free. A cota gratuita de IA e um limite real: ver Riscos. |
+| RNF Render dorme | Atendido | Timeout e tentativas limitadas nos dois sentidos; o estado do run fica no D1. No run real, o cron refez uma entrega recusada com 401. **Lacuna:** nenhum despertar do Render durante um run foi observado. |
 | RNF Kill switch e projeto pela credencial | Atendido | Ver Revisao de seguranca. O kill switch nao foi acionado em producao. |
-| RNF Segredos | Atendido | GitGuardian passou nos PRs das tarefas 1 a 8 consultados; busca por formatos comuns de token nos arquivos versionados so achou valores ficticios de teste. |
+| RNF Segredos | **Verificado em parte** | Ver "Segredos", na Revisao de seguranca. Repositorio e parte dos logs tem evidencia; os valores e os locais efetivos no Worker e no Render nao foram conferidos. |
 | RNF Tombstones do R2 | Atendido no codigo | A limpeza esvazia o objeto e nunca o apaga. As regras de ciclo de vida do bucket nao foram conferidas. |
 | RNF Contratos e migrations | Atendido | Mudanca aditiva em `src/contracts/v3.ts`. Desde `5c5f62e` ha so arquivos novos em `migrations/` (0026 a 0031). |
-| RNF Branch, PR e revisao antes do merge | **Parcial** | Todos os PRs tiveram base main. A revisao por outra familia veio **depois** do merge em #218, #219, #220, #222, #223, #226, #228 e #230, e tambem no #246, cujas correcoes (#251) foram aprovadas antes do merge. O #249, com a primeira versao desta secao, tambem foi mergeado antes da revisao. Os PRs de apoio #229 (cadastro de agente V3), #232 e #234 (configuracao e ativacao), #237 (`GET /mcp`) e #240 (arquivos da tarefa no prompt) foram mergeados sem revisao de outra familia registrada. |
+| RNF Branch, PR e revisao antes do merge | **Parcial** | Todos os PRs tiveram base main. A revisao por outra familia veio **depois** do merge em #218, #219, #220, #222, #223, #226, #228 e #230, e tambem no #246, cujas correcoes (#251) foram aprovadas antes do merge. O #249, com a primeira versao desta secao, tambem foi mergeado antes da revisao, e o codex depois pediu mudancas nele. Os PRs de apoio #229 (cadastro de agente V3), #232 e #234 (configuracao e ativacao), #237 (`GET /mcp`) e #240 (arquivos da tarefa no prompt) foram mergeados sem revisao de outra familia registrada. |
 | RNF Testes | Atendido | Vitest e pytest com sucesso, falha e concorrencia. |
 
 ### Revisao de seguranca
-Onze protecoes foram desligadas uma a uma, em copias, rodando os testes do V3 e de autenticacao. O controle sem alteracao passou (374 testes), e em cada caso falhou ao menos um teste da propria regra:
-- **Credenciais entre os servicos:** aceitar qualquer Bearer nas rotas do orchestrator; permitir que o token dele repita um token do MCP.
-- **Escopo por projeto:** aceitar projeto diferente da concessao; deixar outra familia cancelar o run.
-- **Exclusao de artefatos:** liberar `manage_artifacts` para agentes; excluir sem `confirm=true`; gravar depois de perder a etapa do run.
-- **Orcamento:** reservar sem conferir o limite, inclusive com reservas simultaneas; liquidar duas vezes.
-- **Parada:** ignorar o kill switch; iniciar runs sem `V3_RUNS_ENABLED` igual a `true`.
+Onze protecoes foram desligadas uma a uma pelo claude, cada uma trocando uma condicao em uma copia do codigo, com `npx vitest run <arquivo>`. **E um ensaio do autor, sem log anexado ao PR.** Foi repetido em 2026-12-28 sobre o mesmo `src/` e `tests/` de `618babf`: o controle sem alteracao passou (124 testes nos quatro arquivos) e, em cada caso, falharam so os testes da propria regra.
 
-Com as copias em paralelo, alguns testes lentos de fila tambem falharam. Eles passam no controle e nao foram contados como deteccao.
+| Condicao retirada | Onde | Teste que falhou |
+|---|---|---|
+| Comparar o Bearer do orchestrator | `src/run-routes.ts` | `v3-runs`: accepts only the orchestrator token on its routes, and that token nowhere else |
+| Recusar token do orchestrator igual a um do MCP | `src/auth.ts` | `v3-runs`: closes its routes and /mcp while the token repeats an MCP bearer (3 casos) |
+| Projeto igual ao da concessao | `src/mcp/access.ts` | `v3-collect-artifacts`: rejects out-of-scope projects and agents without a grant |
+| Cancelar so o run da propria familia | `src/services/runs.ts` | `v3-runs`: is refused to another family (e mais 1) |
+| `manage_artifacts` so para o operador | `src/mcp/access.ts` | `v3-artifact-maintenance`: is refused to agents and not offered to the read-only credential |
+| Exigir `confirm=true` para excluir | `src/mcp/server.ts` | `v3-artifact-maintenance`: deletes only with confirmation, and only in the given run |
+| Gravar so com a posse da etapa | `src/services/artifacts.ts` | `v3-runs`: publishes nothing after the run was cancelled (e mais 2) |
+| Conferir o limite ao reservar | `src/services/run-budget.ts` | `v3-run-budget`: never lets concurrent reservations exceed the limit (e mais 1) |
+| Liquidar uma vez so | `src/services/run-budget.ts` | `v3-run-budget`: does not charge twice when an operation is repeated |
+| Kill switch | `src/services/runs.ts` | `v3-runs`: respects the kill switch and creates nothing (e mais 1) |
+| `V3_RUNS_ENABLED` igual a `true` | `src/services/runs.ts` | `v3-runs`: is off by default and creates nothing (e mais 2) |
 
 Limite conhecido, documentado no guia: o kill switch impede runs novos, mas nao interrompe os que ja comecaram.
+
+**Segredos:**
+- **Repositorio:** o check `GitGuardian Security Checks` passou no head de todos os PRs das tarefas 1 a 10. Uma busca do claude por formatos comuns de token nos arquivos versionados so achou valores ficticios de teste.
+- **Local de cadastro, conferido so nos arquivos:** no `render.yaml`, `ORCHESTRATOR_DATABASE_URL`, `ORCHESTRATOR_AUTH_TOKEN` e `V3_ORCHESTRATOR_TOKEN` estao com `sync: false`, sem valor. O guia manda cadastrar os dois tokens do Worker com `wrangler secret put`.
+- **Logs e avisos, por testes:**
+  - driver do PostgreSQL: `test_status.py` confere que endereco, usuario e banco nao saem no log quando a conexao nao abre ou se perde;
+  - erros de configuracao do orchestrator: `test_auth.py` e `test_runs.py` conferem que a mensagem nao repete o token;
+  - vigilancia: `tests/orchestrator-watch.test.ts` confere que logs e avisos nao trazem o token nem o texto devolvido pelo servico;
+  - Model Gateway: `tests/v3-model-gateway.test.ts` confere que erros e logs nao trazem a chave nem o prompt.
+- **Sem evidencia:** nenhum teste procura segredos nos logs `v3.run.*`; pela leitura do codigo, eles recebem IDs, contadores, codigos e, em dois casos, o objeto do erro. O logger do Worker oculta valores de campos com nome sensivel (`src/logger.ts`), mas nao o texto das mensagens de erro, e essa regra nao tem teste proprio. Nesta validacao nao foram conferidos os segredos cadastrados no Worker e no Render, nem se ha segredos nos logs reais dos dois.
 
 ### Riscos e pendencias
 Dos riscos da secao anterior, estao resolvidos o 2 (orcamento estatico), o 3 (tamanho do banco e varredura), o 5 (manutencao sem acionador) e o 6 (consulta isolada). O 1 (ponta a ponta) foi demonstrado por um run. No 4 (pausa do Supabase), agora ha aviso, mas nada impede a pausa.
 
 Continuam abertos:
-1. **Cota diaria do Workers AI.** Runs, busca semantica, memorias e SuperAI dividem os mesmos 10.000 Neurons por dia, e ela acabou em 2026-12-23. Ate a renovacao, as 21:00 de Brasilia, a geracao de um run falha. Falta descobrir quem consome a cota e avisar o operador; o erro chega ao cliente so como `internal_error`.
+1. **Cota diaria do Workers AI.** Runs, busca semantica, memorias e SuperAI dividem os mesmos 10.000 Neurons por dia, e ela acabou em 2026-12-23. Ate a renovacao, as 21:00 de Brasilia, a geracao de um run falha; depois de 2 tentativas ele termina com `generation_failed`, caminho exercitado so em testes. O `internal_error` foi observado em `query_memory`, nao em um run. Falta descobrir quem consome a cota e avisar o operador. A volta do servico depois da renovacao nao foi conferida para este relatorio.
 2. **Um unico run real**, em versao anterior a atual. Repetir exige nova autorizacao do operador.
-3. **Pontos do guia deixados para uma tarefa separada**, todos em `docs/V3_OPERATIONS.md`:
-   - consultar `run_status` antes de repetir um `start_run` sem resposta ou com `503`, porque a repeticao pode criar o primeiro registro;
-   - conferir se ha uma pausa antes de regravar o token por causa de um `401` antigo;
-   - alinhar a regra de pendencias da cota entre as secoes 5 e 7;
+3. **Instrucoes do guia a corrigir em uma tarefa separada**, todas em `docs/V3_OPERATIONS.md`. As tres primeiras mantem o RF9 Parcial:
+   - **`401` antigo (secao 7):** o guia manda regravar `V3_ORCHESTRATOR_TOKEN` sem perguntar se ha uma pausa. Se o `401` for anterior a uma parada total, que remove esse token de proposito, regrava-lo desfaz a parada, e runs ainda ativos podem voltar a avancar. Ate a correcao, conferir antes se ha uma pausa.
+   - **`start_run` com `503` ou sem resposta (secao 7):** o guia manda repetir a chamada. Se a primeira nao gravou o run, a repeticao o cria sem as checagens da secao 5. Ate a correcao, consultar `run_status` antes de repetir.
+   - **Cota de artefatos (secoes 5 e 7):** as duas secoes tratam as pendencias de forma diferente, e o caminho da cota pode autorizar outro teste, que e cobrado, com pendencia ainda nao resolvida.
    - tratar o log `mcp.artifacts_delete` como pista, porque ele sai antes da exclusao;
    - dizer que os logs do run trazem `runId`, mas nao substituem a consulta ao D1;
    - aumentar o orcamento so depois de confirmar falta de saldo.
 4. **PRs sem revisao de outra familia:** #229, #232, #234, #237 e #240.
-5. **Primeira execucao da vigilancia do #242**, em 2026-12-24 as 06:00.
+5. **Vigilancia do #242**: falta conferir a primeira execucao, prevista para 2026-12-24 as 06:00.
 6. **ADR-007** (retencao de artefatos) segue com status Proposto; a expiracao por idade continua desligada por padrao.
 7. **`hono`**: atualizar o lock para 4.13.26 ou superior.
+8. **Ambientes nao conferidos:** segredos e planos no Render e no Supabase, segredos no Worker, CPU por etapa e regras de expiracao do bucket R2.
 
-Conclusao: typecheck, Vitest, testes Node e pytest passam, com a ressalva do teste que excedeu o tempo em paralelo, e cada requisito foi conferido com a evidencia acima. O V3 completou um run real em producao, com orcamento liquidado e artefato listavel. Isso nao demonstra operacao continua: a versao atual ainda nao executou nenhum run, e a regra de revisao antes do merge fica Parcial.
+Conclusao: typecheck, Vitest, testes Node e pytest passam, com a ressalva do teste que excedeu o tempo em paralelo, e cada requisito foi conferido com a evidencia acima. O V3 completou um run real em producao, com orcamento liquidado e artefato listavel. Isso nao demonstra operacao continua: a versao atual ainda nao executou nenhum run. Ficam Parciais o RF9 e a regra de revisao antes do merge, e verificados so em parte o custo zero e os segredos.
