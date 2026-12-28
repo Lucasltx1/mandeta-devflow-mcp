@@ -1,6 +1,6 @@
 # hermes-cloud-agent
 
-Pilot for the `cloud-agents-nemotron-pilot` project (task 2). It runs [Hermes Agent](https://github.com/NousResearch/hermes-agent) v1.0.0 in a Cloudflare Container, using the official image `nousresearch/hermes-agent:v1.0.0` pinned by digest. The model is NVIDIA Nemotron Ultra via NIM. Hermes connects to devflow-cloud with its own agent credential.
+Pilot for the `cloud-agents-nemotron-pilot` project (task 2). It runs [Hermes Agent](https://github.com/NousResearch/hermes-agent) v1.0.0 in a Cloudflare Container, using the official image `nousresearch/hermes-agent:v1.0.0` pinned by digest. The model is NVIDIA Nemotron 3.5 Super via NIM, set in `model.default` of [hermes-config.yaml](hermes-config.yaml). Hermes connects to devflow-cloud with its own agent credential.
 
 This Worker is separate from the root devflow-cloud Worker. `deploy.yml` never deploys it, and CI only builds it (`wrangler deploy --dry-run`). It is published only through the manual workflow `deploy-hermes.yml`, from `main`.
 
@@ -12,7 +12,7 @@ Containers needs the Workers Paid plan. Until the account has it, the pilot runs
    - `DEVFLOW_MCP_URL`: the devflow-cloud `/mcp` URL.
    - `HERMES_DEVFLOW_TOKEN`: the `hermes` token of `MCP_AGENT_TOKENS`.
    - `HERMES_NVIDIA_API_KEY`: your NIM key.
-2. Run `gh workflow run hermes-agent-run.yml --ref main -f task=<seq>`. Leave out `-f task` to claim the next task assigned to `hermes`. Add `-f project=<slug>` to use another devflow-cloud project; the default is `cloud-agents-nemotron-pilot`. Only one run executes at a time; a new run waits for the current one.
+2. Run `gh workflow run hermes-agent-run.yml --ref main -f task=<seq>`. Leave out `-f task` to claim the next task assigned to `hermes`. Add `-f project=<slug>` to use another devflow-cloud project; the default is `cloud-agents-nemotron-pilot`. Only one run executes at a time; a new run waits for the current one. The `check-model` job first asks the model for one tool call and stops the run if it fails; started from another branch, the workflow runs only this check.
 3. The run log shows Hermes' reply: `DELIVERED <seq> <pr_url>`, `BLOCKED <seq> <reason>` or `NO_TASK ...`. Confirm with `project_status`: a delivered task is in `REVIEW` with `implementedBy: hermes` and a PR from the task's `hermes/<project>-<seq>` branch. Another family reviews it with `review_task`; the PR merges automatically after a trusted DevFlow approval for the current head and successful CI.
 
 Trade-off: there is no outbound proxy on the runner. The `hermes` token and the NIM key are inside the container, and only Hermes' config limits the tools. The token is still an agent token, so devflow-cloud refuses operator tools; git writes outside the `hermes/<project>-<seq>` branch of a task Hermes holds; PRs against anything but the default branch; the default branch and `.github/`. `hermes` is in probation, so every delivery goes to review, and REVIEW needs the open PR of the task's own branch, in this repository and into the default branch.

@@ -1,6 +1,6 @@
-# Runbook: agentes em nuvem (piloto Hermes + Nemotron Ultra)
+# Runbook: agentes em nuvem (piloto Hermes + Nemotron)
 
-Como operar, checar a saúde, pausar e reverter os agentes em nuvem que trabalham no DevFlow Cloud pelo MCP remoto. O piloto é o projeto `cloud-agents-nemotron-pilot`, com o agente `hermes` (Hermes Agent v1.0.0 usando o modelo `nvidia/nemotron-3-ultra-550b-a55b` via NVIDIA NIM).
+Como operar, checar a saúde, pausar e reverter os agentes em nuvem que trabalham no DevFlow Cloud pelo MCP remoto. O piloto é o projeto `cloud-agents-nemotron-pilot`, com o agente `hermes` (Hermes Agent v1.0.0 usando o modelo `nvidia/nemotron-3.5-super-vl-120b-a12b` via NVIDIA NIM).
 
 Tudo o que está marcado como **operador** exige uma credencial de operador: o bearer `MCP_AUTH_TOKEN` ou uma sessão autenticada pelo Cloudflare Access. Credenciais de agente não podem chamar essas operações (`src/mcp/access.ts`, `OPERATOR_TOOLS`).
 
@@ -41,6 +41,8 @@ Rode na ordem. Se algum passo falhar, pare e vá para a seção 4.
 3. **NIM com tool calling:** com `NVIDIA_API_KEY` e `DEVFLOW_MCP_TOKEN` no ambiente do processo, rode `python scripts/verify_nemotron_mcp.py`.
    - Um HTTP 200 sozinho **não** basta. O script exige `finish_reason == "tool_calls"`, exatamente um `tool_call` do tipo `function`, com `name == "get_weather"` e argumentos JSON iguais a `{"city": "Sao Paulo"}`.
    - Ele também exige o handshake MCP (`initialize`, `notifications/initialized` e `tools/list` contendo `project_status`).
+   - Só para o modelo, sem chave local: `gh workflow run hermes-agent-run.yml --ref <branch>`. O job `check-model` faz a mesma chamada com a chave do repositório, antes de cada turno e também em branches; o turno do Hermes só roda a partir de `main`.
+   - HTTP 404 quer dizer que a conta da NVIDIA não pode usar o modelo, mesmo que ele apareça no catálogo: troque `model.default` em `cloud-agents/hermes/hermes-config.yaml`. HTTP 401 ou 403 é chave recusada.
    - O resultado esperado é `NVIDIA NIM: PASS` e `DevFlow Cloud MCP: PASS`, com exit 0.
 4. **Turno ponta a ponta:** atribua ao `hermes` uma tarefa light de teste e rode `gh workflow run hermes-agent-run.yml --ref main -f task=<seq>`. Para uma tarefa de outro projeto, acrescente `-f project=<slug>`; o slug é validado antes da execução.
    - O log do passo "Run one Hermes turn" precisa mostrar `DELIVERED <seq> <pr_url>`.

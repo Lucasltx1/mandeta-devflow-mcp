@@ -2,7 +2,8 @@
 # cloud-agents-nemotron-pilot, without Cloudflare Containers (Workers Paid). Same pinned image,
 # hermes-config.yaml and fixed prompt (src/policy.ts) as cloud-agents/hermes/.
 #
-# Manual only, from main. Required repo secrets:
+# Manual only. The Hermes turn runs only from main. The check-model job also runs from other
+# branches, with the NVIDIA key only, so a model change can be tested before its merge. Required repo secrets:
 #   DEVFLOW_MCP_URL        https URL of the devflow-cloud /mcp endpoint
 #   HERMES_DEVFLOW_TOKEN   the `hermes` family token of MCP_AGENT_TOKENS (an agent token, never the operator's)
 #   HERMES_NVIDIA_API_KEY  NVIDIA NIM key
@@ -33,7 +34,24 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  check-model:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: cloud-agents/hermes
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: Check that the configured model answers with a tool call
+        env:
+          NVIDIA_API_KEY: ${{ secrets.HERMES_NVIDIA_API_KEY }}
+        run: node scripts/check-model.mjs
+
   run:
+    needs: check-model
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
