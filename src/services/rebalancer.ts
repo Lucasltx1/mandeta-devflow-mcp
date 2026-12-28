@@ -81,7 +81,7 @@ const toProfile = (r: ProfileRow): AgentProfile => ({
 export const THROTTLE_TTL_MS = 30 * 60 * 1000;
 
 /** Seeds the default profiles and expires stale throttles; runs before every profile read. */
-export async function ensureAgentProfiles(env: Pick<WorkflowEnv, "DB">): Promise<void> {
+export async function ensureAgentProfiles(env: Pick<WorkflowEnv, "DB">, options: { expireThrottles?: boolean } = {}): Promise<void> {
   const now = Date.now();
   await env.DB.batch([
     ...DEFAULT_AGENT_PROFILES.map((p) =>
@@ -90,9 +90,9 @@ export async function ensureAgentProfiles(env: Pick<WorkflowEnv, "DB">): Promise
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)`,
       ).bind(p.agentId, p.displayName, JSON.stringify(p.capabilities), p.maxContextTokens, p.priorityOrder, p.tier),
     ),
-    env.DB.prepare(
+    ...(options.expireThrottles === false ? [] : [env.DB.prepare(
       "UPDATE agent_profiles SET quota_status = 'available', updated_at = ?1 WHERE quota_status = 'throttled' AND updated_at <= ?2",
-    ).bind(now, now - THROTTLE_TTL_MS),
+    ).bind(now, now - THROTTLE_TTL_MS)]),
   ]);
 }
 
@@ -357,12 +357,16 @@ export interface RebalanceResult {
 
 export async function rebalanceTasks(
   env: WorkflowEnv,
-  input: { project_slug?: unknown; from_agent?: unknown; to_agent?: unknown; dry_run?: unknown; unassigned_only?: unknown } = {},
+  input: { project_slug?: unknown; from_agent?: unknown; to_agent?: unknown; dry_run?: unknown; unassigned_only?: unknown; preserveQuotaStatuses?: unknown } = {},
 ): Promise<RebalanceResult> {
   const fromAgent = input.from_agent === undefined ? undefined : rootAgent(agentId(input.from_agent, "from_agent"));
   const toAgent = input.to_agent === undefined ? undefined : agentId(input.to_agent, "to_agent");
   const projectId = input.project_slug === undefined ? null : (await getProject(env, input.project_slug)).id;
-  const profiles = await withEvidence(env, await listAgentProfiles(env));
+  if (input.preserveQuotaStatuses !== undefined && typeof input.preserveQuotaStatuses !== "boolean") throw invalid("preserveQuotaStatuses must be a boolean");
+  if (input.preserveQuotaStatuses === true) await ensureAgentProfiles(env, { expireThrottles: false });
+  const profiles = await withEvidence(env, input.preserveQuotaStatuses === true
+    ? (await env.DB.prepare("SELECT * FROM agent_profiles ORDER BY priority_order, agent_id").all<ProfileRow>()).results.map(toProfile)
+    : await listAgentProfiles(env));
   if (toAgent !== undefined) {
     const target = profiles.find((p) => p.agentId === toAgent);
     if (target === undefined) throw new ServiceError("not_found", `agent '${toAgent}' has no profile`);

@@ -17,6 +17,7 @@ import { enforceRateLimit } from "./rate-limit";
 import { handleOrchestratorRoute, ORCHESTRATOR_ROUTE_PREFIX } from "./run-routes";
 import { isArtifactMaintenanceTime, maintainArtifacts, V3_MAINTENANCE_CRON } from "./services/artifact-maintenance";
 import { isWatchTime, watchOrchestrator } from "./services/orchestrator-watch";
+import { wakeAgents } from "./services/wake-agents";
 import { sweepRuns } from "./services/run-delivery";
 import type { CoordinatorApi } from "./services/workflow";
 import { handleScheduled, SUPER_AI_CRON } from "./superai/cycle";
@@ -133,6 +134,8 @@ export default {
     if (controller.cron === V3_MAINTENANCE_CRON) {
       const work = isArtifactMaintenanceTime(controller.scheduledTime) ? maintainArtifacts(env) : sweepRuns(env);
       ctx.waitUntil(work.then(() => undefined));
+      // Independent waitUntil: a failed wakeup stays visible and cannot suppress V3 maintenance.
+      ctx.waitUntil(wakeAgents(env).then(() => undefined));
       return;
     }
     // Apart from the cycle: neither waits for the other nor hides its failure.
