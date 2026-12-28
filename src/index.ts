@@ -1,8 +1,9 @@
 /**
- * Worker entry (docs/SPEC.md "Arquitetura"): routes /mcp, /webhooks/github, /superai/* and /v3/orchestrator/*;
+ * Worker entry (docs/SPEC.md "Arquitetura"): routes /mcp, /webhooks/github, /superai/*, /api/agents/* and /v3/orchestrator/*;
  * anything else is 404. Also the INDEX_QUEUE consumer, the super-ai Cron Trigger and the
  * AgentCoordinatorDO and ProviderCircuitDO exports.
  */
+import { AGENT_ROUTE_PREFIX, handleAgentRoute, MAX_AGENT_BODY_BYTES } from "./agent-routes";
 import { authenticate, authErrorResponse } from "./auth";
 import { boundRequestBody, MAX_MCP_BODY_BYTES } from "./body-limit";
 import { getCoordinator } from "./do/coordinator";
@@ -93,6 +94,15 @@ async function route(request: Request, env: AppEnv, ctx: ExecutionContext): Prom
     const bounded = await boundRequestBody(request, MAX_MCP_BODY_BYTES);
     if (bounded instanceof Response) return bounded;
     return handleSuperAiRoute(bounded, env, auth.principal);
+  }
+  if (pathname.startsWith(AGENT_ROUTE_PREFIX)) {
+    const auth = await authenticate(request, env);
+    if (!auth.ok) return authErrorResponse(auth);
+    const limited = await enforceRateLimit(env.MCP_RATE_LIMITER, auth.principal);
+    if (limited !== null) return limited;
+    const bounded = await boundRequestBody(request, MAX_AGENT_BODY_BYTES);
+    if (bounded instanceof Response) return bounded;
+    return handleAgentRoute(bounded, env, coordinatorClient(env), auth.principal);
   }
   if (pathname.startsWith(ORCHESTRATOR_ROUTE_PREFIX)) return handleOrchestratorRoute(request, env);
   return new Response(JSON.stringify({ success: false, data: null, error: "not_found" }), {

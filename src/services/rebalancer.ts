@@ -35,6 +35,9 @@ export interface AgentProfile {
   readonly maxContextTokens: number | null;
   readonly priorityOrder: number;
   readonly routingEnabled: boolean;
+  /** When a reported quota resets (ms); null when nobody reported it. */
+  readonly cooldownUntil?: number | null;
+  readonly lastQuotaError?: string | null;
   readonly updatedAt: number;
 }
 
@@ -54,6 +57,8 @@ interface ProfileRow {
   max_context_tokens: number | null;
   priority_order: number;
   routing_enabled: number;
+  cooldown_until: number | null;
+  last_quota_error: string | null;
   updated_at: number;
 }
 
@@ -66,6 +71,8 @@ const toProfile = (r: ProfileRow): AgentProfile => ({
   maxContextTokens: r.max_context_tokens,
   priorityOrder: r.priority_order,
   routingEnabled: r.routing_enabled === 1,
+  cooldownUntil: r.cooldown_until,
+  lastQuotaError: r.last_quota_error,
   updatedAt: r.updated_at,
 });
 
@@ -397,7 +404,7 @@ export async function rebalanceTask(env: WorkflowEnv, input: { task_id: unknown;
   return applied;
 }
 
-/** set_agent_quota: upserts the profile status; with `rebalance`, moves that agent's open tasks. */
+/** set_agent_quota: upserts the profile status, replacing a reported cooldown; with `rebalance`, moves that agent's open tasks. */
 export async function setAgentQuota(
   env: WorkflowEnv,
   input: { agent_id: unknown; quota_status: unknown; rebalance?: unknown },
@@ -408,7 +415,8 @@ export async function setAgentQuota(
   await ensureAgentProfiles(env);
   await env.DB.prepare(
     `INSERT INTO agent_profiles (agent_id, display_name, quota_status, updated_at) VALUES (?1, ?1, ?2, ?3)
-     ON CONFLICT(agent_id) DO UPDATE SET quota_status = excluded.quota_status, updated_at = excluded.updated_at`,
+     ON CONFLICT(agent_id) DO UPDATE SET quota_status = excluded.quota_status, cooldown_until = NULL, last_quota_error = NULL,
+       updated_at = excluded.updated_at`,
   )
     .bind(id, quota, Date.now())
     .run();

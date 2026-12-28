@@ -243,6 +243,7 @@ describe("/mcp protocol surface", () => {
         "split_task",
         "acquire_file_lock",
         "release_file_lock",
+        "report_quota_exhausted",
         "set_agent_quota",
         "set_agent_tier",
         "rebalance_tasks",
@@ -677,6 +678,7 @@ describe("/mcp operator acting for an agent family (on_behalf)", () => {
     review_skill: () => ({ name: "some-skill", version: "1.0.0", agent: "codex", verdict: "APPROVED" }),
     revoke_skill: () => ({ name: "some-skill", agent: "claude", reason: "r" }),
     review_learning: () => ({ loop_id: 1, round: 0, verdict: "approved", agent: "codex" }),
+    report_quota_exhausted: () => ({ agent: "claude", cooldown_until: Date.now() + 3_600_000 }),
     acquire_file_lock: (slug) => ({ project_slug: slug, task: 1, path: "src/a.ts", agent: "claude" }),
     release_file_lock: () => ({ path: "src/a.ts", agent: "claude" }),
     save_memory: (slug) => ({ project_slug: slug, category: "adr", title: "t", content: "c", author_agent: "claude" }),
@@ -1026,6 +1028,13 @@ describe("/mcp agent-bound credentials (MCP_AGENT_TOKENS)", () => {
     const listed = await send(mcpRequest({ jsonrpc: "2.0", id: 1, method: "tools/list" }, reader), env);
     const list = await listed.json<{ result: { tools: { name: string }[] } }>();
     expect(list.result.tools.map((t) => t.name).sort()).toEqual(["index_status", "project_status", "route_specialist"]);
+  });
+
+  it("an agent credential reports only its own family's exhausted quota", async () => {
+    const cooldown_until = Date.now() + 3_600_000;
+    expect((await as(CLAUDE_TOKEN, "report_quota_exhausted", { agent: "codex", cooldown_until })).text).toMatch(/^forbidden: /);
+    const own = await as(CLAUDE_TOKEN, "report_quota_exhausted", { agent: "claude", cooldown_until });
+    expect(own.data).toMatchObject({ profile: { agentId: "claude", quotaStatus: "exhausted", cooldownUntil: cooldown_until } });
   });
 
   it("an agent credential acts only as its own family (subagents included)", async () => {
