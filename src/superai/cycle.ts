@@ -33,7 +33,7 @@ import { settleDrafts } from "./learning-drafts";
 import { runLearningReview, type ReviewerResult } from "./reviewer";
 import { reviseDrafts } from "./revision";
 import { buildProviders, buildReviewerProviders, completeChat, type GatewayEnv, type LlmProvider } from "./llm-gateway";
-import { markSourceSeen, precheck, type Fetcher } from "./precheck";
+import { markSourceSeen, precheck, touchSource, type Fetcher } from "./precheck";
 import { summarizeChanges, type ScoutResult } from "./scout";
 import { runSkillScan, type NeedsGitHub, type ScanResult } from "./skill-needs";
 
@@ -46,6 +46,13 @@ export const IN_FLIGHT_WINDOW_MS = 20 * 60 * 1000;
 
 /** Drafts settled per cycle: a promoted memory takes six D1 calls, and Workers Free allows 50 per invocation. */
 const MAX_SETTLED_PER_CYCLE = 3;
+/**
+ * Changed sources the Scout summarizes per cycle (about 4,500 tokens each); the others wait for the
+ * next cycle. Sources are marked seen only after Hermes learned, so summarizing them all could spend
+ * the day's budget before learning, and again every following day. Each one also takes four D1 calls
+ * or more, and Workers Free allows 50 per invocation: with 15 sources, 5 at a time went over it.
+ */
+const MAX_SUMMARIES_PER_CYCLE = 3;
 
 export type CycleEnv = MemoryEnv & GatewayEnv & { readonly SUPER_AI_PROJECT_SLUG?: string };
 
@@ -207,8 +214,14 @@ export async function runSuperAiCycle(deps: CycleDeps, agent = DEFAULT_LEARNER):
     return { action: "task", cycleId, readyTasks: pre.readyTasks.length, review };
   }
 
+  const batch = pre.changes.slice(0, MAX_SUMMARIES_PER_CYCLE);
+  const waiting = pre.changes.length - batch.length;
+  if (waiting > 0) log.info("superai.cycle.changes_waiting", { agent, waiting });
   const scout =
-    pre.action === "learn" ? await summarizeChanges({ db, complete, logger: log, now, deferMarkSeen: true }, agent, pre.changes) : null;
+    pre.action === "learn" ? await summarizeChanges({ db, complete, logger: log, now, deferMarkSeen: true }, agent, batch) : null;
+  // Sources come least recently checked first: these go behind the waiting ones, so summaries that
+  // are never usable cannot take every turn.
+  if (waiting > 0) for (const change of batch) await touchSource(db, change.source.id, now());
   // Hermes gets only what fits one prompt; the rest stays unmarked and is summarized again next
   // cycle. Sources are marked seen only after Hermes consumed their material: if learning fails,
   // the next cycle sees the same change again instead of losing it.
@@ -221,7 +234,7 @@ export async function runSuperAiCycle(deps: CycleDeps, agent = DEFAULT_LEARNER):
       projectSlug: learningProject,
       agentId: agent,
       material: fits,
-      ...(scout === null ? {} : { noopSummary: scoutNoopSummary(scout, pre.changes.length) }),
+      ...(scout === null ? {} : { noopSummary: scoutNoopSummary(scout, pre.changes.length, waiting) }),
     },
   );
   // An off-schema reply consumed nothing, so its sources stay unmarked like the deferred ones.
@@ -250,8 +263,8 @@ export async function runSuperAiCycle(deps: CycleDeps, agent = DEFAULT_LEARNER):
  * tokens_used = 0 (schema), so the Scout's spend, which is charged to the agent's budget, goes here;
  * without it "nothing changed" and "the Scout discarded every change" look the same.
  */
-export function scoutNoopSummary(scout: ScoutResult, changed: number): string {
-  return `noop: scout found no relevant change (changed ${changed}, irrelevant ${scout.irrelevant}, failed ${scout.failed.length}, scout tokens ${scout.tokensUsed})`;
+export function scoutNoopSummary(scout: ScoutResult, changed: number, waiting: number): string {
+  return `noop: scout found no relevant change (changed ${changed}, irrelevant ${scout.irrelevant}, failed ${scout.failed.length}, scout tokens ${scout.tokensUsed}${waiting > 0 ? `, waiting ${waiting}` : ""})`;
 }
 
 /** Entry for the scheduled handler: runs only on the super-ai cron, logs and re-throws failures. */

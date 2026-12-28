@@ -105,16 +105,106 @@ describe("material that does not fit one Hermes prompt", () => {
     const marked = await db
       .prepare(`SELECT count(*) AS n FROM external_sources WHERE id IN (${sources.map((s) => s.id).join(",")}) AND last_hash IS NOT NULL`)
       .first<{ n: number }>();
-    expect(marked?.n).toBeGreaterThan(0);
-    expect(marked?.n).toBeLessThan(18);
+    expect(marked?.n).toBe(3);
 
-    // The deferred sources are summarized again and consumed on the next cycle.
-    const next = await runSuperAiCycle({ env, providers: [provider], fetcher: web.fetcher, now: () => NOW + 31 * 60_000 }, agent);
-    expect(next.action).toBe("learn");
-    const after = await db
-      .prepare(`SELECT count(*) AS n FROM external_sources WHERE id IN (${sources.map((s) => s.id).join(",")}) AND last_hash IS NOT NULL`)
-      .first<{ n: number }>();
-    expect(after?.n).toBe(18);
+    // The others wait their turn, and every one is consumed.
+    for (const [index, expected] of [6, 9, 12, 15, 18].entries()) {
+      const next = await runSuperAiCycle({ env, providers: [provider], fetcher: web.fetcher, now: () => NOW + (index + 1) * 31 * 60_000 }, agent);
+      expect(next.action).toBe("learn");
+      const after = await db
+        .prepare(`SELECT count(*) AS n FROM external_sources WHERE id IN (${sources.map((s) => s.id).join(",")}) AND last_hash IS NOT NULL`)
+        .first<{ n: number }>();
+      expect(after?.n).toBe(expected);
+    }
+    expect(scoutCalls).toBe(18);
+  });
+});
+
+describe("many sources changed at once", () => {
+  const DAY = 86_400_000;
+
+  /** Counts the calls to D1; a batch is one call. */
+  function countCalls(real: D1Database, onCall: () => void): D1Database {
+    const originals = new WeakMap<D1PreparedStatement, D1PreparedStatement>();
+    const wrap = (statement: D1PreparedStatement): D1PreparedStatement => {
+      const proxy = new Proxy(statement, {
+        get(target, key) {
+          const value = Reflect.get(target, key) as unknown;
+          if (typeof value !== "function") return value;
+          if (key === "bind") return (...args: unknown[]) => wrap(target.bind(...args));
+          return (...args: unknown[]) => {
+            onCall();
+            return Reflect.apply(value, target, args) as unknown;
+          };
+        },
+      });
+      originals.set(proxy, statement);
+      return proxy;
+    };
+    return {
+      prepare: (sql: string) => wrap(real.prepare(sql)),
+      batch: (statements: D1PreparedStatement[]) => {
+        onCall();
+        return real.batch(statements.map((statement) => originals.get(statement) ?? statement));
+      },
+    } as unknown as D1Database;
+  }
+
+  /** Sources with a full-size body, a Scout that costs what production showed, and a clock that moves on every read. */
+  async function manySources(count: number, scoutReply: (user: string) => string) {
+    const { env, agent } = await setup();
+    const sources: Awaited<ReturnType<typeof addExternalSource>>[] = [];
+    for (let i = 0; i < count; i += 1) {
+      sources.push(await addExternalSource(db, { name: `Feed ${i}.`, url: `https://${uniqueSlug("many")}.example.com/f`, kind: "rss" }));
+    }
+    const web = fakeWeb(Object.fromEntries(sources.map((s) => [s.url, () => new Response(`${s.url} ${"word ".repeat(3_000)}`)])));
+    const provider: LlmProvider = {
+      name: "workers-ai",
+      model: "fake",
+      complete: async (request) => {
+        if (!(request.messages[0]?.content ?? "").startsWith("You are Scout")) return { text: '{"learnings":[],"skill":null}', totalTokens: 3_000 };
+        return { text: scoutReply(request.messages[1]?.content ?? ""), totalTokens: 4_500 };
+      },
+    };
+    let tick = 0;
+    let d1Calls = 0;
+    const cycle = (at: number) => runSuperAiCycle({ env: { ...env, DB: countCalls(env.DB, () => (d1Calls += 1)) }, providers: [provider], fetcher: web.fetcher, now: () => at + (tick += 1) }, agent);
+    const seen = async () =>
+      (await db.prepare(`SELECT id FROM external_sources WHERE last_hash IS NOT NULL AND id IN (${sources.map((s) => s.id).join(",")}) ORDER BY id`).all<{ id: number }>())
+        .results.map((row) => row.id);
+    return { cycle, seen, d1Calls: () => d1Calls, ids: sources.map((s) => Number(s.id)) };
+  }
+
+  const relevant = JSON.stringify({ title: "A change", summary: "s ".repeat(700), relevant: true });
+
+  it("reads them all within the default daily budget instead of stopping before learning every day", async () => {
+    const { cycle, seen, ids, d1Calls } = await manySources(15, () => relevant);
+    expect(await cycle(NOW)).toMatchObject({ action: "learn", learning: { mode: "idle_learning" } });
+    expect(await seen()).toHaveLength(3);
+    // Workers Free allows 50 D1 queries per invocation.
+    expect(d1Calls()).toBeGreaterThan(15);
+    expect(d1Calls()).toBeLessThanOrEqual(50);
+
+    // The budget may end a day early, but the next day goes on from there.
+    for (let day = 0; day < 3; day += 1) {
+      for (let slot = 1; slot <= 3; slot += 1) await cycle(NOW + day * DAY + slot * 31 * 60_000).catch(() => undefined);
+    }
+    expect(await seen()).toEqual(ids);
+  });
+
+  it("does not let sources with unusable summaries hold back the ones waiting", async () => {
+    const { cycle, seen, ids } = await manySources(6, (user) => (/Feed [0-2]\./.test(user) ? "not json" : relevant));
+    await cycle(NOW);
+    expect(await seen()).toEqual([]);
+    await cycle(NOW + 31 * 60_000);
+    expect(await seen()).toEqual(ids.slice(3));
+  });
+
+  it("says in the noop summary how many changes are waiting", async () => {
+    const { cycle } = await manySources(7, () => JSON.stringify({ title: "Ad", summary: "Marketing.", relevant: false }));
+    const result = await cycle(NOW);
+    const row = await db.prepare("SELECT result_summary FROM learning_cycles WHERE id = ?1").bind((result as { learning: { cycleId: number } }).learning.cycleId).first();
+    expect(row?.result_summary).toBe("noop: scout found no relevant change (changed 7, irrelevant 3, failed 0, scout tokens 13500, waiting 4)");
   });
 });
 
