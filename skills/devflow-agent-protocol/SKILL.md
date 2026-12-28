@@ -1,7 +1,7 @@
 ---
 name: devflow-agent-protocol
 description: "Operating protocol for any agent working a devflow-cloud project: context, claim, branch and PR, review with head SHA, completion, skills, merge rules, routing by evidence, output quality and the final report."
-version: 1.1.2
+version: 1.1.3
 author_agent: claude
 ---
 
@@ -33,7 +33,7 @@ The operator's input may be only a goal. Choose the tools, context, and split yo
 ## 4. Completion
 
 - Run the task's `verify` command and report its real output. Never claim a command you did not run.
-- `complete_task` with status COMPLETE, PARTIAL, or BLOCKED, a short report, and `pr_url` when there is a PR. Add one `Security:` line when the change touches a trust boundary.
+- `complete_task` with a short report, `pr_url` when there is a PR, and one of three statuses: REVIEW when there is a PR or another family must review the work, COMPLETE only when no review is required, or BLOCKED when you cannot finish, saying what is done, what is missing, and what would unblock it. There is no PARTIAL status. Add one `Security:` line when the change touches a trust boundary.
 - After a CHANGES_REQUESTED verdict the task returns to pending: take it again (next task or claim) before calling `complete_task`, or the call fails.
 
 ## 5. Review
