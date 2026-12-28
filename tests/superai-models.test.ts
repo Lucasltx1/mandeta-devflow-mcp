@@ -238,10 +238,10 @@ describe("D1 tables (migration 0014)", () => {
   });
 });
 
-describe("daily token limit (migration 0033)", () => {
+describe("daily token limit (migration 0034)", () => {
   it("lowers only the super-ai agents still on the old default", async () => {
-    const migration = env.TEST_MIGRATIONS?.find((candidate) => candidate.name.startsWith("0033_"));
-    if (migration === undefined) throw new Error("migration 0033 missing");
+    const migration = env.TEST_MIGRATIONS?.find((candidate) => candidate.name.startsWith("0034_"));
+    if (migration === undefined) throw new Error("migration 0034 missing");
     const migrate = () => env.DB.batch(migration.queries.map((query) => env.DB.prepare(query.replaceAll("agent_budgets", "budgets_copy"))));
     const limits = async () =>
       (await env.DB.prepare("SELECT agent_id, daily_token_limit AS n, tokens_used_today AS used FROM budgets_copy ORDER BY agent_id").all()).results;
