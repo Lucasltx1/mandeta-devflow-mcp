@@ -84,7 +84,7 @@ Estado transacional no **Durable Object (`AgentCoordinatorDO`)**:
   - Coordenação & Contexto: `acquire_file_lock`, `release_file_lock`, `set_agent_quota`, `set_agent_tier`, `agent_stats`, `pipeline_failures`, `rebalance_tasks`, `get_context_pack`, `list_operator_actions`, `manage_artifacts`, `register_v3_agent`, `start_run`, `run_status`, `cancel_run`
   - Memória: `save_memory`, `query_memory`
   - GitHub & Vectorize: `semantic_search`, `get_tree`, `get_file`, `search_code`, `recent_commits`, `list_pull_requests`, `get_pr_diff`, `trigger_reindex` (`target`: `active`|`next`, backfill de memórias com `memory_after_id`), `index_status`, `vector_eval`
-  - Escrita GitHub: `create_branch`, `commit_files`, `open_pull_request`, `comment_pr`
+  - Escrita GitHub: `create_branch`, `commit_files` (devolve `diff` por arquivo em relação ao commit anterior: `additions`, `deletions`, `removedLines` e `removedLinesTruncated`; `diff: null` com `diffError` se o GitHub não devolver o diff de um commit já aplicado), `open_pull_request`, `comment_pr`
   - Skills: `propose_skill`, `review_skill`, `revoke_skill`, `list_skills`, `get_skill`
 
 ### Webhook

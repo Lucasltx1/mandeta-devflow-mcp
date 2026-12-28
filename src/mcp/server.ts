@@ -1009,7 +1009,9 @@ export function buildMcpServer({ env, coord, readOnly, waitUntil, agent: boundAg
   tools.registerTool(
     "commit_files",
     {
-      description: "Commit em lote via Git Data API numa branch de trabalho (escrita na branch padrão é recusada).",
+      description: "Commit em lote via Git Data API numa branch de trabalho (escrita na branch padrão é recusada). Cada arquivo é substituído pelo content enviado. " +
+        "diff traz, por arquivo e em relação ao commit anterior, additions, deletions e removedLines (texto das linhas removidas ou reescritas). " +
+        "Confira removedLines: se houver linha que a tarefa não pediu para mudar, restaure-a com novo commit antes de seguir.",
       inputSchema: {
         branch: text(REF_MAX),
         message: text(GITHUB_TEXT_MAX),
@@ -1019,18 +1021,20 @@ export function buildMcpServer({ env, coord, readOnly, waitUntil, agent: boundAg
       annotations: GITHUB_WRITE,
     },
     (a) =>
-      run(() => {
+      run(async () => {
         const files: FileChange[] = a.files.map((f) => {
           if (f.delete === true) return { path: f.path, delete: true };
           if (f.content === undefined) throw new GitHubInputError(`'${f.path}' needs content or delete=true`);
           return { path: f.path, content: f.content };
         });
-        return github().commitFiles({
+        const client = github();
+        const commit = await client.commitFiles({
           branch: a.branch,
           message: a.message,
           files,
           ...(a.expected_head_sha === undefined ? {} : { expectedHeadSha: a.expected_head_sha }),
         });
+        return { ...commit, ...(await client.commitDiff(commit.commitSha)) };
       }),
   );
   tools.registerTool(
