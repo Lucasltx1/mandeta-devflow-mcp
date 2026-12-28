@@ -81,7 +81,7 @@ const toProfile = (r: ProfileRow): AgentProfile => ({
 export const THROTTLE_TTL_MS = 30 * 60 * 1000;
 
 /** Seeds the default profiles and expires stale throttles; runs before every profile read. */
-export async function ensureAgentProfiles(env: Pick<WorkflowEnv, "DB">, options: { expireThrottles?: boolean } = {}): Promise<void> {
+export async function ensureAgentProfiles(env: Pick<WorkflowEnv, "DB">): Promise<void> {
   const now = Date.now();
   await env.DB.batch([
     ...DEFAULT_AGENT_PROFILES.map((p) =>
@@ -90,9 +90,9 @@ export async function ensureAgentProfiles(env: Pick<WorkflowEnv, "DB">, options:
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)`,
       ).bind(p.agentId, p.displayName, JSON.stringify(p.capabilities), p.maxContextTokens, p.priorityOrder, p.tier),
     ),
-    ...(options.expireThrottles === false ? [] : [env.DB.prepare(
+    env.DB.prepare(
       "UPDATE agent_profiles SET quota_status = 'available', updated_at = ?1 WHERE quota_status = 'throttled' AND updated_at <= ?2",
-    ).bind(now, now - THROTTLE_TTL_MS)]),
+    ).bind(now, now - THROTTLE_TTL_MS),
   ]);
 }
 
@@ -266,7 +266,7 @@ export async function pollExecutor(env: WorkflowEnv, slug: string, family: strin
 export function planRebalance(
   tasks: readonly Task[],
   profiles: readonly AgentProfile[],
-  options: { fromAgent?: string; toAgent?: string; unassignedOnly?: boolean } = {},
+  options: { fromAgent?: string; toAgent?: string; unassignedOnly?: boolean; pendingOnly?: boolean } = {},
 ): RebalancePlan {
   const byId = new Map(profiles.map((p) => [p.agentId, p]));
   const load = agentLoad(tasks, profiles);
@@ -275,7 +275,7 @@ export function planRebalance(
 
   const needsMove = (t: Task): boolean => {
     if (t.autoRouted && !options.toAgent) return false; // executor_poll owns the live queue
-    if ((t.status !== "PENDING" && t.status !== "BLOCKED") || t.claimedBy !== null) return false;
+    if ((t.status !== "PENDING" && (t.status !== "BLOCKED" || options.pendingOnly === true)) || t.claimedBy !== null) return false;
     if (options.unassignedOnly === true && t.assignee !== null) return false;
     if (parentsWithOpenChildren.has(t.id)) return false;
     if (t.assignee === null) return options.fromAgent === undefined;
@@ -357,16 +357,13 @@ export interface RebalanceResult {
 
 export async function rebalanceTasks(
   env: WorkflowEnv,
-  input: { project_slug?: unknown; from_agent?: unknown; to_agent?: unknown; dry_run?: unknown; unassigned_only?: unknown; preserveQuotaStatuses?: unknown } = {},
+  input: { project_slug?: unknown; from_agent?: unknown; to_agent?: unknown; dry_run?: unknown; unassigned_only?: unknown; pending_only?: unknown } = {},
 ): Promise<RebalanceResult> {
   const fromAgent = input.from_agent === undefined ? undefined : rootAgent(agentId(input.from_agent, "from_agent"));
   const toAgent = input.to_agent === undefined ? undefined : agentId(input.to_agent, "to_agent");
   const projectId = input.project_slug === undefined ? null : (await getProject(env, input.project_slug)).id;
-  if (input.preserveQuotaStatuses !== undefined && typeof input.preserveQuotaStatuses !== "boolean") throw invalid("preserveQuotaStatuses must be a boolean");
-  if (input.preserveQuotaStatuses === true) await ensureAgentProfiles(env, { expireThrottles: false });
-  const profiles = await withEvidence(env, input.preserveQuotaStatuses === true
-    ? (await env.DB.prepare("SELECT * FROM agent_profiles ORDER BY priority_order, agent_id").all<ProfileRow>()).results.map(toProfile)
-    : await listAgentProfiles(env));
+  if (input.pending_only !== undefined && typeof input.pending_only !== "boolean") throw invalid("pending_only must be a boolean");
+  const profiles = await withEvidence(env, await listAgentProfiles(env));
   if (toAgent !== undefined) {
     const target = profiles.find((p) => p.agentId === toAgent);
     if (target === undefined) throw new ServiceError("not_found", `agent '${toAgent}' has no profile`);
@@ -377,6 +374,7 @@ export async function rebalanceTasks(
     ...(fromAgent === undefined ? {} : { fromAgent }),
     ...(toAgent === undefined ? {} : { toAgent }),
     ...(input.unassigned_only === true ? { unassignedOnly: true } : {}),
+    ...(input.pending_only === true ? { pendingOnly: true } : {}),
   });
   if (input.dry_run === true) return { dryRun: true, moved: plan.moves, skipped: 0, unassignable: plan.unassignable };
   const reason = fromAgent === undefined ? "Redistribuição automática por cota/capacidade" : `Redistribuição: tarefas de '${fromAgent}'`;

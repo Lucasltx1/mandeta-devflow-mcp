@@ -18,9 +18,18 @@ export async function wakeAgents(env: AppEnv, now = Date.now()): Promise<WakeAge
       RETURNING agent_id`,
   ).bind(now).all<{ agent_id: string }>();
   const restored = results.map(({ agent_id }) => agent_id);
-  // Keep quota state untouched here: profile reads normally expire stale throttles as a side effect.
-  // Retrying every tick also recovers tasks if an earlier rebalance failed after restoring a quota.
-  const rebalance = await rebalanceTasks(env, { preserveQuotaStatuses: true });
+  const { results: waitingFamilies } = await env.DB.prepare(
+    "SELECT agent_id FROM agent_profiles WHERE quota_status = 'exhausted' AND cooldown_until > ?1 ORDER BY agent_id",
+  ).bind(now).all<{ agent_id: string }>();
+  const rebalances = await Promise.all(waitingFamilies.map(({ agent_id }) =>
+    rebalanceTasks(env, { from_agent: agent_id, pending_only: true }),
+  ));
+  const rebalance: RebalanceResult = {
+    dryRun: false,
+    moved: rebalances.flatMap(({ moved }) => moved),
+    skipped: rebalances.reduce((total, result) => total + result.skipped, 0),
+    unassignable: rebalances.flatMap(({ unassignable }) => unassignable),
+  };
   log.info("agent.wakeup.done", { restored: restored.length, moved: rebalance.moved.length, unassignable: rebalance.unassignable.length });
   return { restored, rebalance };
 }

@@ -59,38 +59,75 @@ describe("wakeAgents", () => {
       .toEqual({ s: "throttled", u: old });
   });
 
-  it("reconsiders unassigned waiting work, leaves live claims alone, and keeps PR tasks with their family", async () => {
-    const { slug, ids } = await project([
-      { title: "Waiting", assignee: null, weight: "light" },
-      { title: "Working", assignee: "codex", weight: "light" },
-      { title: "PR owner", assignee: "codex", weight: "light" },
-    ]);
-    await wf.claimTask(h.env, h.coord, { project_slug: slug, task: 2, agent: "codex" });
-    await env.DB.prepare("UPDATE tasks SET pr_url = 'https://github.com/acme/repo/pull/7' WHERE id = ?1").bind(ids[2]).run();
-    await profile("codex", "exhausted", Date.now() - 1, "usage_limit");
-    await setAgentQuota(h.env, { agent_id: "claude", quota_status: "exhausted" });
-    await setAgentQuota(h.env, { agent_id: "antigravity", quota_status: "exhausted" });
+  it("does not move a pending task owned by a throttled family", async () => {
+    const { ids } = await project([{ title: "Waiting", assignee: "claude", weight: "light" }]);
+    await profile("claude", "throttled", null, null, Date.now() - HOUR);
 
     await wakeAgents(h.env);
 
-    const waiting = await readTask(ids[0]!);
-    expect(waiting.assignee).toBe("codex");
-    expect(await wf.claimTask(h.env, h.coord, { project_slug: slug, task: 1, agent: "codex" })).toMatchObject({ task: { status: "IN_PROGRESS" } });
-    expect(await readTask(ids[1]!)).toMatchObject({ status: "IN_PROGRESS", claimed_by: "codex" });
-    expect(await readTask(ids[2]!)).toMatchObject({ status: "PENDING", assignee: "codex", claimed_by: null });
+    expect((await readTask(ids[0]!)).assignee).toBe("claude");
+  });
+
+  it("does not move a pending task from an exhausted family without a cooldown", async () => {
+    const { ids } = await project([{ title: "Waiting", assignee: "claude", weight: "light" }]);
+    await profile("claude", "exhausted", null, "usage_limit");
+
+    await wakeAgents(h.env);
+
+    expect((await readTask(ids[0]!)).assignee).toBe("claude");
+  });
+
+  it("does not assign unassigned work when no family is waiting for a cooldown", async () => {
+    const { ids } = await project([{ title: "Waiting", assignee: null, weight: "light" }]);
+
+    await wakeAgents(h.env);
+
+    expect((await readTask(ids[0]!)).assignee).toBeNull();
+  });
+
+  it("does not move blocked work from an exhausted family without a cooldown", async () => {
+    const { ids } = await project([{ title: "Blocked", assignee: "claude", weight: "light" }]);
+    await env.DB.prepare("UPDATE tasks SET status = 'BLOCKED' WHERE id = ?1").bind(ids[0]).run();
+    await profile("claude", "exhausted", null, "usage_limit");
+
+    await wakeAgents(h.env);
+
+    expect((await readTask(ids[0]!)).assignee).toBe("claude");
+  });
+
+  it("moves pending heavy work from an active cooldown to a family whose cooldown expired", async () => {
+    const { slug, ids } = await project([
+      { title: "Waiting", assignee: "claude", weight: "heavy" },
+      { title: "Working", assignee: "claude", weight: "heavy" },
+      { title: "PR owner", assignee: "claude", weight: "heavy" },
+    ]);
+    await wf.claimTask(h.env, h.coord, { project_slug: slug, task: 2, agent: "claude" });
+    await env.DB.prepare("UPDATE tasks SET pr_url = 'https://github.com/acme/repo/pull/7' WHERE id = ?1").bind(ids[2]).run();
+    await profile("claude", "exhausted", Date.now() + HOUR, "usage_limit");
+    await profile("codex", "exhausted", Date.now() - 1, "rate_limit");
+
+    const result = await wakeAgents(h.env);
+
+    expect(result.restored).toContain("codex");
+    expect(result.rebalance.moved.map(({ from, to }) => [from, to])).toContainEqual(["claude", "codex"]);
+    expect((await readTask(ids[0]!)).assignee).toBe("codex");
+    expect(await readTask(ids[1]!)).toMatchObject({ status: "IN_PROGRESS", assignee: "claude", claimed_by: "claude" });
+    expect(await readTask(ids[2]!)).toMatchObject({ status: "PENDING", assignee: "claude", claimed_by: null });
   });
 
   it("can run twice without additional task moves", async () => {
-    const { ids } = await project([{ title: "Waiting", assignee: null, weight: "light" }]);
-    await profile("claude", "exhausted", Date.now() - 1, "usage_limit");
+    const { ids } = await project([{ title: "Waiting", assignee: "claude", weight: "heavy" }]);
+    await profile("claude", "exhausted", Date.now() + HOUR, "usage_limit");
+    await profile("codex", "exhausted", Date.now() - 1, "rate_limit");
 
     const first = await wakeAgents(h.env);
     const second = await wakeAgents(h.env);
 
-    expect(first.restored).toContain("claude");
+    expect(first.restored).toContain("codex");
+    expect(first.rebalance.moved).toHaveLength(1);
     expect(second.restored).toEqual([]);
     expect(second.rebalance.moved).toEqual([]);
-    expect((await readTask(ids[0]!)).assignee).toBe("claude");
+    expect((await readTask(ids[0]!)).assignee).toBe("codex");
   });
 
   it("does not clear a newer quota report that arrives before the conditional update", async () => {
