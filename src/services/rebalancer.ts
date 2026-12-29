@@ -266,7 +266,7 @@ export async function pollExecutor(env: WorkflowEnv, slug: string, family: strin
 export function planRebalance(
   tasks: readonly Task[],
   profiles: readonly AgentProfile[],
-  options: { fromAgent?: string; toAgent?: string; unassignedOnly?: boolean } = {},
+  options: { fromAgent?: string; toAgent?: string; unassignedOnly?: boolean; pendingOnly?: boolean } = {},
 ): RebalancePlan {
   const byId = new Map(profiles.map((p) => [p.agentId, p]));
   const load = agentLoad(tasks, profiles);
@@ -275,7 +275,7 @@ export function planRebalance(
 
   const needsMove = (t: Task): boolean => {
     if (t.autoRouted && !options.toAgent) return false; // executor_poll owns the live queue
-    if ((t.status !== "PENDING" && t.status !== "BLOCKED") || t.claimedBy !== null) return false;
+    if ((t.status !== "PENDING" && (t.status !== "BLOCKED" || options.pendingOnly === true)) || t.claimedBy !== null) return false;
     if (options.unassignedOnly === true && t.assignee !== null) return false;
     if (parentsWithOpenChildren.has(t.id)) return false;
     if (t.assignee === null) return options.fromAgent === undefined;
@@ -357,11 +357,12 @@ export interface RebalanceResult {
 
 export async function rebalanceTasks(
   env: WorkflowEnv,
-  input: { project_slug?: unknown; from_agent?: unknown; to_agent?: unknown; dry_run?: unknown; unassigned_only?: unknown } = {},
+  input: { project_slug?: unknown; from_agent?: unknown; to_agent?: unknown; dry_run?: unknown; unassigned_only?: unknown; pending_only?: unknown } = {},
 ): Promise<RebalanceResult> {
   const fromAgent = input.from_agent === undefined ? undefined : rootAgent(agentId(input.from_agent, "from_agent"));
   const toAgent = input.to_agent === undefined ? undefined : agentId(input.to_agent, "to_agent");
   const projectId = input.project_slug === undefined ? null : (await getProject(env, input.project_slug)).id;
+  if (input.pending_only !== undefined && typeof input.pending_only !== "boolean") throw invalid("pending_only must be a boolean");
   const profiles = await withEvidence(env, await listAgentProfiles(env));
   if (toAgent !== undefined) {
     const target = profiles.find((p) => p.agentId === toAgent);
@@ -373,6 +374,7 @@ export async function rebalanceTasks(
     ...(fromAgent === undefined ? {} : { fromAgent }),
     ...(toAgent === undefined ? {} : { toAgent }),
     ...(input.unassigned_only === true ? { unassignedOnly: true } : {}),
+    ...(input.pending_only === true ? { pendingOnly: true } : {}),
   });
   if (input.dry_run === true) return { dryRun: true, moved: plan.moves, skipped: 0, unassignable: plan.unassignable };
   const reason = fromAgent === undefined ? "Redistribuição automática por cota/capacidade" : `Redistribuição: tarefas de '${fromAgent}'`;
