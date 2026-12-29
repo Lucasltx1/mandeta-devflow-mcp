@@ -12,7 +12,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { runnerEnvironment } from "../../cloud-agents/process-env.mjs";
 import { buildLaunch, envPrefix, runCli, supportsFamily } from "./clis.ts";
-import { FatalError, ProtocolError, runFamily, ToolRefusal, type McpPort } from "./worker.ts";
+import { checkReady, FatalError, ProtocolError, runFamily, ToolRefusal, type McpPort } from "./worker.ts";
 
 const ENDPOINT = new URL("https://mandeta-devflow-mcp.mandetalucas.workers.dev/mcp");
 const DEFAULT_TIMEOUT_MIN = 30;
@@ -110,6 +110,27 @@ function log(family: string, entry: Record<string, unknown>): void {
   console.log(JSON.stringify({ time: new Date().toISOString(), family, ...entry }));
 }
 
+/** Connection errors may quote headers or URLs, so only messages written in this project are shown. */
+function failureReason(error: unknown): string {
+  if (error instanceof FatalError) return error.message;
+  if (error instanceof ToolRefusal) return "refused by the server";
+  return error instanceof ProtocolError ? "unexpected answer from the server" : "connection or local error";
+}
+
+/** Families are independent: one that fails is reported at once and the others go on. Returns whether all succeeded. */
+export async function runAll(families: readonly string[], work: (family: string) => Promise<void>, report: typeof log): Promise<boolean> {
+  const succeeded = await Promise.all(families.map(async family => {
+    try {
+      await work(family);
+      return true;
+    } catch (error) {
+      report(family, { event: "failed", reason: failureReason(error) });
+      return false;
+    }
+  }));
+  return succeeded.every(Boolean);
+}
+
 async function main(): Promise<void> {
   const options = readArguments(process.argv.slice(2));
   const families = selectFamilies(options.families);
@@ -122,7 +143,7 @@ async function main(): Promise<void> {
   };
   process.on("SIGINT", onSignal).on("SIGTERM", onSignal);
 
-  const work = families.map(async family => {
+  const work = async (family: string): Promise<void> => {
     const token = process.env[`${envPrefix(family)}_TOKEN`];
     if (!token) throw new FatalError(`missing ${envPrefix(family)}_TOKEN`);
     // An empty directory: the CLIs work through the MCP and have no reason to see local files.
@@ -138,7 +159,7 @@ async function main(): Promise<void> {
       };
       launch(1); // fail before claiming anything when the CLI is missing
       if (options.check) {
-        await mcp.call("project_status", { project_slug: options.project });
+        await checkReady(mcp, options.project, family);
         return log(family, { event: "ready" });
       }
       const outcome = await runFamily({
@@ -153,15 +174,8 @@ async function main(): Promise<void> {
       await mcp.close();
       rmSync(cwd, { recursive: true, force: true });
     }
-  });
-  const results = await Promise.allSettled(work);
-  results.forEach((result, index) => {
-    if (result.status === "fulfilled") return;
-    process.exitCode = 1;
-    // Connection errors may quote headers or URLs; only messages written here are shown.
-    const { reason } = result;
-    log(families[index]!, { event: "failed", reason: reason instanceof FatalError ? reason.message : reason instanceof ToolRefusal ? "refused by the server" : reason instanceof ProtocolError ? "unexpected answer from the server" : "connection or local error" });
-  });
+  };
+  if (!await runAll(families, work, log)) process.exitCode = 1;
 }
 
 if (import.meta.main) {

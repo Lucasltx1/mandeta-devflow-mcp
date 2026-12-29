@@ -27,7 +27,7 @@ Consulta o devflow-cloud a cada 20 segundos, reivindica a tarefa da família, ro
 
 ```bash
 cd mcp-auto-sync
-npm run runner -- meu-projeto --check             # confere credencial e CLI, sem executar nada
+npm run runner -- meu-projeto --check             # confere credencial, CLI e habilitação, sem executar nada
 npm run runner -- meu-projeto --once              # no máximo uma tarefa por família
 npm run runner -- meu-projeto --family claude     # contínuo; sem --family, usa todas as configuradas
 npm run runner -- meu-projeto --assigned          # inclui tarefas com assignee definido
@@ -42,6 +42,7 @@ npm run runner:check                              # tipos e testes
 - **Falhas:** depois de duas execuções sem entrega, a tarefa fica `BLOCKED`. A saída do CLI não é registrada nem enviada.
 - **Reserva:** é renovada a cada 2 minutos enquanto o CLI trabalha. Se a tarefa mudar de dono ou a reserva vencer (computador suspenso, por exemplo), o CLI é encerrado.
 - **Sem conexão:** as chamadas são repetidas. No modo contínuo, o aviso de cota é repetido até o servidor aceitar. Com `--once`, recusa por configuração ou falha persistente termina com código 1.
+- **Várias famílias:** são independentes. A que falhar aparece na hora e sai; as outras continuam, e o código final é 1. Família não habilitada ou projeto inexistente encerra a família.
 - **Parar:** Ctrl+C termina a tarefa atual e sai; de novo, encerra o CLI, e a tarefa volta à fila quando a reserva vencer.
 
 Os agentes trabalham só pelas ferramentas do devflow-cloud, sem terminal nem arquivos locais, e abrem o PR em draft. Os testes do projeto rodam no CI. O executor não revisa, não faz merge e não publica.

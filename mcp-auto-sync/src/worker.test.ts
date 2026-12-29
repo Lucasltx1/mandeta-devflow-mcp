@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { FatalError, ProtocolError, RENEW_MS, runFamily, ToolRefusal, type McpPort, type WorkerOptions } from "./worker.ts";
+import { checkReady, FatalError, ProtocolError, RENEW_MS, runFamily, ToolRefusal, type McpPort, type WorkerOptions } from "./worker.ts";
 import type { CliResult } from "./clis.ts";
 
 const NOW = 1_800_000_000_000;
@@ -240,6 +240,22 @@ test("a poll that fails to connect is retried in once mode", async () => {
   const { mcp } = fakeServer(tasks, { executor_poll: () => { polls += 1; if (polls < 3) throw new Error("network"); return { ready: [1] }; } });
   assert.equal(await runFamily(options(mcp, async () => { tasks[0]!.status = "REVIEW"; return OK; })), "delivered");
   assert.equal(polls, 3);
+});
+
+test("a refused poll stops the family instead of repeating forever", async () => {
+  let polls = 0;
+  const { mcp } = fakeServer([], { executor_poll: () => { polls += 1; throw new ToolRefusal("executor_poll", "forbidden"); } });
+  await assert.rejects(runFamily(options(mcp, async () => OK, { once: false })), error => error instanceof FatalError && error.message.includes("forbidden"));
+  assert.equal(polls, 1);
+});
+
+test("the check reads whether the family is enabled, without registering it as live", async () => {
+  const profiles = (routingEnabled: boolean) => ({ list_agent_profiles: () => [{ agentId: "claude", routingEnabled: true }, { agentId: "codex", routingEnabled }] });
+  const ready = fakeServer([], profiles(true));
+  await checkReady(ready.mcp, "demo", "codex");
+  assert.deepEqual(ready.calls.map(([name]) => name), ["project_status", "list_agent_profiles"]);
+  await assert.rejects(checkReady(fakeServer([], profiles(false)).mcp, "demo", "codex"), FatalError);
+  await assert.rejects(checkReady(fakeServer([], profiles(true)).mcp, "demo", "hermes"), FatalError);
 });
 
 test("a malformed answer is a protocol error and is not retried", async () => {

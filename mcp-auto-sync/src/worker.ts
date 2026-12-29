@@ -13,7 +13,7 @@ export class ToolRefusal extends Error {
 }
 /** The server's answer does not have the agreed shape: asking again gives the same answer. */
 export class ProtocolError extends Error {}
-/** Retrying cannot help: rejected credential or wrong identity. */
+/** Retrying cannot help: rejected credential, wrong identity, or a family or project the server refuses. */
 export class FatalError extends Error {}
 
 export interface McpPort {
@@ -49,13 +49,14 @@ const DELIVERED = new Set(["REVIEW", "COMPLETE", "BLOCKED"]);
 
 const taskNumber = z.number().int().positive();
 const pollAnswer = z.object({ ready: z.array(taskNumber) });
+const profilesAnswer = z.array(z.object({ agentId: z.string(), routingEnabled: z.boolean() }));
 const reportAnswer = z.object({ locksReleased: z.boolean() });
 const statusAnswer = z.object({
   tasks: z.array(z.object({ seq: taskNumber, status: z.string(), assignee: z.string().nullable(), claimedBy: z.string().nullable() })),
   next: z.array(z.object({ seq: taskNumber, assignee: z.string().nullable() })),
 });
 
-async function ask<T>(o: WorkerOptions, name: string, args: Record<string, unknown>, answer: z.ZodType<T>): Promise<T> {
+async function ask<T>(o: Pick<WorkerOptions, "mcp">, name: string, args: Record<string, unknown>, answer: z.ZodType<T>): Promise<T> {
   const parsed = answer.safeParse(await o.mcp.call(name, args));
   if (!parsed.success) throw new ProtocolError(`${name}: unexpected answer`);
   return parsed.data;
@@ -76,11 +77,27 @@ async function persist<T>(o: WorkerOptions, step: string, call: () => Promise<T>
   }
 }
 
-const readStatus = (o: WorkerOptions) => ask(o, "project_status", { project_slug: o.project }, statusAnswer);
+const readStatus = (o: Pick<WorkerOptions, "mcp" | "project">) => ask(o, "project_status", { project_slug: o.project }, statusAnswer);
 const status = (o: WorkerOptions) => persist(o, "project_status", () => readStatus(o));
 
+/** Read-only: executor_poll would register the family as live and attract tasks that nobody is about to run. */
+export async function checkReady(mcp: McpPort, project: string, family: string): Promise<void> {
+  await readStatus({ mcp, project });
+  const profiles = await ask({ mcp }, "list_agent_profiles", {}, profilesAnswer);
+  if (!profiles.some(profile => profile.agentId === family && profile.routingEnabled)) throw new FatalError(`${family} is not enabled on the server`);
+}
+
+async function poll(o: WorkerOptions): Promise<number[]> {
+  try {
+    return (await persist(o, "executor_poll", () => ask(o, "executor_poll", { project_slug: o.project }, pollAnswer), o.signal)).ready;
+  } catch (error) {
+    if (!(error instanceof ToolRefusal)) throw error;
+    throw new FatalError(`the server refused executor_poll (${error.code}): check the project name and whether ${o.family} is enabled`);
+  }
+}
+
 async function readyTasks(o: WorkerOptions): Promise<number[]> {
-  const { ready } = await persist(o, "executor_poll", () => ask(o, "executor_poll", { project_slug: o.project }, pollAnswer), o.signal);
+  const ready = await poll(o);
   const assigned = o.includeAssigned ? (await status(o)).next.filter(task => task.assignee === o.family).map(task => task.seq) : [];
   return [...new Set([...ready, ...assigned])];
 }

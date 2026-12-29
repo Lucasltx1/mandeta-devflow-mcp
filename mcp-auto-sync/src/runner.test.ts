@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
-import { DevflowClient } from "./runner.ts";
+import { DevflowClient, runAll } from "./runner.ts";
 import { FatalError, ProtocolError, ToolRefusal } from "./worker.ts";
 
 /** Real HTTP and MCP, stateless like the Worker. `down` makes the next requests fail. */
@@ -45,6 +45,20 @@ test("calls tools, separates refusals from outages and reconnects", () => withSe
   assert.deepEqual(await client.call("project_status", {}), { tasks: [] });
   await client.close();
 }));
+
+test("a family's failure is shown while the others are still running", async () => {
+  const shown: string[] = [];
+  let release = () => {};
+  const running = new Promise<void>(resolve => { release = resolve; });
+  const all = runAll(["claude", "codex"], family => family === "claude" ? running : Promise.reject(new Error("Bearer secret-value")), (family, entry) => { shown.push(`${family} ${JSON.stringify(entry)}`); });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(shown.length, 1);
+  assert.match(shown[0]!, /^codex .*failed/);
+  assert.ok(!shown[0]!.includes("secret-value"));
+  release();
+  assert.equal(await all, false);
+  assert.equal(await runAll(["claude"], async () => undefined, () => assert.fail("nothing to show")), true);
+});
 
 test("a rejected or foreign credential is fatal", () => withServer(async url => {
   await assert.rejects(new DevflowClient("codex", "bad", url).call("project_status", {}), FatalError);
