@@ -380,8 +380,40 @@ describe("registering an agent with its components", () => {
     const { slug, profile } = await seedRegistry();
     await registerAgentWithComponents(env, profile("writer"));
     await expect(registerAgentWithComponents(env, profile("writer", { enabled: false }))).rejects.toMatchObject({ code: "conflict", details: { revision: 1 } });
-    expect(await registerAgentWithComponents(env, profile("writer", { enabled: false }), { expectedRevision: 1 })).toMatchObject({ revision: 2 });
+    const fresh = uniqueSlug("replacement");
+    const updated = profile("writer", { enabled: false, runtimeId: fresh, workerId: fresh, providerId: fresh, modelId: fresh });
+    expect(await registerAgentWithComponents(env, updated, { expectedRevision: 1 })).toMatchObject({ profile: updated, revision: 2 });
     expect(await discoverAgents(env, slug)).toEqual([]);
+  });
+
+  it.each([undefined, 1])("leaves no components when a competing write wins (expected revision: %s)", async (expectedRevision) => {
+    const { slug, profile } = await seedRegistry();
+    const options = expectedRevision === undefined ? {} : { expectedRevision };
+    if (expectedRevision !== undefined) await registerAgentWithComponents(env, profile("writer"));
+    const before = await counts();
+    const winner = profile("writer", { displayName: "Winner" });
+    const fresh = uniqueSlug("loser");
+    const loser = profile("writer", { runtimeId: fresh, workerId: fresh, providerId: fresh, modelId: fresh });
+    let raced = false;
+    const db = new Proxy(env.DB, {
+      get(target, property) {
+        if (property === "batch") {
+          return async (statements: D1PreparedStatement[]) => {
+            if (!raced) {
+              raced = true;
+              await registerAgentWithComponents(env, winner, options);
+            }
+            return target.batch(statements);
+          };
+        }
+        return property === "prepare" ? target.prepare.bind(target) : Reflect.get(target, property, target);
+      },
+    });
+
+    await expect(registerAgentWithComponents({ DB: db }, loser, options)).rejects.toEqual(withCode("conflict"));
+    expect(raced).toBe(true);
+    expect(await getAgentProfile(env, slug, "writer")).toMatchObject({ profile: winner, revision: (expectedRevision ?? 0) + 1 });
+    expect(await counts()).toEqual(before);
   });
 });
 

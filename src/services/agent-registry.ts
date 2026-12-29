@@ -200,7 +200,9 @@ export async function registerAgentProfile(
   const { expectedRevision } = options;
   checkProfileInput(profile, expectedRevision);
   const write = checkProfileWrite(profile, await checkReferences(env, profile), expectedRevision);
-  return expectedRevision === undefined ? insertProfile(env, write) : updateProfile(env, write, expectedRevision);
+  const statement = prepareProfileWrite(env.DB, write, expectedRevision);
+  const row = await guarded(() => statement.first<ProfileRow>(), write.what);
+  return profileWriteResult(row, write, expectedRevision);
 }
 
 function checkProfileInput(profile: AgentProfile, expectedRevision: number | undefined): void {
@@ -250,10 +252,11 @@ export async function registerAgentWithComponents(
 ): Promise<RegisteredAgentProfile> {
   const profile = parse(AgentProfileSchema, input, "agent profile");
   const { providerId, modelId, runtimeId, workerId } = profile;
-  checkProfileInput(profile, options.expectedRevision);
+  const { expectedRevision } = options;
+  checkProfileInput(profile, expectedRevision);
   for (const [field, value] of Object.entries({ providerId, modelId, runtimeId, workerId })) withoutCredential(value, field);
 
-  // Checked before creating anything: nothing removes a component created for a refused profile.
+  // Check first for precise errors. The profile constraints and revision are enforced again in D1.
   const [current, worker, model] = await Promise.all([
     env.DB.prepare(`SELECT ${PROFILE_COLUMNS} FROM v3_agent_profiles WHERE project_slug = ?1 AND agent_id = ?2`)
       .bind(profile.projectId, profile.agentId).first<ProfileRow>(),
@@ -262,15 +265,23 @@ export async function registerAgentWithComponents(
   ]);
   if (worker !== null && worker.runtime_id !== runtimeId) throw invalid(`worker '${workerId}' belongs to runtime '${worker.runtime_id}', not '${runtimeId}'`);
   if (model !== null && model.provider_id !== providerId) throw invalid(`model '${modelId}' belongs to provider '${model.provider_id}', not '${providerId}'`);
-  checkProfileWrite(profile, current, options.expectedRevision);
+  const write = checkProfileWrite(profile, current, expectedRevision);
 
-  await env.DB.batch([
-    env.DB.prepare("INSERT INTO v3_providers (provider_id, display_name) VALUES (?1, ?1) ON CONFLICT DO NOTHING").bind(providerId),
-    env.DB.prepare("INSERT INTO v3_models (model_id, provider_id, display_name) VALUES (?1, ?2, ?1) ON CONFLICT DO NOTHING").bind(modelId, providerId),
-    env.DB.prepare("INSERT INTO v3_runtimes (runtime_id, display_name) VALUES (?1, ?1) ON CONFLICT DO NOTHING").bind(runtimeId),
-    env.DB.prepare("INSERT INTO v3_workers (worker_id, runtime_id, display_name) VALUES (?1, ?2, ?1) ON CONFLICT DO NOTHING").bind(workerId, runtimeId),
-  ]);
-  return registerAgentProfile(env, profile, options);
+  // A conflicting profile INSERT rolls back the batch. A stale UPDATE succeeds with no rows,
+  // so the component INSERTs must use the same revision and trust check as the UPDATE.
+  const guard = expectedRevision === undefined ? "1" : `EXISTS (SELECT 1 FROM v3_agent_profiles WHERE ${PROFILE_UPDATE_TARGET})`;
+  const target = expectedRevision === undefined ? [] : profileUpdateTarget(write, expectedRevision);
+  const component = (insert: string, ...values: string[]) =>
+    env.DB.prepare(`${insert} WHERE ${guard} ON CONFLICT DO NOTHING`).bind(...values, ...target);
+
+  const results = await guarded(() => env.DB.batch<ProfileRow>([
+    component("INSERT INTO v3_providers (provider_id, display_name) SELECT ?1, ?1", providerId),
+    component("INSERT INTO v3_models (model_id, provider_id, display_name) SELECT ?1, ?2, ?1", modelId, providerId),
+    component("INSERT INTO v3_runtimes (runtime_id, display_name) SELECT ?1, ?1", runtimeId),
+    component("INSERT INTO v3_workers (worker_id, runtime_id, display_name) SELECT ?1, ?2, ?1", workerId, runtimeId),
+    prepareProfileWrite(env.DB, write, expectedRevision),
+  ]), write.what);
+  return profileWriteResult(results.at(-1)?.results[0], write, expectedRevision);
 }
 
 interface ProfileWrite {
@@ -298,38 +309,34 @@ function profileValues({ profile, capabilities }: ProfileWrite) {
   ] as const;
 }
 
-async function insertProfile(env: RegistryEnv, write: ProfileWrite): Promise<RegisteredAgentProfile> {
-  const row = await guarded(
-    () =>
-      env.DB.prepare(
-        `INSERT INTO v3_agent_profiles (project_slug, agent_id, display_name, capabilities_json, runtime_id, worker_id, provider_id, model_id, enabled, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10) RETURNING ${PROFILE_COLUMNS}`,
-      )
-        .bind(...profileValues(write))
-        .first<ProfileRow>(),
-    write.what,
-  );
-  if (row === null) throw new Error(`insert of ${write.what} returned no row`);
-  return toProfile(row);
+const PROFILE_UPDATE_TARGET = "project_slug = ? AND agent_id = ? AND revision = ? AND (? = 0 OR trust_level = 'heavy')";
+
+function profileUpdateTarget({ profile, needsHeavy }: ProfileWrite, expectedRevision: number) {
+  return [profile.projectId, profile.agentId, expectedRevision, needsHeavy ? 1 : 0] as const;
 }
 
-/** The trust condition is repeated in SQL so a concurrent demotion cannot slip in between check and write. */
-async function updateProfile(env: RegistryEnv, write: ProfileWrite, expectedRevision: number): Promise<RegisteredAgentProfile> {
-  const row = await guarded(
-    () =>
-      env.DB.prepare(
-        `UPDATE v3_agent_profiles
-         SET display_name = ?3, capabilities_json = ?4, runtime_id = ?5, worker_id = ?6, provider_id = ?7, model_id = ?8,
-             enabled = ?9, updated_at = ?10, revision = revision + 1
-         WHERE project_slug = ?1 AND agent_id = ?2 AND revision = ?11 AND (?12 = 0 OR trust_level = 'heavy')
-         RETURNING ${PROFILE_COLUMNS}`,
-      )
-        .bind(...profileValues(write), expectedRevision, write.needsHeavy ? 1 : 0)
-        .first<ProfileRow>(),
-    write.what,
-  );
-  if (row === null) throw staleRevision(write, expectedRevision);
-  return toProfile(row);
+function prepareProfileWrite(db: D1Database, write: ProfileWrite, expectedRevision: number | undefined): D1PreparedStatement {
+  const values = profileValues(write);
+  if (expectedRevision === undefined) {
+    return db.prepare(
+      `INSERT INTO v3_agent_profiles (project_slug, agent_id, display_name, capabilities_json, runtime_id, worker_id, provider_id, model_id, enabled, created_at, updated_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10) RETURNING ${PROFILE_COLUMNS}`,
+    ).bind(...values);
+  }
+  const [, , ...fields] = values;
+  return db.prepare(
+    `UPDATE v3_agent_profiles
+     SET display_name = ?, capabilities_json = ?, runtime_id = ?, worker_id = ?, provider_id = ?, model_id = ?,
+         enabled = ?, updated_at = ?, revision = revision + 1
+     WHERE ${PROFILE_UPDATE_TARGET}
+     RETURNING ${PROFILE_COLUMNS}`,
+  ).bind(...fields, ...profileUpdateTarget(write, expectedRevision));
+}
+
+function profileWriteResult(row: ProfileRow | null | undefined, write: ProfileWrite, expectedRevision: number | undefined): RegisteredAgentProfile {
+  if (row != null) return toProfile(row);
+  if (expectedRevision !== undefined) throw staleRevision(write, expectedRevision);
+  throw new Error(`insert of ${write.what} returned no row`);
 }
 
 /** Validates the references of a profile and returns its stored row, or null when it is new. */
