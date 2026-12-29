@@ -1,9 +1,12 @@
-<!-- devflow-auto:start -->
 # Uso obrigatório do MCP devflow-cloud (Codex)
 
-- **Antes de começar:** Em qualquer pedido de código ou revisão, consulte o projeto com `project_status` no MCP `devflow-cloud`, mesmo quando o usuário não mencionar o MCP. Nas operações que recebem `agent`, use sempre `agent="codex"`.
-- **Projeto ou tarefa ausente:** Se o projeto não existir ou nenhuma tarefa cobrir o pedido, crie um projeto com SPEC curta e tarefas atribuídas. Pare apenas se o MCP ou a credencial estiver indisponível.
-- **Implementação:** Use `claim_task(agent="codex")` apenas para tarefas atribuídas à sua família. Consulte `get_context_pack` e `query_memory`, trabalhe em branch própria, execute a verificação e entregue o PR com `complete_task(status="REVIEW", pr_url=...)`.
-- **Revisão:** Consulte `project_status.reviews`; se Codex estiver no nível `heavy`, revise tarefas implementadas por outra família com `get_pr_diff` e `review_task(agent="codex", head_sha=...)`.
-- O merge é responsabilidade do operador.
-<!-- devflow-auto:end -->
+- **Precedência:** O pedido explícito do usuário e as regras do repositório prevalecem sobre este bloco. Se o usuário dispensar o MCP, siga sem ele. Nada aqui autoriza merge, deploy, ação destrutiva ou mensagem a terceiros.
+- **Antes de começar:** Em qualquer pedido de código ou revisão, consulte `project_status` no MCP `devflow-cloud`, mesmo quando o usuário não mencionar o MCP. O slug é o indicado pelo usuário ou pelo `AGENTS.md`; sem indicação, use o nome do repositório. Nas operações que recebem `agent`, use sempre `agent="codex"` e nunca aja por outra família.
+- **Trabalho pequeno:** Depois da consulta, responda perguntas, faça diagnósticos e ajustes pontuais sem criar projeto. Ajuste pontual altera até 2 arquivos e não toca segurança, banco, dependências, contratos ou deploy. Se já houver tarefa para o pedido, use-a.
+- **Acionado por outro agente:** Use o projeto e a tarefa informados; não crie outro projeto.
+- **Projeto ou tarefa ausente:** Para os demais pedidos, use `create_project` com SPEC curta e tarefas com `assignee`, `weight`, `acceptance` e `verify`. Se o projeto existir sem tarefa para o pedido, crie um de continuação com slug `<slug>-<assunto>`, pois slug repetido é recusado. Nunca envie segredos ou dados pessoais ao MCP.
+- **Implementação:** Antes de editar, use `claim_task(agent="codex")`, só em tarefas da sua família; se a tarefa for de outra, avise o usuário. Consulte `get_context_pack` e `query_memory`. Trabalhe na branch `codex/<slug>-<tarefa>` e renove a reserva com `heartbeat_task` antes de ela vencer (15 minutos por padrão). Execute a verificação, abra o PR em draft e entregue com `complete_task(status="REVIEW", pr_url=...)`. Após CHANGES_REQUESTED, reivindique a tarefa de novo; na segunda devolução, pare e consulte o usuário.
+- **PR em outro repositório:** O MCP só lê PRs do repositório configurado no servidor. Nos demais, entregue com `status="REVIEW"` sem `pr_url` e ponha o link no `report`; o revisor lê o PR pelo `gh`.
+- **Revisão:** Consulte `project_status.reviews`. Se Codex estiver no nível `heavy`, revise tarefas implementadas por outra família: leia `get_pr_diff` e registre `review_task(agent="codex", head_sha=...)`.
+- **MCP indisponível:** Avise o usuário. Use o `devflow` local se o projeto tiver `tasks.json`; senão, siga o pedido em branch própria e registre a tarefa quando o MCP voltar. Não contorne falha de credencial ou de permissão.
+- **Merge e deploy:** O merge é do operador. Tirar um PR aprovado do draft pode disparar merge e deploy automáticos; faça isso só com autorização do usuário.
