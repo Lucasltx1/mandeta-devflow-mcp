@@ -7,13 +7,13 @@
  * - `summarizeChanges` calls the model only for sources the pre-check found changed, one call per
  *   change. The fetched text is untrusted: it goes inside a random-tag block and the reply must be
  *   JSON matching a small schema. A source is marked as seen only after its summary succeeded, so
- *   a failed call is retried on the next cycle.
+ *   a failed call is retried on the next cycle and an unusable reply after a growing wait.
  */
 import type { Logger } from "../logger";
 import { ServiceError } from "../services/errors";
 import type { Completer, MaterialItem } from "./hermes";
 import { parseExternalSource, type ExternalSource } from "./models";
-import { assertPublicHttpsUrl, markSourceSeen, type SourceChange } from "./precheck";
+import { assertPublicHttpsUrl, markSourceSeen, recordUnusableSummary, type SourceChange } from "./precheck";
 import { TEAM_CONTEXT } from "./quality";
 import { isForeignRelease } from "./repo-facts";
 
@@ -145,8 +145,8 @@ export interface ScoutResult {
 
 /**
  * Summarizes each change (one model call each). Relevant summaries become Hermes material. A source
- * is marked seen when its reply was usable, relevant or not; an unusable reply or a failed call
- * leaves it unmarked for the next cycle.
+ * is marked seen when its reply was usable, relevant or not. A failed call leaves it unmarked for the
+ * next cycle; an unusable reply also makes it wait, longer after each consecutive one.
  */
 export async function summarizeChanges(deps: ScoutDeps, agent: string, changes: readonly SourceChange[]): Promise<ScoutResult> {
   const now = deps.now ?? Date.now;
@@ -182,6 +182,8 @@ export async function summarizeChanges(deps: ScoutDeps, agent: string, changes: 
     const summary = parseSummary(reply.text);
     if (summary === null) {
       failed.push({ sourceId: change.source.id, reason: "unusable reply" });
+      const backoff = await recordUnusableSummary(deps.db, change.source.id, now());
+      deps.logger?.warn("superai.scout.summary_unusable", { sourceId: change.source.id, ...backoff });
       continue;
     }
     seen.push(change);
