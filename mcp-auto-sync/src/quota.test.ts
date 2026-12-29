@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { detectQuota, MAX_COOLDOWN_MS, RATE_FALLBACK_MS, RESET_MARGIN_MS, USAGE_FALLBACK_MS } from "./quota.ts";
+import { detectQuota, RATE_FALLBACK_MS, RESET_MARGIN_MS, USAGE_FALLBACK_MS } from "./quota.ts";
 
+/** MAX_COOLDOWN_MS in src/services/quota-exhausted.ts. */
+const SERVER_LIMIT_MS = 31 * 24 * 60 * 60 * 1000;
 // Local wall clock, because the CLIs print the reset in the machine's own time zone.
 const NOW = new Date(2026, 11, 28, 13, 0, 0).getTime();
 const at = (day: number, hour: number, minute = 0, month = 11, year = 2026) => new Date(year, month, day, hour, minute).getTime() + RESET_MARGIN_MS;
@@ -42,13 +44,23 @@ test("falls back when the reset is missing or invalid, and stays inside the serv
   assert.deepEqual(codex("You've hit your usage limit."), { kind: "usage", cooldownUntil: NOW + USAGE_FALLBACK_MS });
   assert.deepEqual(codex("429 Too Many Requests"), { kind: "rate", cooldownUntil: NOW + RATE_FALLBACK_MS });
   assert.equal(codex("You've hit your usage limit. Try again at 99:99 PM.")?.cooldownUntil, NOW + USAGE_FALLBACK_MS);
-  assert.ok((codex("You've hit your usage limit. Try again in 90 days.")?.cooldownUntil ?? 0) < NOW + MAX_COOLDOWN_MS);
+  assert.ok((codex("You've hit your usage limit. Try again in 90 days.")?.cooldownUntil ?? Infinity) < NOW + SERVER_LIMIT_MS);
 });
 
 test("a monthly quota without a date resets with the calendar month", () => {
   // Printed by Copilot CLI 1.0.126.
   const stderr = "You have exceeded your monthly quota (Request ID: F48A:10F013)";
   assert.deepEqual(detectQuota("copilot", { code: 1, stdout: "", stderr }, NOW), { kind: "usage", cooldownUntil: Date.UTC(2027, 0, 1) + RESET_MARGIN_MS });
+});
+
+test("keeps a monthly reset 31 days away, inside what the server accepts", () => {
+  const read = (now: number) => detectQuota("copilot", { code: 1, stdout: "", stderr: "You have exceeded your monthly quota" }, now)!.cooldownUntil;
+  const reset = Date.UTC(2027, 0, 1);
+  assert.equal(read(Date.UTC(2026, 11, 1, 1)), reset + RESET_MARGIN_MS); // 30 days and 23 hours before
+  // In the month's first minutes the server limit cuts the wait short, by minutes and not by a day.
+  const firstInstant = Date.UTC(2026, 11, 1);
+  assert.ok(read(firstInstant) < firstInstant + SERVER_LIMIT_MS);
+  assert.ok(read(firstInstant) >= reset - 5 * 60_000);
 });
 
 test("does not mistake the agent's own text for a quota failure", () => {

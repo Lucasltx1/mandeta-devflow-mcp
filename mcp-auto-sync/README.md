@@ -38,7 +38,7 @@ npm run runner:check                              # tipos e testes
 - **CLIs prontos:** `claude`, `codex` e `copilot`. As demais, como `hermes`, usam um adaptador confiável com caminho absoluto em `DEVFLOW_<FAMILIA>_EXECUTOR` (contrato em `cloud-agents/EXECUTORS.md`).
 - **Opcionais:** `DEVFLOW_<FAMILIA>_MODEL` escolhe o modelo; `--timeout-min` limita cada execução (padrão 30, máximo 240).
 - **Quais tarefas:** por padrão, só as criadas sem `assignee`, distribuídas entre executores ativos. `--assigned` também executa as atribuídas à família; não use se você trabalha nelas à mão.
-- **Cota:** quando o CLI falha por limite, o executor avisa o MCP com o horário de retorno, a tarefa vai para outra família e esta espera o prazo. Sem horário na mensagem, espera 1 hora (limite de uso) ou 15 minutos (limite de taxa). Cota mensal volta no dia 1º, em UTC. O aviso devolve à fila todas as tarefas em andamento da família, inclusive as de uma sessão aberta por você.
+- **Cota:** quando o CLI falha por limite, o executor avisa o MCP com o horário de retorno, a tarefa vai para outra família e esta espera o prazo. Sem horário na mensagem, espera 1 hora (limite de uso) ou 15 minutos (limite de taxa). Cota mensal volta no dia 1º, em UTC. O aviso devolve à fila todas as tarefas em andamento da família, em todos os projetos, inclusive as de uma sessão aberta por você ou de outro executor.
 - **Falhas:** depois de duas execuções sem entrega, a tarefa fica `BLOCKED`. A saída do CLI não é registrada nem enviada.
 - **Parar:** Ctrl+C termina a tarefa atual e sai; de novo, encerra o CLI, e a tarefa volta à fila quando a reserva vencer.
 

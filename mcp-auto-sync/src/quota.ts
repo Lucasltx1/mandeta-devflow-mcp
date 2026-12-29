@@ -11,8 +11,8 @@ export interface QuotaFailure {
 
 const MINUTE = 60_000;
 const DAY = 24 * 60 * MINUTE;
-/** The server refuses anything beyond 31 days; one day less absorbs clock differences. */
-export const MAX_COOLDOWN_MS = 30 * DAY;
+/** The server refuses anything beyond 31 days, the longest monthly quota; a few minutes less absorb clock differences. */
+const MAX_COOLDOWN_MS = 31 * DAY - 5 * MINUTE;
 /** Providers print the reset rounded to the minute. */
 export const RESET_MARGIN_MS = MINUTE;
 export const USAGE_FALLBACK_MS = 60 * MINUTE;
@@ -129,5 +129,5 @@ export function detectQuota(family: string, result: CliOutput, now: number): Quo
   if (reset === null || !Number.isFinite(reset)) {
     return { kind, cooldownUntil: now + (kind === "usage" ? USAGE_FALLBACK_MS : RATE_FALLBACK_MS) };
   }
-  return { kind, cooldownUntil: Math.min(Math.max(reset, now) + RESET_MARGIN_MS, now + MAX_COOLDOWN_MS - MINUTE) };
+  return { kind, cooldownUntil: Math.min(Math.max(reset, now) + RESET_MARGIN_MS, now + MAX_COOLDOWN_MS) };
 }
