@@ -10,8 +10,9 @@
  *
  * Errors: a bad request is ServiceError("invalid_input"); an unknown provider or model is
  * ServiceError("not_found"); anything the provider does (timeout, HTTP status, unreachable, bad
- * body) is a ProviderError with `retryable` and `status`, so callers can fall back. Prompts, upstream
- * bodies and API keys never reach errors or logs.
+ * body) is a ProviderError with `retryable` and `status`, so callers can fall back. An answer cut at
+ * maxOutputTokens is a TruncatedReplyError: the provider worked and charged for it, so the error has
+ * the usage. Prompts, upstream bodies and API keys never reach errors or logs.
  */
 import { z } from "zod";
 import { ModelGatewaySchemas, type ModelGateway, type ModelRequest, type ModelResponse } from "../contracts/v3";
@@ -60,6 +61,16 @@ export interface AdapterReply {
   readonly text: unknown;
   readonly inputTokens: unknown;
   readonly outputTokens: unknown;
+  /** Why the model stopped, such as "stop" or "length"; undefined when the provider does not say. */
+  readonly finishReason?: unknown;
+}
+
+/** The answer reached maxOutputTokens, so its text is incomplete. */
+export class TruncatedReplyError extends Error {
+  override readonly name = "TruncatedReplyError";
+  constructor(readonly usage: ModelResponse["usage"]) {
+    super("the model's answer was cut at the output limit");
+  }
 }
 
 export interface ModelAdapter {
@@ -119,7 +130,9 @@ export function createModelGateway(deps: ModelGatewayDeps): ModelGateway {
           { upstreamModel: model.upstreamModel, messages: request.messages, maxOutputTokens: request.maxOutputTokens },
           AbortSignal.timeout(timeoutMs),
         );
-        return toResponse(request, model, reply);
+        const response = toResponse(request, model, reply);
+        if (isTruncated(reply, request.maxOutputTokens)) throw new TruncatedReplyError(response.usage);
+        return response;
       } catch (error) {
         if (error instanceof ProviderError) {
           deps.logger?.warn("model_gateway.provider_failed", {
@@ -159,6 +172,12 @@ function toResponse(request: ModelRequest, model: AdapterModel, reply: AdapterRe
   return response.data;
 }
 
+/** Without a finish reason, only a reported count can tell: the estimate used for a missing one is the limit itself. */
+function isTruncated({ finishReason, outputTokens }: AdapterReply, maxOutputTokens: number): boolean {
+  if (typeof finishReason === "string") return finishReason === "length";
+  return typeof outputTokens === "number" && outputTokens >= maxOutputTokens;
+}
+
 /** A reported count, null when absent. A count that is present but not a non-negative integer is a contract breach. */
 function reportedTokens(value: unknown, provider: string): number | null {
   if (value === undefined || value === null) return null;
@@ -172,6 +191,12 @@ function promptEstimate(request: ModelRequest, messageOverheadTokens: number): n
     (sum, message) => sum + encoder.encode(message.content).byteLength + messageOverheadTokens,
     0,
   );
+}
+
+/** In the first choice, or beside `response` in the legacy shape of Workers AI. */
+function finishReasonOf(body: Record<string, unknown>): unknown {
+  const choices = Array.isArray(body.choices) ? body.choices : [];
+  return (choices[0] as { finish_reason?: unknown } | null | undefined)?.finish_reason ?? body.finish_reason;
 }
 
 function usageOf(body: Record<string, unknown>): { inputTokens: unknown; outputTokens: unknown } {
@@ -205,8 +230,10 @@ export function workersAiAdapter(providerId: string, ai: Ai, models: Readonly<Re
       }
       const body = typeof output === "object" && output !== null ? output as Record<string, unknown> : {};
       const text = workersAiText(output);
-      if (text === null) throw new ProviderError(providerId, true, null, `${providerId} returned no text`);
-      return { text, ...usageOf(body) };
+      const reply = { text: text ?? "", finishReason: finishReasonOf(body), ...usageOf(body) };
+      // A cut answer may have no text at all: the gateway still needs its usage.
+      if (text === null && !isTruncated(reply, call.maxOutputTokens)) throw new ProviderError(providerId, true, null, `${providerId} returned no text`);
+      return reply;
     },
   };
 }
@@ -272,8 +299,10 @@ export function openAiCompatibleAdapter(config: OpenAiCompatibleConfig): ModelAd
       const body = await readJson(response, providerId, signal);
       const choices = Array.isArray(body.choices) ? body.choices : [];
       const message = (choices[0] as { message?: { content?: unknown } } | undefined)?.message;
-      if (typeof message?.content !== "string") throw new ProviderError(providerId, true, response.status, `${providerId} returned no text`);
-      return { text: message.content, ...usageOf(body) };
+      const text = typeof message?.content === "string" ? message.content : null;
+      const reply = { text: text ?? "", finishReason: finishReasonOf(body), ...usageOf(body) };
+      if (text === null && !isTruncated(reply, call.maxOutputTokens)) throw new ProviderError(providerId, true, response.status, `${providerId} returned no text`);
+      return reply;
     },
   };
 }
