@@ -11,6 +11,7 @@ Este guia descreve os passos do operador para configurar, ativar, testar, monito
 O binding `V3_ROUTING_CONFIG` define as concessões por família (`agentGrants`), políticas (`policy`), orçamento total (`remainingBudget`) e estimativas (`estimates`) de cada projeto.
 
 - **Onde cadastrar**: em `vars` no arquivo `wrangler.jsonc` (publicado pelo deploy em `.github/workflows/deploy.yml`). Não crie uma variável ou segredo com o mesmo nome no painel da Cloudflare.
+- **Projetos configurados**: `mandeta-devflow-v3-operation` e `mandeta-devflow-v3-quality`, este só para testar a qualidade dos documentos com tarefas curtas. Cada família tem concessão em um único projeto, e a de `claude` está em `mandeta-devflow-v3-quality`: com essa credencial, um pedido em `mandeta-devflow-v3-operation` é recusado com `forbidden`. O operador usa os dois.
 - **Detalhes do schema**: veja [`docs/V3_ROUTING_CONFIG.md`](V3_ROUTING_CONFIG.md) e [`src/mcp/access.ts`](../src/mcp/access.ts).
 - **Requisitos mínimos para `start_run`**:
   - Capacidade `text-generation` no projeto e, para credenciais de agente, também na concessão da família. O operador não precisa de concessão.
@@ -46,7 +47,7 @@ Sem `V3_WORKER_URL` ou sem `V3_ORCHESTRATOR_TOKEN`, ele **sobe com os runs desli
 
 ## 3. Registrar agente, modelo e provedor no registry V3
 
-Com credencial de operador, chame `register_v3_agent` (`src/mcp/server.ts`). O agente atual é `writer`, em `mandeta-devflow-v3-operation`. O provedor, o modelo, o runtime e o worker que faltarem são criados com os IDs informados:
+Com credencial de operador, chame `register_v3_agent` (`src/mcp/server.ts`). O agente é `writer`, registrado em `mandeta-devflow-v3-operation`. Em outro projeto de `V3_ROUTING_CONFIG`, como `mandeta-devflow-v3-quality`, ele precisa de um registro próprio: a mesma chamada, com outro `project_slug`. O provedor, o modelo, o runtime e o worker que faltarem são criados com os IDs informados:
 
 ```json
 {
