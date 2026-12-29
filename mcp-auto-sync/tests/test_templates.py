@@ -15,6 +15,7 @@ REQUIRED = {
     "always consult": "mesmo quando o usuário não mencionar o MCP",
     "small work needs no project": "sem criar projeto",
     "called by another agent": "Acionado por outro agente",
+    "local plan is not duplicated": "não o duplique",
     "existing slug": "`<slug>-<assunto>`",
     "no secrets": "segredos ou dados pessoais",
     "lease": "`heartbeat_task`",
