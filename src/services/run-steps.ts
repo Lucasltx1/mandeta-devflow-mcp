@@ -17,9 +17,13 @@ import {
 } from "./runs";
 
 export const STEP_LEASE_MS = 120_000;
-export const MODEL_TIMEOUT_MS = 60_000;
+/**
+ * With 60 s, a run with a full prompt failed twice, probably on this limit. Change it together with
+ * RESUME_TIMEOUT_SECONDS (orchestrator/app/worker_client.py), which must stay longer.
+ */
+export const MODEL_TIMEOUT_MS = 100_000;
 /** Longer than the model call, so a slow success does not reopen the circuit. */
-const PROBE_TIMEOUT_MS = 90_000;
+export const PROBE_TIMEOUT_MS = 115_000;
 
 type Clock = () => number;
 

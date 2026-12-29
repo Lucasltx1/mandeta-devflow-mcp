@@ -13,7 +13,8 @@ import { V3_MAINTENANCE_CRON } from "../src/services/artifact-maintenance";
 import { createArtifactStore } from "../src/services/artifacts";
 import { remainingBudget } from "../src/services/run-budget";
 import { ADMISSION_TIMEOUT_MS, deliverRun, IDLE_MS, sweepRuns, type DeliveryFetcher } from "../src/services/run-delivery";
-import { resumeRun, runCheckpoint, STEP_LEASE_MS } from "../src/services/run-steps";
+import workerClient from "../orchestrator/app/worker_client.py?raw";
+import { MODEL_TIMEOUT_MS, PROBE_TIMEOUT_MS, resumeRun, runCheckpoint, STEP_LEASE_MS } from "../src/services/run-steps";
 import {
   cancelRun, findRun, GENERATION_LIMIT, MAX_PROMPT_BYTES, RUN_CAPABILITY, RUN_DEADLINE_MS, RUN_MODELS, RUN_RESERVATION, runStatus, startRun, type RunRow,
 } from "../src/services/runs";
@@ -337,6 +338,30 @@ describe("failures", () => {
     expect((await row()).failure_code).toBe("generation_failed");
     expect(await spent()).toEqual(RUN_RESERVATION);
     expect(await artifacts()).toEqual([]);
+  });
+
+  it("logs why each generation failed, without the provider's message", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const e = envWith(async () => { throw new Error("private detail"); });
+      await start(e);
+      await drive(e);
+      const lines = warn.mock.calls.map(([line]) => String(line));
+      const reasons = lines.filter((line) => line.includes("model_gateway.provider_failed")).map((line) => JSON.parse(line) as object);
+      expect(reasons).toMatchObject([1, 2].map((n) => ({ requestId: `run-1:generation-${n}`, reason: "workers-ai call failed" })));
+      expect(lines.join()).not.toContain("private detail");
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("gives up on the model before its probe, the orchestrator's request and the step lease end", () => {
+    const seconds = /^RESUME_TIMEOUT_SECONDS = (\d+)$/m.exec(workerClient)?.[1];
+    const marginMs = 10_000;
+    for (const limit of [PROBE_TIMEOUT_MS, Number(seconds) * 1_000]) {
+      expect(limit).toBeGreaterThanOrEqual(MODEL_TIMEOUT_MS + marginMs);
+      expect(limit).toBeLessThan(STEP_LEASE_MS);
+    }
   });
 
   it("charges the worst case when the Worker dies while generating, and refuses the late text", async () => {
