@@ -27,6 +27,7 @@ REQUIRED = {
     "MCP unavailable": "MCP indisponível",
     "denied access stops": "Se o acesso for negado (credencial ou permissão), pare",
     "resume without duplicates": "consulte `project_status` de novo antes de registrar",
+    "draft exit sequence": "inicia o CI; com o CI verde, o workflow de merge confere as condições do PR e o veredito APPROVED do commit atual e faz o merge, que dispara o deploy",
     "operator merges": "O merge é do operador",
 }
 
