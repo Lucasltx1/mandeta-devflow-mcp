@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "devflow-cloud": {
+      "type": "http",
+      "url": "https://mandeta-devflow-mcp.mandetalucas.workers.dev/mcp",
+      "headers": {
+        "Authorization": "Bearer ${DEVFLOW_CLAUDE_TOKEN}"
+      }
+    }
+  }
+}

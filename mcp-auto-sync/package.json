@@ -1,0 +1,11 @@
+{
+  "name": "mcp-auto-sync-runner",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.18" },
+  "scripts": {
+    "runner": "node src/runner.ts",
+    "runner:check": "tsc -p tsconfig.json && node --test \"src/*.test.ts\""
+  }
+}

@@ -28,6 +28,9 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      # Local runner: its own tsconfig, dependencies from the root lockfile.
+      - run: npm run runner:check
+        working-directory: mcp-auto-sync
 
   # extensao-mcp/ is a separate Worker (router) with its own package, tests and D1;
   # the root typecheck, tests and deploy never include it.
