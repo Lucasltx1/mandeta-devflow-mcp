@@ -1,0 +1,163 @@
+/**
+ * Local runner: polls DevFlow for each configured agent family, runs its CLI and reports exhausted quota.
+ * Usage: node src/runner.ts PROJECT [--family NAME]... [--assigned] [--once] [--check] [--timeout-min N]
+ */
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { parseArgs } from "node:util";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
+import { runnerEnvironment } from "../../cloud-agents/process-env.mjs";
+import { buildLaunch, envPrefix, runCli, supportsFamily } from "./clis.ts";
+import { FatalError, runFamily, ToolRefusal, type McpPort } from "./worker.ts";
+
+const ENDPOINT = new URL("https://mandeta-devflow-mcp.mandetalucas.workers.dev/mcp");
+const DEFAULT_TIMEOUT_MIN = 30;
+const MAX_TIMEOUT_MIN = 240;
+const CALL_TIMEOUT_MS = 30_000;
+
+/** Connects on demand and again after a failure, checking each time who the credential belongs to. */
+export class DevflowClient implements McpPort {
+  #client: Client | null = null;
+  readonly #family: string;
+  readonly #token: string;
+  readonly #endpoint: URL;
+
+  constructor(family: string, token: string, endpoint: URL = ENDPOINT) {
+    this.#family = family;
+    this.#token = token;
+    this.#endpoint = endpoint;
+  }
+
+  async #request(client: Client, name: string, args: Record<string, unknown>): Promise<unknown> {
+    const result = await client.callTool({ name, arguments: args }, undefined, { timeout: CALL_TIMEOUT_MS });
+    const content = (result.content as { type: string; text?: string }[])[0];
+    if (result.isError === true) throw new ToolRefusal(name);
+    if (content?.type !== "text" || content.text === undefined) throw new Error(`${name}: unexpected response`);
+    return JSON.parse(content.text);
+  }
+
+  async #connect(): Promise<Client> {
+    const client = new Client({ name: "devflow-runner", version: "0.1.0" });
+    const transport = new StreamableHTTPClientTransport(this.#endpoint, {
+      requestInit: { headers: { Authorization: `Bearer ${this.#token}` }, redirect: "error" },
+    });
+    await client.connect(transport as Transport, { timeout: CALL_TIMEOUT_MS });
+    const identity = await this.#request(client, "connection_identity", {}) as { mode?: string; agent?: string };
+    if (identity.mode !== "agent" || identity.agent !== this.#family) {
+      await client.close();
+      throw new FatalError(`credential does not belong to ${this.#family}`);
+    }
+    return client;
+  }
+
+  async call(name: string, args: Record<string, unknown>): Promise<unknown> {
+    try {
+      this.#client ??= await this.#connect();
+      return await this.#request(this.#client, name, args);
+    } catch (error) {
+      if (error instanceof ToolRefusal) throw error;
+      await this.close();
+      const code = (error as { code?: unknown }).code;
+      if (code === 401 || code === 403) throw new FatalError(`credential of ${this.#family} was rejected`);
+      throw error;
+    }
+  }
+
+  async close(): Promise<void> {
+    const client = this.#client;
+    this.#client = null;
+    await client?.close();
+  }
+}
+
+function readArguments(argv: string[]) {
+  const { values, positionals } = parseArgs({
+    args: argv, allowPositionals: true,
+    options: {
+      family: { type: "string", multiple: true }, assigned: { type: "boolean", default: false }, once: { type: "boolean", default: false },
+      check: { type: "boolean", default: false }, "timeout-min": { type: "string", default: String(DEFAULT_TIMEOUT_MIN) },
+    },
+  });
+  const [project, ...rest] = positionals;
+  const timeoutMin = Number(values["timeout-min"]);
+  if (project === undefined || rest.length > 0 || !/^[a-z0-9-]{1,100}$/.test(project)) throw new Error("expected one project slug");
+  if (values.family?.some(family => !/^[a-z0-9-]{1,64}$/.test(family))) throw new Error("invalid family name");
+  if (!Number.isInteger(timeoutMin) || timeoutMin < 1 || timeoutMin > MAX_TIMEOUT_MIN) throw new Error(`--timeout-min must be 1 to ${MAX_TIMEOUT_MIN}`);
+  return { project, families: values.family ?? null, assigned: values.assigned, once: values.once, check: values.check, timeoutMs: timeoutMin * 60_000 };
+}
+
+/** Families named on the command line, or every one with a credential and a way to run. */
+function selectFamilies(named: readonly string[] | null): string[] {
+  const configured = Object.keys(process.env).flatMap(key => /^DEVFLOW_([A-Z0-9_]+)_TOKEN$/.exec(key)?.[1] ?? [])
+    .map(name => name.toLowerCase().replaceAll("_", "-"));
+  return named === null ? configured.filter(family => supportsFamily(family, process.env)) : [...new Set(named)];
+}
+
+function log(family: string, entry: Record<string, unknown>): void {
+  console.log(JSON.stringify({ time: new Date().toISOString(), family, ...entry }));
+}
+
+async function main(): Promise<void> {
+  const options = readArguments(process.argv.slice(2));
+  const families = selectFamilies(options.families);
+  if (families.length === 0) throw new Error("no family has both a DEVFLOW_<FAMILY>_TOKEN and a CLI");
+  const stop = new AbortController(), kill = new AbortController();
+  // First signal: finish the running task. Second: stop the CLIs too.
+  const onSignal = () => {
+    if (stop.signal.aborted) kill.abort();
+    stop.abort();
+  };
+  process.on("SIGINT", onSignal).on("SIGTERM", onSignal);
+
+  const work = families.map(async family => {
+    const token = process.env[`${envPrefix(family)}_TOKEN`];
+    if (!token) throw new FatalError(`missing ${envPrefix(family)}_TOKEN`);
+    // An empty directory: the CLIs work through the MCP and have no reason to see local files.
+    const cwd = mkdtempSync(join(tmpdir(), "devflow-runner-"));
+    const mcp = new DevflowClient(family, token);
+    try {
+      const launch = (task: number) => {
+        try {
+          return buildLaunch(family, options.project, task, process.env, cwd);
+        } catch (error) {
+          throw new FatalError(error instanceof Error ? error.message : "could not prepare the CLI"); // local setup: retrying cannot help
+        }
+      };
+      launch(1); // fail before claiming anything when the CLI is missing
+      if (options.check) {
+        await mcp.call("project_status", { project_slug: options.project });
+        return log(family, { event: "ready" });
+      }
+      const outcome = await runFamily({
+        family, project: options.project, once: options.once, includeAssigned: options.assigned, timeoutMs: options.timeoutMs, mcp,
+        run: task => runCli(launch(task), { env: runnerEnvironment(process.env, envPrefix(family)), cwd, timeoutMs: options.timeoutMs, signal: kill.signal }),
+        signal: stop.signal, now: Date.now, log: entry => log(family, entry),
+        sleep: ms => delay(ms, undefined, { signal: stop.signal }).catch(() => undefined),
+      });
+      if (outcome === "misconfigured") process.exitCode = 1;
+      log(family, { event: "finished", outcome });
+    } finally {
+      await mcp.close();
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+  const results = await Promise.allSettled(work);
+  results.forEach((result, index) => {
+    if (result.status === "fulfilled") return;
+    process.exitCode = 1;
+    // Connection errors may quote headers or URLs; only messages written here are shown.
+    const { reason } = result;
+    log(families[index]!, { event: "failed", reason: reason instanceof FatalError ? reason.message : reason instanceof ToolRefusal ? "refused by the server" : "connection or local error" });
+  });
+}
+
+if (import.meta.main) {
+  main().catch((error: unknown) => {
+    console.error(`runner: ${error instanceof Error ? error.message : "failed"}`);
+    process.exitCode = 1;
+  });
+}

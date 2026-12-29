@@ -6,6 +6,8 @@ Copilot uses its installed, authenticated CLI and the existing DevFlow MCP confi
 
 An adapter must check its own identity, claim its assigned task, load context, respect file scope, heartbeat long jobs and finish with REVIEW and a PR or report BLOCKED. The local wrapper times out after ten minutes. The coordinator recovers abandoned leases. Use a separate OS account or container per runner for isolation. Environment filtering alone does not isolate the filesystem. No task text is passed to a shell.
 
+For unattended Claude, Codex and Copilot CLIs with quota detection, use the local runner described in `mcp-auto-sync/README.md`. Do not run both for the same family and project.
+
 Use `node cloud-agents/executor.mjs FAMILY PROJECT once` for one poll and at most one implementation. Use `register` to announce a ready client before a batch and `poll` to refresh that client and list its ready sequence numbers without spawning a process. Both require the corresponding authenticated family. An operator connection cannot announce an executor. The project queue only dispatches tasks created without an assignee. Explicit assignments keep the existing manual workflow.
 
 Review must come from a different eligible family. A trusted approval on the current PR head and successful CI trigger the existing merge and deployment workflows. Never auto-approve on the basis of CI alone.
