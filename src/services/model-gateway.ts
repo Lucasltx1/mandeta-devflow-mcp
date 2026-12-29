@@ -193,9 +193,10 @@ function promptEstimate(request: ModelRequest, messageOverheadTokens: number): n
   );
 }
 
+/** In the first choice, or beside `response` in the legacy shape of Workers AI. */
 function finishReasonOf(body: Record<string, unknown>): unknown {
   const choices = Array.isArray(body.choices) ? body.choices : [];
-  return (choices[0] as { finish_reason?: unknown } | null | undefined)?.finish_reason;
+  return (choices[0] as { finish_reason?: unknown } | null | undefined)?.finish_reason ?? body.finish_reason;
 }
 
 function usageOf(body: Record<string, unknown>): { inputTokens: unknown; outputTokens: unknown } {
@@ -229,8 +230,10 @@ export function workersAiAdapter(providerId: string, ai: Ai, models: Readonly<Re
       }
       const body = typeof output === "object" && output !== null ? output as Record<string, unknown> : {};
       const text = workersAiText(output);
-      if (text === null) throw new ProviderError(providerId, true, null, `${providerId} returned no text`);
-      return { text, finishReason: finishReasonOf(body), ...usageOf(body) };
+      const reply = { text: text ?? "", finishReason: finishReasonOf(body), ...usageOf(body) };
+      // A cut answer may have no text at all: the gateway still needs its usage.
+      if (text === null && !isTruncated(reply, call.maxOutputTokens)) throw new ProviderError(providerId, true, null, `${providerId} returned no text`);
+      return reply;
     },
   };
 }
@@ -296,8 +299,10 @@ export function openAiCompatibleAdapter(config: OpenAiCompatibleConfig): ModelAd
       const body = await readJson(response, providerId, signal);
       const choices = Array.isArray(body.choices) ? body.choices : [];
       const message = (choices[0] as { message?: { content?: unknown } } | undefined)?.message;
-      if (typeof message?.content !== "string") throw new ProviderError(providerId, true, response.status, `${providerId} returned no text`);
-      return { text: message.content, finishReason: finishReasonOf(body), ...usageOf(body) };
+      const text = typeof message?.content === "string" ? message.content : null;
+      const reply = { text: text ?? "", finishReason: finishReasonOf(body), ...usageOf(body) };
+      if (text === null && !isTruncated(reply, call.maxOutputTokens)) throw new ProviderError(providerId, true, response.status, `${providerId} returned no text`);
+      return reply;
     },
   };
 }

@@ -195,7 +195,7 @@ sequenceDiagram
 | **Queda antes** de chamar o modelo, com a etapa já tomada | O prazo de 120 s vence; conta como tentativa | Custo máximo da tentativa lançado | Nenhum |
 | **Queda durante** a geração, timeout ou erro do provedor | Nova geração se restar tentativa; senão, `failed` | Custo máximo da tentativa lançado | Nenhum |
 | **Queda depois** da geração, antes de gravar no D1 | O texto se perde; igual à linha anterior | Custo máximo da tentativa lançado | Nenhum |
-| Resposta cortada no limite de 2.048 tokens de saída | `failed` com `output_truncated`, sem nova geração: o mesmo prompt tende a ser cortado de novo | Uso real liquidado | Nenhum |
+| Resposta cortada no limite de saída: o provedor informa `finish_reason` igual a `length` ou, sem esse campo, uma contagem de saída que atinge os 2.048 tokens pedidos | `failed` com `output_truncated`, sem nova geração: o mesmo prompt tende a ser cortado de novo | Uso informado pelo provedor liquidado; a contagem que faltar entra pela estimativa máxima do Model Gateway | Nenhum |
 | Queda depois de gravar o texto no D1 | Grava o artefato sem gerar de novo | Uso real lançado | Gravado na retomada |
 | Gravação no R2 com resultado incerto | Grava nova versão, até 3 vezes; senão, `failed` | Uso real liquidado | `output` excluído em caso de `failed` |
 | Cota de artefatos cheia | `failed` | Uso real liquidado | Nenhum |

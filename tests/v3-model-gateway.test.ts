@@ -116,6 +116,32 @@ describe("Model Gateway: Workers AI adapter", () => {
     expect(lines).toEqual([]);
   });
 
+  it.each([
+    ["has no text", { choices: [{ message: { content: null }, finish_reason: "length" }], usage: { prompt_tokens: 10, completion_tokens: 50 } }, 10],
+    ["has no text and no reason", { choices: [{ message: { content: null } }], usage: { prompt_tokens: 10, completion_tokens: 50 } }, 10],
+    ["has no usage, so it is estimated", { choices: [{ message: { content: "half" }, finish_reason: "length" }] }, PROMPT.length + 16],
+  ])("refuses a cut answer that %s, in both adapters", async (_name, output, inputTokens) => {
+    const gateway = createModelGateway({ adapters: [workersAiAdapter("wai", fakeAi(async () => output), MODELS), openAi(async () => Response.json(output), "oa")] });
+    for (const providerId of ["wai", "oa"]) {
+      const error = await gateway.generate(request({ providerId })).catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(TruncatedReplyError);
+      expect(error).toMatchObject({ usage: { inputTokens, outputTokens: 50 } });
+    }
+  });
+
+  it("reads the finish reason of the legacy shape", async () => {
+    const gateway = createModelGateway({ adapters: [workersAiAdapter("wai", fakeAi(async () => ({ response: "half", finish_reason: "length" })), MODELS)] });
+    await expect(gateway.generate(request({ providerId: "wai" }))).rejects.toBeInstanceOf(TruncatedReplyError);
+  });
+
+  it("accepts an answer below the limit without a finish reason, in both adapters", async () => {
+    const output = reply(undefined, 49);
+    const gateway = createModelGateway({ adapters: [workersAiAdapter("wai", fakeAi(async () => output), MODELS), openAi(async () => Response.json(output), "oa")] });
+    for (const providerId of ["wai", "oa"]) {
+      expect((await gateway.generate(request({ providerId }))).usage.outputTokens).toBe(49);
+    }
+  });
+
   it("accepts an answer that ends by itself exactly at the limit", async () => {
     const gateway = createModelGateway({ adapters: [workersAiAdapter("wai", fakeAi(async () => reply("stop", 50)), MODELS)] });
     expect((await gateway.generate(request({ providerId: "wai" }))).usage.outputTokens).toBe(50);

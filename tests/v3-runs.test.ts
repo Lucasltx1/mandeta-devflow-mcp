@@ -342,8 +342,11 @@ describe("failures", () => {
 
   const cut: Ai = async (_model, { max_tokens }) => ({ response: "# Half a docu", usage: { prompt_tokens: 100, completion_tokens: max_tokens } });
 
-  it("fails at once when the answer is cut at the output limit, charging the real usage", async () => {
-    const ai = vi.fn(cut);
+  const cutWithoutText: Ai = async (_model, { max_tokens }) =>
+    ({ choices: [{ message: { content: null }, finish_reason: "length" }], usage: { prompt_tokens: 100, completion_tokens: max_tokens } });
+
+  it.each([["with", cut], ["without", cutWithoutText]])("fails at once when the answer is cut at the output limit, %s text, charging the reported usage", async (_name, model) => {
+    const ai = vi.fn(model);
     const e = envWith(ai);
     await start(e);
     expect(await drive(e)).toBe("failed");
