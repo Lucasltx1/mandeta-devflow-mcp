@@ -6,7 +6,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { DevflowClient } from "./runner.ts";
-import { FatalError, ToolRefusal } from "./worker.ts";
+import { FatalError, ProtocolError, ToolRefusal } from "./worker.ts";
 
 /** Real HTTP and MCP, stateless like the Worker. `down` makes the next requests fail. */
 async function withServer(run: (url: URL, state: { down: number }) => Promise<void>) {
@@ -19,6 +19,8 @@ async function withServer(run: (url: URL, state: { down: number }) => Promise<vo
     server.registerTool("connection_identity", {}, () => text({ mode: "agent", agent: "codex" }));
     server.registerTool("project_status", {}, () => text({ tasks: [] }));
     server.registerTool("claim_task", {}, () => ({ content: [{ type: "text", text: "conflict: taken" }], isError: true }));
+    server.registerTool("heartbeat_task", {}, () => ({ content: [{ type: "text", text: "internal_error: unexpected failure" }], isError: true }));
+    server.registerTool("get_tree", {}, () => ({ content: [{ type: "text", text: "not json" }] }));
     const transport = new StreamableHTTPServerTransport({ enableJsonResponse: true } as ConstructorParameters<typeof StreamableHTTPServerTransport>[0]);
     void server.connect(transport as Transport).then(() => transport.handleRequest(request, response));
   });
@@ -34,7 +36,10 @@ async function withServer(run: (url: URL, state: { down: number }) => Promise<vo
 test("calls tools, separates refusals from outages and reconnects", () => withServer(async (url, state) => {
   const client = new DevflowClient("codex", "good", url);
   assert.deepEqual(await client.call("project_status", {}), { tasks: [] });
-  await assert.rejects(client.call("claim_task", {}), ToolRefusal);
+  await assert.rejects(client.call("claim_task", {}), error => error instanceof ToolRefusal && error.code === "conflict");
+  await assert.rejects(client.call("get_tree", {}), ProtocolError);
+  // A server fault is worth retrying, unlike a refusal.
+  await assert.rejects(client.call("heartbeat_task", {}), error => error instanceof Error && !(error instanceof ToolRefusal) && !(error instanceof ProtocolError));
   state.down = 1;
   await assert.rejects(client.call("project_status", {}), error => !(error instanceof ToolRefusal) && !(error instanceof FatalError));
   assert.deepEqual(await client.call("project_status", {}), { tasks: [] });

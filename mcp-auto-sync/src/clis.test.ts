@@ -105,6 +105,12 @@ test("a missing executable is a failure, not a crash", async () => {
   assert.equal(result.code, null);
 });
 
+test("a signal that has already fired stops the CLI at once", async () => {
+  const result = await runCli(node("setInterval(()=>{},1000)"), { env: process.env, cwd: tmpdir(), timeoutMs: 20_000, signal: AbortSignal.abort() });
+  assert.equal(result.timedOut, false);
+  assert.notEqual(result.code, 0);
+});
+
 test("a timeout stops the CLI and the processes it started", async () => {
   const child = "setInterval(()=>{},1000)";
   const script = `const c=require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(child)}],{stdio:'ignore'});console.log(c.pid);setInterval(()=>{},1000)`;

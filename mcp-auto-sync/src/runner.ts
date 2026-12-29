@@ -12,12 +12,14 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { runnerEnvironment } from "../../cloud-agents/process-env.mjs";
 import { buildLaunch, envPrefix, runCli, supportsFamily } from "./clis.ts";
-import { FatalError, runFamily, ToolRefusal, type McpPort } from "./worker.ts";
+import { FatalError, ProtocolError, runFamily, ToolRefusal, type McpPort } from "./worker.ts";
 
 const ENDPOINT = new URL("https://mandeta-devflow-mcp.mandetalucas.workers.dev/mcp");
 const DEFAULT_TIMEOUT_MIN = 30;
 const MAX_TIMEOUT_MIN = 240;
 const CALL_TIMEOUT_MS = 30_000;
+/** Error categories of src/mcp/server.ts that are faults, not answers: the same call may work later. */
+const SERVER_FAULTS = new Set(["internal_error", "rate_limited", "github_error"]);
 
 /** Connects on demand and again after a failure, checking each time who the credential belongs to. */
 export class DevflowClient implements McpPort {
@@ -34,10 +36,17 @@ export class DevflowClient implements McpPort {
 
   async #request(client: Client, name: string, args: Record<string, unknown>): Promise<unknown> {
     const result = await client.callTool({ name, arguments: args }, undefined, { timeout: CALL_TIMEOUT_MS });
-    const content = (result.content as { type: string; text?: string }[])[0];
-    if (result.isError === true) throw new ToolRefusal(name);
-    if (content?.type !== "text" || content.text === undefined) throw new Error(`${name}: unexpected response`);
-    return JSON.parse(content.text);
+    const content = Array.isArray(result.content) ? (result.content as { type: string; text?: string }[])[0] : undefined;
+    if (result.isError === true) {
+      const code = /^([a-z_]+):/.exec(content?.text ?? "")?.[1] ?? "unknown";
+      throw SERVER_FAULTS.has(code) ? new Error(`${name}: server fault`) : new ToolRefusal(name, code);
+    }
+    if (content?.type !== "text" || content.text === undefined) throw new ProtocolError(`${name}: unexpected answer`);
+    try {
+      return JSON.parse(content.text);
+    } catch {
+      throw new ProtocolError(`${name}: answer is not JSON`);
+    }
   }
 
   async #connect(): Promise<Client> {
@@ -59,7 +68,7 @@ export class DevflowClient implements McpPort {
       this.#client ??= await this.#connect();
       return await this.#request(this.#client, name, args);
     } catch (error) {
-      if (error instanceof ToolRefusal) throw error;
+      if (error instanceof ToolRefusal || error instanceof ProtocolError) throw error;
       await this.close();
       const code = (error as { code?: unknown }).code;
       if (code === 401 || code === 403) throw new FatalError(`credential of ${this.#family} was rejected`);
@@ -134,11 +143,11 @@ async function main(): Promise<void> {
       }
       const outcome = await runFamily({
         family, project: options.project, once: options.once, includeAssigned: options.assigned, timeoutMs: options.timeoutMs, mcp,
-        run: task => runCli(launch(task), { env: runnerEnvironment(process.env, envPrefix(family)), cwd, timeoutMs: options.timeoutMs, signal: kill.signal }),
+        run: (task, revoked) => runCli(launch(task), { env: runnerEnvironment(process.env, envPrefix(family)), cwd, timeoutMs: options.timeoutMs, signal: AbortSignal.any([kill.signal, revoked]) }),
         signal: stop.signal, now: Date.now, log: entry => log(family, entry),
-        sleep: ms => delay(ms, undefined, { signal: stop.signal }).catch(() => undefined),
+        sleep: (ms, signal) => delay(ms, undefined, signal === undefined ? {} : { signal }).catch(() => undefined),
       });
-      if (outcome === "misconfigured") process.exitCode = 1;
+      if (outcome === "misconfigured" || outcome === "refused") process.exitCode = 1;
       log(family, { event: "finished", outcome });
     } finally {
       await mcp.close();
@@ -151,7 +160,7 @@ async function main(): Promise<void> {
     process.exitCode = 1;
     // Connection errors may quote headers or URLs; only messages written here are shown.
     const { reason } = result;
-    log(families[index]!, { event: "failed", reason: reason instanceof FatalError ? reason.message : reason instanceof ToolRefusal ? "refused by the server" : "connection or local error" });
+    log(families[index]!, { event: "failed", reason: reason instanceof FatalError ? reason.message : reason instanceof ToolRefusal ? "refused by the server" : reason instanceof ProtocolError ? "unexpected answer from the server" : "connection or local error" });
   });
 }
 

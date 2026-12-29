@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { FatalError, runFamily, ToolRefusal, type McpPort, type WorkerOptions } from "./worker.ts";
+import { FatalError, ProtocolError, RENEW_MS, runFamily, ToolRefusal, type McpPort, type WorkerOptions } from "./worker.ts";
 import type { CliResult } from "./clis.ts";
 
 const NOW = 1_800_000_000_000;
@@ -34,7 +34,12 @@ function options(mcp: McpPort, run: WorkerOptions["run"], extra: Partial<WorkerO
   const logs: Record<string, unknown>[] = [], sleeps: number[] = [];
   let clock = NOW;
   return { family: "codex", project: "demo", once: true, includeAssigned: false, timeoutMs: 60_000, mcp, run, signal: new AbortController().signal,
-    now: () => clock, sleep: async ms => { sleeps.push(ms); clock += ms; }, log: entry => { logs.push(entry); }, logs, sleeps, ...extra };
+    now: () => clock, sleep: async (ms, signal) => {
+      // Lease renewal waits in parallel with the CLI; tests that need it to fire pass their own sleep.
+      if (ms === RENEW_MS) return new Promise(resolve => { signal?.addEventListener("abort", () => resolve(), { once: true }); });
+      sleeps.push(ms);
+      clock += ms;
+    }, log: entry => { logs.push(entry); }, logs, sleeps, ...extra };
 }
 const pending = (seq = 1, assignee = "codex"): Task => ({ seq, status: "PENDING", assignee, claimedBy: null });
 
@@ -121,8 +126,129 @@ test("does not touch a task that another agent took over", async () => {
 });
 
 test("a refused claim runs nothing", async () => {
-  const { mcp } = fakeServer([pending()], { claim_task: () => { throw new ToolRefusal("claim_task"); } });
+  const { mcp } = fakeServer([pending()], { claim_task: () => { throw new ToolRefusal("claim_task", "conflict"); } });
   assert.equal(await runFamily(options(mcp, async () => assert.fail("must not run"))), "idle");
+});
+
+test("a claim refused for another reason is an error, not an empty queue", async () => {
+  for (const code of ["invalid_input", "not_found", "forbidden", "unknown"]) {
+    const { mcp } = fakeServer([pending()], { claim_task: () => { throw new ToolRefusal("claim_task", code); } });
+    const opts = options(mcp, async () => assert.fail("must not run"));
+    assert.equal(await runFamily(opts), "refused", code);
+    assert.ok(opts.logs.some(entry => entry.event === "claim_refused" && entry.code === code));
+  }
+});
+
+test("a task re-routed between the poll and the claim is an ordinary race", async () => {
+  const tasks = [pending()];
+  const { mcp } = fakeServer(tasks, { claim_task: () => { tasks[0]!.assignee = "claude"; throw new ToolRefusal("claim_task", "forbidden"); } });
+  assert.equal(await runFamily(options(mcp, async () => assert.fail("must not run"))), "idle");
+});
+
+test("one refused task does not stop the others", async () => {
+  const tasks = [pending(1), pending(2)];
+  const { mcp } = fakeServer(tasks, { claim_task: args => {
+    if (args.task === 1) throw new ToolRefusal("claim_task", "forbidden");
+    Object.assign(tasks[1]!, { status: "IN_PROGRESS", claimedBy: "codex" });
+    return {};
+  } });
+  assert.equal(await runFamily(options(mcp, async task => { assert.equal(task, 2); tasks[1]!.status = "REVIEW"; return OK; })), "delivered");
+});
+
+/** A sleep whose renewal waits fire at once, up to `ticks` times; the CLI ends when `stopped` or released. */
+function renewing(ticks: number) {
+  let left = ticks, release = () => {};
+  const exhausted = new Promise<void>(resolve => { release = resolve; });
+  const sleep: WorkerOptions["sleep"] = async (ms, signal) => {
+    if (ms !== RENEW_MS) return;
+    if (left > 0) { left -= 1; return; }
+    release();
+    await new Promise<void>(resolve => { signal?.addEventListener("abort", () => resolve(), { once: true }); });
+  };
+  return { sleep, exhausted };
+}
+
+test("renews the lease while the CLI works, with the runner's own duration", async () => {
+  const tasks = [pending()];
+  const { mcp, named } = fakeServer(tasks);
+  const { sleep, exhausted } = renewing(3);
+  assert.equal(await runFamily(options(mcp, async () => { await exhausted; tasks[0]!.status = "REVIEW"; return OK; }, { sleep })), "delivered");
+  const beats = named("heartbeat_task");
+  assert.equal(beats.length, 3);
+  assert.ok(beats.every(beat => beat.lease_ttl_sec === named("claim_task")[0]!.lease_ttl_sec));
+});
+
+test("stops the CLI when the lease is lost, and does not run it again", async () => {
+  const tasks = [pending()];
+  const { mcp, named } = fakeServer(tasks, { heartbeat_task: () => { throw new ToolRefusal("heartbeat_task", "conflict"); } });
+  let runs = 0;
+  // The task still names this family: only the lease expired, as after the computer was suspended.
+  const run: WorkerOptions["run"] = (_task, signal) => { runs += 1; return new Promise(resolve => { signal.addEventListener("abort", () => resolve({ ...FAIL, code: null }), { once: true }); }); };
+  assert.equal(await runFamily(options(mcp, run, { sleep: renewing(1).sleep })), "lost");
+  assert.equal(runs, 1);
+  assert.equal(named("complete_task").length, 0);
+});
+
+test("a renewal refused because the task was delivered lets the CLI finish", async () => {
+  const tasks = [pending()];
+  const { mcp } = fakeServer(tasks, { heartbeat_task: () => { throw new ToolRefusal("heartbeat_task", "conflict"); } });
+  const run: WorkerOptions["run"] = async (_task, signal) => {
+    Object.assign(tasks[0]!, { status: "REVIEW", claimedBy: null });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(signal.aborted, false);
+    return OK;
+  };
+  assert.equal(await runFamily(options(mcp, run, { sleep: renewing(1).sleep })), "delivered");
+});
+
+test("a renewal that fails to connect is tried again and does not stop the CLI", async () => {
+  const tasks = [pending()];
+  let beats = 0;
+  const { mcp } = fakeServer(tasks, { heartbeat_task: () => { beats += 1; if (beats === 1) throw new Error("network"); return {}; } });
+  const { sleep, exhausted } = renewing(2);
+  const run: WorkerOptions["run"] = async (_task, signal) => { await exhausted; assert.equal(signal.aborted, false); tasks[0]!.status = "REVIEW"; return OK; };
+  assert.equal(await runFamily(options(mcp, run, { sleep })), "delivered");
+  assert.equal(beats, 2);
+});
+
+test("in watch mode a long outage does not lose the quota report", async () => {
+  const controller = new AbortController();
+  let attempts = 0;
+  const { mcp } = fakeServer([pending()], { report_quota_exhausted: () => {
+    attempts += 1;
+    if (attempts < 23) throw new Error("network");
+    controller.abort();
+    return { locksReleased: true };
+  } });
+  assert.equal(await runFamily(options(mcp, async () => QUOTA, { once: false, signal: controller.signal })), "quota");
+  assert.equal(attempts, 23);
+});
+
+test("a quota report that never gets through ends when the runner is stopped", async () => {
+  const controller = new AbortController();
+  let attempts = 0;
+  const { mcp } = fakeServer([pending()], { report_quota_exhausted: () => { attempts += 1; if (attempts === 7) controller.abort(); throw new Error("network"); } });
+  const opts = options(mcp, async () => QUOTA, { once: false, signal: controller.signal });
+  await runFamily(opts);
+  assert.equal(attempts, 10); // the round in progress is finished, and no other one starts
+  assert.ok(opts.logs.some(entry => entry.event === "error"));
+});
+
+test("a poll that fails to connect is retried in once mode", async () => {
+  const tasks = [pending()];
+  let polls = 0;
+  const { mcp } = fakeServer(tasks, { executor_poll: () => { polls += 1; if (polls < 3) throw new Error("network"); return { ready: [1] }; } });
+  assert.equal(await runFamily(options(mcp, async () => { tasks[0]!.status = "REVIEW"; return OK; })), "delivered");
+  assert.equal(polls, 3);
+});
+
+test("a malformed answer is a protocol error and is not retried", async () => {
+  for (const [tool, answer] of [["executor_poll", {}], ["executor_poll", { ready: ["1"] }], ["project_status", { tasks: "none" }]] as const) {
+    let calls = 0;
+    const { mcp } = fakeServer([pending()], { [tool]: () => { calls += 1; return answer; } });
+    await assert.rejects(runFamily(options(mcp, async () => OK)), ProtocolError);
+    assert.equal(calls, 1);
+  }
 });
 
 test("explicit assignments run only when asked for, and only for the own family", async () => {

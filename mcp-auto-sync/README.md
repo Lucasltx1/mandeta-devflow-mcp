@@ -40,6 +40,8 @@ npm run runner:check                              # tipos e testes
 - **Quais tarefas:** por padrão, só as criadas sem `assignee`, distribuídas entre executores ativos. `--assigned` também executa as atribuídas à família; não use se você trabalha nelas à mão.
 - **Cota:** quando o CLI falha por limite, o executor avisa o MCP com o horário de retorno, a tarefa vai para outra família e esta espera o prazo. Sem horário na mensagem, espera 1 hora (limite de uso) ou 15 minutos (limite de taxa). Cota mensal volta no dia 1º, em UTC. O aviso devolve à fila todas as tarefas em andamento da família, em todos os projetos, inclusive as de uma sessão aberta por você ou de outro executor.
 - **Falhas:** depois de duas execuções sem entrega, a tarefa fica `BLOCKED`. A saída do CLI não é registrada nem enviada.
+- **Reserva:** é renovada a cada 2 minutos enquanto o CLI trabalha. Se a tarefa mudar de dono ou a reserva vencer (computador suspenso, por exemplo), o CLI é encerrado.
+- **Sem conexão:** as chamadas são repetidas. No modo contínuo, o aviso de cota é repetido até o servidor aceitar. Com `--once`, recusa por configuração ou falha persistente termina com código 1.
 - **Parar:** Ctrl+C termina a tarefa atual e sai; de novo, encerra o CLI, e a tarefa volta à fila quando a reserva vencer.
 
 Os agentes trabalham só pelas ferramentas do devflow-cloud, sem terminal nem arquivos locais, e abrem o PR em draft. Os testes do projeto rodam no CI. O executor não revisa, não faz merge e não publica.

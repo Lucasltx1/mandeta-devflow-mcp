@@ -170,6 +170,7 @@ export function runCli(launch: Launch, options: { env: NodeJS.ProcessEnv; cwd: s
     child.stdin.end(launch.stdin);
     const stop = () => { if (child.pid !== undefined) killTree(child.pid); };
     const timer = setTimeout(() => { timedOut = true; stop(); }, options.timeoutMs);
+    if (options.signal?.aborted) stop();
     options.signal?.addEventListener("abort", stop, { once: true });
     const finish = (code: number | null) => {
       clearTimeout(timer);
