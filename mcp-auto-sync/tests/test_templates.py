@@ -23,6 +23,7 @@ REQUIRED = {
     "claim again after changes": "CHANGES_REQUESTED",
     "draft pull request": "PR em draft",
     "other repository": "sem `pr_url`",
+    "probation cannot deliver elsewhere": "No nível `probation`, o servidor recusa essa entrega: não reivindique",
     "MCP unavailable": "MCP indisponível",
     "denied access stops": "Se o acesso for negado (credencial ou permissão), pare",
     "resume without duplicates": "consulte `project_status` de novo antes de registrar",
