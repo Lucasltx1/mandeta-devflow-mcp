@@ -77,7 +77,7 @@ Review note: #164 was implemented by a separate session and merged without a cro
 | 100% cloud | Met | Everything runs in the Worker (cron, D1, Vectorize, Workers AI), including the `argus` reviewer. |
 | Secrets only in cloud env vars | Met | Provider keys only via `wrangler secret put`; validated (≥32 printable chars) and never echoed; no key in code, config or logs (checked all `superai` log calls on `17329c1`). |
 | Circuit breaker `max_rounds = 3` | Met | DB CHECK `max_rounds BETWEEN 1 AND 3`, `round <= max_rounds`; the engine escalates at the limit; now exercised by real drafts (#164). |
-| Backoff on API failures | Partial | Provider fallback and per-call timeouts exist; no retry with backoff on the same provider. Failed sources and failed promotions are retried on the next cycle (30 min). |
+| Backoff on API failures | Partial | Provider fallback and per-call timeouts exist; no retry with backoff on the same provider. Failed sources and failed promotions are retried on the next cycle (30 min). A source whose summary is not usable waits at least 1 h, doubled at each consecutive failure up to a day (migration 0035). |
 | Structured logs per cycle (duration, provider, tokens, action) | Partial | `superai.cycle.done` logs agent, action, cycle id, tokens and counts; duration and provider are stored in `learning_cycles` but not in the log line. |
 
 ## Security review

@@ -208,6 +208,84 @@ describe("many sources changed at once", () => {
   });
 });
 
+describe("a source whose summary is never usable", () => {
+  const HOUR = 3_600_000;
+  const SLOT = 30 * 60_000;
+
+  /** One source and a Scout whose reply each test sets; `run` makes the cycle of a half-hour slot and says whether the Scout was called. */
+  async function oneSource(limit?: string) {
+    const { env, agent } = await setup(limit === undefined ? {} : { SUPER_AI_DAILY_TOKEN_LIMIT: limit });
+    const source = await addExternalSource(db, { name: "Feed", url: `https://${uniqueSlug("invalid")}.example.com/f`, kind: "rss" });
+    const state = { reply: "not json", body: "release 1", fail: false, scoutCalls: 0 };
+    const web = fakeWeb({ [source.url]: () => new Response(state.body) });
+    const provider: LlmProvider = {
+      name: "workers-ai",
+      model: "fake",
+      complete: async (request) => {
+        const system = request.messages[0]?.content ?? "";
+        if (system.startsWith("You are Argus")) return { text: JSON.stringify({ verdict: "approved", reason: "ok" }), totalTokens: 1 };
+        if (!system.startsWith("You are Scout")) return { text: '{"learnings":[],"skill":null}', totalTokens: 1 };
+        state.scoutCalls += 1;
+        if (state.fail) throw new ProviderError("workers-ai", false, 400, "bad request");
+        return { text: state.reply, totalTokens: 4_500 };
+      },
+    };
+    const run = async (at: number): Promise<boolean> => {
+      const before = state.scoutCalls;
+      await runSuperAiCycle({ env, providers: [provider], fetcher: web.fetcher, now: () => at }, agent);
+      return state.scoutCalls > before;
+    };
+    const row = () =>
+      db.prepare("SELECT last_hash, summary_failures, summary_retry_at FROM external_sources WHERE id = ?1").bind(source.id).first<{ last_hash: string | null; summary_failures: number; summary_retry_at: number | null }>();
+    return { state, run, row, web };
+  }
+
+  it("is tried again after 1, 2, 4, 8 and 16 hours, then once a day", async () => {
+    const { run, web, state } = await oneSource();
+    const triedAt: number[] = [];
+    for (let slot = 0; slot <= 2 * 80; slot += 1) if (await run(NOW + slot * SLOT)) triedAt.push((slot * SLOT) / HOUR);
+    expect(triedAt).toEqual([0, 1, 3, 7, 15, 31, 55, 79]);
+    // It is not even fetched while it waits.
+    expect(web.calls).toHaveLength(state.scoutCalls);
+  });
+
+  it("keeps the change until a summary is usable, then forgets the failures", async () => {
+    const { state, run, row } = await oneSource();
+    await run(NOW);
+    await run(NOW + HOUR);
+    expect(await row()).toEqual({ last_hash: null, summary_failures: 2, summary_retry_at: NOW + 3 * HOUR });
+
+    state.reply = SCOUT_REPLY;
+    expect(await run(NOW + 3 * HOUR)).toBe(true);
+    expect(await row()).toEqual({ last_hash: expect.stringMatching(/^[0-9a-f]{64}$/), summary_failures: 0, summary_retry_at: null });
+
+    // A later change is read in the very next cycle.
+    state.body = "release 2";
+    expect(await run(NOW + 3 * HOUR + SLOT)).toBe(true);
+  });
+
+  it("waits even if its content changes, since a page that changes on every request would never wait", async () => {
+    const { state, run } = await oneSource();
+    await run(NOW);
+    state.body = "release 2";
+    expect(await run(NOW + SLOT)).toBe(false);
+    expect(await run(NOW + HOUR)).toBe(true);
+  });
+
+  it("does not count a failed call or an exhausted budget against the source", async () => {
+    const down = await oneSource();
+    down.state.fail = true;
+    await down.run(NOW);
+    expect(await down.row()).toMatchObject({ summary_failures: 0, summary_retry_at: null });
+    expect(await down.run(NOW + SLOT)).toBe(true);
+
+    await db.prepare("UPDATE external_sources SET enabled = 0").run();
+    const broke = await oneSource("0");
+    await broke.run(NOW);
+    expect(await broke.row()).toMatchObject({ summary_failures: 0, summary_retry_at: null });
+  });
+});
+
 describe("runSuperAiCycle", () => {
   it("promotes drafts whose review loop was approved before running the precheck", async () => {
     const { env, agent, slug, h } = await setup();

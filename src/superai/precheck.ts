@@ -7,7 +7,8 @@
  *     sha256 of the body.
  * Nothing here calls a model. A changed source is reported with its new ETag/hash but is NOT marked
  * as seen: the Scout calls `markSourceSeen` only after it summarized the change, so a failed
- * summary is retried on the next cycle instead of being lost.
+ * summary is retried later instead of being lost. A source whose summaries are not usable waits
+ * longer after each one (`recordUnusableSummary`) and is not fetched meanwhile.
  *
  * Fetch safety: https only, public host names only (no IP literals, localhost or internal
  * suffixes), redirects followed by hand and re-validated at every hop, bounded time and size
@@ -27,6 +28,14 @@ const MAX_REDIRECTS = 3;
  */
 export const SOURCE_USER_AGENT = "devflow-superai-scout/1.0";
 const MAX_READY_TASKS = 20;
+/**
+ * Wait after an unusable summary: 1 h, doubled at each consecutive one, at most a day. Every attempt
+ * costs about 4,500 tokens, so retrying in each cycle spent the whole daily budget on one source.
+ */
+const SUMMARY_RETRY_MS = 60 * 60 * 1000;
+const MAX_SUMMARY_RETRY_MS = 24 * SUMMARY_RETRY_MS;
+/** Doublings that already pass the maximum; keeps the shift in SQL small. */
+const MAX_SUMMARY_DOUBLINGS = 5;
 const BLOCKED_HOST_SUFFIXES = [".localhost", ".local", ".internal", ".intranet", ".lan", ".home.arpa", ".corp"];
 const IPV4_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
 
@@ -223,19 +232,43 @@ export async function touchSource(db: D1Database, id: number, now: number): Prom
   await db.prepare("UPDATE external_sources SET last_checked_at = ?2 WHERE id = ?1").bind(id, now).run();
 }
 
-/** Stores the ETag/hash of a change once it has been processed. */
+/** Stores the ETag/hash of a change once it has been processed, and forgets earlier unusable summaries. */
 export async function markSourceSeen(db: D1Database, change: SourceChange, now: number): Promise<void> {
   await db
-    .prepare("UPDATE external_sources SET last_etag = ?2, last_hash = ?3, last_checked_at = ?4 WHERE id = ?1")
+    .prepare("UPDATE external_sources SET last_etag = ?2, last_hash = ?3, last_checked_at = ?4, summary_failures = 0, summary_retry_at = NULL WHERE id = ?1")
     .bind(change.source.id, change.etag, change.hash, now)
     .run();
 }
 
-/** Enabled sources, least recently checked first, bounded per cycle. */
-export async function dueSources(db: D1Database, limit = MAX_SOURCES_PER_CYCLE): Promise<(ExternalSource & { readonly id: number })[]> {
+export interface SummaryBackoff {
+  readonly failures: number;
+  readonly retryAt: number;
+}
+
+/**
+ * Makes a source wait before its next summary. New content does not shorten the wait: a page that
+ * changes on every request would never wait. Null when the source no longer exists.
+ */
+export async function recordUnusableSummary(db: D1Database, id: number, now: number): Promise<SummaryBackoff | null> {
+  return db
+    .prepare(
+      `UPDATE external_sources
+       SET summary_failures = summary_failures + 1,
+           summary_retry_at = ?2 + min(?4, ?3 * (1 << min(summary_failures, ?5)))
+       WHERE id = ?1 RETURNING summary_failures AS failures, summary_retry_at AS retryAt`,
+    )
+    .bind(id, now, SUMMARY_RETRY_MS, MAX_SUMMARY_RETRY_MS, MAX_SUMMARY_DOUBLINGS)
+    .first<SummaryBackoff>();
+}
+
+/** Enabled sources not waiting after an unusable summary, least recently checked first, bounded per cycle. */
+export async function dueSources(db: D1Database, now: number, limit = MAX_SOURCES_PER_CYCLE): Promise<(ExternalSource & { readonly id: number })[]> {
   const { results } = await db
-    .prepare("SELECT * FROM external_sources WHERE enabled = 1 ORDER BY last_checked_at IS NOT NULL, last_checked_at, id LIMIT ?1")
-    .bind(limit)
+    .prepare(
+      `SELECT * FROM external_sources WHERE enabled = 1 AND (summary_retry_at IS NULL OR summary_retry_at <= ?1)
+       ORDER BY last_checked_at IS NOT NULL, last_checked_at, id LIMIT ?2`,
+    )
+    .bind(now, limit)
     .all();
   return results.map((row) => externalSourceFromRow(row as Record<string, unknown>) as ExternalSource & { readonly id: number });
 }
@@ -253,7 +286,7 @@ export async function precheck(deps: PrecheckDeps, agent: string): Promise<Prech
   const readyTasks = await readyTasksFor(deps.db, agent);
   const changes: SourceChange[] = [];
   const failures: SourceFailure[] = [];
-  for (const source of await dueSources(deps.db)) {
+  for (const source of await dueSources(deps.db, now())) {
     try {
       const change = await checkSource(fetcher, source);
       if (change !== null) changes.push(change);
