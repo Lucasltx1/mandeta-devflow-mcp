@@ -8,7 +8,7 @@ import type { CircuitOutcome } from "../do/provider-circuit";
 import { AgentRouter, type AgentRoute } from "./agent-router";
 import { createArtifactStore } from "./artifacts";
 import { ServiceError } from "./errors";
-import { createModelGateway, workersAiAdapter } from "./model-gateway";
+import { createModelGateway, TruncatedReplyError, workersAiAdapter } from "./model-gateway";
 import { recordSpend, reserveBudget } from "./run-budget";
 import {
   closeIdleRun, findRun, finishRun, GENERATION_LIMIT, isRunning, keyOf, loadRun, log, MAX_GENERATIONS, MAX_OUTPUT_TOKENS, MAX_WRITES,
@@ -92,7 +92,7 @@ async function generate(env: RunsEnv, before: RunRow, clock: Clock): Promise<Run
     return undoGeneration(env.DB, run, clock());
   }
 
-  let reply: ModelResponse;
+  let reply: GeneratedText;
   try {
     reply = await callModel(env, run);
   } catch (error) {
@@ -104,7 +104,7 @@ async function generate(env: RunsEnv, before: RunRow, clock: Clock): Promise<Run
     }
   }
   try {
-    return await storeText(env.DB, run, reply, clock());
+    return await storeReply(env.DB, run, reply, clock());
   } finally {
     await report(run, route, "success");
   }
@@ -149,27 +149,37 @@ async function undoGeneration(db: D1Database, run: RunRow, now: number): Promise
   return undone ?? loadRun(db, keyOf(run));
 }
 
-async function callModel(env: RunsEnv, run: RunRow): Promise<ModelResponse> {
+/** `text` is null when the answer was cut at the output limit. */
+type GeneratedText = Pick<ModelResponse, "usage"> & { readonly text: string | null };
+
+async function callModel(env: RunsEnv, run: RunRow): Promise<GeneratedText> {
   const gateway = createModelGateway({
     adapters: [workersAiAdapter(RUN_PROVIDER_ID, env.AI, RUN_MODELS)], timeoutMs: MODEL_TIMEOUT_MS, logger: log,
   });
-  const reply = await gateway.generate({
+  const reply: GeneratedText = await gateway.generate({
     version: CONTRACT_VERSION, ...keyOf(run), requestId: `${run.run_id}:generation-${run.generations}`,
     providerId: run.provider_id, modelId: run.model_id,
     messages: JSON.parse(run.prompt_json ?? "[]") as ModelRequest["messages"], maxOutputTokens: MAX_OUTPUT_TOKENS,
+  }).catch((error: unknown) => {
+    if (error instanceof TruncatedReplyError) return { usage: error.usage, text: null };
+    throw error;
   });
-  if (reply.text.trim() === "") throw new Error("the model returned an empty text");
+  if (reply.text?.trim() === "") throw new Error("the model returned an empty text");
   return reply;
 }
 
-/** Stores the text with its real usage. If a cancellation came meanwhile, the text is dropped. */
-async function storeText(db: D1Database, run: RunRow, { text, usage }: ModelResponse, now: number): Promise<RunRow> {
+/**
+ * Stores the text with its real usage. If a cancellation came meanwhile, the text is dropped. Without
+ * a text the run fails at once: the same prompt would most likely be cut again, and charged again.
+ */
+async function storeReply(db: D1Database, run: RunRow, { text, usage }: GeneratedText, now: number): Promise<RunRow> {
   const stored = await db.prepare(`
     UPDATE v3_runs SET step_token = NULL, step_expires_at = NULL, updated_at = ?4,
       spent_tokens = spent_tokens - ?5 + ?6, spent_cost_usd_micros = spent_cost_usd_micros - ?7 + ?8,
       output_text = CASE cancel_requested WHEN 0 THEN ?9 END,
-      checkpoint = CASE cancel_requested WHEN 0 THEN 'generated' ELSE 'closing' END,
-      outcome = CASE cancel_requested WHEN 0 THEN NULL ELSE 'cancelled' END
+      checkpoint = CASE WHEN cancel_requested = 0 AND ?9 IS NOT NULL THEN 'generated' ELSE 'closing' END,
+      outcome = CASE WHEN cancel_requested = 1 THEN 'cancelled' WHEN ?9 IS NULL THEN 'failed' END,
+      failure_code = CASE WHEN cancel_requested = 0 AND ?9 IS NULL THEN 'output_truncated' END
     WHERE project_id = ?1 AND run_id = ?2 AND step_token = ?3 AND step_expires_at > ?4 RETURNING *
   `).bind(
     run.project_id, run.run_id, run.step_token, now, GENERATION_LIMIT.tokens, usage.inputTokens + usage.outputTokens,

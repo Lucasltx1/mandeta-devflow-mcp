@@ -340,6 +340,33 @@ describe("failures", () => {
     expect(await artifacts()).toEqual([]);
   });
 
+  const cut: Ai = async (_model, { max_tokens }) => ({ response: "# Half a docu", usage: { prompt_tokens: 100, completion_tokens: max_tokens } });
+
+  it("fails at once when the answer is cut at the output limit, charging the real usage", async () => {
+    const ai = vi.fn(cut);
+    const e = envWith(ai);
+    await start(e);
+    expect(await drive(e)).toBe("failed");
+    expect(ai).toHaveBeenCalledTimes(1);
+    expect(await row()).toMatchObject({ failure_code: "output_truncated", generations: 1, writes: 0, output_text: null });
+    expect(await artifacts()).toEqual([]);
+    const price = RUN_MODELS[MODEL]!.price;
+    expect(await spent()).toEqual({
+      tokens: 100 + 2_048,
+      costUsdMicros: Math.ceil((100 * price.inputUsdMicrosPerMillionTokens + 2_048 * price.outputUsdMicrosPerMillionTokens) / 1_000_000),
+    });
+  });
+
+  it("ends cancelled, not failed, when a cancellation came while a cut answer was generated", async () => {
+    const e: AppEnv = envWith(async (...args) => {
+      await cancelRun(e, key(), null);
+      return cut(...args);
+    });
+    await start(e);
+    expect(await drive(e)).toBe("cancelled");
+    expect((await row()).failure_code).toBeNull();
+  });
+
   it("logs why each generation failed, without the provider's message", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     try {

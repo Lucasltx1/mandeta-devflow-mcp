@@ -8,6 +8,7 @@ import { ConfigError } from "../src/env";
 import type { LogFields, Logger } from "../src/logger";
 import {
   createModelGateway,
+  TruncatedReplyError,
   openAiCompatibleAdapter,
   openAiCompatibleAdapterFromEnv,
   workersAiAdapter,
@@ -94,6 +95,32 @@ describe("Model Gateway: Workers AI adapter", () => {
     expect(response.usage).toEqual({ inputTokens: 45, outputTokens: 50, costUsdMicros: 290 });
   });
 
+  const reply = (finish_reason: string | undefined, completion_tokens: number) =>
+    ({ choices: [{ message: { content: "half an ans" }, finish_reason }], usage: { prompt_tokens: 10, completion_tokens } });
+
+  it.each([
+    ["the provider says so", reply("length", 49)],
+    ["it used the whole limit and the provider gives no reason", reply(undefined, 50)],
+    ["the legacy shape used the whole limit", { response: "half an ans", usage: { prompt_tokens: 10, completion_tokens: 50 } }],
+  ])("refuses an answer cut at the output limit, with its usage, when %s", async (_name, output) => {
+    const adapters = [workersAiAdapter("wai", fakeAi(async () => output), MODELS), openAi(async () => Response.json(output), "oa")];
+    const { logger, lines } = captureLogger();
+    const gateway = createModelGateway({ adapters, logger });
+    const providers = "choices" in output ? ["wai", "oa"] : ["wai"];
+    for (const providerId of providers) {
+      const error = await gateway.generate(request({ providerId })).catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(TruncatedReplyError);
+      expect(error).toMatchObject({ usage: { inputTokens: 10, outputTokens: output.usage.completion_tokens } });
+      expect(String(error)).not.toContain("half an ans");
+    }
+    expect(lines).toEqual([]);
+  });
+
+  it("accepts an answer that ends by itself exactly at the limit", async () => {
+    const gateway = createModelGateway({ adapters: [workersAiAdapter("wai", fakeAi(async () => reply("stop", 50)), MODELS)] });
+    expect((await gateway.generate(request({ providerId: "wai" }))).usage.outputTokens).toBe(50);
+  });
+
   it("uses the model's own template overhead when it sets one", async () => {
     const ai = fakeAi(async () => ({ response: "ok" }));
     const models = { m1: { ...MODELS.m1!, messageOverheadTokens: 100 }, m0: { ...MODELS.m1!, messageOverheadTokens: 0 } };
@@ -141,7 +168,7 @@ describe("Model Gateway: OpenAI-compatible adapter", () => {
     const gateway = createModelGateway({
       adapters: [openAi(async (url, init) => {
         seen.push({ url, init });
-        return json({ choices: [{ message: { content: "answer" } }], usage: { prompt_tokens: 1_000, completion_tokens: 250 } });
+        return json({ choices: [{ message: { content: "answer" }, finish_reason: "stop" }], usage: { prompt_tokens: 1_000, completion_tokens: 250 } });
       })],
     });
 
