@@ -12,6 +12,7 @@ TEMPLATES = Path(__file__).resolve().parents[1] / "templates"
 
 REQUIRED = {
     "user request wins": "O pedido explícito do usuário e as regras do repositório prevalecem",
+    "only the user waives": "Só o usuário pode dispensar o MCP",
     "always consult": "mesmo quando o usuário não mencionar o MCP",
     "small work needs no project": "sem criar projeto",
     "called by another agent": "Acionado por outro agente",
@@ -23,6 +24,8 @@ REQUIRED = {
     "draft pull request": "PR em draft",
     "other repository": "sem `pr_url`",
     "MCP unavailable": "MCP indisponível",
+    "denied access stops": "Se o acesso for negado (credencial ou permissão), pare",
+    "resume without duplicates": "consulte `project_status` de novo antes de registrar",
     "operator merges": "O merge é do operador",
 }
 
