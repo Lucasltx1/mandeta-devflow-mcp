@@ -1,8 +1,9 @@
 <!-- devflow-auto:start -->
-# Uso Automático do MCP devflow-cloud (Codex)
+# Uso obrigatório do MCP devflow-cloud (Codex)
 
-- **Regra padrão:** Em qualquer tarefa de código ou revisão, utilize o MCP `devflow-cloud` automaticamente com `agent="codex"`, mesmo sem solicitação explícita do usuário.
-- **Projeto inexistente:** Se o repositório atual ainda não existir no `devflow-cloud`, não implemente às cegas; garanta que o projeto seja criado no `devflow-cloud` primeiro.
-- **Execução:** `claim_task(agent="codex")` -> `get_context_pack` -> branch + PR -> `complete_task(status="REVIEW", pr_url=...)`.
-- **Revisão:** Revise PRs de `antigravity` e `claude` via `review_task`.
+- **Antes de começar:** Em qualquer pedido de código ou revisão, consulte o projeto com `project_status` no MCP `devflow-cloud`, mesmo quando o usuário não mencionar o MCP. Nas operações que recebem `agent`, use sempre `agent="codex"`.
+- **Projeto ou tarefa ausente:** Se o projeto não existir ou nenhuma tarefa cobrir o pedido, crie um projeto com SPEC curta e tarefas atribuídas. Pare apenas se o MCP ou a credencial estiver indisponível.
+- **Implementação:** Use `claim_task(agent="codex")` apenas para tarefas atribuídas à sua família. Consulte `get_context_pack` e `query_memory`, trabalhe em branch própria, execute a verificação e entregue o PR com `complete_task(status="REVIEW", pr_url=...)`.
+- **Revisão:** Consulte `project_status.reviews`; se Codex estiver no nível `heavy`, revise tarefas implementadas por outra família com `get_pr_diff` e `review_task(agent="codex", head_sha=...)`.
+- O merge é responsabilidade do operador.
 <!-- devflow-auto:end -->
