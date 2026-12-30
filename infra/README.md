@@ -46,7 +46,16 @@ The Blueprint uses `autoDeployTrigger: checksPass`. A push or merge to
 for the new commit. With zero detected checks or a failing check, Render
 does not auto-deploy. Confirm green CI for the exact commit before initial
 setup or any manual deploy.
-[Blueprint reference](https://render.com/docs/blueprint-spec)
+
+`buildFilter` limits auto-deploys to changes under `orchestrator/`, the
+Docker build context. A deploy can interrupt a V3 run in progress, so other
+commits should not cause one. Paths start at the repository root. If
+`dockerContext` changes, update the filter with it. Manual deploys and
+service configuration changes ignore the filter, and Render always processes
+changes to `render.yaml`. Removing `buildFilter` from the file clears the
+filter in Render at the next sync.
+[Build filters](https://render.com/docs/monorepo-support#setting-build-filters)
+· [Blueprint reference](https://render.com/docs/blueprint-spec)
 · [Render deploy behavior](https://render.com/docs/deploys)
 
 Free web services spin down after 15 minutes without inbound traffic.

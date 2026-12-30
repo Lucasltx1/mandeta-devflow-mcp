@@ -9,6 +9,10 @@ services:
     dockerContext: ./orchestrator
     healthCheckPath: /health
     autoDeployTrigger: checksPass
+    # A deploy can interrupt a V3 run. Paths start at the repository root.
+    buildFilter:
+      paths:
+        - orchestrator/**
     envVars:
       - key: PORT
         value: "8000"
