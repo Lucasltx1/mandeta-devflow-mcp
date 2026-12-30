@@ -334,6 +334,14 @@ describe("the model of the run", () => {
     };
   };
   const budgetRow = () => env.DB.prepare("SELECT reserved_cost_usd_micros AS reserved, spent_cost_usd_micros AS spent FROM v3_budget_runs").first();
+  /** The counters of the run are taken back; what the project spent is in its budget. */
+  const expectNothingCharged = async (modelId: string) => {
+    expect(await row()).toMatchObject({ model_id: modelId, generations: 0, spent_tokens: 0, spent_cost_usd_micros: 0 });
+    const reservation = runReservation(modelId);
+    expect(await env.DB.prepare("SELECT * FROM v3_budget_runs").first()).toMatchObject({
+      outcome: null, reserved_tokens: reservation.tokens, reserved_cost_usd_micros: reservation.costUsdMicros, spent_tokens: 0, spent_cost_usd_micros: 0,
+    });
+  };
 
   it("sets what is reserved, what a lost attempt costs and what the answer costs", async () => {
     await useModel(GEMMA);
@@ -358,7 +366,7 @@ describe("the model of the run", () => {
     await startRun(e, input(), { context: gemmaContext(), startedBy: "claude" });
     await env.DB.prepare("UPDATE v3_agent_profiles SET enabled = 0 WHERE project_slug = ?1").bind(project).run();
     await resumeRun(e, key(), "admitted");
-    expect(await row()).toMatchObject({ generations: 0, spent_tokens: 0, spent_cost_usd_micros: 0 });
+    await expectNothingCharged(GEMMA);
   });
 
   it.each([[MODEL, GEMMA], [GEMMA, MODEL]])("calls nothing and charges nothing when the agent, still enabled, moves from %s to %s", async (from, to) => {
@@ -369,7 +377,7 @@ describe("the model of the run", () => {
     await useModel(to);
     await resumeRun(e, key(), "admitted");
     expect(ai).not.toHaveBeenCalled();
-    expect(await row()).toMatchObject({ model_id: from, generations: 0, spent_tokens: 0, spent_cost_usd_micros: 0 });
+    await expectNothingCharged(from);
 
     // The run goes on once the agent has its model back.
     await useModel(from);

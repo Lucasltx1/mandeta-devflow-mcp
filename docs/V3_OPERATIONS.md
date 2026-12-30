@@ -81,9 +81,12 @@ Com credencial de operador, chame `register_v3_agent` (`src/mcp/server.ts`). O e
 }
 ```
 
-A resposta deve ter `status: "selected"`, `agentId: "writer"`, `providerId: "workers-ai"` e `modelId: "granite-4.0-h-micro"`. O roteador aceita qualquer modelo do registro, mas `start_run` recusa com `model_not_served` os que não estão na tabela da seção 1 (`RUN_MODELS`, em `src/services/runs.ts`). Anote `runtimeId` e `workerId`: eles vão no `start_run`.
+Se só o `writer` puder ser escolhido, a resposta tem `status: "selected"`, `agentId: "writer"`, `providerId: "workers-ai"` e `modelId: "granite-4.0-h-micro"`. O roteador aceita qualquer modelo do registro, mas `start_run` recusa com `model_not_served` os que não estão na tabela da seção 1 (`RUN_MODELS`, em `src/services/runs.ts`). Anote `runtimeId` e `workerId`: eles vão no `start_run`.
 
-Com os dois agentes registrados, `route_agent` devolve só o mais bem classificado. Para conferir o outro, acrescente `"exclude_agent_ids"` com o que veio, por exemplo `["writer"]`; o esperado passa a ser `writer-gemma` com `gemma-4-26b-a4b-it`.
+Com os dois agentes registrados, `route_agent` devolve só o mais bem classificado, que pode ser qualquer um dos dois: receber `writer-gemma` não é erro de configuração. Para conferir um agente específico, exclua o outro:
+
+- `writer`: acrescente `"exclude_agent_ids": ["writer-gemma"]` e espere `granite-4.0-h-micro`.
+- `writer-gemma`: acrescente `"exclude_agent_ids": ["writer"]` e espere `gemma-4-26b-a4b-it`.
 
 ---
 
