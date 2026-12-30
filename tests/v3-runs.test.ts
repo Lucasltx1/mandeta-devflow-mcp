@@ -361,6 +361,22 @@ describe("the model of the run", () => {
     expect(await row()).toMatchObject({ generations: 0, spent_tokens: 0, spent_cost_usd_micros: 0 });
   });
 
+  it.each([[MODEL, GEMMA], [GEMMA, MODEL]])("calls nothing and charges nothing when the agent, still enabled, moves from %s to %s", async (from, to) => {
+    await useModel(from);
+    const ai = vi.fn(answer);
+    const e = envWith(ai);
+    await startRun(e, input(), { context: gemmaContext(), startedBy: "claude" });
+    await useModel(to);
+    await resumeRun(e, key(), "admitted");
+    expect(ai).not.toHaveBeenCalled();
+    expect(await row()).toMatchObject({ model_id: from, generations: 0, spent_tokens: 0, spent_cost_usd_micros: 0 });
+
+    // The run goes on once the agent has its model back.
+    await useModel(from);
+    expect(await drive(e)).toBe("succeeded");
+    expect(ai.mock.calls.map(([model]) => model)).toEqual([RUN_MODELS[from]?.upstreamModel]);
+  });
+
   it("turns off the reasoning of Gemma, and leaves the request of Granite as it was", async () => {
     const requests: unknown[] = [];
     const e = envWith(async (_model, request) => { requests.push(request); return { response: "# Result", usage: USAGE }; });
@@ -813,19 +829,12 @@ describe("the V3_ROUTING_CONFIG of production", () => {
   // The tests load the variables of wrangler.jsonc.
   const deployed = () => ({ ...base, V3_ROUTING_CONFIG: (env as unknown as { V3_ROUTING_CONFIG: unknown }).V3_ROUTING_CONFIG }) as AppEnv;
 
-  it("covers in the operation project five runs of the writer at their worst case, and no other model", () => {
-    const routing = resolveRoutingContext(deployed(), undefined, OPERATION, [RUN_CAPABILITY]);
-    expect(routing.policy).toMatchObject({ maxTokensPerRun: RUN_RESERVATION.tokens, maxCostUsdMicrosPerRun: RUN_RESERVATION.costUsdMicros });
-    expect(routing.remainingBudget).toEqual({ tokens: RUN_RESERVATION.tokens * 5, costUsdMicros: RUN_RESERVATION.costUsdMicros * 5 });
-    expect(routing.estimates).toEqual([expect.objectContaining({ agentId: "writer", ...GENERATION_LIMIT })]);
-  });
-
-  it("covers in the quality project two runs of the writer and five of writer-gemma at their worst case", () => {
-    const routing = resolveRoutingContext(deployed(), undefined, PROJECT, [RUN_CAPABILITY]);
+  it.each([[OPERATION, 5], [PROJECT, 2]])("covers in %s %i runs of writer and five of writer-gemma at their worst case", (slug, runs) => {
+    const routing = resolveRoutingContext(deployed(), undefined, slug, [RUN_CAPABILITY]);
     const gemma = runReservation(GEMMA);
     expect(routing.policy).toMatchObject({ maxTokensPerRun: gemma.tokens, maxCostUsdMicrosPerRun: gemma.costUsdMicros });
     expect(routing.remainingBudget).toEqual({
-      tokens: RUN_RESERVATION.tokens * 2 + gemma.tokens * 5, costUsdMicros: RUN_RESERVATION.costUsdMicros * 2 + gemma.costUsdMicros * 5,
+      tokens: RUN_RESERVATION.tokens * runs + gemma.tokens * 5, costUsdMicros: RUN_RESERVATION.costUsdMicros * runs + gemma.costUsdMicros * 5,
     });
     expect(routing.estimates).toEqual([
       expect.objectContaining({ agentId: "writer", ...GENERATION_LIMIT }),

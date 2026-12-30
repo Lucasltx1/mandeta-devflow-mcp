@@ -103,14 +103,17 @@
       "projects": {
         "mandeta-devflow-v3-operation": {
           "capabilities": ["text-generation"],
-          // One run of its model at the worst case (runReservation in src/services/runs.ts).
-          "policy": { "maxAutonomyLevel": 0, "maxTokensPerRun": 52160, "maxCostUsdMicrosPerRun": 1276, "killSwitchEnabled": false },
-          // Total for the project, never renewed: five runs at their worst case, US$ 0.00638.
-          "remainingBudget": { "tokens": 260800, "costUsdMicros": 6380 },
-          // One generation at its worst case (generationLimit).
-          "estimates": [{ "agentId": "writer", "tokens": 26080, "costUsdMicros": 638, "latencyMs": 60000 }]
+          // One run of the more expensive model at its worst case (runReservation in src/services/runs.ts).
+          "policy": { "maxAutonomyLevel": 0, "maxTokensPerRun": 52160, "maxCostUsdMicrosPerRun": 6036, "killSwitchEnabled": false },
+          // Total for the project, never renewed: five runs of each agent at their worst case, US$ 0.03656.
+          "remainingBudget": { "tokens": 521600, "costUsdMicros": 36560 },
+          // One generation at its worst case (generationLimit). writer uses Granite 4.0 H Micro and writer-gemma, Gemma 4 26B.
+          "estimates": [
+            { "agentId": "writer", "tokens": 26080, "costUsdMicros": 638, "latencyMs": 60000 },
+            { "agentId": "writer-gemma", "tokens": 26080, "costUsdMicros": 3018, "latencyMs": 60000 }
+          ]
         },
-        // Short tasks that compare the quality of the documents of two models: writer uses Granite 4.0 H Micro and writer-gemma, Gemma 4 26B.
+        // Short tasks that compare the quality of the documents of the two models.
         "mandeta-devflow-v3-quality": {
           "capabilities": ["text-generation"],
           "policy": { "maxAutonomyLevel": 0, "maxTokensPerRun": 52160, "maxCostUsdMicrosPerRun": 6036, "killSwitchEnabled": false },

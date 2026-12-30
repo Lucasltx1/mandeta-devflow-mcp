@@ -18,12 +18,12 @@ O binding `V3_ROUTING_CONFIG` define as concessões por família (`agentGrants`)
   - Uma entrada em `estimates` para o `agentId` usado.
   - Política e saldo em `remainingBudget` que cubram a reserva de um run, que depende do modelo do agente (`runReservation`, em `src/services/runs.ts`):
 
-    | Agente | Modelo | `maxTokensPerRun` | `maxCostUsdMicrosPerRun` | Onde |
-    |---|---|---|---|---|
-    | `writer` | `granite-4.0-h-micro` | `52160` | `1276` | Os dois projetos |
-    | `writer-gemma` | `gemma-4-26b-a4b-it` | `52160` | `6036` | Só `mandeta-devflow-v3-quality` |
+    | Agente | Modelo | `maxTokensPerRun` | `maxCostUsdMicrosPerRun` |
+    |---|---|---|---|
+    | `writer` | `granite-4.0-h-micro` | `52160` | `1276` |
+    | `writer-gemma` | `gemma-4-26b-a4b-it` | `52160` | `6036` |
 
-    Em `mandeta-devflow-v3-operation`, a política cobre só o Granite: um agente com o Gemma é recusado com `policy_below_reservation`.
+    Os dois projetos aceitam os dois agentes. **Prefira o `writer-gemma`:** nas cinco tarefas de teste, ele cumpriu 16 dos 18 itens pedidos, e o `writer`, 5 ([ADR-006](adr/ADR-006-first-v3-run.md)). Confira o documento antes de usar, porque ele também erra. Em um projeto cuja política cubra só o Granite, um agente com o Gemma é recusado com `policy_below_reservation`.
 
 ---
 
@@ -54,7 +54,7 @@ Sem `V3_WORKER_URL` ou sem `V3_ORCHESTRATOR_TOKEN`, ele **sobe com os runs desli
 
 ## 3. Registrar agente, modelo e provedor no registry V3
 
-Com credencial de operador, chame `register_v3_agent` (`src/mcp/server.ts`). O agente é `writer`, registrado em `mandeta-devflow-v3-operation`. Em outro projeto de `V3_ROUTING_CONFIG`, como `mandeta-devflow-v3-quality`, ele precisa de um registro próprio: a mesma chamada, com outro `project_slug`. O provedor, o modelo, o runtime e o worker que faltarem são criados com os IDs informados:
+Com credencial de operador, chame `register_v3_agent` (`src/mcp/server.ts`). O exemplo registra o `writer` em `mandeta-devflow-v3-operation`. Cada agente precisa de um registro próprio em cada projeto de `V3_ROUTING_CONFIG`: a mesma chamada, com outro `project_slug`. O provedor, o modelo, o runtime e o worker que faltarem são criados com os IDs informados:
 
 ```json
 {
@@ -70,7 +70,7 @@ Com credencial de operador, chame `register_v3_agent` (`src/mcp/server.ts`). O a
 }
 ```
 
-- **Outro modelo:** para o Gemma, faça a mesma chamada em `mandeta-devflow-v3-quality` com `agentId` igual a `writer-gemma`, `displayName` igual a `Writer Gemma` e `modelId` igual a `gemma-4-26b-a4b-it`. Mantenha o `writer`: os dois convivem no projeto, e o `agentId` do `start_run` escolhe o modelo.
+- **Outro modelo:** para o Gemma, faça a mesma chamada com `agentId` igual a `writer-gemma`, `displayName` igual a `Writer Gemma` e `modelId` igual a `gemma-4-26b-a4b-it`. Mantenha o `writer`: os dois convivem no projeto, e o `agentId` do `start_run` escolhe o modelo.
 - **Agente que já existe:** a chamada acima não muda nada e responde `conflict` com a revisão atual em `revision`. Para atualizar, repita com `expected_revision` igual a esse número e **todos os campos**, porque a atualização substitui o registro inteiro.
 - **Conferir a rota:** chame `route_agent`, que não inicia nenhum run. O exemplo é do operador; para conferir o `writer` de `mandeta-devflow-v3-quality`, troque `project_slug`. A credencial `claude` só pode usar `mandeta-devflow-v3-quality`:
 
@@ -81,7 +81,7 @@ Com credencial de operador, chame `register_v3_agent` (`src/mcp/server.ts`). O a
 }
 ```
 
-A resposta deve ter `status: "selected"`, `agentId: "writer"`, `providerId: "workers-ai"` e `modelId: "granite-4.0-h-micro"`. O roteador aceita outros modelos do registro, mas `start_run` os recusa com `model_not_served` (`src/services/runs.ts`). Anote `runtimeId` e `workerId`: eles vão no `start_run`.
+A resposta deve ter `status: "selected"`, `agentId: "writer"`, `providerId: "workers-ai"` e `modelId: "granite-4.0-h-micro"`. O roteador aceita qualquer modelo do registro, mas `start_run` recusa com `model_not_served` os que não estão na tabela da seção 1 (`RUN_MODELS`, em `src/services/runs.ts`). Anote `runtimeId` e `workerId`: eles vão no `start_run`.
 
 Com os dois agentes registrados, `route_agent` devolve só o mais bem classificado. Para conferir o outro, acrescente `"exclude_agent_ids"` com o que veio, por exemplo `["writer"]`; o esperado passa a ser `writer-gemma` com `gemma-4-26b-a4b-it`.
 
