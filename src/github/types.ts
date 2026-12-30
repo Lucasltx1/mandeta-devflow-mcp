@@ -111,6 +111,9 @@ export interface PullRequestSummary {
 export interface PrDiff {
   readonly number: number;
   readonly headSha: string;
+  readonly state: string;
+  readonly merged: boolean;
+  readonly draft: boolean;
   readonly diff: string;
   readonly truncated: boolean;
   readonly totalBytes: number;

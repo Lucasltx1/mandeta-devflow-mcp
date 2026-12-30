@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
-import { DevflowClient, isFailure, runAll } from "./runner.ts";
+import { DevflowClient, isFailure, readArguments, runAll } from "./runner.ts";
 import { FatalError, ProtocolError, ToolRefusal } from "./worker.ts";
 
 /** Real HTTP and MCP, stateless like the Worker. `down` makes the next requests fail. */
@@ -68,8 +68,18 @@ test("a rejected or foreign credential is fatal", () => withServer(async url => 
 test("a blocked task fails a --once run, and a watching runner only for its own faults", () => {
   assert.equal(isFailure("blocked", true), true);
   assert.equal(isFailure("blocked", false), false);
+  assert.equal(isFailure("review_failed", true), true);
+  assert.equal(isFailure("review_failed", false), false);
   for (const once of [true, false]) {
     for (const outcome of ["misconfigured", "refused"] as const) assert.equal(isFailure(outcome, once), true, outcome);
-    for (const outcome of ["idle", "delivered", "quota", "lost", "stopped"] as const) assert.equal(isFailure(outcome, once), false, outcome);
+    for (const outcome of ["idle", "delivered", "reviewed", "quota", "lost", "stopped"] as const) assert.equal(isFailure(outcome, once), false, outcome);
   }
+});
+
+test("the project is optional, except to run assigned tasks", () => {
+  assert.equal(readArguments(["demo"]).project, "demo");
+  assert.equal(readArguments(["--once"]).project, null);
+  assert.throws(() => readArguments(["--assigned"]), /needs a project/);
+  assert.throws(() => readArguments(["demo", "other"]), /at most one/);
+  assert.throws(() => readArguments(["Bad_Slug"]), /at most one/);
 });

@@ -46,6 +46,7 @@ import { listOperatorNotices } from "../services/operator-notices";
 import { pollExecutor, AGENT_CAPABILITIES, configureAgentProfile, listAgentProfiles, recommendAgents, rebalanceTasks, setAgentQuota, setAgentTier } from "../services/rebalancer";
 import { MAX_QUOTA_ERROR_INPUT, reportQuotaExhausted } from "../services/quota-exhausted";
 import { reviewTask } from "../services/review";
+import { reviewQueue } from "../services/review-queue";
 import { routeSpecialist, SPECIALIST_FAMILIES } from "../services/specialist-routing";
 import { pipelineFailures } from "../services/pipeline-failures";
 import { agentStats } from "../services/stats";
@@ -387,6 +388,14 @@ export function buildMcpServer({ env, coord, readOnly, waitUntil, agent: boundAg
     if (!boundAgent) throw new ServiceError("forbidden", "executor requires a family-bound credential");
     return pollExecutor(env, a.project_slug, boundAgent, a.register_only);
   }));
+  tools.registerTool("review_queue", {
+    description: "Tarefas em REVIEW que a família autenticada pode revisar agora, da entrega mais antiga para a mais nova (até 20 por vez), em um projeto ou em todos. Se next não for null, envie-o em after para continuar a lista. Traz só tarefas com PR no repositório configurado; tarefas de site ficam de fora.",
+    inputSchema: { project_slug: project.optional(), after: z.object({ updated_at: z.number().int(), id: z.number().int() }).optional() },
+    annotations: READ,
+  }, (a) => run(async () => {
+    if (!boundAgent) throw new ServiceError("forbidden", "review_queue requires a family-bound credential");
+    return reviewQueue(env, boundAgent, { projectSlug: a.project_slug, after: a.after });
+  }));
   tools.registerTool(
     "claim_task",
     {
@@ -512,6 +521,8 @@ export function buildMcpServer({ env, coord, readOnly, waitUntil, agent: boundAg
         agent,
         verdict: z.enum(["APPROVED", "CHANGES_REQUESTED"]),
         head_sha: z.string().regex(/^[0-9a-f]{40}$/i).optional().describe("Obrigatório quando a tarefa tem PR. Use o headSha do diff que foi revisado."),
+        expected_updated_at: z.number().int().nonnegative().optional().describe("updatedAt da tarefa revisada. Se ela mudou desde então, o veredito é recusado com conflict."),
+        require_draft: z.boolean().optional().describe("true recusa o veredito com conflict se o PR não estiver aberto e em draft."),
         feedback: text(TEXT_MAX).optional(),
         website_security_evidence: z.object({
           input_output: text(SHORT_TEXT_MAX),
@@ -979,7 +990,7 @@ export function buildMcpServer({ env, coord, readOnly, waitUntil, agent: boundAg
   );
   tools.registerTool(
     "get_pr_diff",
-    { description: "Diff de um PR (truncado em max_bytes) e o headSha do commit comparado.", inputSchema: { number: z.number().int().positive(), max_bytes: z.number().int().min(1024).max(1_000_000).optional() }, annotations: READ },
+    { description: "Diff de um PR (truncado em max_bytes), o headSha do commit comparado e a situação do PR (state, merged, draft).", inputSchema: { number: z.number().int().positive(), max_bytes: z.number().int().min(1024).max(1_000_000).optional() }, annotations: READ },
     (a) => run(() => github().getPrDiff(a.number, a.max_bytes === undefined ? {} : { maxBytes: a.max_bytes })),
   );
   tools.registerTool(

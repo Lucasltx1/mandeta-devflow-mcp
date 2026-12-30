@@ -270,6 +270,7 @@ describe("/mcp protocol surface", () => {
         "get_skill",
         "agent_stats",
         "pipeline_failures",
+        "review_queue",
       ]),
     );
     expect(tools.every((t) => t.inputSchema !== undefined)).toBe(true);
@@ -527,6 +528,10 @@ describe("/mcp full workflow", () => {
     const truncated = await ok<{ diff: string }>("get_pr_diff", { number: 9, max_bytes: 1024 });
     expect(truncated).toMatchObject({ headSha: newHead, truncated: true });
     expect(truncated.diff).toHaveLength(1024);
+    for (const guard of [{ expected_updated_at: 1 }, { require_draft: true }]) {
+      expect((await tool("review_task", { ...review, head_sha: newHead, ...guard })).text).toMatch(/^conflict:/);
+    }
+    expect(gh.prComments).toEqual([]);
     const updated = await ok<{ headSha: string }>("get_pr_diff", { number: 9 });
     const reviewed = await ok<{ task: { status: string; reviewer: string }; comment: { url: string } }>("review_task", {
       project_slug: slug,
@@ -983,6 +988,17 @@ describe("/mcp agent-bound credentials (MCP_AGENT_TOKENS)", () => {
     }
     return { isError: body.result.isError === true, text, data };
   }
+
+  it("review_queue answers a family credential about itself, and refuses the operator", async () => {
+    const out = await as(CODEX_TOKEN, "review_queue", {});
+    expect(out.isError, out.text).toBe(false);
+    expect(out.data).toEqual({ reviews: expect.any(Array), next: null });
+    const after = { updated_at: Number.MAX_SAFE_INTEGER, id: 1 };
+    expect((await as(CODEX_TOKEN, "review_queue", { after })).data).toEqual({ reviews: [], next: null });
+    const operator = await tool("review_queue", {});
+    expect(operator.isError).toBe(true);
+    expect(operator.text).toMatch(/^forbidden: .*family-bound/);
+  });
 
   it("routes a new agent project and returns rejected work to its owner before approval", async () => {
     const slug = uniqueSlug("cycle");

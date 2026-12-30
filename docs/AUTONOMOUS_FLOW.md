@@ -7,7 +7,7 @@ Como uma tarefa sai da fila, é implementada por um agente, passa por revisão e
 | Parte | O que faz |
 |---|---|
 | **devflow-cloud** (Cloudflare Worker) | Guarda projetos, tarefas e perfis dos agentes; escolhe quem recebe cada tarefa; controla reservas, cota e vereditos. |
-| **Executor local** (`mcp-auto-sync/src/runner.ts`) | Consulta a fila, reivindica a tarefa, roda o CLI do agente e avisa quando a cota acaba. |
+| **Executor local** (`mcp-auto-sync/src/runner.ts`) | Consulta a fila, reivindica a tarefa, roda o CLI do agente e avisa quando a cota acaba. Também revisa o que as outras famílias entregaram. |
 | **GitHub Actions** | Roda o CI, faz o merge do PR aprovado e publica em produção. |
 | **Regras globais** (`mcp-auto-sync/templates/`) | Mandam o agente consultar o MCP em todo pedido de código. Há modelos para Antigravity, Claude Code e Codex; Copilot e Hermes ainda não têm. |
 
@@ -15,13 +15,13 @@ Caminho de uma tarefa:
 
 1. `create_project` cria o projeto e as tarefas.
 2. Um agente reivindica a tarefa, trabalha em `<familia>/<projeto>-<numero>`, abre o PR em draft e entrega com `REVIEW`.
-3. Um agente de outra família, no nível `heavy`, revisa o commit e registra o veredito.
+3. Um agente de outra família, no nível `heavy`, revisa o commit e registra o veredito. O executor local faz isso sozinho.
 4. **O operador tira o PR do draft.** Com CI verde e aprovação do commit atual, o merge e o deploy são automáticos.
 
 ### O que ainda depende de uma pessoa
 
 - Tirar o PR do draft: o executor nunca faz isso.
-- Pedir a revisão a outro agente: o executor só implementa.
+- Pedir a revisão nos casos que o executor não cobre (veja [Revisão automática](#revisão-automática)).
 - Resolver tarefas `BLOCKED` e falhas de deploy depois da terceira correção.
 - Liberar a tarefa devolvida três vezes na revisão: depois da terceira devolução ela fica `BLOCKED`, e o operador a libera com `update_task(reset=true)`, que zera a contagem.
 - Manter o computador ligado, os CLIs autenticados e o executor rodando.
@@ -101,11 +101,17 @@ Contínuo, com todas as famílias configuradas:
 npm run runner -- meu-projeto
 ```
 
+Só revisões, em todos os projetos:
+
+```powershell
+npm run runner
+```
+
 | Opção | Efeito |
 |---|---|
 | `--family NOME` | Usa só essa família. Pode ser repetida. |
 | `--assigned` | Inclui também as tarefas prontas (pendentes e com dependências concluídas) atribuídas à família. **Sem ela, só entram as criadas sem responsável**, que o servidor distribui entre os executores ativos. Não use se você trabalha nelas à mão. |
-| `--once` | Consulta a fila uma vez, faz no máximo uma tarefa por família e termina. |
+| `--once` | Consulta a fila uma vez, faz no máximo uma tarefa ou revisão por família e termina. |
 | `--check` | Confere a configuração e termina. |
 | `--timeout-min N` | Limite de cada execução do CLI, de 1 a 240 minutos. O padrão é 30. |
 
@@ -117,12 +123,34 @@ npm run runner -- meu-projeto
 
 Para parar, use Ctrl+C: o executor termina a tarefa atual e sai. Um segundo Ctrl+C encerra o CLI, e a tarefa volta à fila quando a reserva vencer.
 
+### Revisão automática
+
+Antes de pegar uma tarefa, cada família procura entregas de outras famílias para revisar. Com projeto, só nele; sem projeto, em todos, uma vez por minuto. Deixe um executor sem projeto ligado para não precisar pedir revisão. Ele precisa da credencial das duas famílias, Claude e Codex: nenhuma revisa o próprio trabalho.
+
+O executor envia ao CLI os critérios, o relatório e o diff completo. O agente só pode ler: ele termina com um parecer, e o executor o grava com a credencial da mesma família, sempre na tarefa e no commit que mandou revisar. Assim, um texto malicioso no diff não consegue levar o veredito para outra tarefa. Logo antes de gravar, o executor confere se a tarefa não mudou, se o commit é o mesmo e se o PR continua em draft; se algo mudou, descarta o parecer. Se o veredito for de devolução, a tarefa volta para quem implementou, e o executor daquele projeto a retoma (com `--assigned`, se ela nasceu com responsável).
+
+O pedido exige abrir todos os arquivos alterados e responder critério por critério, com arquivo e linha. Mesmo assim, um modelo pode aprovar sem ler. Quando o Codex aprova sem ter aberto nenhum arquivo antes, o registro mostra `shallow_review`: o veredito vale, então leia o PR antes de tirá-lo do draft. O CLI do Claude não mostra as chamadas que fez, e o aviso não existe para ele.
+
+**Modelo para revisar com o Codex:** `gpt-6.2-sol`, por `DEVFLOW_CODEX_MODEL`. Em 30/12/2026, três modelos revisaram duas vezes a mesma versão do PR 289, que tinha defeitos conhecidos. `gpt-6.2-sol` e `gpt-6.3-astra` abriram mais de 20 arquivos e acharam os defeitos nas duas vezes. `gpt-6-luna` foi irregular: na comparação abriu no máximo um arquivo e não chegou a um veredito; em revisões reais do mesmo dia, leu cinco arquivos em uma e aprovou sem abrir nenhum em outra. É uma amostra pequena, de um só PR, e as condições dos testes variaram entre os modelos. A variável também vale para as tarefas; sem ela, o CLI usa o modelo da sua configuração.
+
+**Limite conhecido:** o servidor também confere, ao gravar, a versão da tarefa e o draft. A versão é conferida na mesma operação que grava. Já o draft está no GitHub: se você tirar o PR do draft na fração de segundo entre essa conferência e o comentário, a aprovação ainda vale. Nas revisões pedidas por uma pessoa, o veredito fica preso ao commit; para prendê-lo também aos critérios, envie `expected_updated_at` em `review_task`.
+
+**Ele não revisa, e alguém precisa pedir:**
+
+- PR fora do draft. Aprovar um PR assim, com CI verde, publica em produção; essa decisão é de uma pessoa. Se você tirar o PR do draft enquanto a revisão roda, o parecer é descartado;
+- diff acima de 300 KB;
+- tarefa de site, que exige conferência em navegador;
+- tarefa sem PR ou com PR em outro repositório;
+- entrega em que o CLI terminou duas vezes sem veredito (`review_failed` no registro). Se o servidor recusar o veredito, o registro mostra `verdict_refused` com o código, e o parecer não é reenviado. Se a conexão ou o GitHub ficarem fora do ar por mais de uma hora, aparece `verdict_not_recorded`, e o executor segue para as outras entregas. Já `verdict_not_published` indica que o veredito foi gravado, mas o comentário não chegou ao PR; sem ele, o merge automático não acontece. A entrega só é tentada de novo depois de uma nova entrega ou se o executor for reiniciado.
+
+Só Claude e Codex revisam, e só com o CLI padrão, sem adaptador. Não há reserva de revisão: dois executores da mesma família podem gastar cota com a mesma entrega, e só o primeiro veredito vale.
+
 ### O que esperar
 
 - A fila é consultada a cada 20 segundos, e cada família faz uma tarefa por vez.
 - Claude, Codex e Copilot usam só as ferramentas do devflow-cloud, sem terminal nem arquivos locais, e gravam apenas no repositório configurado no servidor. Os testes rodam no CI.
 - **Adaptadores não têm esse isolamento:** rodam com as permissões do seu usuário. Use só os que você confia.
-- O resultado de cada tarefa sai no registro: `delivered` quando ela vai para `REVIEW` ou `COMPLETE`, e `blocked` quando termina `BLOCKED`, pelo agente ou pelo executor. Com `--once`, `blocked` encerra com código 1; o motivo está no relatório da tarefa.
+- O resultado de cada tarefa sai no registro: `delivered` quando ela vai para `REVIEW` ou `COMPLETE`, e `blocked` quando termina `BLOCKED`, pelo agente ou pelo executor. Com `--once`, `blocked` encerra com código 1; o motivo está no relatório da tarefa. Nas revisões, aparece `reviewed`, `lost` (a tarefa, o commit ou a situação do PR mudou durante a revisão, e nada foi gravado) ou `review_failed`, que com `--once` também encerra com código 1.
 - Depois de duas execuções sem entrega, a tarefa fica `BLOCKED`. A saída do CLI não é registrada: rode o CLI à mão para ver o motivo.
 - Se uma família falhar, o motivo aparece na hora e as outras continuam.
 

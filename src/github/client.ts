@@ -552,18 +552,18 @@ export class GitHubClient {
   }
 
   private readPullRequest(number: number) {
-    return this.request<{ number: number; state: string; merged?: boolean; head: { sha: string }; base: { sha: string } }>(
+    return this.request<{ number: number; state: string; merged?: boolean; draft?: boolean; head: { sha: string }; base: { sha: string } }>(
       "GET",
       this.repoPath(`/pulls/${number}`),
     );
   }
 
   /** Head commit and state of one PR (review_task binds its verdict to the head SHA). */
-  async getPullRequestHead(rawNumber: number): Promise<{ number: number; headSha: string; state: string; merged: boolean }> {
+  async getPullRequestHead(rawNumber: number): Promise<{ number: number; headSha: string; state: string; merged: boolean; draft: boolean }> {
     const number = validatePositiveInt(rawNumber, "number");
     const pr = await this.readPullRequest(number);
     if (!SHA_RE.test(pr.head?.sha)) throw new GitHubApiError(502, "pull request head sha is malformed", `/pulls/${number}`);
-    return { number: pr.number, headSha: pr.head.sha.toLowerCase(), state: pr.state, merged: pr.merged ?? false };
+    return { number: pr.number, headSha: pr.head.sha.toLowerCase(), state: pr.state, merged: pr.merged ?? false, draft: pr.draft ?? false };
   }
 
   /** State and head/base branch names of one PR (agent guards bind a PR to its task branch). */
@@ -676,10 +676,11 @@ export class GitHubClient {
       accept: "application/vnd.github.diff",
       text: true,
     });
+    const pull = { number, headSha, state: pr.state, merged: pr.merged ?? false, draft: pr.draft ?? false };
     const bytes = encoder.encode(diff);
-    if (bytes.length <= maxBytes) return { number, headSha, diff, truncated: false, totalBytes: bytes.length };
+    if (bytes.length <= maxBytes) return { ...pull, diff, truncated: false, totalBytes: bytes.length };
     const cut = new TextDecoder().decode(bytes.slice(0, maxBytes)).replace(/�$/, "");
-    return { number, headSha, diff: cut, truncated: true, totalBytes: bytes.length };
+    return { ...pull, diff: cut, truncated: true, totalBytes: bytes.length };
   }
 
   // ------------------------------------------------------------------ writes (guarded)
