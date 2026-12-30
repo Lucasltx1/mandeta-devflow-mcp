@@ -587,7 +587,7 @@ Consulta so de leitura em 2026-12-30:
 |---|---|---|
 | RF1 Zero operador | **Parcial** | Aprovacao, merge e deploy sao automaticos com o PR fora do draft. Tirar do draft continua com o operador, por regra dele. Projeto nao tem estado de encerramento. O merge e do workflow do GitHub, nao do Worker. |
 | RF2 Cota e espera | Atendido no codigo | `tests/quota-router.test.ts` e `tests/agent-wakeup.test.ts`. Tarefa com PR espera a familia dona. A retomada pelo cron nao foi observada em producao. |
-| RF3 Executor local | **Parcial** | Claude, Codex e Copilot: 51 testes e `--check` real, mas **nenhuma tarefa foi entregue de ponta a ponta por um CLI real.** Hermes: o executor aceita um adaptador em `DEVFLOW_HERMES_EXECUTOR`, que nao existe no projeto nem foi testado. |
+| RF3 Executor local | **Parcial** | Claude, Codex e Copilot: 51 testes e `--check` real, mas **nenhuma tarefa foi entregue de ponta a ponta por um CLI real.** Hermes: o executor aceita um adaptador em `DEVFLOW_HERMES_EXECUTOR` (nome montado por `envPrefix` e lido por `buildLaunch` em `mcp-auto-sync/src/clis.ts`; caso em `mcp-auto-sync/src/clis.test.ts`), mas o projeto nao traz esse adaptador, e nenhum foi testado com o Hermes real. |
 | RF4 Merge, deploy e correcao | Atendido no codigo | `tests/deploy-failures.test.ts` e merges reais dos PRs acima. Nenhum deploy falhou desde a entrega, entao a tarefa de correcao nunca foi criada em producao. |
 | RF5 Regra global | **Parcial** | Modelos e regras aplicadas para Claude Code, Codex e Antigravity. Faltam Copilot e Hermes. |
 | RNF1 Plano gratuito | Verificado em parte | Sem servico novo; a retomada usa um cron que ja existia. Consumo da conta nao medido. |
