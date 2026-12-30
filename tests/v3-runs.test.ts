@@ -16,12 +16,15 @@ import { ADMISSION_TIMEOUT_MS, deliverRun, IDLE_MS, sweepRuns, type DeliveryFetc
 import workerClient from "../orchestrator/app/worker_client.py?raw";
 import { MODEL_TIMEOUT_MS, PROBE_TIMEOUT_MS, resumeRun, runCheckpoint, STEP_LEASE_MS } from "../src/services/run-steps";
 import {
-  cancelRun, findRun, GENERATION_LIMIT, MAX_PROMPT_BYTES, RUN_CAPABILITY, RUN_DEADLINE_MS, RUN_MODELS, RUN_RESERVATION, runStatus, startRun, type RunRow,
+  cancelRun, findRun, generationLimit, MAX_PROMPT_BYTES, RUN_CAPABILITY, RUN_DEADLINE_MS, RUN_MODELS, runReservation, runStatus, startRun, type RunRow,
 } from "../src/services/runs";
 import { harness } from "./fakes";
 import { seedProject, testSecrets, uniqueSlug } from "./helpers";
 
 const MODEL = "granite-4.0-h-micro";
+const GEMMA = "gemma-4-26b-a4b-it";
+const GENERATION_LIMIT = generationLimit(MODEL);
+const RUN_RESERVATION = runReservation(MODEL);
 const CLAUDE = "test-runs-claude-bearer-00000000000000001";
 const CODEX = "test-runs-codex-bearer-000000000000000002";
 const READER = "test-runs-reader-bearer-00000000000000003";
@@ -121,13 +124,20 @@ describe("a V3 run", () => {
     expect(await runStatus(e, key())).toEqual({ version: CONTRACT_VERSION, ...key(), state: "succeeded" });
   });
 
-  it("reserves exactly the worst case of a generation, by the prices in use", () => {
-    const price = RUN_MODELS[MODEL]?.price;
+  it.each([[MODEL, 638], [GEMMA, 3_018]])("reserves exactly the worst case of a generation of %s, by the prices in use", (modelId, costUsdMicros) => {
+    const price = RUN_MODELS[modelId]?.price;
     const inputTokens = MAX_PROMPT_BYTES + 32;
-    expect(GENERATION_LIMIT.tokens).toBe(inputTokens + 2_048);
-    expect(GENERATION_LIMIT.costUsdMicros).toBe(Math.ceil(
+    const limit = generationLimit(modelId);
+    expect(limit).toEqual({ tokens: inputTokens + 2_048, costUsdMicros });
+    expect(limit.costUsdMicros).toBe(Math.ceil(
       (inputTokens * (price?.inputUsdMicrosPerMillionTokens ?? 0) + 2_048 * (price?.outputUsdMicrosPerMillionTokens ?? 0)) / 1_000_000,
     ));
+    expect(runReservation(modelId)).toEqual({ tokens: limit.tokens * 2, costUsdMicros: limit.costUsdMicros * 2 });
+  });
+
+  it("has no limit for a model it does not serve", () => {
+    expect(() => generationLimit("other")).toThrow("other");
+    expect(() => generationLimit("constructor")).toThrow("constructor");
   });
 
   it("returns the same run for a repeated request, without generating again", async () => {
@@ -308,6 +318,72 @@ describe("a start that is repeated after the project was blocked", () => {
     expect(status.state).toBe("failed");
     expect((await row()).failure_code).toBe(reason);
     expect(await spent()).toEqual({ tokens: 0, costUsdMicros: 0 });
+  });
+});
+
+describe("the model of the run", () => {
+  const useModel = async (modelId: string) => {
+    await registerModel(base, { providerId: "workers-ai", modelId, displayName: modelId });
+    await env.DB.prepare("UPDATE v3_agent_profiles SET model_id = ?1 WHERE project_slug = ?2").bind(modelId, project).run();
+  };
+  const gemmaContext = () => {
+    const { policy, ...rest } = context(false, { tokens: 200_000, costUsdMicros: 50_000 });
+    return {
+      ...rest, policy: { ...policy, maxCostUsdMicrosPerRun: runReservation(GEMMA).costUsdMicros },
+      estimates: [{ agentId: "writer", ...generationLimit(GEMMA), latencyMs: 1_000 }],
+    };
+  };
+  const budgetRow = () => env.DB.prepare("SELECT reserved_cost_usd_micros AS reserved, spent_cost_usd_micros AS spent FROM v3_budget_runs").first();
+
+  it("sets what is reserved, what a lost attempt costs and what the answer costs", async () => {
+    await useModel(GEMMA);
+    let calls = 0;
+    const ai = vi.fn<Ai>(async () => {
+      calls += 1;
+      if (calls === 1) throw new Error("capacity");
+      return { response: "# Result", usage: USAGE };
+    });
+    const e = envWith(ai);
+    await startRun(e, input(), { context: gemmaContext(), startedBy: "claude" });
+    expect(await budgetRow()).toEqual({ reserved: 6_036, spent: 0 });
+    expect(await drive(e)).toBe("succeeded");
+    expect(ai.mock.calls.map(([model]) => model)).toEqual(Array(2).fill("@cf/google/gemma-4-26b-a4b-it"));
+    // 100 input and 50 output tokens cost 25; the lost attempt costs the worst case.
+    expect(await budgetRow()).toMatchObject({ spent: 3_018 + 25 });
+  });
+
+  it("gives the charge back when the attempt called nothing", async () => {
+    await useModel(GEMMA);
+    const e = envWith();
+    await startRun(e, input(), { context: gemmaContext(), startedBy: "claude" });
+    await env.DB.prepare("UPDATE v3_agent_profiles SET enabled = 0 WHERE project_slug = ?1").bind(project).run();
+    await resumeRun(e, key(), "admitted");
+    expect(await row()).toMatchObject({ generations: 0, spent_tokens: 0, spent_cost_usd_micros: 0 });
+  });
+
+  it("turns off the reasoning of Gemma, and leaves the request of Granite as it was", async () => {
+    const requests: unknown[] = [];
+    const e = envWith(async (_model, request) => { requests.push(request); return { response: "# Result", usage: USAGE }; });
+    await start(e, "run-1");
+    await drive(e, "run-1");
+    await useModel(GEMMA);
+    await startRun(e, input("run-2"), { context: gemmaContext(), startedBy: "claude" });
+    await drive(e, "run-2");
+    expect(requests).toEqual([
+      { messages: expect.any(Array), max_tokens: 2_048 },
+      { messages: expect.any(Array), max_tokens: 2_048, chat_template_kwargs: { enable_thinking: false } },
+    ]);
+  });
+
+  it("is refused when the project's policy covers only a cheaper one", async () => {
+    await useModel(GEMMA);
+    await expect(start(envWith())).rejects.toMatchObject({ details: { reason: "policy_below_reservation" } });
+    expect(await findRun(env.DB, key())).toBeNull();
+  });
+
+  it("is refused when this flow does not serve it", async () => {
+    await useModel("other");
+    await expect(start(envWith())).rejects.toMatchObject({ details: { reason: "model_not_served" } });
   });
 });
 
@@ -737,11 +813,24 @@ describe("the V3_ROUTING_CONFIG of production", () => {
   // The tests load the variables of wrangler.jsonc.
   const deployed = () => ({ ...base, V3_ROUTING_CONFIG: (env as unknown as { V3_ROUTING_CONFIG: unknown }).V3_ROUTING_CONFIG }) as AppEnv;
 
-  it.each([[OPERATION, 5], [PROJECT, 2]])("covers in %s %i runs of the writer at their worst case", (slug, runs) => {
-    const routing = resolveRoutingContext(deployed(), undefined, slug, [RUN_CAPABILITY]);
+  it("covers in the operation project five runs of the writer at their worst case, and no other model", () => {
+    const routing = resolveRoutingContext(deployed(), undefined, OPERATION, [RUN_CAPABILITY]);
     expect(routing.policy).toMatchObject({ maxTokensPerRun: RUN_RESERVATION.tokens, maxCostUsdMicrosPerRun: RUN_RESERVATION.costUsdMicros });
-    expect(routing.remainingBudget).toEqual({ tokens: RUN_RESERVATION.tokens * runs, costUsdMicros: RUN_RESERVATION.costUsdMicros * runs });
+    expect(routing.remainingBudget).toEqual({ tokens: RUN_RESERVATION.tokens * 5, costUsdMicros: RUN_RESERVATION.costUsdMicros * 5 });
     expect(routing.estimates).toEqual([expect.objectContaining({ agentId: "writer", ...GENERATION_LIMIT })]);
+  });
+
+  it("covers in the quality project two runs of the writer and five of writer-gemma at their worst case", () => {
+    const routing = resolveRoutingContext(deployed(), undefined, PROJECT, [RUN_CAPABILITY]);
+    const gemma = runReservation(GEMMA);
+    expect(routing.policy).toMatchObject({ maxTokensPerRun: gemma.tokens, maxCostUsdMicrosPerRun: gemma.costUsdMicros });
+    expect(routing.remainingBudget).toEqual({
+      tokens: RUN_RESERVATION.tokens * 2 + gemma.tokens * 5, costUsdMicros: RUN_RESERVATION.costUsdMicros * 2 + gemma.costUsdMicros * 5,
+    });
+    expect(routing.estimates).toEqual([
+      expect.objectContaining({ agentId: "writer", ...GENERATION_LIMIT }),
+      expect.objectContaining({ agentId: "writer-gemma", ...generationLimit(GEMMA) }),
+    ]);
   });
 
   it("grants only text generation, only to claude and only in that project", () => {
@@ -752,16 +841,20 @@ describe("the V3_ROUTING_CONFIG of production", () => {
     expect(() => resolveRoutingContext(deployed(), "claude", undefined, ["review"])).toThrow(refused);
   });
 
-  it("lets a run of the registered writer end in succeeded", async () => {
+  it("lets a run of each registered writer end in succeeded", async () => {
     project = (await seedProject([{ title: "Write the guide" }], { slug: PROJECT })).slug;
-    await registerAgentWithComponents(env, {
-      version: CONTRACT_VERSION, projectId: project, agentId: "writer", displayName: "Writer", capabilities: [RUN_CAPABILITY],
-      runtimeId: infra, workerId: infra, providerId: "workers-ai", modelId: MODEL, enabled: true,
-    });
     const routing = resolveRoutingContext(deployed(), "claude", undefined, [RUN_CAPABILITY]);
     // With the V3_RUNS_ENABLED of production, not the one of these tests.
-    await startRun(envWith(answer, { V3_RUNS_ENABLED: (env as AppEnv).V3_RUNS_ENABLED }), input(), { context: routing, startedBy: "claude" });
-    expect(await drive(envWith())).toBe("succeeded");
+    const e = envWith(answer, { V3_RUNS_ENABLED: (env as AppEnv).V3_RUNS_ENABLED });
+    for (const [agentId, modelId] of [["writer", MODEL], ["writer-gemma", GEMMA]] as const) {
+      await registerAgentWithComponents(env, {
+        version: CONTRACT_VERSION, projectId: project, agentId, displayName: "Writer", capabilities: [RUN_CAPABILITY],
+        runtimeId: infra, workerId: infra, providerId: "workers-ai", modelId, enabled: true,
+      });
+      await startRun(e, input(agentId, { agentId }), { context: routing, startedBy: "claude" });
+      expect(await drive(envWith(), agentId)).toBe("succeeded");
+      expect(await row(agentId)).toMatchObject({ agent_id: agentId, model_id: modelId });
+    }
   });
 });
 

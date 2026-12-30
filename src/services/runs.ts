@@ -18,7 +18,7 @@ import { getAgentProfile } from "./agent-registry";
 import { AgentRouter, type RoutingContext } from "./agent-router";
 import { createArtifactStore } from "./artifacts";
 import { invalid, parseJsonArray, ServiceError } from "./errors";
-import type { AdapterModel } from "./model-gateway";
+import { costOf, DEFAULT_MESSAGE_OVERHEAD_TOKENS, type AdapterModel } from "./model-gateway";
 import { contextPaths, fileContext, type FileReader } from "./run-context";
 import { releaseBudget, remainingBudget, reserveBudget, settleBudget, type BudgetAmount } from "./run-budget";
 
@@ -28,11 +28,17 @@ export const RUN_CAPABILITY = "text-generation";
 export const RUN_AUTONOMY = 0;
 export const OUTPUT_ARTIFACT_ID = "output";
 export const RUN_PROVIDER_ID = "workers-ai";
-/** Registry model ID -> Workers AI model. Prices checked on 2026-12-22 (ADR-006). */
+/** Registry model ID -> Workers AI model. Prices checked on 2026-12-30 (ADR-006). */
 export const RUN_MODELS: Readonly<Record<string, AdapterModel>> = {
   "granite-4.0-h-micro": {
     upstreamModel: "@cf/ibm-granite/granite-4.0-h-micro",
     price: { inputUsdMicrosPerMillionTokens: 17_000, outputUsdMicrosPerMillionTokens: 112_000 },
+  },
+  "gemma-4-26b-a4b-it": {
+    upstreamModel: "@cf/google/gemma-4-26b-a4b-it",
+    price: { inputUsdMicrosPerMillionTokens: 100_000, outputUsdMicrosPerMillionTokens: 300_000 },
+    // Its reasoning would use up MAX_OUTPUT_TOKENS and cut the document.
+    disableThinking: true,
   },
 };
 
@@ -45,12 +51,22 @@ export const RUN_DEADLINE_MS = 2 * 60 * 60 * 1000;
 const MAX_RUN_ID_LENGTH = 64;
 const DAY_MS = 86_400_000;
 
-/** Most one generation can use: one token per prompt byte, 16 per message and the output limit. */
-export const GENERATION_LIMIT: BudgetAmount = { tokens: 26_080, costUsdMicros: 638 };
-export const RUN_RESERVATION: BudgetAmount = {
-  tokens: GENERATION_LIMIT.tokens * MAX_GENERATIONS,
-  costUsdMicros: GENERATION_LIMIT.costUsdMicros * MAX_GENERATIONS,
-};
+/** The system message and the task (buildPrompt). */
+const PROMPT_MESSAGES = 2;
+
+/** Most one generation of the model can use: one token per prompt byte, the chat template of each message and the output limit. */
+export function generationLimit(modelId: string): BudgetAmount {
+  const model = Object.hasOwn(RUN_MODELS, modelId) ? RUN_MODELS[modelId] : undefined;
+  if (model === undefined) throw new Error(`V3 runs do not serve model '${modelId}'`);
+  const inputTokens = MAX_PROMPT_BYTES + PROMPT_MESSAGES * (model.messageOverheadTokens ?? DEFAULT_MESSAGE_OVERHEAD_TOKENS);
+  return { tokens: inputTokens + MAX_OUTPUT_TOKENS, costUsdMicros: costOf(model.price, inputTokens, MAX_OUTPUT_TOKENS) };
+}
+
+/** What a run of the model reserves: every generation it may try, at its worst case. */
+export function runReservation(modelId: string): BudgetAmount {
+  const { tokens, costUsdMicros } = generationLimit(modelId);
+  return { tokens: tokens * MAX_GENERATIONS, costUsdMicros: costUsdMicros * MAX_GENERATIONS };
+}
 
 export type RunsEnv = Pick<AppEnv, "DB" | "V3_ARTIFACTS" | "AI" | "PROVIDER_CIRCUIT_DO"> & GitHubEnv & { readonly V3_RUNS_ENABLED?: string };
 export type RunKey = { readonly projectId: string; readonly runId: string };
@@ -213,15 +229,16 @@ async function createRun(env: RunsEnv, input: StartInput, { context, startedBy }
   const blocked = blockReason(env, context);
   if (blocked !== null) throw refuse(blocked.message, blocked.reason);
   const { policy } = context;
-  if (policy.maxTokensPerRun < RUN_RESERVATION.tokens || policy.maxCostUsdMicrosPerRun < RUN_RESERVATION.costUsdMicros) {
-    throw refuse("the project policy allows less than one run needs", "policy_below_reservation");
-  }
   const task = await loadTask(env.DB, input);
   const { profile } = (await getAgentProfile(env, input.projectId, input.agentId)) ?? {};
   if (!profile) throw new ServiceError("not_found", `agent '${input.agentId}' is not registered in this project`);
   if (profile.runtimeId !== input.runtimeId || profile.workerId !== input.workerId) throw invalid("runtimeId and workerId must be the agent's own");
   if (profile.providerId !== RUN_PROVIDER_ID || !Object.hasOwn(RUN_MODELS, profile.modelId)) {
     throw refuse("the agent's model cannot run this flow", "model_not_served");
+  }
+  const reservation = runReservation(profile.modelId);
+  if (policy.maxTokensPerRun < reservation.tokens || policy.maxCostUsdMicrosPerRun < reservation.costUsdMicros) {
+    throw refuse("the project policy allows less than one run of this model needs", "policy_below_reservation");
   }
   await requireRoute(env, input, context, now);
   const prompt = await buildPrompt(env, task);
@@ -310,7 +327,7 @@ async function admitRun(env: RunsEnv, run: RunRow, { context }: StartScope, now:
   const blocked = blockReason(env, context);
   if (blocked !== null) return finishRun(env, await closeIdleRun(env.DB, run, "failed", blocked.reason, now), now);
   try {
-    await reserveBudget(env.DB, key, RUN_RESERVATION, context.remainingBudget, now);
+    await reserveBudget(env.DB, key, runReservation(run.model_id), context.remainingBudget, now);
   } catch (error) {
     const reason = error instanceof ServiceError ? error.details?.reason : undefined;
     // Closed: the run ended while this start was reserving.

@@ -16,7 +16,14 @@ O binding `V3_ROUTING_CONFIG` define as concessões por família (`agentGrants`)
 - **Requisitos mínimos para `start_run`**:
   - Capacidade `text-generation` no projeto e, para credenciais de agente, também na concessão da família. O operador não precisa de concessão.
   - Uma entrada em `estimates` para o `agentId` usado.
-  - Política com pelo menos `52160` tokens (`maxTokensPerRun`) e `1276` milionésimos de dólar (`maxCostUsdMicrosPerRun`) por run, além de saldo suficiente em `remainingBudget`.
+  - Política e saldo em `remainingBudget` que cubram a reserva de um run, que depende do modelo do agente (`runReservation`, em `src/services/runs.ts`):
+
+    | Agente | Modelo | `maxTokensPerRun` | `maxCostUsdMicrosPerRun` | Onde |
+    |---|---|---|---|---|
+    | `writer` | `granite-4.0-h-micro` | `52160` | `1276` | Os dois projetos |
+    | `writer-gemma` | `gemma-4-26b-a4b-it` | `52160` | `6036` | Só `mandeta-devflow-v3-quality` |
+
+    Em `mandeta-devflow-v3-operation`, a política cobre só o Granite: um agente com o Gemma é recusado com `policy_below_reservation`.
 
 ---
 
@@ -63,6 +70,7 @@ Com credencial de operador, chame `register_v3_agent` (`src/mcp/server.ts`). O a
 }
 ```
 
+- **Outro modelo:** para o Gemma, faça a mesma chamada em `mandeta-devflow-v3-quality` com `agentId` igual a `writer-gemma`, `displayName` igual a `Writer Gemma` e `modelId` igual a `gemma-4-26b-a4b-it`. Mantenha o `writer`: os dois convivem no projeto, e o `agentId` do `start_run` escolhe o modelo.
 - **Agente que já existe:** a chamada acima não muda nada e responde `conflict` com a revisão atual em `revision`. Para atualizar, repita com `expected_revision` igual a esse número e **todos os campos**, porque a atualização substitui o registro inteiro.
 - **Conferir a rota:** chame `route_agent`, que não inicia nenhum run. O exemplo é do operador; para conferir o `writer` de `mandeta-devflow-v3-quality`, troque `project_slug`. A credencial `claude` só pode usar `mandeta-devflow-v3-quality`:
 
@@ -74,6 +82,8 @@ Com credencial de operador, chame `register_v3_agent` (`src/mcp/server.ts`). O a
 ```
 
 A resposta deve ter `status: "selected"`, `agentId: "writer"`, `providerId: "workers-ai"` e `modelId: "granite-4.0-h-micro"`. O roteador aceita outros modelos do registro, mas `start_run` os recusa com `model_not_served` (`src/services/runs.ts`). Anote `runtimeId` e `workerId`: eles vão no `start_run`.
+
+Com os dois agentes registrados, `route_agent` devolve só o mais bem classificado. Para conferir o outro, acrescente `"exclude_agent_ids"` com o que veio, por exemplo `["writer"]`; o esperado passa a ser `writer-gemma` com `gemma-4-26b-a4b-it`.
 
 ---
 
@@ -109,7 +119,7 @@ Se uma checagem falhar, não repita. Quando o impedimento acabar, consulte `run_
 **Se a concessão da família mudou de projeto depois que o run foi criado** — é o caso dos runs que `claude` iniciou em `mandeta-devflow-v3-operation` — a tabela acima não basta, porque a credencial original não alcança mais o run:
 
 - **Com a credencial original:** `start_run`, `run_status`, `cancel_run` e `collect_artifacts` respondem `forbidden` com o slug antigo. Sem `project_slug`, todas usam o projeto novo: um `not_found` ali **não** prova que o run não existe, e um `start_run` pode **criar outro run** nesse projeto.
-- **Com a credencial de operador e o slug antigo:** `run_status`, `cancel_run` e `collect_artifacts` funcionam. **Não repita o `start_run`**: a família que iniciou o run faz parte do pedido, e a resposta é `conflict` com `reason: "request_mismatch"` (`findRequest`, em `src/services/runs.ts`). Se `run_status` responder `not_found`, a mesma chamada feita pelo operador não é uma repetição: ela cria um run dele.
+- **Com a credencial de operador e o slug antigo:** `run_status`, `cancel_run` e `collect_artifacts` funcionam. **Não repita o `start_run`**: a família que iniciou o run faz parte do pedido, e a resposta é `conflict` com `reason: "request_mismatch"` (`findRequest`, em `src/services/runs.ts`). Se `run_status` responder `not_found`, a mesma chamada feita pelo operador não é uma repetição: ela pode criar um run dele.
 - **O run não depende da concessão para continuar.** O cron ainda pode entregar ao Render um run já admitido e parado, até o prazo de 2 horas após a admissão, e encerra como `failed` o que não foi admitido em 10 minutos (`sweepRuns`, em `src/services/run-delivery.ts`). Acompanhe com `run_status`; se o run não deve avançar, o operador o cancela com `cancel_run`.
 - **Para substituir um run que terminou em `failed` ou `cancelled`**, use IDs novos: o operador, no projeto antigo; a família, só no projeto da concessão atual e com uma tarefa dele.
 
@@ -119,7 +129,7 @@ Se uma checagem falhar, não repita. Quando o impedimento acabar, consulte `run_
 - `taskId`, pelo número de uma tarefa desse projeto;
 - `project_id` em **todas** as consultas ao D1 desta seção: com o projeto errado, elas mostram os runs e o saldo de outro projeto. Compare o total com o `remainingBudget` do projeto escolhido.
 
-Antes do `start_run`, `route_agent` nesse projeto precisa responder `status: "selected"` com o `writer` (seção 3). Se responder `no_route`, confira primeiro se o `writer` está registrado nele.
+Antes do `start_run`, `route_agent` nesse projeto precisa responder `status: "selected"` com o agente que você vai usar, `writer` ou `writer-gemma` (seção 3). Se responder `no_route`, confira primeiro se ele está registrado no projeto.
 
 1. **Iniciar o run**: chame `start_run` com `runId` e `requestId` **nunca usados**:
 
@@ -184,7 +194,7 @@ Antes do `start_run`, `route_agent` nesse projeto precisa responder `status: "se
 
    A consulta arredonda a hora para segundos, então uma reserva que acabou de vencer ainda pode ser contada. Compare cada total com o limite correspondente de `remainingBudget`, em `V3_ROUTING_CONFIG`:
 
-   - Se os dois totais estão dentro do limite, o saldo de cada medida é o limite menos o total. Um novo run precisa de saldo nas **duas**: 52.160 tokens e 1.276 milionésimos de dólar.
+   - Se os dois totais estão dentro do limite, o saldo de cada medida é o limite menos o total. Um novo run precisa de saldo nas **duas**, no valor da reserva do modelo dele (tabela da seção 1).
    - Se **qualquer** total passou do limite, o saldo é zero nas **duas** medidas, mesmo que sobre na outra.
 
    O gasto pode ser maior que o uso real: uma geração interrompida, cujo uso não se conhece, fica cobrada pelo valor máximo.
@@ -313,7 +323,7 @@ Esses prazos dizem quando o run **pode** ser encerrado, não quando será.
 ### Orçamento esgotado
 
 - **Sintoma** (`src/services/runs.ts`): `start_run` responde `conflict` com `reason: "no_route"`, ou o run termina em `failed` com `failure_code` igual a `budget_exceeded`. `no_route` sozinho não prova falta de saldo: também ocorre com agente desativado, com estimativa ausente ou acima dos limites por run da política, ou com o provedor temporariamente bloqueado por falhas.
-- **Atenção**: `route_agent` compara o saldo com `estimates`, não com a reserva do run (52.160 tokens e 1.276 milionésimos de dólar). Ele pode responder `selected` e o run ainda falhar.
+- **Atenção**: `route_agent` compara o saldo com `estimates`, não com a reserva do run (tabela da seção 1), que é o dobro. Ele pode responder `selected` e o run ainda falhar.
 - **Antes de aumentar, confirme a falta de saldo** com a consulta do total comprometido (seção 5, item 4). Ela traz o projeto `mandeta-devflow-v3-operation`: **troque pelo projeto do incidente** e compare com o `remainingBudget` desse mesmo projeto. **Risco:** aumentar sem confirmar não corrige as outras causas e ainda autoriza mais gasto. Confira nas **duas** medidas, tokens e custo:
   - **`budget_exceeded`**: falta saldo se ele for menor que a reserva do run em qualquer uma delas.
   - **`no_route`**: primeiro, veja se a estimativa do agente em `estimates` cabe nos limites por run da política (`maxTokensPerRun` e `maxCostUsdMicrosPerRun`). Se não couber, aumentar o saldo não resolve: corrija a estimativa ou a política. Se couber, falta saldo se ele for menor que a estimativa em qualquer uma delas, ou se o saldo de tokens for zero (`src/services/agent-router.ts`). Para o run ser admitido, o saldo também precisa cobrir a reserva.

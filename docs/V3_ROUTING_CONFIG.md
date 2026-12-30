@@ -50,7 +50,7 @@ O objeto raiz é estrito (`z.strictObject`): qualquer campo extra não declarado
 - **`route_agent`**: lê `V3_ROUTING_CONFIG` sempre (tanto para credenciais de agente quanto para credenciais de operador) e escolhe a rota pelo saldo real do projeto. Sem saldo para a estimativa, responde `no_route`.
 - **`collect_artifacts`**: lê `V3_ROUTING_CONFIG` (`agentGrants`) apenas quando a chamada usa credencial de agente. Credenciais de operador informam `project_slug` diretamente e não leem `V3_ROUTING_CONFIG`.
 
-- **`start_run`, `run_status` e `cancel_run`**: `start_run` lê sempre a configuração e exige a capacidade `text-generation` na concessão e no projeto, uma estimativa para o agente e uma política de pelo menos 52.160 tokens e 1.276 milionésimos de dólar por run. As outras duas a leem apenas para credenciais de agente.
+- **`start_run`, `run_status` e `cancel_run`**: `start_run` lê sempre a configuração e exige a capacidade `text-generation` na concessão e no projeto, uma estimativa para o agente e uma política que cubra a reserva do modelo do agente: 52.160 tokens e, por run, 1.276 milionésimos de dólar no `granite-4.0-h-micro` ou 6.036 no `gemma-4-26b-a4b-it`. Abaixo disso, recusa com `policy_below_reservation`. As outras duas a leem apenas para credenciais de agente.
 
 ## Regras de acesso e erros
 

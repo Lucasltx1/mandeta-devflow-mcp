@@ -832,7 +832,7 @@ export function buildMcpServer({ env, coord, readOnly, waitUntil, agent: boundAg
   tools.registerTool(
     "register_v3_agent",
     {
-      description: "Operador: registra ou atualiza um agente V3 de um projeto (o que start_run e route_agent usam). Cria o provedor, o modelo, o runtime e o worker que faltarem; os que já existem não mudam. Para o fluxo de geração de texto: capabilities ['text-generation'], providerId 'workers-ai', modelId 'granite-4.0-h-micro'. Um agente novo começa em probation. Atualizar substitui todos os campos e exige expected_revision; sem ele, a recusa informa a revisão atual. Para desativar, envie enabled=false.",
+      description: "Operador: registra ou atualiza um agente V3 de um projeto (o que start_run e route_agent usam). Cria o provedor, o modelo, o runtime e o worker que faltarem; os que já existem não mudam. Para o fluxo de geração de texto: capabilities ['text-generation'], providerId 'workers-ai', modelId 'granite-4.0-h-micro' ou 'gemma-4-26b-a4b-it'. Um agente novo começa em probation. Atualizar substitui todos os campos e exige expected_revision; sem ele, a recusa informa a revisão atual. Para desativar, envie enabled=false.",
       inputSchema: AgentProfileSchema.omit({ version: true, projectId: true }).extend({
         project_slug: project,
         expected_revision: z.number().int().min(1).optional().describe("Revisão atual do agente; só para atualizar"),
