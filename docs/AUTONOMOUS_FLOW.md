@@ -133,7 +133,7 @@ O pedido exige abrir todos os arquivos alterados e responder critério por crit�
 
 **Modelo para revisar com o Codex:** `gpt-6.2-sol`, por `DEVFLOW_CODEX_MODEL`. Em 30/12/2026, três modelos revisaram duas vezes a mesma versão do PR 289, que tinha defeitos conhecidos. `gpt-6.2-sol` e `gpt-6.3-astra` abriram mais de 20 arquivos e acharam os defeitos nas duas vezes. `gpt-6-luna` foi irregular: na comparação abriu no máximo um arquivo e não chegou a um veredito; em revisões reais do mesmo dia, leu cinco arquivos em uma e aprovou sem abrir nenhum em outra. É uma amostra pequena, de um só PR, e as condições dos testes variaram entre os modelos. A variável também vale para as tarefas; sem ela, o CLI usa o modelo da sua configuração.
 
-**Limite conhecido:** a conferência e a gravação são chamadas seguidas, não uma só. Uma mudança feita nessa fração de segundo ainda passa. Nas revisões pedidas por uma pessoa não há essa conferência: o veredito fica preso ao commit, não aos critérios.
+**Limite conhecido:** o servidor também confere, ao gravar, a versão da tarefa e o draft. A versão é conferida na mesma operação que grava. Já o draft está no GitHub: se você tirar o PR do draft na fração de segundo entre essa conferência e o comentário, a aprovação ainda vale. Nas revisões pedidas por uma pessoa, o veredito fica preso ao commit; para prendê-lo também aos critérios, envie `expected_updated_at` em `review_task`.
 
 **Ele não revisa, e alguém precisa pedir:**
 

@@ -384,6 +384,7 @@ test("reviews a waiting delivery with its criteria, report and whole diff, befor
   assert.deepEqual(named("review_queue"), [{ project_slug: "demo" }]);
   assert.deepEqual(named("review_task"), [{
     project_slug: "demo", task: 4, agent: "codex", head_sha: SHA, verdict: "APPROVED", feedback: "private words\n\nParecer de codex, gravado pelo executor local.",
+    expected_updated_at: 100, require_draft: true,
   }]);
   assert.equal(named("claim_task").length, 0);
   assert.ok(!JSON.stringify(opts.logs).includes("private words"));

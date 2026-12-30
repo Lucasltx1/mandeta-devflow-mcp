@@ -19,7 +19,7 @@ interface FakePulls extends PullRequestPort {
   readonly heads: number[];
 }
 
-function fakePulls(opts: { headFails?: boolean; commentFails?: boolean; state?: string; merged?: boolean } = {}): FakePulls {
+function fakePulls(opts: { headFails?: boolean; commentFails?: boolean; state?: string; merged?: boolean; draft?: boolean } = {}): FakePulls {
   const comments: { number: number; body: string }[] = [];
   const heads: number[] = [];
   return {
@@ -28,7 +28,7 @@ function fakePulls(opts: { headFails?: boolean; commentFails?: boolean; state?: 
     getPullRequestHead: async (number) => {
       heads.push(number);
       if (opts.headFails === true) throw new Error("GitHub down");
-      return { headSha: HEAD, state: opts.state ?? "open", merged: opts.merged ?? false };
+      return { headSha: HEAD, state: opts.state ?? "open", merged: opts.merged ?? false, ...(opts.draft === undefined ? {} : { draft: opts.draft }) };
     },
     commentPr: async (number, body) => {
       if (opts.commentFails === true) throw new Error("comment refused");
@@ -452,5 +452,58 @@ describe("review round limit", () => {
     }
     const approved = await reviewTask(h.env, pulls, { project_slug: slug, task: 1, agent: "codex", verdict: "APPROVED", head_sha: HEAD });
     expect(approved.task).toMatchObject({ status: "COMPLETE", reviewRounds: 2 });
+  });
+});
+
+describe("review bound to what was reviewed", () => {
+  const review = (slug: string, extra: { verdict: string; [field: string]: unknown }) => ({ project_slug: slug, task: 1, agent: "codex", head_sha: HEAD, feedback: "x", ...extra });
+  const current = async (h: Harness, slug: string) => (await wf.projectStatus(h.env, slug, { detail: true })).tasks[0]!;
+
+  it.each(["APPROVED", "CHANGES_REQUESTED"] as const)("refuses %s when the task is edited while the verdict is on its way", async (verdict) => {
+    const h = harness();
+    const slug = await taskInReview(h);
+    const { updatedAt } = await current(h, slug);
+    const pulls = fakePulls();
+    const edited: PullRequestPort = {
+      ...pulls,
+      getPullRequestHead: async (number) => {
+        await env.DB.prepare("UPDATE tasks SET acceptance_json = '[\"new\"]', updated_at = updated_at + 1 WHERE seq_num = 1 AND project_id = (SELECT id FROM projects WHERE slug = ?1)").bind(slug).run();
+        return pulls.getPullRequestHead(number);
+      },
+    };
+    await expect(reviewTask(h.env, edited, review(slug, { verdict, expected_updated_at: updatedAt }))).rejects.toEqual(withCode("conflict"));
+    expect(await current(h, slug)).toMatchObject({ status: "REVIEW", reviewRounds: 0, reviewFeedback: null });
+    expect(pulls.comments).toEqual([]);
+  });
+
+  it.each(["APPROVED", "CHANGES_REQUESTED"] as const)("records %s for the version reviewed, on an open draft", async (verdict) => {
+    const h = harness();
+    const slug = await taskInReview(h);
+    const { updatedAt } = await current(h, slug);
+    const pulls = fakePulls({ draft: true });
+    const { task } = await reviewTask(h.env, pulls, review(slug, { verdict, expected_updated_at: updatedAt, require_draft: true }));
+    expect(task.status).toBe(verdict === "APPROVED" ? "COMPLETE" : "PENDING");
+    expect(pulls.comments).toHaveLength(1);
+  });
+
+  it("refuses require_draft unless the pull request is an open draft", async () => {
+    const h = harness();
+    const slug = await taskInReview(h);
+    for (const state of [{ draft: false }, {}, { draft: true, state: "closed", merged: true }]) {
+      const pulls = fakePulls(state);
+      await expect(reviewTask(h.env, pulls, review(slug, { verdict: "APPROVED", require_draft: true }))).rejects.toEqual(withCode("conflict"));
+      expect(pulls.comments).toEqual([]);
+    }
+    const noPull = await taskInReview(h, null);
+    await expect(reviewTask(h.env, fakePulls({ draft: true }), review(noPull, { verdict: "APPROVED", require_draft: true }))).rejects.toEqual(withCode("conflict"));
+    expect((await current(h, slug)).status).toBe("REVIEW");
+  });
+
+  it("refuses malformed guards instead of ignoring them", async () => {
+    const h = harness();
+    const slug = await taskInReview(h);
+    for (const guard of [{ expected_updated_at: "1" }, { expected_updated_at: 1.5 }, { require_draft: "true" }]) {
+      await expect(reviewTask(h.env, fakePulls({ draft: true }), review(slug, { verdict: "APPROVED", ...guard }))).rejects.toEqual(withCode("invalid_input"));
+    }
   });
 });

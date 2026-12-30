@@ -27,7 +27,7 @@ const MAX_FEEDBACK = 20_000;
 
 /** The GitHub operations review_task needs (GitHubClient in production, fakes in tests). */
 export interface PullRequestPort {
-  getPullRequestHead(number: number): Promise<{ headSha: string; state: string; merged?: boolean }>;
+  getPullRequestHead(number: number): Promise<{ headSha: string; state: string; merged?: boolean; draft?: boolean }>;
   commentPr(number: number, body: string): Promise<{ url: string }>;
 }
 
@@ -103,8 +103,11 @@ export function assertCanReview(task: Task, agent: string): void {
   }
 }
 
-/** Records the verdict in D1 only if the task is still in REVIEW (two reviewers cannot both win). */
-async function recordVerdict(env: WorkflowEnv, task: Task, agent: string, verdict: ReviewVerdict, feedback: string | null): Promise<void> {
+/**
+ * Records the verdict in D1 only if the task is still in REVIEW (two reviewers cannot both win) and, when the caller
+ * says which version it reviewed, only if the task is still that version.
+ */
+async function recordVerdict(env: WorkflowEnv, task: Task, agent: string, verdict: ReviewVerdict, feedback: string | null, version: number | null): Promise<void> {
   const now = Date.now();
   // Pin the reviewer's family (codex, not codex:a) so another subagent of it can review later rounds.
   const reviewer = rootAgent(agent);
@@ -112,22 +115,22 @@ async function recordVerdict(env: WorkflowEnv, task: Task, agent: string, verdic
     verdict === "APPROVED"
       ? env.DB.prepare(
           `UPDATE tasks SET status = 'COMPLETE', reviewer = COALESCE(reviewer, ?1), review_feedback = ?2, updated_at = ?3, reviewed_at = ?3
-            WHERE id = ?4 AND status = 'REVIEW' RETURNING id`,
-        ).bind(reviewer, feedback, now, task.id)
+            WHERE id = ?4 AND status = 'REVIEW' AND (?5 IS NULL OR updated_at = ?5) RETURNING id`,
+        ).bind(reviewer, feedback, now, task.id, version)
       : env.DB.prepare(
           // In SET, review_rounds is the value before this update, hence the + 1 in the comparison.
           `UPDATE tasks SET status = CASE WHEN review_rounds + 1 >= ?5 THEN 'BLOCKED' ELSE 'PENDING' END,
                             assignee = COALESCE(implemented_by, assignee), claimed_by = NULL,
                             lease_expires_at = NULL, reviewer = COALESCE(reviewer, ?1), review_feedback = ?2,
                             review_rounds = review_rounds + 1, updated_at = ?3, reviewed_at = ?3
-            WHERE id = ?4 AND status = 'REVIEW' RETURNING id, status`,
-        ).bind(reviewer, feedback, now, task.id, MAX_REVIEW_ROUNDS);
+            WHERE id = ?4 AND status = 'REVIEW' AND (?6 IS NULL OR updated_at = ?6) RETURNING id, status`,
+        ).bind(reviewer, feedback, now, task.id, MAX_REVIEW_ROUNDS, version);
   // An approved last child resumes its split parent in the same transaction.
   const [updated, resumed] = await env.DB.batch<{ id: number; status?: string }>([
     stmt,
     ...(verdict === "APPROVED" && task.parentTaskId !== null ? [resumeParentStatement(env, task.parentTaskId, now)] : []),
   ]);
-  if ((updated?.results.length ?? 0) === 0) throw new ServiceError("conflict", `task ${task.seq} left REVIEW while it was being reviewed`);
+  if ((updated?.results.length ?? 0) === 0) throw new ServiceError("conflict", `task ${task.seq} changed or left REVIEW while it was being reviewed`);
   if (updated?.results[0]?.status === "BLOCKED") log.warn("task.review_limit_reached", { taskId: task.id, maxRounds: MAX_REVIEW_ROUNDS });
   if ((resumed?.results.length ?? 0) > 0) log.info("task.parent_resumed", { parentId: task.parentTaskId });
 }
@@ -135,7 +138,7 @@ async function recordVerdict(env: WorkflowEnv, task: Task, agent: string, verdic
 export async function reviewTask(
   env: WorkflowEnv,
   pulls: PullRequestPort,
-  input: { project_slug: unknown; task?: unknown; agent: unknown; verdict: unknown; head_sha?: unknown; feedback?: unknown; website_security_evidence?: unknown; operator_reason?: unknown },
+  input: { project_slug: unknown; task?: unknown; agent: unknown; verdict: unknown; head_sha?: unknown; feedback?: unknown; website_security_evidence?: unknown; expected_updated_at?: unknown; require_draft?: unknown; operator_reason?: unknown },
 ): Promise<ReviewResult> {
   // Set only by the MCP operator registrar after on_behalf was checked and recorded (src/mcp/server.ts).
   const operatorReason = typeof input.operator_reason === "string" && input.operator_reason !== "" ? input.operator_reason : null;
@@ -146,6 +149,9 @@ export async function reviewTask(
     "feedback",
   );
   if (input.task === undefined || input.task === null) throw invalid("task is required");
+  const version = input.expected_updated_at ?? null;
+  if (version !== null && (typeof version !== "number" || !Number.isSafeInteger(version))) throw invalid("expected_updated_at must be the updatedAt of the reviewed task");
+  if (input.require_draft !== undefined && typeof input.require_draft !== "boolean") throw invalid("require_draft must be a boolean");
   const project = await getProject(env, input.project_slug);
   const task = await getTask(env, project.id, input.task);
   assertCanReview(task, agent);
@@ -175,9 +181,12 @@ export async function reviewTask(
       throw new ServiceError("conflict", `PR #${prNumber} head changed to ${head.headSha}; fetch the diff and review it again`, { headSha: head.headSha });
     }
   }
+  if (input.require_draft === true && (head?.state !== "open" || head.draft !== true)) {
+    throw new ServiceError("conflict", `task ${task.seq} has no open draft pull request; a person decides on this review`);
+  }
   const postMerge = head !== null && head.state !== "open";
 
-  await recordVerdict(env, task, agent, verdict, feedback);
+  await recordVerdict(env, task, agent, verdict, feedback, version);
   log.info("task.reviewed", { taskId: task.id, agent, verdict, pr: prNumber });
   const implementer = task.implementedBy ?? task.assignee;
   if (implementer !== null) {

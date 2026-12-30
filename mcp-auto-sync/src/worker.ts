@@ -284,6 +284,7 @@ async function recordOpinion(o: WorkerOptions, item: QueuedReview, { request, ro
     sent = true;
     const { commentError } = await ask(o, "review_task", {
       project_slug: item.projectSlug, task: item.task, agent: o.family, head_sha: request.headSha, verdict: opinion.verdict, feedback,
+      expected_updated_at: item.updatedAt, require_draft: true, // the server decides, should something change after the checks above
     }, verdictAnswer);
     if (commentError) o.log({ event: "verdict_not_published", project: item.projectSlug, task: item.task, pr: item.prNumber });
     return "reviewed";

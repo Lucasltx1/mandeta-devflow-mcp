@@ -528,6 +528,10 @@ describe("/mcp full workflow", () => {
     const truncated = await ok<{ diff: string }>("get_pr_diff", { number: 9, max_bytes: 1024 });
     expect(truncated).toMatchObject({ headSha: newHead, truncated: true });
     expect(truncated.diff).toHaveLength(1024);
+    for (const guard of [{ expected_updated_at: 1 }, { require_draft: true }]) {
+      expect((await tool("review_task", { ...review, head_sha: newHead, ...guard })).text).toMatch(/^conflict:/);
+    }
+    expect(gh.prComments).toEqual([]);
     const updated = await ok<{ headSha: string }>("get_pr_diff", { number: 9 });
     const reviewed = await ok<{ task: { status: string; reviewer: string }; comment: { url: string } }>("review_task", {
       project_slug: slug,

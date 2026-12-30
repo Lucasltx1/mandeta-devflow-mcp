@@ -521,6 +521,8 @@ export function buildMcpServer({ env, coord, readOnly, waitUntil, agent: boundAg
         agent,
         verdict: z.enum(["APPROVED", "CHANGES_REQUESTED"]),
         head_sha: z.string().regex(/^[0-9a-f]{40}$/i).optional().describe("Obrigatório quando a tarefa tem PR. Use o headSha do diff que foi revisado."),
+        expected_updated_at: z.number().int().nonnegative().optional().describe("updatedAt da tarefa revisada. Se ela mudou desde então, o veredito é recusado com conflict."),
+        require_draft: z.boolean().optional().describe("true recusa o veredito com conflict se o PR não estiver aberto e em draft."),
         feedback: text(TEXT_MAX).optional(),
         website_security_evidence: z.object({
           input_output: text(SHORT_TEXT_MAX),

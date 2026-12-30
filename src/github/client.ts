@@ -559,11 +559,11 @@ export class GitHubClient {
   }
 
   /** Head commit and state of one PR (review_task binds its verdict to the head SHA). */
-  async getPullRequestHead(rawNumber: number): Promise<{ number: number; headSha: string; state: string; merged: boolean }> {
+  async getPullRequestHead(rawNumber: number): Promise<{ number: number; headSha: string; state: string; merged: boolean; draft: boolean }> {
     const number = validatePositiveInt(rawNumber, "number");
     const pr = await this.readPullRequest(number);
     if (!SHA_RE.test(pr.head?.sha)) throw new GitHubApiError(502, "pull request head sha is malformed", `/pulls/${number}`);
-    return { number: pr.number, headSha: pr.head.sha.toLowerCase(), state: pr.state, merged: pr.merged ?? false };
+    return { number: pr.number, headSha: pr.head.sha.toLowerCase(), state: pr.state, merged: pr.merged ?? false, draft: pr.draft ?? false };
   }
 
   /** State and head/base branch names of one PR (agent guards bind a PR to its task branch). */
