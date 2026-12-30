@@ -1,6 +1,6 @@
 /** commit_files with edits: only the requested text changes, or nothing is written (automacao-mcp-trocas-pontuais). */
 import { describe, expect, it } from "vitest";
-import { GitHubClient, MAX_COMMIT_FILE_BYTES, MAX_EDITED_FILES } from "../src/github/client";
+import { GitHubClient, MAX_COMMIT_FILE_BYTES } from "../src/github/client";
 import { applyTextEdits, MAX_EDITS_PER_FILE } from "../src/github/text-edits";
 import type { FileChange } from "../src/github/types";
 
@@ -135,13 +135,35 @@ describe("commitFiles with edits", () => {
     expect(writes).toEqual([]);
   });
 
-  it("refuses a result above the limit, too many edited files, repeated and protected paths", async () => {
+  it("refuses a result above the limit, repeated and protected paths", async () => {
     const { commit, writes } = repo({ "a.md": "abc" });
     await expect(commit(edit("a.md", "b", "x".repeat(MAX_COMMIT_FILE_BYTES)))).rejects.toThrow(/exceeds/);
-    await expect(commit(...Array.from({ length: MAX_EDITED_FILES + 1 }, (_, i) => edit(`f${i}.md`, "a", "b")))).rejects.toThrow(/at most 10 files/);
     await expect(commit(edit("a.md", "a", "b"), edit("a.md", "b", "c"))).rejects.toThrow(/duplicate path/);
     await expect(commit(edit(".github/workflows/ci.yml", "a", "b"))).rejects.toThrow(/under \.github\//);
     expect(writes).toEqual([]);
+  });
+
+  // Workers Free allows 50 subrequests per invocation; past it the platform cuts the commit midway.
+  it("fits the largest accepted batch in the platform's request limit and refuses a larger one before reading", async () => {
+    // 5 files at 6 reads and one at 3 use the 33 allowed; one more file at the root needs 2.
+    const paths = [...Array.from({ length: 5 }, (_, i) => `a/b/c/d/f${i}.md`), "src/x.ts", "root.md"];
+    const files = Object.fromEntries(paths.map((path) => [path, "old"]));
+    const accepted = repo(files);
+    const { commitSha } = await accepted.commit(...paths.slice(0, 6).map((path) => edit(path, "old", "new")));
+    await accepted.client.commitDiff(commitSha);
+    expect(accepted.trees[0]!.tree).toHaveLength(6);
+    expect(accepted.reads.length + accepted.writes.length).toBe(40);
+
+    const refused = repo(files);
+    await expect(refused.commit(...paths.map((path) => edit(path, "old", "new")))).rejects.toThrow(/need 35 GitHub reads and a commit may use 33/);
+    expect(refused.writes).toEqual([]);
+    expect(refused.reads.filter((read) => read.includes("/git/"))).toEqual([]);
+  });
+
+  it("counts only edited files, so a commit with many whole files still works", async () => {
+    const { commit, trees } = repo({ "a.md": "old" });
+    await commit(edit("a.md", "old", "new"), ...Array.from({ length: 60 }, (_, i) => ({ path: `a/b/c/n${i}.md`, content: "x" })));
+    expect(trees[0]!.tree).toHaveLength(61);
   });
 
   it("honours expectedHeadSha before reading the file", async () => {

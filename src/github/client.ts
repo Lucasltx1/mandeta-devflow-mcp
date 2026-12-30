@@ -43,8 +43,13 @@ export const MAX_FILE_BYTES = 2 * 1024 * 1024;
 export const MAX_SLICE_LINES = 2_000;
 export const DEFAULT_DIFF_MAX_BYTES = 200 * 1024;
 export const MAX_COMMIT_FILES = 100;
-/** Each edited file is read first, one request per directory level plus the blob, within the Worker's subrequest limit. */
-export const MAX_EDITED_FILES = 10;
+/**
+ * GitHub calls one commit may spend reading the files it edits (see indexableFileRequests). Workers Free
+ * allows 50 subrequests per invocation, and in production up to 40 planned calls passed at once (see
+ * GITHUB_CALLS_PER_MESSAGE). The commit itself takes 7: repository, branch, parent commit, new tree,
+ * new commit, branch update and diff.
+ */
+export const MAX_EDIT_READ_REQUESTS = 33;
 export const MAX_COMMIT_FILE_BYTES = 1024 * 1024;
 export const MAX_COMMIT_TOTAL_BYTES = 5 * 1024 * 1024;
 const MAX_PATH_LENGTH = 1_024;
@@ -225,7 +230,7 @@ export interface GitHubClientOptions {
   readonly fetcher?: typeof fetch;
 }
 
-/** GitHub calls getIndexableFile makes for `path`: one tree listing per path segment, plus the blob. */
+/** GitHub calls getIndexableFile and editFile make for `path`: one tree listing per path segment, plus the blob. */
 export function indexableFileRequests(path: string): number {
   return path.split("/").length + 1;
 }
@@ -733,8 +738,11 @@ export class GitHubClient {
     });
     // Before any request: the edited files are checked again below, once their final size is known.
     assertCommitSize(files.flatMap((file) => ("content" in file ? [file] : [])));
-    if (files.filter((file) => "edits" in file).length > MAX_EDITED_FILES) {
-      throw new GitHubInputError(`a commit may edit at most ${MAX_EDITED_FILES} files; split it or send content`);
+    const editReads = files.reduce((sum, file) => ("edits" in file ? sum + indexableFileRequests(file.path) : sum), 0);
+    if (editReads > MAX_EDIT_READ_REQUESTS) {
+      throw new GitHubInputError(
+        `these edits need ${editReads} GitHub reads and a commit may use ${MAX_EDIT_READ_REQUESTS} (each file costs its path depth plus one); split the commit. Nothing was committed`,
+      );
     }
 
     const parentSha = await this.getBranchHead(branch);
