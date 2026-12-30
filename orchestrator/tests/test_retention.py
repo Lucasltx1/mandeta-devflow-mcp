@@ -2,7 +2,6 @@ import asyncio
 import json
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
-from fnmatch import fnmatchcase
 from operator import add
 from pathlib import Path
 from typing import Annotated, Any, TypedDict
@@ -387,14 +386,30 @@ def test_image_contains_every_service_module() -> None:
         assert f"COPY {path} ./{path}" in dockerfile
 
 
+# Exact text on purpose: a new pattern or COPY form must fail here until this test covers it.
+BUILD_FILTER = """
+    buildFilter:
+      paths:
+        - orchestrator/**
+      ignoredPaths:
+        - orchestrator/README.md
+        - orchestrator/pyproject.toml
+        - orchestrator/tests/**
+    envVars:
+"""
+
+
 def test_render_build_filter_ignores_nothing_the_image_uses() -> None:
     root = Path(main.__file__).parent.parent
-    blueprint = (root.parent / "render.yaml").read_text(encoding="utf-8")
-    included, ignored = blueprint.split("      paths:\n")[1].split("    envVars:")[0].split("      ignoredPaths:\n")
-    assert included.split() == ["-", "orchestrator/**"]
-    patterns = [line.strip().removeprefix("- ") for line in ignored.splitlines()]
-    dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")
-    copied = [line.split()[1] for line in dockerfile.splitlines() if line.startswith("COPY ")]
+    assert BUILD_FILTER in (root.parent / "render.yaml").read_text(encoding="utf-8")
+    copied = []
+    for line in (root / "Dockerfile").read_text(encoding="utf-8").splitlines():
+        words = line.split()
+        if not words or words[0].upper() not in {"COPY", "ADD"}:
+            continue
+        assert len(words) == 3 and words[2] != "\\", f"one source per line: {line}"
+        assert (root / words[1]).is_file(), f"copy files by name: {line}"
+        copied.append((root / words[1]).resolve().relative_to(root.resolve()).as_posix())
     assert copied
-    for path in ["Dockerfile", *copied]:
-        assert not any(fnmatchcase(f"orchestrator/{path}", pattern) for pattern in patterns), path
+    for path in copied:
+        assert path not in {"README.md", "pyproject.toml"} and not path.startswith("tests/"), path
