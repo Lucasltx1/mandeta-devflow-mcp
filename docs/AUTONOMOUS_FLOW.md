@@ -37,9 +37,13 @@ Quando o CLI falha por limite de uso, o executor avisa o devflow-cloud (`report_
 - **Horário de retorno:** vem da mensagem do CLI. Sem horário, o executor usa 1 hora para limite de uso e 15 minutos para limite de taxa. Cota mensal sem data volta no dia 1º, em UTC.
 - **Privacidade:** o servidor guarda só a categoria do erro, nunca o texto do provedor.
 
-A retomada é automática: um cron interno roda aos minutos 7, 17 e 37 de cada hora, libera as famílias com prazo vencido e tenta redistribuir o que estava esperando. Não há endpoint para acioná-lo. Um `exhausted` definido pelo operador sem horário de retorno não é liberado pelo cron.
+A retomada é automática: o cron de manutenção (`7,17,37 * * * *`) libera as famílias com prazo vencido e tenta redistribuir o que estava esperando. O outro cron do Worker (`*/30`) cuida do super-ai e não mexe em cota. Não há endpoint para acioná-lo. Um `exhausted` definido pelo operador sem horário de retorno não é liberado pelo cron.
 
-Se um agente parar sem avisar, a reserva da tarefa vence, a família fica `throttled` e a tarefa volta à fila para outro agente compatível.
+Se um agente parar sem avisar, a reserva da tarefa vence e o servidor:
+
+- devolve a tarefa à fila e marca a família como `throttled`;
+- registra uma passagem com o último `checkpoint` ou, se não houver, com o aviso para recomeçar do último commit;
+- entrega a tarefa a outra família compatível, se houver. Exceção: tarefa criada sem responsável que já tem PR fica com a família dona da branch.
 
 ## 3. Executor local no Windows
 
@@ -80,7 +84,7 @@ npm run runner -- meu-projeto --check
 
 A resposta esperada é uma linha com `"event":"ready"` por família.
 
-**Só para o Codex:** o `~/.codex/config.toml` precisa ter o servidor `devflow-cloud` e aprovar `claim_task`, `heartbeat_task`, `create_branch`, `commit_files`, `open_pull_request` e `complete_task`. O [README do mcp-auto-sync](../mcp-auto-sync/README.md) mostra o formato. Sem isso, a primeira tarefa fica `BLOCKED` e o executor para. O `--check` não verifica essas aprovações.
+**Só para o Codex:** o `~/.codex/config.toml` precisa ter o servidor `devflow-cloud` e aprovar `claim_task`, `heartbeat_task`, `create_branch`, `commit_files`, `open_pull_request` e `complete_task`; aprove também `acquire_file_lock` e `release_file_lock`, que o agente pode usar. As ferramentas de leitura não precisam de aprovação. O [README do mcp-auto-sync](../mcp-auto-sync/README.md) mostra o formato. Sem isso, a primeira tarefa fica `BLOCKED` e o executor para. O `--check` não verifica essas aprovações.
 
 ### Rodar
 
@@ -99,7 +103,7 @@ npm run runner -- meu-projeto
 | Opção | Efeito |
 |---|---|
 | `--family NOME` | Usa só essa família. Pode ser repetida. |
-| `--assigned` | Inclui tarefas já atribuídas à família. **Sem ela, só entram tarefas criadas sem responsável.** Não use se você trabalha nelas à mão. |
+| `--assigned` | Inclui também as tarefas prontas (pendentes e com dependências concluídas) atribuídas à família. **Sem ela, só entram as criadas sem responsável**, que o servidor distribui entre os executores ativos. Não use se você trabalha nelas à mão. |
 | `--once` | Consulta a fila uma vez, faz no máximo uma tarefa por família e termina. |
 | `--check` | Confere a configuração e termina. |
 | `--timeout-min N` | Limite de cada execução do CLI, de 1 a 240 minutos. O padrão é 30. |
@@ -108,15 +112,15 @@ npm run runner -- meu-projeto
 |---|---|
 | `DEVFLOW_<FAMILIA>_TOKEN` | Credencial da família. Obrigatória. |
 | `DEVFLOW_<FAMILIA>_MODEL` | Modelo do CLI. Opcional; vale para `claude`, `codex` e `copilot`. |
-| `DEVFLOW_<FAMILIA>_EXECUTOR` | Caminho absoluto do adaptador, para famílias sem CLI pronto. |
+| `DEVFLOW_<FAMILIA>_EXECUTOR` | Caminho absoluto de um adaptador executável, para famílias sem CLI pronto. Ele recebe o projeto e o número da tarefa como argumentos. |
 
 Para parar, use Ctrl+C: o executor termina a tarefa atual e sai. Um segundo Ctrl+C encerra o CLI, e a tarefa volta à fila quando a reserva vencer.
 
 ### O que esperar
 
 - A fila é consultada a cada 20 segundos, e cada família faz uma tarefa por vez.
-- O agente usa só as ferramentas do devflow-cloud, sem terminal nem arquivos locais. Os testes rodam no CI.
-- Os agentes gravam apenas no repositório configurado no servidor.
+- Claude, Codex e Copilot usam só as ferramentas do devflow-cloud, sem terminal nem arquivos locais, e gravam apenas no repositório configurado no servidor. Os testes rodam no CI.
+- **Adaptadores não têm esse isolamento:** rodam com as permissões do seu usuário. Use só os que você confia.
 - Depois de duas execuções sem entrega, a tarefa fica `BLOCKED`. A saída do CLI não é registrada: rode o CLI à mão para ver o motivo.
 - Se uma família falhar, o motivo aparece na hora e as outras continuam.
 
@@ -130,9 +134,9 @@ O merge é feito pelo workflow `auto-merge-reviewed.yml`, não pelo Worker. Ele 
 - CI verde no commit atual;
 - veredito `APPROVED` desse mesmo commit. Um commit novo exige nova revisão.
 
-Por isso, aprovar um PR que já está fora do draft e com CI verde **publica em produção**.
+O workflow dispara quando o CI termina com sucesso ou quando o comentário `devflow-review:` chega ao PR, e confere tudo de novo antes do merge. `review_task` publica esse comentário sozinho. Por isso, aprovar um PR que já está fora do draft e com CI verde **publica em produção**.
 
-Depois do merge, `deploy.yml` roda o CI de novo, confere se todos os commits vieram de PR, aplica as migrações do banco e publica o Worker. A tag `deployed/production` marca o último commit publicado.
+Depois do merge, `deploy.yml` roda o CI de novo, confere se todos os commits desde o último deploy vieram de PR mergeado em `main`, aplica as migrações do banco e publica o Worker. A tag `deployed/production` marca o último commit publicado.
 
 Se o deploy falhar, o GitHub avisa em `POST /webhooks/github` (evento *Workflow runs*, que precisa estar ativo no webhook do repositório). O devflow-cloud então:
 
@@ -140,11 +144,11 @@ Se o deploy falhar, o GitHub avisa em `POST /webhooks/github` (evento *Workflow 
 2. cria uma tarefa de correção `heavy` no projeto que originou o commit, para a família que o implementou ou, se ela não puder assumir, para outra disponível;
 3. mantém uma correção aberta por vez e no máximo três entre dois deploys com sucesso. Depois disso, fica só o aviso.
 
-A correção segue o fluxo normal, com PR, revisão e saída do draft. Como já nasce com responsável, o executor local só a pega com `--assigned`. Se o commit não pertencer a uma tarefa, só o aviso é aberto. Um deploy com sucesso resolve o aviso e zera a contagem.
+A correção segue o fluxo normal, com PR, revisão e saída do draft. Ela normalmente já nasce com responsável; nesse caso, o executor local só a pega com `--assigned`. Se o commit não pertencer a uma tarefa, só o aviso é aberto. Um deploy com sucesso resolve o aviso, zera a contagem e encerra a correção que ninguém começou.
 
 ## 5. Entrega final
 
-O servidor não marca o projeto como finalizado nem envia notificação. O projeto termina quando todas as tarefas estão `COMPLETE`, o que `project_status` mostra. O agente que faz a validação final entrega o resumo ao usuário neste formato:
+O servidor não marca o projeto como finalizado nem envia notificação. Na prática, ele termina quando `project_status` mostra todas as tarefas em `COMPLETE`; quem confere isso é uma pessoa ou o agente da última tarefa. O agente que faz a validação final entrega o resumo ao usuário neste formato:
 
 ```markdown
 **Resultado:** o que mudou para quem usa, em uma ou duas frases.
