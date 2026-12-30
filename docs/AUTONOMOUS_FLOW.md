@@ -7,7 +7,7 @@ Como uma tarefa sai da fila, é implementada por um agente, passa por revisão e
 | Parte | O que faz |
 |---|---|
 | **devflow-cloud** (Cloudflare Worker) | Guarda projetos, tarefas e perfis dos agentes; escolhe quem recebe cada tarefa; controla reservas, cota e vereditos. |
-| **Executor local** (`mcp-auto-sync/src/runner.ts`) | Consulta a fila, reivindica a tarefa, roda o CLI do agente e avisa quando a cota acaba. |
+| **Executor local** (`mcp-auto-sync/src/runner.ts`) | Consulta a fila, reivindica a tarefa, roda o CLI do agente e avisa quando a cota acaba. Também revisa o que as outras famílias entregaram. |
 | **GitHub Actions** | Roda o CI, faz o merge do PR aprovado e publica em produção. |
 | **Regras globais** (`mcp-auto-sync/templates/`) | Mandam o agente consultar o MCP em todo pedido de código. Há modelos para Antigravity, Claude Code e Codex; Copilot e Hermes ainda não têm. |
 
@@ -15,13 +15,13 @@ Caminho de uma tarefa:
 
 1. `create_project` cria o projeto e as tarefas.
 2. Um agente reivindica a tarefa, trabalha em `<familia>/<projeto>-<numero>`, abre o PR em draft e entrega com `REVIEW`.
-3. Um agente de outra família, no nível `heavy`, revisa o commit e registra o veredito.
+3. Um agente de outra família, no nível `heavy`, revisa o commit e registra o veredito. O executor local faz isso sozinho.
 4. **O operador tira o PR do draft.** Com CI verde e aprovação do commit atual, o merge e o deploy são automáticos.
 
 ### O que ainda depende de uma pessoa
 
 - Tirar o PR do draft: o executor nunca faz isso.
-- Pedir a revisão a outro agente: o executor só implementa.
+- Pedir a revisão nos casos que o executor não cobre (veja [Revisão automática](#revisão-automática)).
 - Resolver tarefas `BLOCKED` e falhas de deploy depois da terceira correção.
 - Liberar a tarefa devolvida três vezes na revisão: depois da terceira devolução ela fica `BLOCKED`, e o operador a libera com `update_task(reset=true)`, que zera a contagem.
 - Manter o computador ligado, os CLIs autenticados e o executor rodando.
@@ -85,7 +85,7 @@ npm run runner -- meu-projeto --check
 
 A resposta esperada é uma linha com `"event":"ready"` por família.
 
-**Só para o Codex:** o `~/.codex/config.toml` precisa ter o servidor `devflow-cloud` e aprovar `claim_task`, `heartbeat_task`, `create_branch`, `commit_files`, `open_pull_request` e `complete_task`; aprove também `acquire_file_lock` e `release_file_lock`, que o agente pode usar. As ferramentas de leitura não precisam de aprovação. O [README do mcp-auto-sync](../mcp-auto-sync/README.md) mostra o formato. Sem isso, a primeira tarefa fica `BLOCKED` e o executor para. O `--check` não verifica essas aprovações.
+**Só para o Codex:** o `~/.codex/config.toml` precisa ter o servidor `devflow-cloud` e aprovar `claim_task`, `heartbeat_task`, `create_branch`, `commit_files`, `open_pull_request`, `complete_task` e `review_task`; aprove também `acquire_file_lock` e `release_file_lock`, que o agente pode usar. As ferramentas de leitura não precisam de aprovação. O [README do mcp-auto-sync](../mcp-auto-sync/README.md) mostra o formato. Sem isso, a primeira tarefa fica `BLOCKED` e o executor para. O `--check` não verifica essas aprovações.
 
 ### Rodar
 
@@ -101,11 +101,17 @@ Contínuo, com todas as famílias configuradas:
 npm run runner -- meu-projeto
 ```
 
+Só revisões, em todos os projetos:
+
+```powershell
+npm run runner
+```
+
 | Opção | Efeito |
 |---|---|
 | `--family NOME` | Usa só essa família. Pode ser repetida. |
 | `--assigned` | Inclui também as tarefas prontas (pendentes e com dependências concluídas) atribuídas à família. **Sem ela, só entram as criadas sem responsável**, que o servidor distribui entre os executores ativos. Não use se você trabalha nelas à mão. |
-| `--once` | Consulta a fila uma vez, faz no máximo uma tarefa por família e termina. |
+| `--once` | Consulta a fila uma vez, faz no máximo uma tarefa ou revisão por família e termina. |
 | `--check` | Confere a configuração e termina. |
 | `--timeout-min N` | Limite de cada execução do CLI, de 1 a 240 minutos. O padrão é 30. |
 
@@ -117,12 +123,28 @@ npm run runner -- meu-projeto
 
 Para parar, use Ctrl+C: o executor termina a tarefa atual e sai. Um segundo Ctrl+C encerra o CLI, e a tarefa volta à fila quando a reserva vencer.
 
+### Revisão automática
+
+Antes de pegar uma tarefa, cada família procura entregas de outras famílias para revisar. Com projeto, só nele; sem projeto, em todos, uma vez por minuto. Deixe um executor sem projeto ligado para não precisar pedir revisão. Ele precisa da credencial das duas famílias, Claude e Codex: nenhuma revisa o próprio trabalho.
+
+O executor envia ao CLI os critérios, o relatório e o diff completo. O agente só pode ler o repositório e registrar o próprio veredito com `review_task`. Se devolver, a tarefa volta para quem implementou, e o executor daquele projeto a retoma (com `--assigned`, se ela nasceu com responsável).
+
+**Ele não revisa, e alguém precisa pedir:**
+
+- PR fora do draft. Aprovar um PR assim, com CI verde, publica em produção; essa decisão é de uma pessoa;
+- diff acima de 300 KB;
+- tarefa de site, que exige conferência em navegador;
+- tarefa sem PR ou com PR em outro repositório;
+- entrega em que o CLI terminou duas vezes sem veredito (`review_failed` no registro). Ela só é tentada de novo depois de uma nova entrega ou se o executor for reiniciado.
+
+Só Claude e Codex revisam, e só com o CLI padrão, sem adaptador. Não há reserva de revisão: dois executores da mesma família podem gastar cota com a mesma entrega, e só o primeiro veredito vale.
+
 ### O que esperar
 
 - A fila é consultada a cada 20 segundos, e cada família faz uma tarefa por vez.
 - Claude, Codex e Copilot usam só as ferramentas do devflow-cloud, sem terminal nem arquivos locais, e gravam apenas no repositório configurado no servidor. Os testes rodam no CI.
 - **Adaptadores não têm esse isolamento:** rodam com as permissões do seu usuário. Use só os que você confia.
-- O resultado de cada tarefa sai no registro: `delivered` quando ela vai para `REVIEW` ou `COMPLETE`, e `blocked` quando termina `BLOCKED`, pelo agente ou pelo executor. Com `--once`, `blocked` encerra com código 1; o motivo está no relatório da tarefa.
+- O resultado de cada tarefa sai no registro: `delivered` quando ela vai para `REVIEW` ou `COMPLETE`, e `blocked` quando termina `BLOCKED`, pelo agente ou pelo executor. Com `--once`, `blocked` encerra com código 1; o motivo está no relatório da tarefa. Nas revisões, aparece `reviewed` ou `review_failed`, que com `--once` também encerra com código 1.
 - Depois de duas execuções sem entrega, a tarefa fica `BLOCKED`. A saída do CLI não é registrada: rode o CLI à mão para ver o motivo.
 - Se uma família falhar, o motivo aparece na hora e as outras continuam.
 

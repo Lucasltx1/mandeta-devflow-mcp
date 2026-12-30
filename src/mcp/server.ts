@@ -46,6 +46,7 @@ import { listOperatorNotices } from "../services/operator-notices";
 import { pollExecutor, AGENT_CAPABILITIES, configureAgentProfile, listAgentProfiles, recommendAgents, rebalanceTasks, setAgentQuota, setAgentTier } from "../services/rebalancer";
 import { MAX_QUOTA_ERROR_INPUT, reportQuotaExhausted } from "../services/quota-exhausted";
 import { reviewTask } from "../services/review";
+import { reviewQueue } from "../services/review-queue";
 import { routeSpecialist, SPECIALIST_FAMILIES } from "../services/specialist-routing";
 import { pipelineFailures } from "../services/pipeline-failures";
 import { agentStats } from "../services/stats";
@@ -386,6 +387,14 @@ export function buildMcpServer({ env, coord, readOnly, waitUntil, agent: boundAg
   }, (a) => run(async () => {
     if (!boundAgent) throw new ServiceError("forbidden", "executor requires a family-bound credential");
     return pollExecutor(env, a.project_slug, boundAgent, a.register_only);
+  }));
+  tools.registerTool("review_queue", {
+    description: "Tarefas em REVIEW que a família autenticada pode revisar agora, da entrega mais antiga para a mais nova (até 20), em um projeto ou em todos. Traz só tarefas com PR no repositório configurado; tarefas de site ficam de fora.",
+    inputSchema: { project_slug: project.optional() },
+    annotations: READ,
+  }, (a) => run(async () => {
+    if (!boundAgent) throw new ServiceError("forbidden", "review_queue requires a family-bound credential");
+    return reviewQueue(env, boundAgent, a.project_slug);
   }));
   tools.registerTool(
     "claim_task",
@@ -979,7 +988,7 @@ export function buildMcpServer({ env, coord, readOnly, waitUntil, agent: boundAg
   );
   tools.registerTool(
     "get_pr_diff",
-    { description: "Diff de um PR (truncado em max_bytes) e o headSha do commit comparado.", inputSchema: { number: z.number().int().positive(), max_bytes: z.number().int().min(1024).max(1_000_000).optional() }, annotations: READ },
+    { description: "Diff de um PR (truncado em max_bytes), o headSha do commit comparado e a situação do PR (state, merged, draft).", inputSchema: { number: z.number().int().positive(), max_bytes: z.number().int().min(1024).max(1_000_000).optional() }, annotations: READ },
     (a) => run(() => github().getPrDiff(a.number, a.max_bytes === undefined ? {} : { maxBytes: a.max_bytes })),
   );
   tools.registerTool(

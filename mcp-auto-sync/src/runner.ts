@@ -1,6 +1,7 @@
 /**
  * Local runner: polls DevFlow for each configured agent family, runs its CLI and reports exhausted quota.
- * Usage: node src/runner.ts PROJECT [--family NAME]... [--assigned] [--once] [--check] [--timeout-min N]
+ * Each family also reviews what the others delivered. Without PROJECT it only reviews, in every project.
+ * Usage: node src/runner.ts [PROJECT] [--family NAME]... [--assigned] [--once] [--check] [--timeout-min N]
  */
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -11,7 +12,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { runnerEnvironment } from "../../cloud-agents/process-env.mjs";
-import { buildLaunch, envPrefix, runCli, supportsFamily } from "./clis.ts";
+import { buildLaunch, buildReviewLaunch, canReview, envPrefix, type Launch, runCli, supportsFamily } from "./clis.ts";
 import { checkReady, FatalError, ProtocolError, runFamily, ToolRefusal, type McpPort, type Outcome } from "./worker.ts";
 
 const ENDPOINT = new URL("https://mandeta-devflow-mcp.mandetalucas.workers.dev/mcp");
@@ -83,7 +84,7 @@ export class DevflowClient implements McpPort {
   }
 }
 
-function readArguments(argv: string[]) {
+export function readArguments(argv: string[]) {
   const { values, positionals } = parseArgs({
     args: argv, allowPositionals: true,
     options: {
@@ -93,17 +94,18 @@ function readArguments(argv: string[]) {
   });
   const [project, ...rest] = positionals;
   const timeoutMin = Number(values["timeout-min"]);
-  if (project === undefined || rest.length > 0 || !/^[a-z0-9-]{1,100}$/.test(project)) throw new Error("expected one project slug");
+  if (rest.length > 0 || (project !== undefined && !/^[a-z0-9-]{1,100}$/.test(project))) throw new Error("expected at most one project slug");
+  if (project === undefined && values.assigned) throw new Error("--assigned needs a project");
   if (values.family?.some(family => !/^[a-z0-9-]{1,64}$/.test(family))) throw new Error("invalid family name");
   if (!Number.isInteger(timeoutMin) || timeoutMin < 1 || timeoutMin > MAX_TIMEOUT_MIN) throw new Error(`--timeout-min must be 1 to ${MAX_TIMEOUT_MIN}`);
-  return { project, families: values.family ?? null, assigned: values.assigned, once: values.once, check: values.check, timeoutMs: timeoutMin * 60_000 };
+  return { project: project ?? null, families: values.family ?? null, assigned: values.assigned, once: values.once, check: values.check, timeoutMs: timeoutMin * 60_000 };
 }
 
 /** Families named on the command line, or every one with a credential and a way to run. */
-function selectFamilies(named: readonly string[] | null): string[] {
+function selectFamilies(named: readonly string[] | null, project: string | null): string[] {
   const configured = Object.keys(process.env).flatMap(key => /^DEVFLOW_([A-Z0-9_]+)_TOKEN$/.exec(key)?.[1] ?? [])
     .map(name => name.toLowerCase().replaceAll("_", "-"));
-  return named === null ? configured.filter(family => supportsFamily(family, process.env)) : [...new Set(named)];
+  return named === null ? configured.filter(family => project === null ? canReview(family, process.env) : supportsFamily(family, process.env)) : [...new Set(named)];
 }
 
 function log(family: string, entry: Record<string, unknown>): void {
@@ -131,12 +133,12 @@ export async function runAll(families: readonly string[], work: (family: string)
   return succeeded.every(Boolean);
 }
 
-/** With --once the outcome is that of the only task, so a blocked one is a failure; in watch mode it is just the last of many. */
-export const isFailure = (outcome: Outcome, once: boolean): boolean => outcome === "misconfigured" || outcome === "refused" || (once && outcome === "blocked");
+/** With --once the outcome is that of the only task or review, so one that did not end is a failure; in watch mode it is just the last of many. */
+export const isFailure = (outcome: Outcome, once: boolean): boolean => outcome === "misconfigured" || outcome === "refused" || (once && (outcome === "blocked" || outcome === "review_failed"));
 
 async function main(): Promise<void> {
   const options = readArguments(process.argv.slice(2));
-  const families = selectFamilies(options.families);
+  const families = selectFamilies(options.families, options.project);
   if (families.length === 0) throw new Error("no family has both a DEVFLOW_<FAMILY>_TOKEN and a CLI");
   const stop = new AbortController(), kill = new AbortController();
   // First signal: finish the running task. Second: stop the CLIs too.
@@ -153,21 +155,29 @@ async function main(): Promise<void> {
     const cwd = mkdtempSync(join(tmpdir(), "devflow-runner-"));
     const mcp = new DevflowClient(family, token);
     try {
-      const launch = (task: number) => {
+      const { project } = options;
+      const reviews = canReview(family, process.env);
+      if (project === null && !reviews) throw new FatalError(`${family} does not review: name a project`);
+      const prepare = (build: () => Launch) => {
         try {
-          return buildLaunch(family, options.project, task, process.env, cwd);
+          return build();
         } catch (error) {
           throw new FatalError(error instanceof Error ? error.message : "could not prepare the CLI"); // local setup: retrying cannot help
         }
       };
-      launch(1); // fail before claiming anything when the CLI is missing
+      const taskLaunch = (task: number) => prepare(() => buildLaunch(family, project ?? "", task, process.env, cwd));
+      taskLaunch(1); // fail before claiming anything when the CLI is missing
       if (options.check) {
-        await checkReady(mcp, options.project, family);
+        await checkReady(mcp, project, family);
         return log(family, { event: "ready" });
       }
+      const run = (launch: Launch, signals: AbortSignal[]) => runCli(launch, {
+        env: runnerEnvironment(process.env, envPrefix(family)), cwd, timeoutMs: options.timeoutMs, signal: AbortSignal.any([kill.signal, ...signals]),
+      });
       const outcome = await runFamily({
-        family, project: options.project, once: options.once, includeAssigned: options.assigned, timeoutMs: options.timeoutMs, mcp,
-        run: (task, revoked) => runCli(launch(task), { env: runnerEnvironment(process.env, envPrefix(family)), cwd, timeoutMs: options.timeoutMs, signal: AbortSignal.any([kill.signal, revoked]) }),
+        family, project, once: options.once, includeAssigned: options.assigned, timeoutMs: options.timeoutMs, mcp,
+        run: (task, revoked) => run(taskLaunch(task), [revoked]),
+        ...(reviews ? { review: request => run(prepare(() => buildReviewLaunch(family, request, process.env, cwd)), []) } : {}),
         signal: stop.signal, now: Date.now, log: entry => log(family, entry),
         sleep: (ms, signal) => delay(ms, undefined, signal === undefined ? {} : { signal }).catch(() => undefined),
       });

@@ -270,6 +270,7 @@ describe("/mcp protocol surface", () => {
         "get_skill",
         "agent_stats",
         "pipeline_failures",
+        "review_queue",
       ]),
     );
     expect(tools.every((t) => t.inputSchema !== undefined)).toBe(true);
@@ -983,6 +984,15 @@ describe("/mcp agent-bound credentials (MCP_AGENT_TOKENS)", () => {
     }
     return { isError: body.result.isError === true, text, data };
   }
+
+  it("review_queue answers a family credential about itself, and refuses the operator", async () => {
+    const out = await as(CODEX_TOKEN, "review_queue", {});
+    expect(out.isError, out.text).toBe(false);
+    expect(out.data).toEqual({ reviews: expect.any(Array) });
+    const operator = await tool("review_queue", {});
+    expect(operator.isError).toBe(true);
+    expect(operator.text).toMatch(/^forbidden: .*family-bound/);
+  });
 
   it("routes a new agent project and returns rejected work to its owner before approval", async () => {
     const slug = uniqueSlug("cycle");

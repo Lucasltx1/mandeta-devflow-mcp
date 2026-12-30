@@ -89,7 +89,7 @@ export function formatVerdictComment(
   return lines.join("\n");
 }
 
-function assertCanReview(task: Task, agent: string): void {
+export function assertCanReview(task: Task, agent: string): void {
   if (task.status !== "REVIEW") throw new ServiceError("conflict", `task ${task.seq} is ${task.status}, not REVIEW`);
   const implementer = task.implementedBy ?? task.assignee;
   if (implementer === null) {

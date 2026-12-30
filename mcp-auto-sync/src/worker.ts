@@ -1,6 +1,6 @@
 /** One agent family's loop: poll, claim, run the CLI, then deliver, report exhausted quota or block the task. */
 import { z } from "zod";
-import { missingApproval, type CliResult } from "./clis.ts";
+import { missingApproval, type CliResult, type ReviewRequest } from "./clis.ts";
 import { detectQuota, type QuotaFailure } from "./quota.ts";
 
 /** The server answered and refused the call; `code` is its error category. Other errors from McpPort are worth retrying. */
@@ -21,7 +21,8 @@ export interface McpPort {
 }
 export interface WorkerOptions {
   readonly family: string;
-  readonly project: string;
+  /** Without a project the family only reviews, in every project. */
+  readonly project: string | null;
   readonly once: boolean;
   /** Also run tasks explicitly assigned to the family, not only those routed to live executors. */
   readonly includeAssigned: boolean;
@@ -29,15 +30,21 @@ export interface WorkerOptions {
   readonly mcp: McpPort;
   /** Must stop the CLI when `signal` fires: the task is no longer this runner's. */
   readonly run: (task: number, signal: AbortSignal) => Promise<CliResult>;
+  /** Absent when the family's CLI does not review. */
+  readonly review?: (request: ReviewRequest) => Promise<CliResult>;
   readonly signal: AbortSignal;
   readonly now: () => number;
   /** Resolves early, without failing, when `signal` fires. */
   readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly log: (entry: Record<string, unknown>) => void;
 }
-export type Outcome = "idle" | "delivered" | "quota" | "blocked" | "lost" | "stopped" | "misconfigured" | "refused";
+export type Outcome = "idle" | "delivered" | "reviewed" | "review_failed" | "quota" | "blocked" | "lost" | "stopped" | "misconfigured" | "refused";
 
 export const POLL_MS = 20_000;
+/** Without a project nobody counts on this runner's presence, so it asks less often. */
+export const REVIEW_POLL_MS = 60_000;
+/** Around 75 thousand tokens, which the models still read with room for the files. */
+const MAX_DIFF_BYTES = 300_000;
 /** Well below any lease, so that a missed renewal or two costs nothing. */
 export const RENEW_MS = 120_000;
 const RETRY_MS = 5_000;
@@ -57,6 +64,17 @@ const statusAnswer = z.object({
   tasks: z.array(z.object({ seq: taskNumber, status: z.string(), assignee: z.string().nullable(), claimedBy: z.string().nullable() })),
   next: z.array(z.object({ seq: taskNumber, assignee: z.string().nullable() })),
 });
+
+const queueAnswer = z.object({ reviews: z.array(z.object({ projectSlug: z.string(), task: taskNumber, prNumber: taskNumber, updatedAt: z.number() })) });
+type QueuedReview = z.infer<typeof queueAnswer>["reviews"][number];
+const diffAnswer = z.object({ headSha: z.string().regex(/^[0-9a-f]{40}$/), state: z.string(), draft: z.boolean(), truncated: z.boolean(), diff: z.string() });
+/** What the reviewer reads about the task; the rest of the record is left out. */
+const briefAnswer = z.object({
+  seq: taskNumber, status: z.string(), updatedAt: z.number(), title: z.string(), description: z.string().nullish(), acceptance: z.array(z.string()).nullish(),
+  verify: z.string().nullish(), files: z.array(z.string()).nullish(), implementedBy: z.string().nullish(), report: z.string().nullish(),
+  reviewFeedback: z.string().nullish(), reviewRounds: z.number().nullish(),
+});
+const briefsAnswer = z.object({ tasks: z.array(briefAnswer) });
 
 async function ask<T>(o: Pick<WorkerOptions, "mcp">, name: string, args: Record<string, unknown>, answer: z.ZodType<T>): Promise<T> {
   const parsed = answer.safeParse(await o.mcp.call(name, args));
@@ -83,8 +101,9 @@ const readStatus = (o: Pick<WorkerOptions, "mcp" | "project">) => ask(o, "projec
 const status = (o: WorkerOptions) => persist(o, "project_status", () => readStatus(o));
 
 /** Read-only: executor_poll would register the family as live and attract tasks that nobody is about to run. */
-export async function checkReady(mcp: McpPort, project: string, family: string): Promise<void> {
-  await readStatus({ mcp, project });
+export async function checkReady(mcp: McpPort, project: string | null, family: string): Promise<void> {
+  if (project === null) await ask({ mcp }, "review_queue", {}, queueAnswer);
+  else await readStatus({ mcp, project });
   const profiles = await ask({ mcp }, "list_agent_profiles", {}, profilesAnswer);
   if (!profiles.some(profile => profile.agentId === family && profile.routingEnabled)) throw new FatalError(`${family} is not enabled on the server`);
 }
@@ -177,7 +196,10 @@ async function runWithLease(o: WorkerOptions, task: number, leaseTtlSec: number)
   }
 }
 
-async function runTask(o: WorkerOptions, task: number, leaseTtlSec: number): Promise<{ outcome: Outcome; quota?: QuotaFailure }> {
+interface StepResult { readonly outcome: Outcome; readonly quota?: QuotaFailure }
+const cooldown = (quota?: QuotaFailure) => quota === undefined ? {} : { cooldownUntil: new Date(quota.cooldownUntil).toISOString() };
+
+async function runTask(o: WorkerOptions, task: number, leaseTtlSec: number): Promise<StepResult> {
   const block = (report: string) => persist(o, "complete_task", () => o.mcp.call("complete_task", {
     project_slug: o.project, task, agent: o.family, status: "BLOCKED", report: `Executor local: ${report}`,
   }));
@@ -207,34 +229,119 @@ async function runTask(o: WorkerOptions, task: number, leaseTtlSec: number): Pro
   return { outcome: "blocked" };
 }
 
+async function readBrief(o: WorkerOptions, item: QueuedReview): Promise<z.infer<typeof briefAnswer> | undefined> {
+  const { tasks } = await ask(o, "project_status", { project_slug: item.projectSlug, detail: true }, briefsAnswer);
+  return tasks.find(task => task.seq === item.task && task.status === "REVIEW" && task.updatedAt === item.updatedAt);
+}
+
+/** Everything the reviewer needs, or why this delivery is not for an automatic review. */
+async function prepareReview(o: WorkerOptions, item: QueuedReview): Promise<ReviewRequest | string> {
+  const brief = await readBrief(o, item);
+  if (brief === undefined) return "no longer waiting";
+  const pull = await ask(o, "get_pr_diff", { number: item.prNumber, max_bytes: MAX_DIFF_BYTES }, diffAnswer);
+  // Approving a pull request that is out of draft merges and deploys it, and nobody asked for this review.
+  if (pull.state !== "open" || !pull.draft) return "the pull request is not an open draft";
+  if (pull.truncated) return "the diff is too long";
+  const { status: _status, updatedAt: _updatedAt, ...task } = brief;
+  return { project: item.projectSlug, task: item.task, prNumber: item.prNumber, headSha: pull.headSha, brief: JSON.stringify(task, null, 1), diff: pull.diff };
+}
+
+/** The verdict is recorded by the CLI; here it only shows as a task that left this delivery's REVIEW. */
+async function runReview(o: WorkerOptions, review: NonNullable<WorkerOptions["review"]>, item: QueuedReview, request: ReviewRequest): Promise<StepResult> {
+  for (let run = 1; run <= RUNS_PER_TASK; run += 1) {
+    const result = await review(request);
+    // Before the quota: the output of a finished review may quote a limit message from the diff.
+    if (await persist(o, "project_status", () => readBrief(o, item)) === undefined) return { outcome: "reviewed" };
+    const quota = detectQuota(o.family, result, o.now());
+    if (quota !== null) {
+      await reportQuota(o, quota);
+      return { outcome: "quota", quota };
+    }
+    if (o.signal.aborted) return { outcome: "stopped" };
+    const tool = missingApproval(o.family, result);
+    if (tool !== null) {
+      o.log({ event: "missing_approval", tool });
+      return { outcome: "misconfigured" };
+    }
+    o.log({ event: "run_failed", project: item.projectSlug, task: item.task, run, code: result.code, timedOut: result.timedOut });
+  }
+  return { outcome: "review_failed" };
+}
+
+async function reviewQueue(o: WorkerOptions): Promise<QueuedReview[]> {
+  try {
+    return (await persist(o, "review_queue", () => ask(o, "review_queue", o.project === null ? {} : { project_slug: o.project }, queueAnswer), o.signal)).reviews;
+  } catch (error) {
+    if (!(error instanceof ToolRefusal)) throw error;
+    throw new FatalError(`the server refused review_queue (${error.code}): check the project name`);
+  }
+}
+
+/** Reviews the oldest delivery not in `skipped`, or returns null when there is none. */
+async function reviewNext(o: WorkerOptions, review: NonNullable<WorkerOptions["review"]>, skipped: Set<string>): Promise<StepResult | null> {
+  for (const item of await reviewQueue(o)) {
+    if (o.signal.aborted) return null;
+    const delivery = `${item.projectSlug}/${item.task}@${item.updatedAt}`;
+    if (skipped.has(delivery)) continue;
+    const about = { project: item.projectSlug, task: item.task, pr: item.prNumber };
+    let request: ReviewRequest | string;
+    try {
+      request = await prepareReview(o, item);
+    } catch (error) {
+      if (error instanceof FatalError) throw error;
+      // One unreadable pull request must not hold the others; an outage is tried again at the next poll.
+      if (isFinal(error)) skipped.add(delivery);
+      o.log({ event: "review_unreadable", ...about });
+      continue;
+    }
+    if (typeof request === "string") {
+      skipped.add(delivery);
+      o.log({ event: "review_skipped", ...about, reason: request });
+      continue;
+    }
+    o.log({ event: "review_started", ...about });
+    const result = await runReview(o, review, item, request);
+    if (result.outcome === "review_failed") skipped.add(delivery);
+    o.log({ event: result.outcome, ...about, ...cooldown(result.quota) });
+    return result;
+  }
+  return null;
+}
+
 async function waitUntil(o: WorkerOptions, time: number): Promise<void> {
   while (!o.signal.aborted && o.now() < time) await o.sleep(Math.min(MAX_SLEEP_MS, time - o.now()), o.signal);
 }
 
-async function step(o: WorkerOptions): Promise<{ outcome: Outcome; quota?: QuotaFailure }> {
+/** Reviews come first: they finish work that is already done. */
+async function step(o: WorkerOptions, skipped: Set<string>): Promise<StepResult> {
+  const reviewed = o.review === undefined ? null : await reviewNext(o, o.review, skipped);
+  if (reviewed !== null) return reviewed;
+  if (o.project === null || o.signal.aborted) return { outcome: "idle" };
   const leaseTtlSec = Math.ceil(o.timeoutMs / 1_000) + LEASE_MARGIN_SEC;
   const task = await claimFirst(o, await readyTasks(o), leaseTtlSec);
   if (typeof task !== "number") return { outcome: task };
   o.log({ event: "started", task });
   const result = await runTask(o, task, leaseTtlSec);
-  o.log({ event: result.outcome, task, ...(result.quota === undefined ? {} : { cooldownUntil: new Date(result.quota.cooldownUntil).toISOString() }) });
+  o.log({ event: result.outcome, task, ...cooldown(result.quota) });
   return result;
 }
 
 /** Runs until the signal stops it, or for one step with `once`. Returns the last outcome. */
 export async function runFamily(o: WorkerOptions): Promise<Outcome> {
   let last: Outcome = "idle";
+  const skipped = new Set<string>();
+  const pollMs = o.project === null ? REVIEW_POLL_MS : POLL_MS;
   while (!o.signal.aborted) {
     try {
-      const { outcome, quota } = await step(o);
+      const { outcome, quota } = await step(o, skipped);
       last = outcome;
       if (o.once || outcome === "misconfigured") return last; // every other task would fail the same way
-      await waitUntil(o, quota?.cooldownUntil ?? o.now() + POLL_MS);
+      await waitUntil(o, quota?.cooldownUntil ?? o.now() + pollMs);
     } catch (error) {
       if (o.once || error instanceof FatalError) throw error;
       // The message may quote a URL or header, so only its kind is logged.
       o.log({ event: "error", kind: error instanceof ToolRefusal ? "refused" : error instanceof ProtocolError ? "protocol" : "connection" });
-      await waitUntil(o, o.now() + POLL_MS);
+      await waitUntil(o, o.now() + pollMs);
     }
   }
   return last;
