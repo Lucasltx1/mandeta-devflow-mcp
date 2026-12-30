@@ -1,6 +1,6 @@
 /** commit_files with edits: only the requested text changes, or nothing is written (automacao-mcp-trocas-pontuais). */
 import { describe, expect, it } from "vitest";
-import { GitHubClient, MAX_COMMIT_FILE_BYTES } from "../src/github/client";
+import { GitHubClient, MAX_COMMIT_FILE_BYTES, MAX_COMMIT_RETRIES } from "../src/github/client";
 import { applyTextEdits, MAX_EDITS_PER_FILE } from "../src/github/text-edits";
 import type { FileChange } from "../src/github/types";
 
@@ -12,8 +12,9 @@ const base64 = (bytes: Uint8Array) => btoa(Array.from(bytes, (b) => String.fromC
 interface Entry { bytes: Uint8Array; mode?: string; type?: string; size?: number }
 interface TreeWrite { base_tree: string; tree: { path: string; mode: string; content?: string; sha?: null }[] }
 
-/** A repository at HEAD, directories included, that records what is written. */
-function repo(files: Record<string, string | Entry>) {
+/** A repository at HEAD, directories included, that records every call. The first `unstable` reads answer 503 once each. */
+function repo(files: Record<string, string | Entry>, unstable = 0) {
+  let toFail = unstable, justFailed: string | null = null;
   const entries = Object.entries(files).map(([path, file], i) => ({
     path, sha: `b${i}`, mode: "100644", type: "blob", ...(typeof file === "string" ? { bytes: encoder.encode(file) } : file),
   }));
@@ -32,6 +33,12 @@ function repo(files: Record<string, string | Entry>) {
       const request = new Request(input as RequestInfo, init);
       const path = decodeURIComponent(new URL(request.url).pathname).replace("/repos/owner/repo", "");
       (request.method === "GET" ? reads : writes).push(`${request.method} ${path}`);
+      if (request.method === "GET" && toFail > 0 && path !== justFailed) {
+        toFail -= 1;
+        justFailed = path;
+        return Response.json({ message: "unavailable" }, { status: 503 });
+      }
+      justFailed = null;
       if (path === "") return Response.json({ default_branch: "main" });
       if (path.startsWith("/git/ref/heads/")) return Response.json({ object: { sha: HEAD } });
       if (path === `/git/commits/${HEAD}`) return Response.json({ tree: { sha: "root" } });
@@ -158,6 +165,41 @@ describe("commitFiles with edits", () => {
     await expect(refused.commit(...paths.map((path) => edit(path, "old", "new")))).rejects.toThrow(/need 35 GitHub reads and a commit may use 33/);
     expect(refused.writes).toEqual([]);
     expect(refused.reads.filter((read) => read.includes("/git/"))).toEqual([]);
+  });
+
+  describe("while GitHub is unstable", () => {
+    // The largest accepted batch: 33 reads of edited files, 40 planned calls with the diff.
+    const paths = [...Array.from({ length: 5 }, (_, i) => `a/b/c/d/f${i}.md`), "src/x.ts"];
+    const run = async (unstable: number) => {
+      const target = repo(Object.fromEntries(paths.map((path) => [path, "old"])), unstable);
+      const outcome = await target.commit(...paths.map((path) => edit(path, "old", "new"))).then(
+        async ({ commitSha }) => { await target.client.commitDiff(commitSha); return "committed"; },
+        (error: Error) => error.message,
+      );
+      return { ...target, outcome, calls: target.reads.length + target.writes.length };
+    };
+
+    it("repeats up to 10 reads and still commits, at exactly the platform's 50 requests", async () => {
+      const { outcome, calls, trees } = await run(10);
+      expect(outcome).toBe("committed");
+      expect(trees[0]!.tree.every((entry) => entry.content === "new")).toBe(true);
+      expect(calls).toBe(50);
+    });
+
+    it.each([11, 40])("fails with GitHub's error and writes nothing when %i reads need repeating", async (unstable) => {
+      const { outcome, calls, writes } = await run(unstable);
+      expect(outcome).toMatch(/HTTP 503/);
+      expect(writes).toEqual([]);
+      expect(calls).toBeLessThanOrEqual(50);
+    });
+
+    it("counts the retries of the diff in the same limit", async () => {
+      const { client, commit, reads } = repo({ "a.md": "old" }, 40);
+      const { commitSha } = await commit(edit("a.md", "old", "new")); // 5 reads, each repeated once
+      expect(reads).toHaveLength(10);
+      for (let i = 0; i < 8; i++) await client.commitDiff(commitSha);
+      expect(reads).toHaveLength(5 + 8 + MAX_COMMIT_RETRIES);
+    });
   });
 
   it("counts only edited files, so a commit with many whole files still works", async () => {

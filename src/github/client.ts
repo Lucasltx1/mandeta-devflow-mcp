@@ -50,6 +50,8 @@ export const MAX_COMMIT_FILES = 100;
  * new commit, branch update and diff.
  */
 export const MAX_EDIT_READ_REQUESTS = 33;
+/** GET retries one commit may spend, its diff included: with the 40 planned calls, never past the 50 allowed. */
+export const MAX_COMMIT_RETRIES = 10;
 export const MAX_COMMIT_FILE_BYTES = 1024 * 1024;
 export const MAX_COMMIT_TOTAL_BYTES = 5 * 1024 * 1024;
 const MAX_PATH_LENGTH = 1_024;
@@ -242,6 +244,8 @@ export class GitHubClient {
   private readonly configuredDefaultBranch: string;
   private readonly fetcher: typeof fetch;
   private repoDefaultBranch: string | null = null;
+  /** GET retries left for this client. Unlimited until commitFiles sets it; a client serves one invocation. */
+  private retriesLeft = Number.POSITIVE_INFINITY;
 
   constructor(env: GitHubEnv, options: GitHubClientOptions = {}) {
     this.token = requireSecret(env, "GITHUB_TOKEN");
@@ -284,7 +288,8 @@ export class GitHubClient {
         if (response.status === 204) return undefined as T;
         return (options.text === true ? await response.text() : await response.json()) as T;
       }
-      if (RETRYABLE_STATUSES.has(response.status) && attempt < maxAttempts) {
+      if (RETRYABLE_STATUSES.has(response.status) && attempt < maxAttempts && this.retriesLeft > 0) {
+        this.retriesLeft -= 1;
         log.warn("github.retry", { method, endpoint, status: response.status });
         continue;
       }
@@ -719,6 +724,7 @@ export class GitHubClient {
   }
 
   async commitFiles(input: CommitFilesInput): Promise<CommitResult> {
+    this.retriesLeft = MAX_COMMIT_RETRIES;
     const branch = await this.assertWritableBranch(input.branch);
     const message = validateText(input.message, "message", 10_000);
     if (!Array.isArray(input.files) || input.files.length === 0 || input.files.length > MAX_COMMIT_FILES) {
