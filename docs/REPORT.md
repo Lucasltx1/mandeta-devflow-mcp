@@ -559,7 +559,7 @@ Escopo: tarefas 1 a 7 do projeto devflow-cloud `automacao-mcp`, conferidas contr
 | 6 Regras globais | #257, #270 | codex e claude | claude e codex |
 | 7 Guia do fluxo | #276 | claude, a partir do rascunho do antigravity (#275) | codex (2 rodadas) |
 
-Os PRs das tarefas 1 a 6 foram mergeados pelo workflow e publicados. O #276 esta aprovado no commit `3bcb0c3`, em draft: **o guia ainda nao esta na main** e depende do operador.
+Na tarefa 6, o #257 entregou os modelos de regras e o #270, posterior a aprovacao dela, fechou lacunas do texto. Os PRs das tarefas 1 a 6 foram mergeados pelo workflow e publicados. O #276 esta aprovado no commit `3bcb0c3`, em draft: **o guia ainda nao esta na main** e depende do operador.
 
 ### Verificacao executada
 Execucao local em 2026-12-30, sobre `6445014`, com as suites em paralelo:
@@ -587,7 +587,7 @@ Consulta so de leitura em 2026-12-30:
 |---|---|---|
 | RF1 Zero operador | **Parcial** | Aprovacao, merge e deploy sao automaticos com o PR fora do draft. Tirar do draft continua com o operador, por regra dele. Projeto nao tem estado de encerramento. O merge e do workflow do GitHub, nao do Worker. |
 | RF2 Cota e espera | Atendido no codigo | `tests/quota-router.test.ts` e `tests/agent-wakeup.test.ts`. Tarefa com PR espera a familia dona. A retomada pelo cron nao foi observada em producao. |
-| RF3 Executor local | Atendido no codigo | 51 testes e `--check` real. **Nenhuma tarefa foi entregue de ponta a ponta por um CLI real.** Hermes exige adaptador proprio. |
+| RF3 Executor local | **Parcial** | Claude, Codex e Copilot: 51 testes e `--check` real, mas **nenhuma tarefa foi entregue de ponta a ponta por um CLI real.** Hermes: o executor aceita um adaptador em `DEVFLOW_HERMES_EXECUTOR`, que nao existe no projeto nem foi testado. |
 | RF4 Merge, deploy e correcao | Atendido no codigo | `tests/deploy-failures.test.ts` e merges reais dos PRs acima. Nenhum deploy falhou desde a entrega, entao a tarefa de correcao nunca foi criada em producao. |
 | RF5 Regra global | **Parcial** | Modelos e regras aplicadas para Claude Code, Codex e Antigravity. Faltam Copilot e Hermes. |
 | RNF1 Plano gratuito | Verificado em parte | Sem servico novo; a retomada usa um cron que ja existia. Consumo da conta nao medido. |
@@ -605,10 +605,10 @@ Consulta so de leitura em 2026-12-30:
 1. Mergear o #276 e decidir o que fazer com o #275, substituido por ele.
 2. Executar uma tarefa real pelo executor local, com autorizacao do operador.
 3. Limite de rodadas de revisao no servidor, se a regra dos agentes nao bastar.
-4. Regras globais para Copilot e Hermes.
+4. Regras globais para Copilot e Hermes, e adaptador do Hermes para o executor local.
 5. A coluna `tasks.retry_count`, criada na tarefa 1, nao e usada por nenhum codigo.
 6. Atualizar `hono` para 4.13.26 ou superior.
 7. Rodar o pytest do `mcp-auto-sync` no CI, com PostgreSQL.
 8. O computador com o executor precisa ficar ligado; sem ele, as tarefas esperam na fila.
 
-Conclusao: todas as suites executadas passam e o que foi entregue nas tarefas 1 a 6 esta em producao. O fluxo nao e totalmente autonomo: RF1, RF5 e RNF2 ficam Parciais, e a execucao completa por um CLI real, a retomada pelo cron e a correcao de deploy ainda nao foram vistas em producao.
+Conclusao: todas as suites executadas passam e o que foi entregue nas tarefas 1 a 6 esta em producao. O fluxo nao e totalmente autonomo: RF1, RF3, RF5 e RNF2 ficam Parciais, RNF1 foi verificado em parte, e a execucao completa por um CLI real, a retomada pelo cron e a correcao de deploy ainda nao foram vistas em producao.
