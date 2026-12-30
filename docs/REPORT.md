@@ -603,7 +603,7 @@ Consulta so de leitura em 2026-12-30:
 
 ### Continua aberto
 1. Executar pelo executor local uma tarefa real com Codex e outra com Copilot.
-2. O teste "hides a large run at once", de `tests/v3-artifacts.test.ts`, passou uma vez do limite de 5 s no CI e atrasou o merge do #282; repetido, passou. Se voltar a ocorrer, rever o tempo limite dele.
+2. O teste "hides a large run at once", de `tests/v3-artifacts.test.ts`, estourou uma vez o limite de 5 s no CI e atrasou o merge do #282; na repeticao, deu certo. Se voltar a ocorrer, rever o tempo limite dele.
 3. Regras globais para Copilot e Hermes, e adaptador do Hermes para o executor local.
 4. A coluna `tasks.retry_count`, criada na tarefa 1, nao e usada por nenhum codigo.
 5. Atualizar `hono` para 4.13.26 ou superior.
