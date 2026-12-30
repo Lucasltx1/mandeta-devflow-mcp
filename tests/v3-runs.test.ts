@@ -334,6 +334,14 @@ describe("the model of the run", () => {
     };
   };
   const budgetRow = () => env.DB.prepare("SELECT reserved_cost_usd_micros AS reserved, spent_cost_usd_micros AS spent FROM v3_budget_runs").first();
+  /** The counters of the run are taken back; what the project spent is in its budget. */
+  const expectNothingCharged = async (modelId: string) => {
+    expect(await row()).toMatchObject({ model_id: modelId, generations: 0, spent_tokens: 0, spent_cost_usd_micros: 0 });
+    const reservation = runReservation(modelId);
+    expect(await env.DB.prepare("SELECT * FROM v3_budget_runs").first()).toMatchObject({
+      outcome: null, reserved_tokens: reservation.tokens, reserved_cost_usd_micros: reservation.costUsdMicros, spent_tokens: 0, spent_cost_usd_micros: 0,
+    });
+  };
 
   it("sets what is reserved, what a lost attempt costs and what the answer costs", async () => {
     await useModel(GEMMA);
@@ -358,7 +366,23 @@ describe("the model of the run", () => {
     await startRun(e, input(), { context: gemmaContext(), startedBy: "claude" });
     await env.DB.prepare("UPDATE v3_agent_profiles SET enabled = 0 WHERE project_slug = ?1").bind(project).run();
     await resumeRun(e, key(), "admitted");
-    expect(await row()).toMatchObject({ generations: 0, spent_tokens: 0, spent_cost_usd_micros: 0 });
+    await expectNothingCharged(GEMMA);
+  });
+
+  it.each([[MODEL, GEMMA], [GEMMA, MODEL]])("calls nothing and charges nothing when the agent, still enabled, moves from %s to %s", async (from, to) => {
+    await useModel(from);
+    const ai = vi.fn(answer);
+    const e = envWith(ai);
+    await startRun(e, input(), { context: gemmaContext(), startedBy: "claude" });
+    await useModel(to);
+    await resumeRun(e, key(), "admitted");
+    expect(ai).not.toHaveBeenCalled();
+    await expectNothingCharged(from);
+
+    // The run goes on once the agent has its model back.
+    await useModel(from);
+    expect(await drive(e)).toBe("succeeded");
+    expect(ai.mock.calls.map(([model]) => model)).toEqual([RUN_MODELS[from]?.upstreamModel]);
   });
 
   it("turns off the reasoning of Gemma, and leaves the request of Granite as it was", async () => {
@@ -813,19 +837,12 @@ describe("the V3_ROUTING_CONFIG of production", () => {
   // The tests load the variables of wrangler.jsonc.
   const deployed = () => ({ ...base, V3_ROUTING_CONFIG: (env as unknown as { V3_ROUTING_CONFIG: unknown }).V3_ROUTING_CONFIG }) as AppEnv;
 
-  it("covers in the operation project five runs of the writer at their worst case, and no other model", () => {
-    const routing = resolveRoutingContext(deployed(), undefined, OPERATION, [RUN_CAPABILITY]);
-    expect(routing.policy).toMatchObject({ maxTokensPerRun: RUN_RESERVATION.tokens, maxCostUsdMicrosPerRun: RUN_RESERVATION.costUsdMicros });
-    expect(routing.remainingBudget).toEqual({ tokens: RUN_RESERVATION.tokens * 5, costUsdMicros: RUN_RESERVATION.costUsdMicros * 5 });
-    expect(routing.estimates).toEqual([expect.objectContaining({ agentId: "writer", ...GENERATION_LIMIT })]);
-  });
-
-  it("covers in the quality project two runs of the writer and five of writer-gemma at their worst case", () => {
-    const routing = resolveRoutingContext(deployed(), undefined, PROJECT, [RUN_CAPABILITY]);
+  it.each([[OPERATION, 5], [PROJECT, 2]])("covers in %s %i runs of writer and five of writer-gemma at their worst case", (slug, runs) => {
+    const routing = resolveRoutingContext(deployed(), undefined, slug, [RUN_CAPABILITY]);
     const gemma = runReservation(GEMMA);
     expect(routing.policy).toMatchObject({ maxTokensPerRun: gemma.tokens, maxCostUsdMicrosPerRun: gemma.costUsdMicros });
     expect(routing.remainingBudget).toEqual({
-      tokens: RUN_RESERVATION.tokens * 2 + gemma.tokens * 5, costUsdMicros: RUN_RESERVATION.costUsdMicros * 2 + gemma.costUsdMicros * 5,
+      tokens: RUN_RESERVATION.tokens * runs + gemma.tokens * 5, costUsdMicros: RUN_RESERVATION.costUsdMicros * runs + gemma.costUsdMicros * 5,
     });
     expect(routing.estimates).toEqual([
       expect.objectContaining({ agentId: "writer", ...GENERATION_LIMIT }),
