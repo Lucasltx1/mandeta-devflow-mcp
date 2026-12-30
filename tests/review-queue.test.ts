@@ -79,6 +79,15 @@ describe("reviewQueue", () => {
     expect(await slugs("codex")).toEqual([]);
   });
 
+  it("reads past deliveries the family may not review", async () => {
+    // Same time on purpose: the page boundary must hold on ties too.
+    for (let i = 0; i < 4; i++) await inReview({ implementer: "codex", updatedAt: i < 2 ? 500 : 1_000 });
+    const [first, second] = [await inReview(), await inReview()];
+    for (const pageSize of [1, 2, 3]) {
+      expect((await reviewQueue(h.env, "codex", undefined, pageSize)).reviews.map((r) => r.projectSlug)).toEqual([first, second]);
+    }
+  });
+
   it("caps the answer and refuses an unknown project", async () => {
     for (let i = 0; i <= MAX_QUEUED_REVIEWS; i++) await inReview();
     expect(await slugs("codex")).toHaveLength(MAX_QUEUED_REVIEWS);

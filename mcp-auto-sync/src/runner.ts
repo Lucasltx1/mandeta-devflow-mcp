@@ -166,7 +166,7 @@ async function main(): Promise<void> {
         }
       };
       const taskLaunch = (task: number) => prepare(() => buildLaunch(family, project ?? "", task, process.env, cwd));
-      taskLaunch(1); // fail before claiming anything when the CLI is missing
+      taskLaunch(1); // fail before claiming anything when the CLI is missing; reviews use the same one
       if (options.check) {
         await checkReady(mcp, project, family);
         return log(family, { event: "ready" });

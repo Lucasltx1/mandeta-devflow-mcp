@@ -1,6 +1,6 @@
 /** One agent family's loop: poll, claim, run the CLI, then deliver, report exhausted quota or block the task. */
 import { z } from "zod";
-import { missingApproval, type CliResult, type ReviewRequest } from "./clis.ts";
+import { missingApproval, verdictProblem, type CliResult, type ReviewRequest } from "./clis.ts";
 import { detectQuota, type QuotaFailure } from "./quota.ts";
 
 /** The server answered and refused the call; `code` is its error category. Other errors from McpPort are worth retrying. */
@@ -263,7 +263,7 @@ async function runReview(o: WorkerOptions, review: NonNullable<WorkerOptions["re
       o.log({ event: "missing_approval", tool });
       return { outcome: "misconfigured" };
     }
-    o.log({ event: "run_failed", project: item.projectSlug, task: item.task, run, code: result.code, timedOut: result.timedOut });
+    o.log({ event: "run_failed", project: item.projectSlug, task: item.task, run, code: result.code, timedOut: result.timedOut, verdict: verdictProblem(o.family, result) });
   }
   return { outcome: "review_failed" };
 }

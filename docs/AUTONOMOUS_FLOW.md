@@ -135,7 +135,7 @@ O executor envia ao CLI os critérios, o relatório e o diff completo. O agente 
 - diff acima de 300 KB;
 - tarefa de site, que exige conferência em navegador;
 - tarefa sem PR ou com PR em outro repositório;
-- entrega em que o CLI terminou duas vezes sem veredito (`review_failed` no registro). Ela só é tentada de novo depois de uma nova entrega ou se o executor for reiniciado.
+- entrega em que o CLI terminou duas vezes sem veredito (`review_failed` no registro). Nas execuções do Codex, o campo `verdict` de `run_failed` diz se o agente nem tentou registrar (`not_called`) ou o código da recusa do servidor. A entrega só é tentada de novo depois de uma nova entrega ou se o executor for reiniciado.
 
 Só Claude e Codex revisam, e só com o CLI padrão, sem adaptador. Não há reserva de revisão: dois executores da mesma família podem gastar cota com a mesma entrega, e só o primeiro veredito vale.
 

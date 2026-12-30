@@ -421,6 +421,7 @@ test("a review without a verdict is tried twice, then left alone until the next 
   const opts = options(mcp, noTask, { ...wait, review });
   await runFamily(opts);
   assert.equal(runs, 4); // two for each delivery
+  assert.ok(opts.logs.some(entry => entry.event === "run_failed" && entry.verdict === "not_called"));
   assert.equal(opts.logs.filter(entry => entry.event === "review_failed").length, 2);
   assert.equal(named("complete_task").length, 0);
   assert.equal(await runFamily(options(mcp, noTask, { review })), "review_failed");

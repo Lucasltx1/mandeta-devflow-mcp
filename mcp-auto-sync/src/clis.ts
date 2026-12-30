@@ -152,6 +152,27 @@ export function missingApproval(family: string, result: CliResult): string | nul
   return null;
 }
 
+/**
+ * Why a review ended without a verdict: "not_called", or the code of the server's refusal. Null when the CLI does not show
+ * its calls. Only known codes come out: the rest of the output is never logged.
+ */
+export function verdictProblem(family: string, result: CliResult): string | null {
+  if (family !== "codex") return null;
+  let problem = "not_called";
+  for (const line of result.stdout.split("\n")) {
+    if (!line.includes('"review_task"')) continue;
+    try {
+      const { type, item } = JSON.parse(line) as { type?: string; item?: { type?: string; tool?: string; error?: { message?: string } | null; result?: { content?: { text?: string }[] } | null } };
+      if (type !== "item.completed" || item?.type !== "mcp_tool_call" || item.tool !== "review_task") continue;
+      const text = item.error?.message ?? item.result?.content?.[0]?.text ?? "";
+      problem = /^(invalid_input|not_found|conflict|forbidden|internal_error):/.exec(text)?.[1] ?? "unknown";
+    } catch {
+      continue;
+    }
+  }
+  return problem;
+}
+
 function modelArgs(flag: string, family: string, env: Env): string[] {
   const model = env[`${envPrefix(family)}_MODEL`];
   if (!model) return [];

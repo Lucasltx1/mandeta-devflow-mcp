@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { buildLaunch, buildPrompt, buildReviewLaunch, buildReviewPrompt, canReview, missingApproval, resolveCommand, runCli, supportsFamily } from "./clis.ts";
+import { buildLaunch, buildPrompt, buildReviewLaunch, buildReviewPrompt, canReview, missingApproval, verdictProblem, resolveCommand, runCli, supportsFamily } from "./clis.ts";
 
 /** Answers `codex mcp list` like the real one: a server is off once its override is on the command line. */
 const servers = (...names: string[]) => (_command: unknown, args: readonly string[]) =>
@@ -95,6 +95,16 @@ test("finds the tool Codex could not use without an approval", () => {
   assert.equal(missingApproval("codex", out(event("MCP tool call cancelled: interactive approval is unavailable in exec mode"))), "create_branch");
   assert.equal(missingApproval("codex", out(event("forbidden"))), null);
   assert.equal(missingApproval("claude", out("")), null);
+});
+
+test("tells why a review ended without a verdict, and never the text", () => {
+  const event = (item: object, type = "item.completed") => JSON.stringify({ type, item: { type: "mcp_tool_call", tool: "review_task", ...item } });
+  const out = (...lines: string[]) => ({ code: 0, stdout: lines.join("\n"), stderr: "", timedOut: false });
+  const answer = (text: string) => event({ arguments: { feedback: "forbidden: quoted" }, result: { content: [{ type: "text", text }] }, error: null });
+  assert.equal(verdictProblem("codex", out(answer("conflict: task 1 is PENDING, not REVIEW"))), "conflict");
+  assert.equal(verdictProblem("codex", out(event({ error: { message: "secret detail" } }))), "unknown");
+  assert.equal(verdictProblem("codex", out(event({}, "item.started"), JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "about", tool: "review_task" } }), 'broken "review_task"')), "not_called");
+  assert.equal(verdictProblem("claude", out("{}")), null);
 });
 
 test("the prompt names the task and keeps the pull request in draft", () => {
