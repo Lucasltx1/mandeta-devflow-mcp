@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from operator import add
@@ -404,12 +405,13 @@ def test_render_build_filter_ignores_nothing_the_image_uses() -> None:
     assert BUILD_FILTER in (root.parent / "render.yaml").read_text(encoding="utf-8")
     copied = []
     for line in (root / "Dockerfile").read_text(encoding="utf-8").splitlines():
-        words = line.split()
-        if not words or words[0].upper() not in {"COPY", "ADD"}:
+        if not re.search(r"^\s*(COPY|ADD)\b|--mount", line, re.IGNORECASE):
             continue
-        assert len(words) == 3 and words[2] != "\\", f"one source per line: {line}"
-        assert (root / words[1]).is_file(), f"copy files by name: {line}"
-        copied.append((root / words[1]).resolve().relative_to(root.resolve()).as_posix())
+        copy = re.fullmatch(r"COPY ([\w./-]+) [\w./-]+", line)
+        assert copy, f"write it as COPY <file> <destination>: {line}"
+        source = root / copy[1]
+        assert source.is_file(), f"copy files by name: {line}"
+        copied.append(source.resolve().relative_to(root.resolve()).as_posix())
     assert copied
     for path in copied:
         assert path not in {"README.md", "pyproject.toml"} and not path.startswith("tests/"), path
