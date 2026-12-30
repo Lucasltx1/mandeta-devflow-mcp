@@ -11,8 +11,8 @@ import { ServiceError } from "./errors";
 import { createModelGateway, TruncatedReplyError, workersAiAdapter } from "./model-gateway";
 import { recordSpend, reserveBudget } from "./run-budget";
 import {
-  closeIdleRun, findRun, finishRun, GENERATION_LIMIT, isRunning, keyOf, loadRun, log, MAX_GENERATIONS, MAX_OUTPUT_TOKENS, MAX_WRITES,
-  OUTPUT_ARTIFACT_ID, policyOf, RUN_AUTONOMY, RUN_CAPABILITY, RUN_MODELS, RUN_PROVIDER_ID, RUN_RESERVATION, stopReason, toStatus,
+  closeIdleRun, findRun, finishRun, generationLimit, isRunning, keyOf, loadRun, log, MAX_GENERATIONS, MAX_OUTPUT_TOKENS, MAX_WRITES,
+  OUTPUT_ARTIFACT_ID, policyOf, RUN_AUTONOMY, RUN_CAPABILITY, RUN_MODELS, RUN_PROVIDER_ID, runReservation, stopReason, toStatus,
   type RunKey, type RunRow, type RunsEnv, type RunStatus,
 } from "./runs";
 
@@ -67,6 +67,7 @@ async function endStep(env: RunsEnv, run: RunRow, now: number): Promise<RunRow> 
 
 async function generate(env: RunsEnv, before: RunRow, clock: Clock): Promise<RunRow> {
   const now = clock();
+  const limit = generationLimit(before.model_id);
   // The worst case is charged together with the attempt: if this call dies, the charge stays.
   const run = await env.DB.prepare(`
     UPDATE v3_runs SET step_token = ?3, step_expires_at = ?4, updated_at = ?5, generations = generations + 1,
@@ -74,7 +75,7 @@ async function generate(env: RunsEnv, before: RunRow, clock: Clock): Promise<Run
     WHERE project_id = ?1 AND run_id = ?2 AND checkpoint = 'admitted' AND cancel_requested = 0
       AND generations < ?8 AND (step_expires_at IS NULL OR step_expires_at <= ?5)
     RETURNING *
-  `).bind(before.project_id, before.run_id, crypto.randomUUID(), now + STEP_LEASE_MS, now, GENERATION_LIMIT.tokens, GENERATION_LIMIT.costUsdMicros, MAX_GENERATIONS)
+  `).bind(before.project_id, before.run_id, crypto.randomUUID(), now + STEP_LEASE_MS, now, limit.tokens, limit.costUsdMicros, MAX_GENERATIONS)
     .first<RunRow>();
   if (run === null) return loadRun(env.DB, keyOf(before));
 
@@ -119,8 +120,8 @@ async function routeOf(env: RunsEnv, run: RunRow): Promise<AgentRoute | null> {
       permissions: { projectId: run.project_id, capabilities: [RUN_CAPABILITY] },
       policy: policyOf(run),
       // What this run reserved: the project's balance already excludes it.
-      remainingBudget: RUN_RESERVATION,
-      estimates: [{ agentId: run.agent_id, ...GENERATION_LIMIT, latencyMs: 0 }],
+      remainingBudget: runReservation(run.model_id),
+      estimates: [{ agentId: run.agent_id, ...generationLimit(run.model_id), latencyMs: 0 }],
     },
   );
   if (route === null) return null;
@@ -134,18 +135,20 @@ async function routeOf(env: RunsEnv, run: RunRow): Promise<AgentRoute | null> {
 /** Copies the run's charge to the budget before the model is called (run-budget.ts, recordSpend). */
 async function chargeBudget(db: D1Database, run: RunRow, now: number): Promise<void> {
   const key = keyOf(run);
+  const reservation = runReservation(run.model_id);
   // Repeating the reservation returns it, with what is recorded, or fails if it was closed.
-  const { spent } = await reserveBudget(db, key, RUN_RESERVATION, RUN_RESERVATION, now);
+  const { spent } = await reserveBudget(db, key, reservation, reservation, now);
   await recordSpend(db, key, spent, { tokens: run.spent_tokens, costUsdMicros: run.spent_cost_usd_micros }, now);
 }
 
 /** Nothing was called, so the attempt and its charge are taken back. */
 async function undoGeneration(db: D1Database, run: RunRow, now: number): Promise<RunRow> {
+  const limit = generationLimit(run.model_id);
   const undone = await db.prepare(`
     UPDATE v3_runs SET step_token = NULL, step_expires_at = NULL, updated_at = ?4, generations = generations - 1,
       spent_tokens = spent_tokens - ?5, spent_cost_usd_micros = spent_cost_usd_micros - ?6
     WHERE project_id = ?1 AND run_id = ?2 AND step_token = ?3 RETURNING *
-  `).bind(run.project_id, run.run_id, run.step_token, now, GENERATION_LIMIT.tokens, GENERATION_LIMIT.costUsdMicros).first<RunRow>();
+  `).bind(run.project_id, run.run_id, run.step_token, now, limit.tokens, limit.costUsdMicros).first<RunRow>();
   return undone ?? loadRun(db, keyOf(run));
 }
 
@@ -173,6 +176,7 @@ async function callModel(env: RunsEnv, run: RunRow): Promise<GeneratedText> {
  * a text the run fails at once: the same prompt would most likely be cut again, and charged again.
  */
 async function storeReply(db: D1Database, run: RunRow, { text, usage }: GeneratedText, now: number): Promise<RunRow> {
+  const limit = generationLimit(run.model_id);
   const stored = await db.prepare(`
     UPDATE v3_runs SET step_token = NULL, step_expires_at = NULL, updated_at = ?4,
       spent_tokens = spent_tokens - ?5 + ?6, spent_cost_usd_micros = spent_cost_usd_micros - ?7 + ?8,
@@ -182,8 +186,8 @@ async function storeReply(db: D1Database, run: RunRow, { text, usage }: Generate
       failure_code = CASE WHEN cancel_requested = 0 AND ?9 IS NULL THEN 'output_truncated' END
     WHERE project_id = ?1 AND run_id = ?2 AND step_token = ?3 AND step_expires_at > ?4 RETURNING *
   `).bind(
-    run.project_id, run.run_id, run.step_token, now, GENERATION_LIMIT.tokens, usage.inputTokens + usage.outputTokens,
-    GENERATION_LIMIT.costUsdMicros, usage.costUsdMicros, text,
+    run.project_id, run.run_id, run.step_token, now, limit.tokens, usage.inputTokens + usage.outputTokens,
+    limit.costUsdMicros, usage.costUsdMicros, text,
   ).first<RunRow>();
   if (stored !== null) return stored;
   log.warn("v3.run.late_result", { ...keyOf(run), step: "generation" });

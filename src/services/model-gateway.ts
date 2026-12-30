@@ -48,12 +48,15 @@ export interface AdapterModel {
   readonly price: ModelPrice;
   /** Chat-template tokens charged per message when the provider reports no usage (default 16). */
   readonly messageOverheadTokens?: number;
+  /** Asks Workers AI for an answer without reasoning, which would count as output. Other adapters ignore it. */
+  readonly disableThinking?: boolean;
 }
 
 export interface AdapterCall {
   readonly upstreamModel: string;
   readonly messages: ModelRequest["messages"];
   readonly maxOutputTokens: number;
+  readonly disableThinking: boolean;
 }
 
 /** Token counts as the provider reported them; null when it reported none. */
@@ -95,6 +98,7 @@ const AdapterModelSchema = z.strictObject({
   upstreamModel: z.string().min(1).max(256),
   price: PriceSchema,
   messageOverheadTokens: z.int().min(0).max(MAX_MESSAGE_OVERHEAD_TOKENS).optional(),
+  disableThinking: z.boolean().optional(),
 });
 
 export function createModelGateway(deps: ModelGatewayDeps): ModelGateway {
@@ -127,7 +131,10 @@ export function createModelGateway(deps: ModelGatewayDeps): ModelGateway {
       const scope = { requestId: request.requestId, providerId: request.providerId, modelId: request.modelId };
       try {
         const reply = await adapter.generate(
-          { upstreamModel: model.upstreamModel, messages: request.messages, maxOutputTokens: request.maxOutputTokens },
+          {
+            upstreamModel: model.upstreamModel, messages: request.messages, maxOutputTokens: request.maxOutputTokens,
+            disableThinking: model.disableThinking ?? false,
+          },
           AbortSignal.timeout(timeoutMs),
         );
         const response = toResponse(request, model, reply);
@@ -145,16 +152,21 @@ export function createModelGateway(deps: ModelGatewayDeps): ModelGateway {
   };
 }
 
+/** In millionths of a US dollar, rounded up. */
+export function costOf(price: ModelPrice, inputTokens: number, outputTokens: number): number {
+  return Math.ceil(
+    (inputTokens * price.inputUsdMicrosPerMillionTokens + outputTokens * price.outputUsdMicrosPerMillionTokens) /
+      MICROS_PER_MILLION_TOKENS,
+  );
+}
+
 function toResponse(request: ModelRequest, model: AdapterModel, reply: AdapterReply): ModelResponse {
   const { price } = model;
   const provider = request.providerId;
   const overhead = model.messageOverheadTokens ?? DEFAULT_MESSAGE_OVERHEAD_TOKENS;
   const inputTokens = reportedTokens(reply.inputTokens, provider) ?? promptEstimate(request, overhead);
   const outputTokens = reportedTokens(reply.outputTokens, provider) ?? request.maxOutputTokens;
-  const costUsdMicros = Math.ceil(
-    (inputTokens * price.inputUsdMicrosPerMillionTokens + outputTokens * price.outputUsdMicrosPerMillionTokens) /
-      MICROS_PER_MILLION_TOKENS,
-  );
+  const costUsdMicros = costOf(price, inputTokens, outputTokens);
   const response = ModelGatewaySchemas.generate.response.safeParse({
     version: request.version,
     projectId: request.projectId,
@@ -217,6 +229,7 @@ export function workersAiAdapter(providerId: string, ai: Ai, models: Readonly<Re
           (ai.run as (model: string, input: unknown) => Promise<unknown>)(call.upstreamModel, {
             messages: call.messages,
             max_tokens: call.maxOutputTokens,
+            ...(call.disableThinking ? { chat_template_kwargs: { enable_thinking: false } } : {}),
           }),
           signal,
           providerId,

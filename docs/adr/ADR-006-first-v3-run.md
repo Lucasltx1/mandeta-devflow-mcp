@@ -173,13 +173,15 @@ sequenceDiagram
 | Gravações por run | 3 |
 | Runs ativos por projeto | 1 |
 | Runs por dia (UTC), no total | 10 |
-| Modelo | `@cf/ibm-granite/granite-4.0-h-micro` |
+| Modelo | `@cf/ibm-granite/granite-4.0-h-micro` ou, desde 2026-12-30, `@cf/google/gemma-4-26b-a4b-it` |
 
 **Modelo.** É o mais barato entre os disponíveis consultados e não gasta saída com raciocínio. É pequeno: serve para provar o fluxo, não para medir qualidade. Trocar de modelo é mudar o registro e o preço no adapter. O `llama-3.1-8b-instruct-fp8-fast` foi descartado porque a página do modelo o mostra como indisponível, embora a tabela de preços ainda o liste. A tarefa 7 deve conferir o modelo de novo e confirmar o formato da resposta pelo binding.
 
-**Reserva por run.** Cada tentativa reserva no máximo 26.080 tokens: 24.000 bytes de prompt (até um token por byte), 32 de formatação e 2.048 de saída. Isso equivale a 638 milionésimos de dólar pelo preço de tabela e a cerca de 58 Neurons. Com duas tentativas, o run reserva **52.160 tokens e 1.276 milionésimos de dólar**; `maxTokensPerRun` e `maxCostUsdMicrosPerRun` precisam ser pelo menos isso.
+**Segundo modelo (2026-12-30).** Cinco runs do Granite com tarefas curtas cumpriram 5 dos 18 itens pedidos: ele omitiu itens e errou a lógica do código. O `gemma-4-26b-a4b-it` entra para repetir as mesmas tarefas, só no projeto `mandeta-devflow-v3-quality`; o Granite continua. Escolha entre os modelos que não exigem plano pago: é o mais barato em Neurons entre os maiores consultados (`gpt-oss-20b`, `gpt-oss-120b`, `mistral-small-3.1-24b`, `llama-4-scout` e `llama-3.3-70b`), e a Cloudflare o indica para substituir modelos retirados. Dois da tabela de preços custam menos e ficaram de fora: o `glm-4.7-flash`, que a Cloudflare indica para chamadas de ferramentas, e o `qwen3-30b-a3b-fp8`, cuja página não abriu na consulta. Ele pode raciocinar antes de responder, e isso conta como saída; por isso o Worker envia `chat_template_kwargs: { enable_thinking: false }`. A página do modelo aceita `chat_template_kwargs`, mas não diz qual é o padrão nem quais chaves valem; `enable_thinking` vem da documentação do Gemma. O primeiro run em produção deve confirmar que a resposta vem sem raciocínio.
 
-**Cota gratuita.** Dez runs no pior caso usam cerca de 1.160 Neurons, 12% dos 10.000 diários. A cota é da conta e também atende o SuperAI e os embeddings. Quando acaba, a geração falha; não há provedor pago de reserva. O custo é registrado pelo preço de tabela mesmo quando a cota gratuita cobre o uso.
+**Reserva por run.** Os valores deste parágrafo são do Granite; os do Gemma vêm em seguida. Cada tentativa reserva no máximo 26.080 tokens: 24.000 bytes de prompt (até um token por byte), 32 de formatação e 2.048 de saída. Isso equivale a 638 milionésimos de dólar pelo preço de tabela e a cerca de 58 Neurons. Com duas tentativas, o run reserva **52.160 tokens e 1.276 milionésimos de dólar**; `maxTokensPerRun` e `maxCostUsdMicrosPerRun` precisam ser pelo menos isso. No Gemma, os tokens são os mesmos, e o custo máximo é de 3.018 milionésimos de dólar por tentativa (cerca de 274 Neurons) e **6.036 por run**. O Worker calcula a reserva pelo modelo gravado no run (`runReservation`).
+
+**Cota gratuita.** Dez runs no pior caso usam cerca de 1.160 Neurons com o Granite, 12% dos 10.000 diários, ou 5.490 com o Gemma, 55%. A cota é da conta e também atende o SuperAI e os embeddings. Quando acaba, a geração falha; não há provedor pago de reserva. O custo é registrado pelo preço de tabela mesmo quando a cota gratuita cobre o uso.
 
 ## Falhas
 
@@ -214,7 +216,9 @@ Consultados em 2026-12-22.
 |---|---|---|
 | [Workers AI, preços](https://developers.cloudflare.com/workers-ai/platform/pricing/) | 10.000 Neurons por dia sem custo, renovados às 00:00 UTC; acima disso as operações falham | Teto de 10 runs por dia |
 | [Workers AI, preços](https://developers.cloudflare.com/workers-ai/platform/pricing/) | `granite-4.0-h-micro`: US$ 0,017 e US$ 0,112 por milhão de tokens; 1.542 e 10.158 Neurons | Cálculo da reserva |
+| [Workers AI, preços](https://developers.cloudflare.com/workers-ai/platform/pricing/) (2026-12-30) | `gemma-4-26b-a4b-it`: US$ 0,10 e US$ 0,30 por milhão de tokens; 9.091 e 27.273 Neurons | Cálculo da reserva |
 | [Workers AI, modelo](https://developers.cloudflare.com/workers-ai/models/granite-4.0-h-micro/) | Janela de 131.000 tokens | O prompt máximo cabe |
+| [Workers AI, modelo](https://developers.cloudflare.com/workers-ai/models/gemma-4-26b-a4b-it/) (2026-12-30) | Janela de 256.000 tokens | O prompt máximo cabe |
 | [Workers AI, limites](https://developers.cloudflare.com/workers-ai/platform/limits/) | 300 requisições por minuto em geração de texto | Folga ampla |
 | [Workers Free](https://developers.cloudflare.com/workers/platform/limits/) | 10 ms de CPU por requisição e por cron; 50 subrequests por invocação; 100.000 requisições por dia | Uma etapa por requisição; esperar o modelo não conta como CPU |
 | [Workers Free](https://developers.cloudflare.com/workers/platform/limits/) | `waitUntil` vai até 30 s após a resposta; o cron, até 15 min | 25 s no `start` e 90 s no cron |
