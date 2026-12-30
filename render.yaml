@@ -9,14 +9,10 @@ services:
     dockerContext: ./orchestrator
     healthCheckPath: /health
     autoDeployTrigger: checksPass
-    # A deploy can interrupt a V3 run. Paths start at the repository root; ignoredPaths wins over paths.
+    # A deploy can interrupt a V3 run. Paths start at the repository root.
     buildFilter:
       paths:
         - orchestrator/**
-      ignoredPaths:
-        - orchestrator/README.md
-        - orchestrator/pyproject.toml
-        - orchestrator/tests/**
     envVars:
       - key: PORT
         value: "8000"

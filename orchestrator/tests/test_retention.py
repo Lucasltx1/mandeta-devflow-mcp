@@ -1,6 +1,5 @@
 import asyncio
 import json
-import re
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from operator import add
@@ -385,33 +384,3 @@ def test_image_contains_every_service_module() -> None:
     for module in (root / "app").rglob("*.py"):
         path = module.relative_to(root).as_posix()
         assert f"COPY {path} ./{path}" in dockerfile
-
-
-# Exact text on purpose: a new pattern or COPY form must fail here until this test covers it.
-BUILD_FILTER = """
-    buildFilter:
-      paths:
-        - orchestrator/**
-      ignoredPaths:
-        - orchestrator/README.md
-        - orchestrator/pyproject.toml
-        - orchestrator/tests/**
-    envVars:
-"""
-
-
-def test_render_build_filter_ignores_nothing_the_image_uses() -> None:
-    root = Path(main.__file__).parent.parent
-    assert BUILD_FILTER in (root.parent / "render.yaml").read_text(encoding="utf-8")
-    copied = []
-    for line in (root / "Dockerfile").read_text(encoding="utf-8").splitlines():
-        if not re.search(r"^\s*(COPY|ADD)\b|--mount", line, re.IGNORECASE):
-            continue
-        copy = re.fullmatch(r"COPY ([\w./-]+) [\w./-]+", line)
-        assert copy, f"write it as COPY <file> <destination>: {line}"
-        source = root / copy[1]
-        assert source.is_file(), f"copy files by name: {line}"
-        copied.append(source.resolve().relative_to(root.resolve()).as_posix())
-    assert copied
-    for path in copied:
-        assert path not in {"README.md", "pyproject.toml"} and not path.startswith("tests/"), path
