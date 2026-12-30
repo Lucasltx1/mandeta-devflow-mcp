@@ -23,7 +23,7 @@ async function inReview(set: { implementer?: string; prUrl?: string | null; revi
   ).bind(slug, set.implementer ?? "claude", set.prUrl === undefined ? pr(1) : set.prUrl, set.reviewer ?? null, set.site === true ? 1 : 0, set.updatedAt ?? 1_000).run();
   return slug;
 }
-const slugs = async (family: string, project?: string) => (await reviewQueue(h.env, family, project)).reviews.map((r) => r.projectSlug);
+const slugs = async (family: string, project?: string) => (await reviewQueue(h.env, family, { projectSlug: project })).reviews.map((r) => r.projectSlug);
 
 beforeEach(async () => {
   await env.DB.prepare("UPDATE tasks SET status = 'COMPLETE' WHERE status = 'REVIEW'").run();
@@ -36,7 +36,7 @@ describe("reviewQueue", () => {
     const older = await inReview({ updatedAt: 1_000, prUrl: pr(7) });
     expect(await reviewQueue(h.env, "codex")).toEqual({ reviews: [
       { projectSlug: older, task: 1, prNumber: 7, updatedAt: 1_000 }, { projectSlug: newer, task: 1, prNumber: 8, updatedAt: 2_000 },
-    ] });
+    ], next: null });
     expect(await slugs("codex", newer)).toEqual([newer]);
   });
 
@@ -84,13 +84,20 @@ describe("reviewQueue", () => {
     for (let i = 0; i < 4; i++) await inReview({ implementer: "codex", updatedAt: i < 2 ? 500 : 1_000 });
     const [first, second] = [await inReview(), await inReview()];
     for (const pageSize of [1, 2, 3]) {
-      expect((await reviewQueue(h.env, "codex", undefined, pageSize)).reviews.map((r) => r.projectSlug)).toEqual([first, second]);
+      expect((await reviewQueue(h.env, "codex", { pageSize })).reviews.map((r) => r.projectSlug)).toEqual([first, second]);
     }
   });
 
-  it("caps the answer and refuses an unknown project", async () => {
-    for (let i = 0; i <= MAX_QUEUED_REVIEWS; i++) await inReview();
-    expect(await slugs("codex")).toHaveLength(MAX_QUEUED_REVIEWS);
-    await expect(reviewQueue(h.env, "codex", "no-such-project")).rejects.toBeInstanceOf(ServiceError);
+  it("caps each answer and continues it without repeating or losing a delivery", async () => {
+    const all: string[] = [];
+    for (let i = 0; i <= MAX_QUEUED_REVIEWS; i++) all.push(await inReview());
+    const first = await reviewQueue(h.env, "codex");
+    expect(first.reviews.map((r) => r.projectSlug)).toEqual(all.slice(0, MAX_QUEUED_REVIEWS));
+    const rest = await reviewQueue(h.env, "codex", { after: first.next ?? undefined });
+    expect(rest).toEqual({ reviews: [expect.objectContaining({ projectSlug: all.at(-1) })], next: null });
+  });
+
+  it("refuses an unknown project", async () => {
+    await expect(reviewQueue(h.env, "codex", { projectSlug: "no-such-project" })).rejects.toBeInstanceOf(ServiceError);
   });
 });

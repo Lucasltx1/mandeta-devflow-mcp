@@ -988,7 +988,9 @@ describe("/mcp agent-bound credentials (MCP_AGENT_TOKENS)", () => {
   it("review_queue answers a family credential about itself, and refuses the operator", async () => {
     const out = await as(CODEX_TOKEN, "review_queue", {});
     expect(out.isError, out.text).toBe(false);
-    expect(out.data).toEqual({ reviews: expect.any(Array) });
+    expect(out.data).toEqual({ reviews: expect.any(Array), next: null });
+    const after = { updated_at: Number.MAX_SAFE_INTEGER, id: 1 };
+    expect((await as(CODEX_TOKEN, "review_queue", { after })).data).toEqual({ reviews: [], next: null });
     const operator = await tool("review_queue", {});
     expect(operator.isError).toBe(true);
     expect(operator.text).toMatch(/^forbidden: .*family-bound/);

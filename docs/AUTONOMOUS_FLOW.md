@@ -129,9 +129,13 @@ Antes de pegar uma tarefa, cada família procura entregas de outras famílias pa
 
 O executor envia ao CLI os critérios, o relatório e o diff completo. O agente só pode ler o repositório e registrar o próprio veredito com `review_task`. Se devolver, a tarefa volta para quem implementou, e o executor daquele projeto a retoma (com `--assigned`, se ela nasceu com responsável).
 
+O pedido exige abrir todos os arquivos alterados e responder critério por critério, com arquivo e linha. Mesmo assim, um modelo pode aprovar sem ler. Quando o Codex faz isso, o registro mostra `shallow_review`: o veredito vale, então leia o PR antes de tirá-lo do draft. O CLI do Claude não mostra as chamadas que fez, e o aviso não existe para ele.
+
+**Modelo para revisar com o Codex:** `gpt-6.2-sol`, por `DEVFLOW_CODEX_MODEL`. Em 30/12/2026, três modelos revisaram duas vezes a mesma versão do PR 289, que tinha defeitos conhecidos. `gpt-6.2-sol` e `gpt-6.3-astra` abriram mais de 20 arquivos e acharam os defeitos nas duas vezes. `gpt-6-luna` foi irregular: na comparação abriu no máximo um arquivo e não chegou a um veredito; em revisões reais do mesmo dia, leu cinco arquivos em uma e aprovou sem abrir nenhum em outra. É uma amostra pequena, de um só PR, e as condições dos testes variaram entre os modelos. A variável também vale para as tarefas; sem ela, o CLI usa o modelo da sua configuração.
+
 **Ele não revisa, e alguém precisa pedir:**
 
-- PR fora do draft. Aprovar um PR assim, com CI verde, publica em produção; essa decisão é de uma pessoa;
+- PR fora do draft. Aprovar um PR assim, com CI verde, publica em produção; essa decisão é de uma pessoa. O draft é conferido antes da revisão: se você tirar o PR do draft enquanto ela roda, a aprovação publica, como em qualquer PR liberado;
 - diff acima de 300 KB;
 - tarefa de site, que exige conferência em navegador;
 - tarefa sem PR ou com PR em outro repositório;
@@ -144,7 +148,7 @@ Só Claude e Codex revisam, e só com o CLI padrão, sem adaptador. Não há res
 - A fila é consultada a cada 20 segundos, e cada família faz uma tarefa por vez.
 - Claude, Codex e Copilot usam só as ferramentas do devflow-cloud, sem terminal nem arquivos locais, e gravam apenas no repositório configurado no servidor. Os testes rodam no CI.
 - **Adaptadores não têm esse isolamento:** rodam com as permissões do seu usuário. Use só os que você confia.
-- O resultado de cada tarefa sai no registro: `delivered` quando ela vai para `REVIEW` ou `COMPLETE`, e `blocked` quando termina `BLOCKED`, pelo agente ou pelo executor. Com `--once`, `blocked` encerra com código 1; o motivo está no relatório da tarefa. Nas revisões, aparece `reviewed` ou `review_failed`, que com `--once` também encerra com código 1.
+- O resultado de cada tarefa sai no registro: `delivered` quando ela vai para `REVIEW` ou `COMPLETE`, e `blocked` quando termina `BLOCKED`, pelo agente ou pelo executor. Com `--once`, `blocked` encerra com código 1; o motivo está no relatório da tarefa. Nas revisões, aparece `reviewed`, `lost` (a tarefa mudou durante a revisão) ou `review_failed`, que com `--once` também encerra com código 1.
 - Depois de duas execuções sem entrega, a tarefa fica `BLOCKED`. A saída do CLI não é registrada: rode o CLI à mão para ver o motivo.
 - Se uma família falhar, o motivo aparece na hora e as outras continuam.
 

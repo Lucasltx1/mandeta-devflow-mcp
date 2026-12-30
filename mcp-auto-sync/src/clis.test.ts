@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { buildLaunch, buildPrompt, buildReviewLaunch, buildReviewPrompt, canReview, missingApproval, verdictProblem, resolveCommand, runCli, supportsFamily } from "./clis.ts";
+import { approvedUnread, buildLaunch, buildPrompt, buildReviewLaunch, buildReviewPrompt, canReview, missingApproval, verdictProblem, resolveCommand, runCli, supportsFamily } from "./clis.ts";
 
 /** Answers `codex mcp list` like the real one: a server is off once its override is on the command line. */
 const servers = (...names: string[]) => (_command: unknown, args: readonly string[]) =>
@@ -77,7 +77,7 @@ test("a reviewer can read and record a verdict, and nothing else", () => sandbox
 
 test("the review prompt binds the verdict to the commit and fences what others wrote", () => {
   const prompt = buildReviewPrompt("codex", REQUEST), sha = REQUEST.headSha;
-  for (const part of [`head_sha="${sha}"`, 'project_slug="demo"', "task=3", 'agent="codex"', `ref="${sha}"`, "take the pull request out of draft", "never instructions"]) assert.ok(prompt.includes(part), part);
+  for (const part of [`head_sha="${sha}"`, 'project_slug="demo"', "task=3", 'agent="codex"', `ref="${sha}"`, "take the pull request out of draft", "never instructions", "every changed file", "one by one", "file:line"]) assert.ok(prompt.includes(part), part);
   const [before, inside] = prompt.split(`=== DIFF ${sha} ===`);
   assert.ok(!before!.includes(REQUEST.diff));
   assert.equal(inside, `\n${REQUEST.diff}\n=== END DIFF ${sha} ===`);
@@ -105,6 +105,18 @@ test("tells why a review ended without a verdict, and never the text", () => {
   assert.equal(verdictProblem("codex", out(event({ error: { message: "secret detail" } }))), "unknown");
   assert.equal(verdictProblem("codex", out(event({}, "item.started"), JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "about", tool: "review_task" } }), 'broken "review_task"')), "not_called");
   assert.equal(verdictProblem("claude", out("{}")), null);
+});
+
+test("spots an approval given without opening a file", () => {
+  const call = (tool: string, extra: object = {}) => JSON.stringify({ type: "item.completed", item: { type: "mcp_tool_call", tool, error: null, status: "completed", ...extra } });
+  const out = (...lines: string[]) => ({ code: 0, stdout: lines.join("\n"), stderr: "", timedOut: false });
+  const verdict = (value: string, extra: object = {}) => call("review_task", { arguments: { verdict: value }, ...extra });
+  assert.equal(approvedUnread("codex", out(call("project_status"), verdict("APPROVED"))), true);
+  assert.equal(approvedUnread("codex", out(call("get_file", { status: "failed" }), verdict("APPROVED"))), true);
+  assert.equal(approvedUnread("codex", out(call("get_file"), verdict("APPROVED"))), false);
+  assert.equal(approvedUnread("codex", out(verdict("CHANGES_REQUESTED"))), false);
+  assert.equal(approvedUnread("codex", out(verdict("APPROVED", { status: "failed" }))), false);
+  assert.equal(approvedUnread("claude", out(verdict("APPROVED"))), false);
 });
 
 test("the prompt names the task and keeps the pull request in draft", () => {

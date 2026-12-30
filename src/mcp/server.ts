@@ -389,12 +389,12 @@ export function buildMcpServer({ env, coord, readOnly, waitUntil, agent: boundAg
     return pollExecutor(env, a.project_slug, boundAgent, a.register_only);
   }));
   tools.registerTool("review_queue", {
-    description: "Tarefas em REVIEW que a família autenticada pode revisar agora, da entrega mais antiga para a mais nova (até 20), em um projeto ou em todos. Traz só tarefas com PR no repositório configurado; tarefas de site ficam de fora.",
-    inputSchema: { project_slug: project.optional() },
+    description: "Tarefas em REVIEW que a família autenticada pode revisar agora, da entrega mais antiga para a mais nova (até 20 por vez), em um projeto ou em todos. Se next não for null, envie-o em after para continuar a lista. Traz só tarefas com PR no repositório configurado; tarefas de site ficam de fora.",
+    inputSchema: { project_slug: project.optional(), after: z.object({ updated_at: z.number().int(), id: z.number().int() }).optional() },
     annotations: READ,
   }, (a) => run(async () => {
     if (!boundAgent) throw new ServiceError("forbidden", "review_queue requires a family-bound credential");
-    return reviewQueue(env, boundAgent, a.project_slug);
+    return reviewQueue(env, boundAgent, { projectSlug: a.project_slug, after: a.after });
   }));
   tools.registerTool(
     "claim_task",

@@ -342,7 +342,7 @@ function reviewServer(deliveries: Delivery[], overrides: Parameters<typeof fakeS
   const base = fakeServer(tasks);
   const waiting = (d: Delivery) => (d.status ?? "REVIEW") === "REVIEW";
   return fakeServer(tasks, {
-    review_queue: args => ({ reviews: deliveries.filter(d => waiting(d) && (args.project_slug === undefined || args.project_slug === d.projectSlug)) }),
+    review_queue: args => ({ reviews: deliveries.filter(d => waiting(d) && (args.project_slug === undefined || args.project_slug === d.projectSlug)), next: null }),
     get_pr_diff: args => ({ headSha: SHA, state: "open", draft: true, truncated: false, diff: `diff of ${String(args.number)}`, ...deliveries.find(d => d.prNumber === args.number)!.pull }),
     project_status: args => args.detail === true
       ? { tasks: deliveries.filter(d => d.projectSlug === args.project_slug).map(d => ({ seq: d.task, status: d.status ?? "REVIEW", updatedAt: d.updatedAt, title: "Title", acceptance: ["criterion"], report: "did it" })) }
@@ -405,7 +405,7 @@ test("never reviews a pull request whose approval would publish it, nor one it c
 
 test("skips a delivery that left REVIEW or was delivered again since the poll", async () => {
   for (const change of [{ status: "COMPLETE" }, { updatedAt: 200 }]) {
-    const { mcp, named } = reviewServer([{ ...delivery(), ...change }], { review_queue: () => ({ reviews: [delivery()] }) });
+    const { mcp, named } = reviewServer([{ ...delivery(), ...change }], { review_queue: () => ({ reviews: [delivery()], next: null }) });
     assert.equal(await runFamily(options(mcp, noTask, { review: async () => assert.fail("must not review") })), "idle");
     assert.equal(named("get_pr_diff").length, 0);
   }
@@ -468,4 +468,72 @@ test("the check works without a project", async () => {
   const { mcp, named } = reviewServer([], { list_agent_profiles: () => [{ agentId: "codex", routingEnabled: true }] });
   await checkReady(mcp, null, "codex");
   assert.deepEqual(named("review_queue"), [{}]);
+});
+
+test("an approval given without opening a file is reported, and still counts", async () => {
+  const call = (tool: string, args = {}) => JSON.stringify({ type: "item.completed", item: { type: "mcp_tool_call", tool, arguments: args, error: null, status: "completed" } });
+  const approval = call("review_task", { verdict: "APPROVED", feedback: "private words" });
+  for (const [stdout, warnings] of [[approval, 1], [`${call("get_file")}\n${approval}`, 0]] as const) {
+    const item = delivery();
+    const opts = options(reviewServer([item]).mcp, noTask, { review: async () => { item.status = "COMPLETE"; return { ...OK, stdout }; } });
+    assert.equal(await runFamily(opts), "reviewed");
+    assert.equal(opts.logs.filter(entry => entry.event === "shallow_review" && entry.task === 4).length, warnings);
+    assert.ok(!JSON.stringify(opts.logs).includes("private words"));
+  }
+});
+
+test("deliveries it skips do not hide the next page", async () => {
+  const late = delivery({ task: 5, prNumber: 10 });
+  const next = { updated_at: 100, id: 7 };
+  const { mcp, named } = reviewServer([delivery({ pull: { draft: false } }), late], {
+    review_queue: args => args.after === undefined ? { reviews: [delivery()], next } : { reviews: [late], next: null },
+  });
+  const review = async () => { late.status = "COMPLETE"; return OK; };
+  assert.equal(await runFamily(options(mcp, noTask, { review })), "reviewed");
+  assert.deepEqual(named("review_queue"), [{ project_slug: "demo" }, { project_slug: "demo", after: next }]);
+});
+
+/** Answers normally until the CLI has run, and then fails `failures` times. */
+function outageAfterReview(item: Delivery, failure: () => Error, failures: number) {
+  const state = { runs: 0, left: 0 };
+  const plain = reviewServer([item]).mcp;
+  const server = reviewServer([item], { project_status: args => {
+    if (state.left > 0) { state.left -= 1; throw failure(); }
+    return plain.call("project_status", args);
+  } });
+  return { ...server, state, ran: () => { state.runs += 1; state.left = failures; } };
+}
+
+test("an outage right after a review neither repeats it nor loses its exhausted quota", async () => {
+  const { mcp, named, state, ran } = outageAfterReview(delivery(), () => new Error("network"), 25);
+  const opts = options(mcp, noTask, { ...watching(200), review: async () => { ran(); return QUOTA; } });
+  const report = mcp.call.bind(mcp);
+  const stop = new AbortController();
+  await runFamily({ ...opts, signal: stop.signal, mcp: { call: async (name, args) => { const answer = await report(name, args); if (name === "report_quota_exhausted") stop.abort(); return answer; } } });
+  assert.equal(state.runs, 1);
+  assert.equal(named("report_quota_exhausted").length, 1);
+});
+
+test("a review whose result cannot be read is not run again", async () => {
+  const { mcp, state, ran } = outageAfterReview(delivery(), () => new ToolRefusal("project_status", "forbidden"), 1);
+  await runFamily(options(mcp, noTask, { ...watching(5), review: async () => { ran(); return OK; } }));
+  assert.equal(state.runs, 1);
+});
+
+test("a review cut short by the quota is tried again after the cooldown", async () => {
+  const item = delivery();
+  let runs = 0;
+  const review = async () => { runs += 1; if (runs === 1) return QUOTA; item.status = "COMPLETE"; return OK; };
+  const opts = options(reviewServer([item]).mcp, noTask, { ...watching(2000), review });
+  const stop = new AbortController();
+  await runFamily({ ...opts, signal: stop.signal, log: entry => { opts.log(entry); if (entry.event === "reviewed") stop.abort(); }, sleep: async (ms, signal) => { if (opts.now() > NOW + 40 * 86_400_000) stop.abort(); await opts.sleep(ms, signal); } });
+  assert.equal(runs, 2);
+});
+
+test("a task edited during its review is not reported as reviewed", async () => {
+  const item = delivery();
+  let runs = 0;
+  const review = async () => { runs += 1; item.updatedAt = 200; return OK; };
+  assert.equal(await runFamily(options(reviewServer([item]).mcp, noTask, { review })), "lost");
+  assert.equal(runs, 1);
 });
