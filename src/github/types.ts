@@ -120,8 +120,15 @@ export interface PrDiff {
 // Write inputs / results
 // ---------------------------------------------------------------------------------------------
 
+/** Replaces `oldText`, which must occur exactly once in the file, by `newText`. */
+export interface TextEdit {
+  readonly oldText: string;
+  readonly newText: string;
+}
+
 export type FileChange =
   | { readonly path: string; readonly content: string }
+  | { readonly path: string; readonly edits: readonly TextEdit[] }
   | { readonly path: string; readonly delete: true };
 
 export interface CommitFilesInput {

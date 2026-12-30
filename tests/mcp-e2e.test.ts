@@ -642,6 +642,28 @@ describe("/mcp full workflow", () => {
     expect(out.text).toMatch(/needs content or delete=true/);
     expect(gh.writes()).toEqual([]);
   });
+
+  it("commit_files takes one form per file and refuses unusable edits before any write", async () => {
+    gh.commit.enabled = true;
+    const edits = [{ old_text: "a", new_text: "b" }];
+    const refused: [Record<string, unknown>, RegExp][] = [
+      [{ path: "a.ts", content: "x", edits }, /only one of content, edits or delete/],
+      [{ path: "a.ts", content: "x", delete: true }, /only one of content, edits or delete/],
+      [{ path: "a.ts", delete: true, edits }, /only one of content, edits or delete/],
+      [{ path: ".github/workflows/ci.yml", edits }, /under \.github\//],
+      [{ path: "missing.ts", edits }, /does not exist on the branch/],
+      [{ path: "a.ts", edits: [] }, /edits/],
+      [{ path: "a.ts", edits: [{ old_text: "a" }] }, /new_text/],
+    ];
+    for (const [file, message] of refused) {
+      const out = await tool("commit_files", { branch: "feature/x", message: "x", files: [file] });
+      expect(out.isError, JSON.stringify(file)).toBe(true);
+      expect(out.text, JSON.stringify(file)).toMatch(message);
+    }
+    const protectedBranch = await tool("commit_files", { branch: "main", message: "x", files: [{ path: "a.ts", edits }] });
+    expect(protectedBranch.isError).toBe(true);
+    expect(gh.writes()).toEqual([]);
+  });
 });
 
 describe("/mcp command tool (natural language)", () => {
@@ -1118,6 +1140,7 @@ describe("/mcp agent-bound credentials (MCP_AGENT_TOKENS)", () => {
     }
     // Right shape, but a task held by another family, a missing task or project.
     await deny(CLAUDE_TOKEN, "commit_files", { branch: `claude/${slug}-2`, message: "x", files }, /does not hold task/);
+    await deny(CLAUDE_TOKEN, "commit_files", { branch: `claude/${slug}-2`, message: "x", files: [{ path: "a.ts", edits: [{ old_text: "a", new_text: "b" }] }] }, /does not hold task/);
     await deny(CLAUDE_TOKEN, "create_branch", { name: `claude/${slug}-9` }, /names no task/);
     await deny(CLAUDE_TOKEN, "create_branch", { name: "claude/no-such-project-1" }, /names no task/);
     // A PR only against the default branch, spelled exactly.
