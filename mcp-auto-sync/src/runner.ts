@@ -12,7 +12,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { runnerEnvironment } from "../../cloud-agents/process-env.mjs";
 import { buildLaunch, envPrefix, runCli, supportsFamily } from "./clis.ts";
-import { checkReady, FatalError, ProtocolError, runFamily, ToolRefusal, type McpPort } from "./worker.ts";
+import { checkReady, FatalError, ProtocolError, runFamily, ToolRefusal, type McpPort, type Outcome } from "./worker.ts";
 
 const ENDPOINT = new URL("https://mandeta-devflow-mcp.mandetalucas.workers.dev/mcp");
 const DEFAULT_TIMEOUT_MIN = 30;
@@ -131,6 +131,9 @@ export async function runAll(families: readonly string[], work: (family: string)
   return succeeded.every(Boolean);
 }
 
+/** With --once the outcome is that of the only task, so a blocked one is a failure; in watch mode it is just the last of many. */
+export const isFailure = (outcome: Outcome, once: boolean): boolean => outcome === "misconfigured" || outcome === "refused" || (once && outcome === "blocked");
+
 async function main(): Promise<void> {
   const options = readArguments(process.argv.slice(2));
   const families = selectFamilies(options.families);
@@ -168,7 +171,7 @@ async function main(): Promise<void> {
         signal: stop.signal, now: Date.now, log: entry => log(family, entry),
         sleep: (ms, signal) => delay(ms, undefined, signal === undefined ? {} : { signal }).catch(() => undefined),
       });
-      if (outcome === "misconfigured" || outcome === "refused") process.exitCode = 1;
+      if (isFailure(outcome, options.once)) process.exitCode = 1;
       log(family, { event: "finished", outcome });
     } finally {
       await mcp.close();

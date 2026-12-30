@@ -122,6 +122,7 @@ Para parar, use Ctrl+C: o executor termina a tarefa atual e sai. Um segundo Ctrl
 - A fila é consultada a cada 20 segundos, e cada família faz uma tarefa por vez.
 - Claude, Codex e Copilot usam só as ferramentas do devflow-cloud, sem terminal nem arquivos locais, e gravam apenas no repositório configurado no servidor. Os testes rodam no CI.
 - **Adaptadores não têm esse isolamento:** rodam com as permissões do seu usuário. Use só os que você confia.
+- O resultado de cada tarefa sai no registro: `delivered` quando ela vai para `REVIEW` ou `COMPLETE`, e `blocked` quando termina `BLOCKED`, pelo agente ou pelo executor. Com `--once`, `blocked` encerra com código 1; o motivo está no relatório da tarefa.
 - Depois de duas execuções sem entrega, a tarefa fica `BLOCKED`. A saída do CLI não é registrada: rode o CLI à mão para ver o motivo.
 - Se uma família falhar, o motivo aparece na hora e as outras continuam.
 

@@ -45,7 +45,9 @@ const MAX_SLEEP_MS = 60_000;
 const LEASE_MARGIN_SEC = 300;
 const RUNS_PER_TASK = 2;
 const REPORT_ATTEMPTS = 5;
-const DELIVERED = new Set(["REVIEW", "COMPLETE", "BLOCKED"]);
+const DELIVERED = new Set(["REVIEW", "COMPLETE"]);
+/** The agent closed the task itself, delivered or not. */
+const isClosed = (status: string | undefined) => status === "BLOCKED" || (status !== undefined && DELIVERED.has(status));
 
 const taskNumber = z.number().int().positive();
 const pollAnswer = z.object({ ready: z.array(taskNumber) });
@@ -161,7 +163,7 @@ async function runWithLease(o: WorkerOptions, task: number, leaseTtlSec: number)
         const current = await readStatus(o).catch(() => null);
         if (current === null) continue; // unknown for now: the next renewal is refused again
         const state = current.tasks.find(item => item.seq === task)?.status;
-        if (state === undefined || !DELIVERED.has(state)) revoked.abort();
+        if (!isClosed(state)) revoked.abort();
         return;
       }
     }
@@ -190,7 +192,7 @@ async function runTask(o: WorkerOptions, task: number, leaseTtlSec: number): Pro
     }
     if (lost) return { outcome: "lost" };
     const current = (await status(o)).tasks.find(item => item.seq === task);
-    if (current !== undefined && DELIVERED.has(current.status)) return { outcome: "delivered" };
+    if (isClosed(current?.status)) return { outcome: current?.status === "BLOCKED" ? "blocked" : "delivered" };
     if (current?.status !== "IN_PROGRESS" || current.claimedBy !== o.family) return { outcome: "lost" };
     if (o.signal.aborted) return { outcome: "stopped" }; // the lease expires and the server hands the task over
     const tool = missingApproval(o.family, result);

@@ -108,6 +108,35 @@ test("a CLI that exits cleanly without delivering is a failure", async () => {
   assert.equal(named("complete_task")[0]!.status, "BLOCKED");
 });
 
+test("a task the agent closed as BLOCKED is not a delivery and is not tried again", async () => {
+  const tasks = [pending()];
+  const { mcp, named } = fakeServer(tasks);
+  let runs = 0;
+  const opts = options(mcp, async () => { runs += 1; Object.assign(tasks[0]!, { status: "BLOCKED", claimedBy: null }); return OK; });
+  assert.equal(await runFamily(opts), "blocked");
+  assert.equal(runs, 1);
+  assert.equal(named("complete_task").length, 0); // the agent's own report stays
+  assert.deepEqual(opts.logs.map(entry => entry.event), ["started", "blocked"]);
+});
+
+test("a task closed as COMPLETE is a delivery", async () => {
+  const tasks = [pending()];
+  const { mcp } = fakeServer(tasks);
+  assert.equal(await runFamily(options(mcp, async () => { tasks[0]!.status = "COMPLETE"; return OK; })), "delivered");
+});
+
+test("a renewal refused because the agent blocked the task lets the CLI finish", async () => {
+  const tasks = [pending()];
+  const { mcp } = fakeServer(tasks, { heartbeat_task: () => { throw new ToolRefusal("heartbeat_task", "conflict"); } });
+  const run: WorkerOptions["run"] = async (_task, signal) => {
+    Object.assign(tasks[0]!, { status: "BLOCKED", claimedBy: null });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(signal.aborted, false);
+    return OK;
+  };
+  assert.equal(await runFamily(options(mcp, run, { sleep: renewing(1).sleep })), "blocked");
+});
+
 test("a missing approval blocks the task once and stops the family", async () => {
   const { mcp, named } = fakeServer([pending(), pending(2)]);
   const stdout = JSON.stringify({ type: "item.completed", item: { type: "mcp_tool_call", tool: "commit_files", error: { message: "interactive approval is unavailable in exec mode" } } });
