@@ -3,7 +3,8 @@
  *
  * A task with a pull request ends its implementation in REVIEW (complete_task). review_task lets a
  * different agent close it (APPROVED → COMPLETE) or send it back to the implementer
- * (CHANGES_REQUESTED → PENDING with feedback). When the task has a PR in the configured repository,
+ * (CHANGES_REQUESTED → PENDING with feedback, or BLOCKED for the operator once it has been sent back
+ * MAX_REVIEW_ROUNDS times). When the task has a PR in the configured repository,
  * the verdict is also posted on the PR, bound to the PR head SHA, in the format the release gate
  * reads: `devflow-review: <VERDICT> <head-sha> by <agent>`. Only heavy agents review (v2 tiers).
  */
@@ -20,6 +21,8 @@ const log = logger.child({ component: "review" });
 
 export const REVIEW_VERDICTS = ["APPROVED", "CHANGES_REQUESTED"] as const;
 export type ReviewVerdict = (typeof REVIEW_VERDICTS)[number];
+/** The devolution that reaches this count blocks the task, so agents cannot loop without the operator. */
+export const MAX_REVIEW_ROUNDS = 3;
 const MAX_FEEDBACK = 20_000;
 
 /** The GitHub operations review_task needs (GitHubClient in production, fakes in tests). */
@@ -103,25 +106,29 @@ function assertCanReview(task: Task, agent: string): void {
 /** Records the verdict in D1 only if the task is still in REVIEW (two reviewers cannot both win). */
 async function recordVerdict(env: WorkflowEnv, task: Task, agent: string, verdict: ReviewVerdict, feedback: string | null): Promise<void> {
   const now = Date.now();
+  // Pin the reviewer's family (codex, not codex:a) so another subagent of it can review later rounds.
+  const reviewer = rootAgent(agent);
   const stmt =
     verdict === "APPROVED"
       ? env.DB.prepare(
           `UPDATE tasks SET status = 'COMPLETE', reviewer = COALESCE(reviewer, ?1), review_feedback = ?2, updated_at = ?3, reviewed_at = ?3
             WHERE id = ?4 AND status = 'REVIEW' RETURNING id`,
-        )
+        ).bind(reviewer, feedback, now, task.id)
       : env.DB.prepare(
-          `UPDATE tasks SET status = 'PENDING', assignee = COALESCE(implemented_by, assignee), claimed_by = NULL,
+          // In SET, review_rounds is the value before this update, hence the + 1 in the comparison.
+          `UPDATE tasks SET status = CASE WHEN review_rounds + 1 >= ?5 THEN 'BLOCKED' ELSE 'PENDING' END,
+                            assignee = COALESCE(implemented_by, assignee), claimed_by = NULL,
                             lease_expires_at = NULL, reviewer = COALESCE(reviewer, ?1), review_feedback = ?2,
                             review_rounds = review_rounds + 1, updated_at = ?3, reviewed_at = ?3
-            WHERE id = ?4 AND status = 'REVIEW' RETURNING id`,
-        );
-  // Pin the reviewer's family (codex, not codex:a) so another subagent of it can review later rounds.
+            WHERE id = ?4 AND status = 'REVIEW' RETURNING id, status`,
+        ).bind(reviewer, feedback, now, task.id, MAX_REVIEW_ROUNDS);
   // An approved last child resumes its split parent in the same transaction.
-  const [updated, resumed] = await env.DB.batch<{ id: number }>([
-    stmt.bind(rootAgent(agent), feedback, now, task.id),
+  const [updated, resumed] = await env.DB.batch<{ id: number; status?: string }>([
+    stmt,
     ...(verdict === "APPROVED" && task.parentTaskId !== null ? [resumeParentStatement(env, task.parentTaskId, now)] : []),
   ]);
   if ((updated?.results.length ?? 0) === 0) throw new ServiceError("conflict", `task ${task.seq} left REVIEW while it was being reviewed`);
+  if (updated?.results[0]?.status === "BLOCKED") log.warn("task.review_limit_reached", { taskId: task.id, maxRounds: MAX_REVIEW_ROUNDS });
   if ((resumed?.results.length ?? 0) > 0) log.info("task.parent_resumed", { parentId: task.parentTaskId });
 }
 
