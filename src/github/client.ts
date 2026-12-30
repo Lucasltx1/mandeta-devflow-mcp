@@ -10,6 +10,7 @@
 import { requireSecret, requireVar } from "../env";
 import { logger } from "../logger";
 import { summarizeCommitFiles, type GitHubCommitFile } from "./commit-diff";
+import { applyTextEdits, decodeEditable } from "./text-edits";
 import {
   GitHubApiError,
   GitHubInputError,
@@ -22,6 +23,7 @@ import {
   type CommitFilesInput,
   type CommitResult,
   type CommitSummary,
+  type TextEdit,
   type FileSlice,
   type GitHubEnv,
   type PrDiff,
@@ -41,6 +43,8 @@ export const MAX_FILE_BYTES = 2 * 1024 * 1024;
 export const MAX_SLICE_LINES = 2_000;
 export const DEFAULT_DIFF_MAX_BYTES = 200 * 1024;
 export const MAX_COMMIT_FILES = 100;
+/** Each edited file is read first, one request per directory level plus the blob, within the Worker's subrequest limit. */
+export const MAX_EDITED_FILES = 10;
 export const MAX_COMMIT_FILE_BYTES = 1024 * 1024;
 export const MAX_COMMIT_TOTAL_BYTES = 5 * 1024 * 1024;
 const MAX_PATH_LENGTH = 1_024;
@@ -167,6 +171,16 @@ export type IndexableFile =
 
 function encodePath(path: string): string {
   return path.split("/").map(encodeURIComponent).join("/");
+}
+
+function assertCommitSize(files: readonly { readonly path: string; readonly content: string }[]): void {
+  let totalBytes = 0;
+  for (const { path, content } of files) {
+    const size = encoder.encode(content).length;
+    if (size > MAX_COMMIT_FILE_BYTES) throw new GitHubInputError(`'${path}' exceeds ${MAX_COMMIT_FILE_BYTES} bytes`);
+    totalBytes += size;
+  }
+  if (totalBytes > MAX_COMMIT_TOTAL_BYTES) throw new GitHubInputError(`commit exceeds ${MAX_COMMIT_TOTAL_BYTES} bytes`);
 }
 
 function decodeBase64(b64: string): Uint8Array {
@@ -684,6 +698,21 @@ export class GitHubClient {
     return { branch, sha, fromRef: source };
   }
 
+  /**
+   * The file at `ref` with `edits` applied. Read from the Git tree, not the Contents API, which follows
+   * symlinks and would replace the link with its target's text; the mode keeps executables executable.
+   */
+  private async editFile(path: string, ref: string, edits: readonly TextEdit[]): Promise<{ mode: string; content: string }> {
+    const segments = path.split("/");
+    const entry = await this.findTreeEntry(ref, segments.slice(0, -1), segments.at(-1) ?? path, path);
+    if (entry === null) throw new GitHubInputError(`'${path}' does not exist on the branch; send content to create it`);
+    if (entry.type !== "blob" || !REGULAR_FILE_MODES.has(entry.mode)) throw new GitHubInputError(`'${path}' is not a regular file`);
+    if ((entry.size ?? 0) > MAX_COMMIT_FILE_BYTES) throw new GitHubInputError(`'${path}' exceeds ${MAX_COMMIT_FILE_BYTES} bytes`);
+    const blob = await this.request<{ content: string; encoding: string }>("GET", this.repoPath(`/git/blobs/${entry.sha}`));
+    if (blob.encoding !== "base64") throw new GitHubApiError(502, `unexpected encoding of '${path}'`, "git/blobs");
+    return { mode: entry.mode, content: applyTextEdits(path, decodeEditable(path, decodeBase64(blob.content)), edits) };
+  }
+
   async commitFiles(input: CommitFilesInput): Promise<CommitResult> {
     const branch = await this.assertWritableBranch(input.branch);
     const message = validateText(input.message, "message", 10_000);
@@ -692,28 +721,34 @@ export class GitHubClient {
     }
 
     const seen = new Set<string>();
-    let totalBytes = 0;
-    const treeEntries = input.files.map((file) => {
+    const files = input.files.map((file) => {
       const path = validateRepoPath(file.path);
       if (path.split("/", 1)[0]?.toLowerCase() === PROTECTED_WRITE_PREFIX) {
         throw new GitHubInputError(`'${path}' is under .github/: workflows and repository settings are changed only by the operator`);
       }
       if (seen.has(path)) throw new GitHubInputError(`duplicate path '${path}'`);
       seen.add(path);
-      if ("delete" in file) return { path, mode: "100644", type: "blob", sha: null };
-      if (typeof file.content !== "string") throw new GitHubInputError(`content for '${path}' must be a string`);
-      const size = encoder.encode(file.content).length;
-      if (size > MAX_COMMIT_FILE_BYTES) throw new GitHubInputError(`'${path}' exceeds ${MAX_COMMIT_FILE_BYTES} bytes`);
-      totalBytes += size;
-      return { path, mode: "100644", type: "blob", content: file.content };
+      if ("content" in file && typeof file.content !== "string") throw new GitHubInputError(`content for '${path}' must be a string`);
+      return { ...file, path };
     });
-    if (totalBytes > MAX_COMMIT_TOTAL_BYTES) throw new GitHubInputError(`commit exceeds ${MAX_COMMIT_TOTAL_BYTES} bytes`);
+    // Before any request: the edited files are checked again below, once their final size is known.
+    assertCommitSize(files.flatMap((file) => ("content" in file ? [file] : [])));
+    if (files.filter((file) => "edits" in file).length > MAX_EDITED_FILES) {
+      throw new GitHubInputError(`a commit may edit at most ${MAX_EDITED_FILES} files; split it or send content`);
+    }
 
     const parentSha = await this.getBranchHead(branch);
     if (input.expectedHeadSha !== undefined && input.expectedHeadSha.toLowerCase() !== parentSha.toLowerCase()) {
       throw new GitHubApiError(409, `branch '${branch}' moved: head is ${parentSha}`, "commit_files");
     }
     const parent = await this.request<{ tree: { sha: string } }>("GET", this.repoPath(`/git/commits/${parentSha}`));
+    const treeEntries: { path: string; mode: string; type: "blob"; content?: string; sha?: null }[] = [];
+    for (const file of files) {
+      if ("delete" in file) treeEntries.push({ path: file.path, mode: "100644", type: "blob", sha: null });
+      else if ("edits" in file) treeEntries.push({ path: file.path, type: "blob", ...(await this.editFile(file.path, parentSha, file.edits)) });
+      else treeEntries.push({ path: file.path, mode: "100644", type: "blob", content: file.content });
+    }
+    assertCommitSize(treeEntries.flatMap(({ path, content }) => (content === undefined ? [] : [{ path, content }])));
     const tree = await this.request<{ sha: string }>("POST", this.repoPath("/git/trees"), {
       body: { base_tree: parent.tree.sha, tree: treeEntries },
     });

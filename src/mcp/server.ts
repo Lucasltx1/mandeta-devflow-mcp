@@ -13,6 +13,7 @@ import { configuredBearers } from "../auth";
 import { CONTRACT_VERSION, AgentProfileSchema, BudgetPolicySchema, ExecutionGatewaySchemas } from "../contracts/v3";
 import { ConfigError, type AppEnv } from "../env";
 import { GitHubClient, MAX_PR_PAGE, MAX_SLICE_LINES, assertNoReviewVerdict } from "../github/client";
+import { MAX_EDITS_PER_FILE } from "../github/text-edits";
 import { GitHubApiError, GitHubInputError, GitHubRateLimitError, ProtectedBranchError, type FileChange } from "../github/types";
 import { enqueueReindex } from "../indexing/queue-consumer";
 import { GOLDEN_QUERIES_PATH, vectorEval } from "../indexing/eval";
@@ -1024,13 +1025,19 @@ export function buildMcpServer({ env, coord, readOnly, waitUntil, agent: boundAg
   tools.registerTool(
     "commit_files",
     {
-      description: "Commit em lote via Git Data API numa branch de trabalho (escrita na branch padrão é recusada). Cada arquivo é substituído pelo content enviado. " +
+      description: "Commit em lote via Git Data API numa branch de trabalho (escrita na branch padrão é recusada). Cada arquivo usa uma só forma: edits, para mudar trechos de um arquivo existente; content, que substitui o arquivo inteiro; ou delete=true. " +
+        "Prefira edits em arquivo existente: cada old_text é o texto exato, com quebras de linha, e precisa ocorrer uma única vez; as trocas são aplicadas em ordem e, se uma falhar, nada é gravado. " +
         "diff traz, por arquivo e em relação ao commit anterior, additions, deletions e removedLines (texto das linhas removidas ou reescritas). " +
         "Confira removedLines: se houver linha que a tarefa não pediu para mudar, restaure-a com novo commit antes de seguir.",
       inputSchema: {
         branch: text(REF_MAX),
         message: text(GITHUB_TEXT_MAX),
-        files: z.array(z.object({ path: text(PATH_MAX), content: text(COMMIT_FILE_MAX).optional(), delete: z.literal(true).optional() })).min(1).max(100),
+        files: z.array(z.object({
+          path: text(PATH_MAX),
+          content: text(COMMIT_FILE_MAX).optional(),
+          edits: z.array(z.object({ old_text: text(COMMIT_FILE_MAX), new_text: text(COMMIT_FILE_MAX) })).min(1).max(MAX_EDITS_PER_FILE).optional(),
+          delete: z.literal(true).optional(),
+        })).min(1).max(100),
         expected_head_sha: text(SHA_MAX).optional(),
       },
       annotations: GITHUB_WRITE,
@@ -1038,8 +1045,12 @@ export function buildMcpServer({ env, coord, readOnly, waitUntil, agent: boundAg
     (a) =>
       run(async () => {
         const files: FileChange[] = a.files.map((f) => {
+          if ([f.content, f.edits, f.delete].filter((form) => form !== undefined).length > 1) {
+            throw new GitHubInputError(`'${f.path}' takes only one of content, edits or delete`);
+          }
           if (f.delete === true) return { path: f.path, delete: true };
-          if (f.content === undefined) throw new GitHubInputError(`'${f.path}' needs content or delete=true`);
+          if (f.edits !== undefined) return { path: f.path, edits: f.edits.map((e) => ({ oldText: e.old_text, newText: e.new_text })) };
+          if (f.content === undefined) throw new GitHubInputError(`'${f.path}' needs content or delete=true, or edits`);
           return { path: f.path, content: f.content };
         });
         const client = github();
