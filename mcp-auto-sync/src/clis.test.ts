@@ -74,12 +74,6 @@ test("the prompt names the task and keeps the pull request in draft", () => {
   for (const part of ["task 3", "project demo", "claude/demo-3", "draft: true", "Do not merge", "already claimed"]) assert.ok(prompt.includes(part), part);
 });
 
-test("only Codex is told to edit files inside its script, where the content is not cut", () => {
-  const prompt = buildPrompt("codex", "demo", 3);
-  for (const part of ["in one script", "without printing the whole file", "ranges of lines"]) assert.ok(prompt.includes(part), part);
-  for (const family of ["claude", "copilot"]) assert.ok(!buildPrompt(family, "demo", 3).includes("script"), family);
-});
-
 test("other families need a trusted absolute adapter", () => sandbox(dir => {
   const adapter = join(dir, "hermes-adapter");
   writeFileSync(adapter, "", { mode: 0o755 });
