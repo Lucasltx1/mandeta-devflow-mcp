@@ -2,6 +2,7 @@ import asyncio
 import json
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
+from fnmatch import fnmatchcase
 from operator import add
 from pathlib import Path
 from typing import Annotated, Any, TypedDict
@@ -384,3 +385,16 @@ def test_image_contains_every_service_module() -> None:
     for module in (root / "app").rglob("*.py"):
         path = module.relative_to(root).as_posix()
         assert f"COPY {path} ./{path}" in dockerfile
+
+
+def test_render_build_filter_ignores_nothing_the_image_uses() -> None:
+    root = Path(main.__file__).parent.parent
+    blueprint = (root.parent / "render.yaml").read_text(encoding="utf-8")
+    included, ignored = blueprint.split("      paths:\n")[1].split("    envVars:")[0].split("      ignoredPaths:\n")
+    assert included.split() == ["-", "orchestrator/**"]
+    patterns = [line.strip().removeprefix("- ") for line in ignored.splitlines()]
+    dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")
+    copied = [line.split()[1] for line in dockerfile.splitlines() if line.startswith("COPY ")]
+    assert copied
+    for path in ["Dockerfile", *copied]:
+        assert not any(fnmatchcase(f"orchestrator/{path}", pattern) for pattern in patterns), path
