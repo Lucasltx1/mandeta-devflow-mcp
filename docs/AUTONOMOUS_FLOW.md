@@ -134,7 +134,7 @@ O merge é feito pelo workflow `auto-merge-reviewed.yml`, não pelo Worker. Ele 
 - CI verde no commit atual;
 - veredito `APPROVED` desse mesmo commit. Um commit novo exige nova revisão.
 
-O workflow dispara quando o CI termina com sucesso ou quando o comentário `devflow-review:` chega ao PR, e confere tudo de novo antes do merge. `review_task` publica esse comentário sozinho. Por isso, aprovar um PR que já está fora do draft e com CI verde **publica em produção**.
+O workflow dispara quando o CI termina com sucesso ou quando o comentário `devflow-review:` chega ao PR, e confere tudo de novo antes do merge. `review_task` tenta publicar esse comentário sozinho: se falhar, o veredito continua registrado, a resposta traz `commentError` e o merge automático só acontece depois que o operador publicar o comentário à mão. Se der certo, o workflow dispara na hora. Por isso, aprovar um PR que já está fora do draft e com CI verde **publica em produção**.
 
 Depois do merge, `deploy.yml` roda o CI de novo, confere se todos os commits desde o último deploy vieram de PR mergeado em `main`, aplica as migrações do banco e publica o Worker. A tag `deployed/production` marca o último commit publicado.
 
