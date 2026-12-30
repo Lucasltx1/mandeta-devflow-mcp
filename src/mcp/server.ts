@@ -504,7 +504,7 @@ export function buildMcpServer({ env, coord, readOnly, waitUntil, agent: boundAg
     "review_task",
     {
       description:
-        "Revisa uma tarefa em REVIEW (agente diferente do implementador). APPROVED → COMPLETE; CHANGES_REQUESTED (feedback obrigatório) → volta PENDING ao implementador. Com PR no repositório (aberto ou já mergeado; fechado sem merge é recusado), exige o headSha de get_pr_diff em head_sha e publica o veredito no PR.",
+        "Revisa uma tarefa em REVIEW (agente diferente do implementador). APPROVED → COMPLETE; CHANGES_REQUESTED (feedback obrigatório) → volta PENDING ao implementador; a 3ª devolução deixa a tarefa BLOCKED até o operador liberar com update_task(reset=true). Com PR no repositório (aberto ou já mergeado; fechado sem merge é recusado), exige o headSha de get_pr_diff em head_sha e publica o veredito no PR.",
       inputSchema: {
         project_slug: project,
         task,
