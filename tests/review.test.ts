@@ -5,7 +5,7 @@ import { getContextPack } from "../src/services/context-pack";
 import { ServiceError } from "../src/services/errors";
 import { setAgentQuota } from "../src/services/rebalancer";
 import { auditProjectSlug } from "../src/services/operator-actions";
-import { formatVerdictComment, prNumberInRepo, reviewTask, rootAgent, type PullRequestPort } from "../src/services/review";
+import { MAX_REVIEW_ROUNDS, formatVerdictComment, prNumberInRepo, reviewTask, rootAgent, type PullRequestPort } from "../src/services/review";
 import * as wf from "../src/services/workflow";
 import { harness, type Harness } from "./fakes";
 import { makeTask, uniqueSlug } from "./helpers";
@@ -385,5 +385,72 @@ describe("review hardening (independent review of task 14)", () => {
     await expect(wf.updateTask(h.env, h.coord, { project_slug: slug, task: 2, reviewer: "claude" })).rejects.toEqual(withCode("invalid_input"));
     const ok = await wf.updateTask(h.env, h.coord, { project_slug: slug, task: 2, reviewer: "codex" });
     expect(ok.reviewer).toBe("codex");
+  });
+});
+
+describe("review round limit", () => {
+  const sendBack = (h: Harness, pulls: FakePulls, slug: string, round: number) =>
+    reviewTask(h.env, pulls, { project_slug: slug, task: 1, agent: "codex", verdict: "CHANGES_REQUESTED", head_sha: HEAD, feedback: `ajuste ${round}` });
+
+  async function resubmit(h: Harness, slug: string): Promise<void> {
+    await wf.claimTask(h.env, h.coord, { project_slug: slug, task: 1, agent: "claude" });
+    await wf.completeTask(h.env, h.coord, { project_slug: slug, task: 1, agent: "claude", status: "REVIEW", report: "corrigido" });
+  }
+
+  /** A task sent back until the limit blocked it. */
+  async function blockedByLimit(h: Harness): Promise<string> {
+    const slug = await taskInReview(h);
+    const pulls = fakePulls();
+    for (let round = 1; round <= MAX_REVIEW_ROUNDS; round++) {
+      if (round > 1) await resubmit(h, slug);
+      await sendBack(h, pulls, slug, round);
+    }
+    return slug;
+  }
+
+  it("returns the task to PENDING twice and blocks it on the third CHANGES_REQUESTED", async () => {
+    const h = harness();
+    const slug = await taskInReview(h);
+    const pulls = fakePulls();
+    for (const round of [1, 2]) {
+      const back = await sendBack(h, pulls, slug, round);
+      expect(back.task).toMatchObject({ status: "PENDING", reviewRounds: round });
+      await resubmit(h, slug);
+    }
+
+    const blocked = await sendBack(h, pulls, slug, 3);
+    expect(blocked.task).toMatchObject({ status: "BLOCKED", assignee: "claude", claimedBy: null, reviewFeedback: "ajuste 3", reviewRounds: 3 });
+    expect(blocked.commentError).toBeNull();
+    expect(pulls.comments).toHaveLength(3);
+    expect(parseVerdict(pulls.comments[2]?.body ?? "")).toEqual({ verdict: "CHANGES_REQUESTED", sha: HEAD });
+    expect(pulls.comments[2]?.body).toContain("> ajuste 3");
+  });
+
+  it("refuses to claim a task blocked by the limit", async () => {
+    const h = harness();
+    const slug = await blockedByLimit(h);
+    await expect(wf.claimTask(h.env, h.coord, { project_slug: slug, task: 1, agent: "claude" })).rejects.toEqual(withCode("conflict"));
+    expect((await wf.getTask(h.env, (await wf.getProject(h.env, slug)).id, 1)).status).toBe("BLOCKED");
+  });
+
+  it("a reset clears the count and makes the task claimable again", async () => {
+    const h = harness();
+    const slug = await blockedByLimit(h);
+    const reset = await wf.updateTask(h.env, h.coord, { project_slug: slug, task: 1, reset: true });
+    expect(reset).toMatchObject({ status: "PENDING", reviewRounds: 0 });
+    const claimed = await wf.claimTask(h.env, h.coord, { project_slug: slug, task: 1, agent: "claude" });
+    expect(claimed.task).toMatchObject({ status: "IN_PROGRESS", claimedBy: "claude" });
+  });
+
+  it("APPROVED on the third round still completes the task", async () => {
+    const h = harness();
+    const slug = await taskInReview(h);
+    const pulls = fakePulls();
+    for (const round of [1, 2]) {
+      await sendBack(h, pulls, slug, round);
+      await resubmit(h, slug);
+    }
+    const approved = await reviewTask(h.env, pulls, { project_slug: slug, task: 1, agent: "codex", verdict: "APPROVED", head_sha: HEAD });
+    expect(approved.task).toMatchObject({ status: "COMPLETE", reviewRounds: 2 });
   });
 });

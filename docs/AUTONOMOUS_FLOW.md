@@ -23,6 +23,7 @@ Caminho de uma tarefa:
 - Tirar o PR do draft: o executor nunca faz isso.
 - Pedir a revisão a outro agente: o executor só implementa.
 - Resolver tarefas `BLOCKED` e falhas de deploy depois da terceira correção.
+- Liberar a tarefa devolvida três vezes na revisão: depois da terceira devolução ela fica `BLOCKED`, e o operador a libera com `update_task(reset=true)`, que zera a contagem.
 - Manter o computador ligado, os CLIs autenticados e o executor rodando.
 
 ## 2. Cota e espera
