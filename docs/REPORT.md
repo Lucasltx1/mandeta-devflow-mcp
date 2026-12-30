@@ -547,7 +547,7 @@ Conclusao: typecheck, Vitest, testes Node e pytest passam, com a ressalva do tes
 
 ## Projeto automacao-mcp: Validacao final (tarefa 8) (claude, 2026-12-30)
 
-Escopo: tarefas 1 a 7 do projeto devflow-cloud `automacao-mcp`, conferidas contra os requisitos da SPEC do projeto. Base: main em `6445014`, igual a versao em producao.
+Escopo: tarefas 1 a 7 do projeto devflow-cloud `automacao-mcp`, conferidas contra os requisitos da SPEC do projeto. Base: main em `6445014`, a versao em producao na hora da validacao. Atualizado no mesmo dia, depois da publicacao dos PRs #276, #277 e #278.
 
 | Tarefa | PR | Implementou | Revisou |
 |---|---|---|---|
@@ -559,7 +559,7 @@ Escopo: tarefas 1 a 7 do projeto devflow-cloud `automacao-mcp`, conferidas contr
 | 6 Regras globais | #257, #270 | codex e claude | claude e codex |
 | 7 Guia do fluxo | #276 | claude, a partir do rascunho do antigravity (#275) | codex (2 rodadas) |
 
-Na tarefa 6, o #257 entregou os modelos de regras e o #270, posterior a aprovacao dela, fechou lacunas do texto. Os PRs das tarefas 1 a 6 foram mergeados pelo workflow e publicados. O #276 esta aprovado no commit `3bcb0c3`, em draft: **o guia ainda nao esta na main** e depende do operador.
+Na tarefa 6, o #257 entregou os modelos de regras e o #270, posterior a aprovacao dela, fechou lacunas do texto. Os PRs das tarefas 1 a 6 foram mergeados pelo workflow e publicados. O #276, com o guia, foi publicado depois, com autorizacao do operador; o #275 foi fechado sem merge.
 
 ### Verificacao executada
 Execucao local em 2026-12-30, sobre `6445014`, com as suites em paralelo:
@@ -585,9 +585,9 @@ Consulta so de leitura em 2026-12-30:
 ### Requisitos
 | Requisito | Situacao | Evidencia e lacuna |
 |---|---|---|
-| RF1 Zero operador | **Parcial** | Aprovacao, merge e deploy sao automaticos com o PR fora do draft. Tirar do draft continua com o operador, por regra dele. Projeto nao tem estado de encerramento. O merge e do workflow do GitHub, nao do Worker. |
+| RF1 Zero operador | **Parcial** | Aprovacao, merge e deploy sao automaticos com o PR fora do draft. Tirar do draft continua com o operador, por regra dele. O executor nao aciona o revisor: na tarefa real do RF3, o Codex foi chamado a mao. Projeto nao tem estado de encerramento. O merge e do workflow do GitHub, nao do Worker. |
 | RF2 Cota e espera | Atendido no codigo | `tests/quota-router.test.ts` e `tests/agent-wakeup.test.ts`. Tarefa com PR espera a familia dona. A retomada pelo cron nao foi observada em producao. |
-| RF3 Executor local | **Parcial** | Claude, Codex e Copilot: 51 testes e `--check` real, mas **nenhuma tarefa foi entregue de ponta a ponta por um CLI real.** Hermes: o executor aceita um adaptador em `DEVFLOW_HERMES_EXECUTOR` (nome montado por `envPrefix` e lido por `buildLaunch` em `mcp-auto-sync/src/clis.ts`; caso em `mcp-auto-sync/src/clis.test.ts`), mas o projeto nao traz esse adaptador, e nenhum foi testado com o Hermes real. |
+| RF3 Executor local | **Parcial** | 51 testes e `--check` real para Claude, Codex e Copilot. **Primeira tarefa real, com o CLI do Claude, em 2026-12-30:** projeto `automacao-mcp-executor`, criada sem responsavel, distribuida pela fila e entregue em `REVIEW` em cerca de 70 segundos, em uma execucao, com o #278 em draft. O codex aprovou e o #278 foi publicado (`0796eda`). Foi uma mudanca de uma linha de documentacao. Codex e Copilot ainda nao entregaram uma tarefa real pelo executor. Hermes: o executor aceita um adaptador em `DEVFLOW_HERMES_EXECUTOR` (nome montado por `envPrefix` e lido por `buildLaunch` em `mcp-auto-sync/src/clis.ts`; caso em `mcp-auto-sync/src/clis.test.ts`), mas o projeto nao traz esse adaptador, e nenhum foi testado com o Hermes real. |
 | RF4 Merge, deploy e correcao | Atendido no codigo | `tests/deploy-failures.test.ts` e merges reais dos PRs acima. Nenhum deploy falhou desde a entrega, entao a tarefa de correcao nunca foi criada em producao. |
 | RF5 Regra global | **Parcial** | Modelos e regras aplicadas para Claude Code, Codex e Antigravity. Faltam Copilot e Hermes. |
 | RNF1 Plano gratuito | Verificado em parte | Sem servico novo; a retomada usa um cron que ja existia. Consumo da conta nao medido. |
@@ -602,13 +602,12 @@ Consulta so de leitura em 2026-12-30:
 - `hono`: o alerta trata dos adaptadores de AWS Lambda, e nenhum codigo de `src/` importa `hono`.
 
 ### Continua aberto
-1. Mergear o #276 e decidir o que fazer com o #275, substituido por ele.
-2. Executar uma tarefa real pelo executor local, com autorizacao do operador.
-3. Limite de rodadas de revisao no servidor, se a regra dos agentes nao bastar.
-4. Regras globais para Copilot e Hermes, e adaptador do Hermes para o executor local.
-5. A coluna `tasks.retry_count`, criada na tarefa 1, nao e usada por nenhum codigo.
-6. Atualizar `hono` para 4.13.26 ou superior.
-7. Rodar o pytest do `mcp-auto-sync` no CI, com PostgreSQL.
-8. O computador com o executor precisa ficar ligado; sem ele, as tarefas esperam na fila.
+1. Executar pelo executor local uma tarefa real com Codex, outra com Copilot e uma mudanca de codigo maior.
+2. Limite de rodadas de revisao no servidor, se a regra dos agentes nao bastar.
+3. Regras globais para Copilot e Hermes, e adaptador do Hermes para o executor local.
+4. A coluna `tasks.retry_count`, criada na tarefa 1, nao e usada por nenhum codigo.
+5. Atualizar `hono` para 4.13.26 ou superior.
+6. Rodar o pytest do `mcp-auto-sync` no CI, com PostgreSQL.
+7. O computador com o executor precisa ficar ligado; sem ele, as tarefas esperam na fila.
 
-Conclusao: todas as suites executadas passam e o que foi entregue nas tarefas 1 a 6 esta em producao. O fluxo nao e totalmente autonomo: RF1, RF3, RF5 e RNF2 ficam Parciais, RNF1 foi verificado em parte, e a execucao completa por um CLI real, a retomada pelo cron e a correcao de deploy ainda nao foram vistas em producao.
+Conclusao: todas as suites executadas passam e o que foi entregue nas tarefas 1 a 7 esta em producao. O executor local ja levou uma tarefa pequena da fila ao PR com um CLI real. O fluxo nao e totalmente autonomo: RF1, RF3, RF5 e RNF2 ficam Parciais, RNF1 foi verificado em parte, e a troca de agente por cota, a retomada pelo cron e a correcao de deploy ainda nao foram vistas em producao.
