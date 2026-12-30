@@ -1,6 +1,6 @@
 /** One agent family's loop: poll, claim, run the CLI, then deliver, report exhausted quota or block the task. */
 import { z } from "zod";
-import { approvedUnread, missingApproval, verdictProblem, type CliResult, type ReviewRequest } from "./clis.ts";
+import { missingApproval, openedNoFile, readOpinion, type Opinion, type CliResult, type ReviewRequest } from "./clis.ts";
 import { detectQuota, type QuotaFailure } from "./quota.ts";
 
 /** The server answered and refused the call; `code` is its error category. Other errors from McpPort are worth retrying. */
@@ -77,7 +77,11 @@ const briefAnswer = z.object({
   verify: z.string().nullish(), files: z.array(z.string()).nullish(), implementedBy: z.string().nullish(), report: z.string().nullish(),
   reviewFeedback: z.string().nullish(), reviewRounds: z.number().nullish(),
 });
+type Brief = z.infer<typeof briefAnswer>;
 const briefsAnswer = z.object({ tasks: z.array(briefAnswer) });
+const verdictAnswer = z.object({});
+/** Approving a pull request that is out of draft merges and deploys it, and nobody asked for these reviews. */
+const openDraft = (pull: z.infer<typeof diffAnswer>): boolean => pull.state === "open" && pull.draft;
 
 async function ask<T>(o: Pick<WorkerOptions, "mcp">, name: string, args: Record<string, unknown>, answer: z.ZodType<T>): Promise<T> {
   const parsed = answer.safeParse(await o.mcp.call(name, args));
@@ -234,10 +238,12 @@ async function runTask(o: WorkerOptions, task: number, leaseTtlSec: number): Pro
   return { outcome: "blocked" };
 }
 
-async function readBrief(o: WorkerOptions, item: QueuedReview): Promise<z.infer<typeof briefAnswer> | undefined> {
+async function readBrief(o: WorkerOptions, item: QueuedReview): Promise<Brief | undefined> {
   const { tasks } = await ask(o, "project_status", { project_slug: item.projectSlug, detail: true }, briefsAnswer);
   return tasks.find(task => task.seq === item.task);
 }
+
+const sameDelivery = (task: Brief | undefined, item: QueuedReview): task is Brief => task?.status === "REVIEW" && task.updatedAt === item.updatedAt;
 
 interface PreparedReview {
   readonly request: ReviewRequest;
@@ -248,26 +254,53 @@ interface PreparedReview {
 /** Everything the reviewer needs, or why this delivery is not for an automatic review. */
 async function prepareReview(o: WorkerOptions, item: QueuedReview): Promise<PreparedReview | string> {
   const brief = await readBrief(o, item);
-  if (brief?.status !== "REVIEW" || brief.updatedAt !== item.updatedAt) return "no longer waiting";
+  if (!sameDelivery(brief, item)) return "no longer waiting";
   const pull = await ask(o, "get_pr_diff", { number: item.prNumber, max_bytes: MAX_DIFF_BYTES }, diffAnswer);
-  // Approving a pull request that is out of draft merges and deploys it, and nobody asked for this review.
-  if (pull.state !== "open" || !pull.draft) return "the pull request is not an open draft";
+  if (!openDraft(pull)) return "the pull request is not an open draft";
   if (pull.truncated) return "the diff is too long";
   const { status: _status, updatedAt: _updatedAt, ...task } = brief;
   const request = { project: item.projectSlug, task: item.task, prNumber: item.prNumber, headSha: pull.headSha, brief: JSON.stringify(task, null, 1), diff: pull.diff };
   return { request, rounds: brief.reviewRounds ?? 0 };
 }
 
-/** The verdict is recorded by the CLI; here it shows as a completed task or one more round. A reset also leaves REVIEW, without either. */
-async function runReview(o: WorkerOptions, review: NonNullable<WorkerOptions["review"]>, item: QueuedReview, { request, rounds }: PreparedReview): Promise<StepResult> {
+/**
+ * Records the opinion with the family's own credential, only if what was reviewed is still what is there. Everything is
+ * checked again on each attempt, because an outage may last; after one, the answer to a verdict already sent may be missing.
+ */
+async function recordOpinion(o: WorkerOptions, item: QueuedReview, { request, rounds }: PreparedReview, opinion: Opinion): Promise<Outcome> {
+  let sent = false;
+  const attempt = async (): Promise<Outcome> => {
+    const task = await readBrief(o, item);
+    if (sent && task !== undefined && (task.status === "COMPLETE" || (task.reviewRounds ?? 0) > rounds)) return "reviewed";
+    if (!sameDelivery(task, item)) return "lost";
+    const pull = await ask(o, "get_pr_diff", { number: item.prNumber, max_bytes: 1024 }, diffAnswer);
+    if (!openDraft(pull) || pull.headSha !== request.headSha) return "lost";
+    sent = true;
+    await ask(o, "review_task", {
+      project_slug: item.projectSlug, task: item.task, agent: o.family, head_sha: request.headSha, verdict: opinion.verdict,
+      feedback: `${opinion.feedback}\n\nParecer de ${o.family}, gravado pelo executor local.`,
+    }, verdictAnswer);
+    return "reviewed";
+  };
+  try {
+    return await untilAnswered(o, () => persist(o, "review_task", attempt));
+  } catch (error) {
+    if (!(error instanceof ToolRefusal)) throw error;
+    o.log({ event: "verdict_refused", project: item.projectSlug, task: item.task, code: error.code });
+    return "review_failed";
+  }
+}
+
+async function runReview(o: WorkerOptions, review: NonNullable<WorkerOptions["review"]>, item: QueuedReview, prepared: PreparedReview): Promise<StepResult> {
+  const about = { project: item.projectSlug, task: item.task };
   for (let run = 1; run <= RUNS_PER_TASK; run += 1) {
-    const result = await review(request);
-    // Before the quota: the output of a finished review may quote a limit message from the diff.
-    const task = await untilAnswered(o, () => persist(o, "project_status", () => readBrief(o, item)));
-    if (task !== undefined && (task.status === "COMPLETE" || (task.reviewRounds ?? 0) > rounds)) {
+    const result = await review(prepared.request);
+    const opinion = readOpinion(o.family, result, prepared.request.headSha);
+    if (opinion !== null) {
+      const outcome = await recordOpinion(o, item, prepared, opinion);
       // The verdict stands: only a person can undo it, so a person has to see this.
-      if (approvedUnread(o.family, result)) o.log({ event: "shallow_review", project: item.projectSlug, task: item.task, pr: item.prNumber });
-      return { outcome: "reviewed" };
+      if (outcome === "reviewed" && opinion.verdict === "APPROVED" && openedNoFile(o.family, result)) o.log({ event: "shallow_review", ...about, pr: item.prNumber });
+      return { outcome };
     }
     const quota = detectQuota(o.family, result, o.now());
     if (quota !== null) {
@@ -280,9 +313,7 @@ async function runReview(o: WorkerOptions, review: NonNullable<WorkerOptions["re
       o.log({ event: "missing_approval", tool });
       return { outcome: "misconfigured" };
     }
-    // Edited, reset or removed meanwhile: this delivery is gone, and the next poll brings the new one, if any.
-    if (task?.status !== "REVIEW" || task.updatedAt !== item.updatedAt) return { outcome: "lost" };
-    o.log({ event: "run_failed", project: item.projectSlug, task: item.task, run, code: result.code, timedOut: result.timedOut, verdict: verdictProblem(o.family, result) });
+    o.log({ event: "run_failed", ...about, run, code: result.code, timedOut: result.timedOut });
   }
   return { outcome: "review_failed" };
 }
@@ -332,7 +363,8 @@ async function reviewNext(o: WorkerOptions, review: NonNullable<WorkerOptions["r
     o.log({ event: "review_started", ...about });
     skipped.add(delivery); // before the CLI runs, so that no error can make it run again and again
     const result = await runReview(o, review, item, prepared);
-    if (result.outcome === "quota") skipped.delete(delivery);
+    // Both mean that something changed: the quota came back, or there is a new commit to review.
+    if (result.outcome === "quota" || result.outcome === "lost") skipped.delete(delivery);
     o.log({ event: result.outcome, ...about, ...cooldown(result.quota) });
     return result;
   }

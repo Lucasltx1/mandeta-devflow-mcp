@@ -85,7 +85,7 @@ npm run runner -- meu-projeto --check
 
 A resposta esperada é uma linha com `"event":"ready"` por família.
 
-**Só para o Codex:** o `~/.codex/config.toml` precisa ter o servidor `devflow-cloud` e aprovar `claim_task`, `heartbeat_task`, `create_branch`, `commit_files`, `open_pull_request`, `complete_task` e `review_task`; aprove também `acquire_file_lock` e `release_file_lock`, que o agente pode usar. As ferramentas de leitura não precisam de aprovação. O [README do mcp-auto-sync](../mcp-auto-sync/README.md) mostra o formato. Sem isso, a primeira tarefa fica `BLOCKED` e o executor para. O `--check` não verifica essas aprovações.
+**Só para o Codex:** o `~/.codex/config.toml` precisa ter o servidor `devflow-cloud` e aprovar `claim_task`, `heartbeat_task`, `create_branch`, `commit_files`, `open_pull_request` e `complete_task`; aprove também `acquire_file_lock` e `release_file_lock`, que o agente pode usar. As ferramentas de leitura não precisam de aprovação. O [README do mcp-auto-sync](../mcp-auto-sync/README.md) mostra o formato. Sem isso, a primeira tarefa fica `BLOCKED` e o executor para. O `--check` não verifica essas aprovações.
 
 ### Rodar
 
@@ -127,21 +127,21 @@ Para parar, use Ctrl+C: o executor termina a tarefa atual e sai. Um segundo Ctrl
 
 Antes de pegar uma tarefa, cada família procura entregas de outras famílias para revisar. Com projeto, só nele; sem projeto, em todos, uma vez por minuto. Deixe um executor sem projeto ligado para não precisar pedir revisão. Ele precisa da credencial das duas famílias, Claude e Codex: nenhuma revisa o próprio trabalho.
 
-O executor envia ao CLI os critérios, o relatório e o diff completo. O agente só pode ler o repositório e registrar o próprio veredito com `review_task`. Se devolver, a tarefa volta para quem implementou, e o executor daquele projeto a retoma (com `--assigned`, se ela nasceu com responsável).
+O executor envia ao CLI os critérios, o relatório e o diff completo. O agente só pode ler: ele termina com um parecer, e o executor o grava com a credencial da mesma família, sempre na tarefa e no commit que mandou revisar. Assim, um texto malicioso no diff não consegue levar o veredito para outra tarefa. Logo antes de gravar, o executor confere se a tarefa não mudou, se o commit é o mesmo e se o PR continua em draft; se algo mudou, descarta o parecer. Se o veredito for de devolução, a tarefa volta para quem implementou, e o executor daquele projeto a retoma (com `--assigned`, se ela nasceu com responsável).
 
 O pedido exige abrir todos os arquivos alterados e responder critério por critério, com arquivo e linha. Mesmo assim, um modelo pode aprovar sem ler. Quando o Codex aprova sem ter aberto nenhum arquivo antes, o registro mostra `shallow_review`: o veredito vale, então leia o PR antes de tirá-lo do draft. O CLI do Claude não mostra as chamadas que fez, e o aviso não existe para ele.
 
 **Modelo para revisar com o Codex:** `gpt-6.2-sol`, por `DEVFLOW_CODEX_MODEL`. Em 30/12/2026, três modelos revisaram duas vezes a mesma versão do PR 289, que tinha defeitos conhecidos. `gpt-6.2-sol` e `gpt-6.3-astra` abriram mais de 20 arquivos e acharam os defeitos nas duas vezes. `gpt-6-luna` foi irregular: na comparação abriu no máximo um arquivo e não chegou a um veredito; em revisões reais do mesmo dia, leu cinco arquivos em uma e aprovou sem abrir nenhum em outra. É uma amostra pequena, de um só PR, e as condições dos testes variaram entre os modelos. A variável também vale para as tarefas; sem ela, o CLI usa o modelo da sua configuração.
 
-**Limite conhecido:** o veredito fica preso ao commit, não aos critérios. Se alguém mudar os critérios da tarefa durante a revisão, a aprovação ainda vale, mesmo baseada nos antigos. Isso também acontece nas revisões pedidas por uma pessoa. Antes de editar uma tarefa em `REVIEW`, espere o veredito ou pare o executor.
+**Limite conhecido:** a conferência e a gravação são chamadas seguidas, não uma só. Uma mudança feita nessa fração de segundo ainda passa. Nas revisões pedidas por uma pessoa não há essa conferência: o veredito fica preso ao commit, não aos critérios.
 
 **Ele não revisa, e alguém precisa pedir:**
 
-- PR fora do draft. Aprovar um PR assim, com CI verde, publica em produção; essa decisão é de uma pessoa. O draft é conferido antes da revisão: se você tirar o PR do draft enquanto ela roda, a aprovação publica, como em qualquer PR liberado;
+- PR fora do draft. Aprovar um PR assim, com CI verde, publica em produção; essa decisão é de uma pessoa. Se você tirar o PR do draft enquanto a revisão roda, o parecer é descartado;
 - diff acima de 300 KB;
 - tarefa de site, que exige conferência em navegador;
 - tarefa sem PR ou com PR em outro repositório;
-- entrega em que o CLI terminou duas vezes sem veredito (`review_failed` no registro). Nas execuções do Codex, o campo `verdict` de `run_failed` diz se o agente nem tentou registrar (`not_called`) ou o código da recusa do servidor. A entrega só é tentada de novo depois de uma nova entrega ou se o executor for reiniciado.
+- entrega em que o CLI terminou duas vezes sem veredito (`review_failed` no registro). Se o servidor recusar o veredito, o registro mostra `verdict_refused` com o código, e o parecer não é reenviado. A entrega só é tentada de novo depois de uma nova entrega ou se o executor for reiniciado.
 
 Só Claude e Codex revisam, e só com o CLI padrão, sem adaptador. Não há reserva de revisão: dois executores da mesma família podem gastar cota com a mesma entrega, e só o primeiro veredito vale.
 
@@ -150,7 +150,7 @@ Só Claude e Codex revisam, e só com o CLI padrão, sem adaptador. Não há res
 - A fila é consultada a cada 20 segundos, e cada família faz uma tarefa por vez.
 - Claude, Codex e Copilot usam só as ferramentas do devflow-cloud, sem terminal nem arquivos locais, e gravam apenas no repositório configurado no servidor. Os testes rodam no CI.
 - **Adaptadores não têm esse isolamento:** rodam com as permissões do seu usuário. Use só os que você confia.
-- O resultado de cada tarefa sai no registro: `delivered` quando ela vai para `REVIEW` ou `COMPLETE`, e `blocked` quando termina `BLOCKED`, pelo agente ou pelo executor. Com `--once`, `blocked` encerra com código 1; o motivo está no relatório da tarefa. Nas revisões, aparece `reviewed`, `lost` (a tarefa foi editada ou reiniciada durante a revisão) ou `review_failed`, que com `--once` também encerra com código 1.
+- O resultado de cada tarefa sai no registro: `delivered` quando ela vai para `REVIEW` ou `COMPLETE`, e `blocked` quando termina `BLOCKED`, pelo agente ou pelo executor. Com `--once`, `blocked` encerra com código 1; o motivo está no relatório da tarefa. Nas revisões, aparece `reviewed`, `lost` (a tarefa, o commit ou a situação do PR mudou durante a revisão, e nada foi gravado) ou `review_failed`, que com `--once` também encerra com código 1.
 - Depois de duas execuções sem entrega, a tarefa fica `BLOCKED`. A saída do CLI não é registrada: rode o CLI à mão para ver o motivo.
 - Se uma família falhar, o motivo aparece na hora e as outras continuam.
 
