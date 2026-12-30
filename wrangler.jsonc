@@ -98,7 +98,7 @@
     // V3 permissions and budget, not secret (docs/V3_ROUTING_CONFIG.md).
     "V3_ROUTING_CONFIG": {
       "agentGrants": {
-        "claude": { "projectId": "mandeta-devflow-v3-operation", "capabilities": ["text-generation"] }
+        "claude": { "projectId": "mandeta-devflow-v3-quality", "capabilities": ["text-generation"] }
       },
       "projects": {
         "mandeta-devflow-v3-operation": {
@@ -108,6 +108,14 @@
           // Total for the project, never renewed: five runs at their worst case, US$ 0.00638.
           "remainingBudget": { "tokens": 260800, "costUsdMicros": 6380 },
           // One generation at its worst case (GENERATION_LIMIT).
+          "estimates": [{ "agentId": "writer", "tokens": 26080, "costUsdMicros": 638, "latencyMs": 60000 }]
+        },
+        // Short tasks that test the quality of the documents.
+        "mandeta-devflow-v3-quality": {
+          "capabilities": ["text-generation"],
+          "policy": { "maxAutonomyLevel": 0, "maxTokensPerRun": 52160, "maxCostUsdMicrosPerRun": 1276, "killSwitchEnabled": false },
+          // Total for the project, never renewed: two runs at their worst case, US$ 0.002552.
+          "remainingBudget": { "tokens": 104320, "costUsdMicros": 2552 },
           "estimates": [{ "agentId": "writer", "tokens": 26080, "costUsdMicros": 638, "latencyMs": 60000 }]
         }
       }

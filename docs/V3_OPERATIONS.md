@@ -11,6 +11,7 @@ Este guia descreve os passos do operador para configurar, ativar, testar, monito
 O binding `V3_ROUTING_CONFIG` define as concessões por família (`agentGrants`), políticas (`policy`), orçamento total (`remainingBudget`) e estimativas (`estimates`) de cada projeto.
 
 - **Onde cadastrar**: em `vars` no arquivo `wrangler.jsonc` (publicado pelo deploy em `.github/workflows/deploy.yml`). Não crie uma variável ou segredo com o mesmo nome no painel da Cloudflare.
+- **Projetos configurados**: `mandeta-devflow-v3-operation` e `mandeta-devflow-v3-quality`, este só para testar a qualidade dos documentos com tarefas curtas. Cada família tem concessão em um único projeto, e a de `claude` está em `mandeta-devflow-v3-quality`: com essa credencial, um pedido em `mandeta-devflow-v3-operation` é recusado com `forbidden`. O operador usa os dois.
 - **Detalhes do schema**: veja [`docs/V3_ROUTING_CONFIG.md`](V3_ROUTING_CONFIG.md) e [`src/mcp/access.ts`](../src/mcp/access.ts).
 - **Requisitos mínimos para `start_run`**:
   - Capacidade `text-generation` no projeto e, para credenciais de agente, também na concessão da família. O operador não precisa de concessão.
@@ -46,7 +47,7 @@ Sem `V3_WORKER_URL` ou sem `V3_ORCHESTRATOR_TOKEN`, ele **sobe com os runs desli
 
 ## 3. Registrar agente, modelo e provedor no registry V3
 
-Com credencial de operador, chame `register_v3_agent` (`src/mcp/server.ts`). O agente atual é `writer`, em `mandeta-devflow-v3-operation`. O provedor, o modelo, o runtime e o worker que faltarem são criados com os IDs informados:
+Com credencial de operador, chame `register_v3_agent` (`src/mcp/server.ts`). O agente é `writer`, registrado em `mandeta-devflow-v3-operation`. Em outro projeto de `V3_ROUTING_CONFIG`, como `mandeta-devflow-v3-quality`, ele precisa de um registro próprio: a mesma chamada, com outro `project_slug`. O provedor, o modelo, o runtime e o worker que faltarem são criados com os IDs informados:
 
 ```json
 {
@@ -63,7 +64,7 @@ Com credencial de operador, chame `register_v3_agent` (`src/mcp/server.ts`). O a
 ```
 
 - **Agente que já existe:** a chamada acima não muda nada e responde `conflict` com a revisão atual em `revision`. Para atualizar, repita com `expected_revision` igual a esse número e **todos os campos**, porque a atualização substitui o registro inteiro.
-- **Conferir a rota:** chame `route_agent`, que não inicia nenhum run:
+- **Conferir a rota:** chame `route_agent`, que não inicia nenhum run. O exemplo é do operador; para conferir o `writer` de `mandeta-devflow-v3-quality`, troque `project_slug`. A credencial `claude` só pode usar `mandeta-devflow-v3-quality`:
 
 ```json
 {
@@ -105,6 +106,21 @@ O início de novos runs V3 é controlado por `V3_RUNS_ENABLED` (`src/env.ts`), q
 
 Se uma checagem falhar, não repita. Quando o impedimento acabar, consulte `run_status` de novo e volte a esta tabela, **com os mesmos IDs**: IDs novos são só para um teste novo ou para substituir um run que terminou em `failed` ou `cancelled`. Esperar não segura um run já admitido: o cron ainda pode entregá-lo ao Render. Se ele não deve avançar, cancele-o com `cancel_run`. Com `not_found` não há o que cancelar, mas a chamada original ainda pode estar em andamento e criar o run: consulte de novo depois.
 
+**Se a concessão da família mudou de projeto depois que o run foi criado** — é o caso dos runs que `claude` iniciou em `mandeta-devflow-v3-operation` — a tabela acima não basta, porque a credencial original não alcança mais o run:
+
+- **Com a credencial original:** `start_run`, `run_status`, `cancel_run` e `collect_artifacts` respondem `forbidden` com o slug antigo. Sem `project_slug`, todas usam o projeto novo: um `not_found` ali **não** prova que o run não existe, e um `start_run` pode **criar outro run** nesse projeto.
+- **Com a credencial de operador e o slug antigo:** `run_status`, `cancel_run` e `collect_artifacts` funcionam. **Não repita o `start_run`**: a família que iniciou o run faz parte do pedido, e a resposta é `conflict` com `reason: "request_mismatch"` (`findRequest`, em `src/services/runs.ts`). Se `run_status` responder `not_found`, a mesma chamada feita pelo operador não é uma repetição: ela cria um run dele.
+- **O run não depende da concessão para continuar.** O cron ainda pode entregar ao Render um run já admitido e parado, até o prazo de 2 horas após a admissão, e encerra como `failed` o que não foi admitido em 10 minutos (`sweepRuns`, em `src/services/run-delivery.ts`). Acompanhe com `run_status`; se o run não deve avançar, o operador o cancela com `cancel_run`.
+- **Para substituir um run que terminou em `failed` ou `cancelled`**, use IDs novos: o operador, no projeto antigo; a família, só no projeto da concessão atual e com uma tarefa dele.
+
+**Escolha o projeto do teste antes de começar.** Os exemplos desta seção são do **operador**, em `mandeta-devflow-v3-operation`. Com a credencial `claude`, ou para testar em `mandeta-devflow-v3-quality`, troque **tudo junto**:
+
+- `project_slug` em `route_agent`, `start_run`, `run_status` e `collect_artifacts`;
+- `taskId`, pelo número de uma tarefa desse projeto;
+- `project_id` em **todas** as consultas ao D1 desta seção: com o projeto errado, elas mostram os runs e o saldo de outro projeto. Compare o total com o `remainingBudget` do projeto escolhido.
+
+Antes do `start_run`, `route_agent` nesse projeto precisa responder `status: "selected"` com o `writer` (seção 3). Se responder `no_route`, confira primeiro se o `writer` está registrado nele.
+
 1. **Iniciar o run**: chame `start_run` com `runId` e `requestId` **nunca usados**:
 
    ```json
@@ -127,7 +143,7 @@ Se uma checagem falhar, não repita. Quando o impedimento acabar, consulte `run_
    | A resposta se perdeu, ou o run está parado | Não repita ainda: siga "Antes de repetir um `start_run`", acima |
    | O run terminou em `succeeded` | Não inicie outro: siga para o item 3. Um run novo gera e cobra de novo. Se `output` não estiver na lista, siga "`output` fora da lista", no item 3, antes de decidir por outro run. Só gere os dois IDs de novo para um teste novo, por exemplo ao religar o fluxo |
    | O run terminou em `failed` ou `cancelled` | A chamada idêntica só devolve esse resultado. Corrija a causa e, se ainda precisar do run, gere **os dois** IDs de novo |
-   | `conflict` com `reason: "request_mismatch"` | O `runId` ou o `requestId` já foi usado no mesmo projeto em um pedido diferente: mudou o outro ID, a tarefa, o agente, o runtime, o worker ou a família da credencial. **Não gere IDs novos ainda**: o run original pode ter concluído, e outro geraria e cobraria de novo. Localize-o no D1 pelo `runId` ou pelo `requestId` (consulta do passo 4 de "Parada total", na seção 6), veja o estado e siga "Antes de repetir um `start_run`", com os dados e a credencial originais. IDs novos só para um pedido que seja mesmo outro, ou para substituir um run que terminou em `failed` ou `cancelled` |
+   | `conflict` com `reason: "request_mismatch"` | O `runId` ou o `requestId` já foi usado no mesmo projeto em um pedido diferente: mudou o outro ID, a tarefa, o agente, o runtime, o worker ou a família da credencial. **Não gere IDs novos ainda**: o run original pode ter concluído, e outro geraria e cobraria de novo. Localize-o no D1 pelo `runId` ou pelo `requestId` (consulta do passo 4 de "Parada total", na seção 6), veja o estado e siga "Antes de repetir um `start_run`", com os dados e a credencial originais, salvo se a concessão da família mudou de projeto: esse caso também está lá. IDs novos só para um pedido que seja mesmo outro, ou para substituir um run que terminou em `failed` ou `cancelled` |
    | Erro `not_configured` | O Worker recusou o pedido antes de consultar ou criar o run. Veja "O run não avança", na seção 7 |
 
 2. **Acompanhar**: chame `run_status` com `version`, `project_slug`, `runId` e `requestId`. O campo `state` pode ser `queued`, `running`, `checkpointed`, `succeeded`, `failed` ou `cancelled`. **O teste só passa com `succeeded`.** O motivo de uma falha não vem na resposta: veja `failureCode` no log `v3.run.finished` (`npx wrangler tail`, ou Logs do Worker no painel da Cloudflare) ou consulte o D1:

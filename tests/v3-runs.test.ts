@@ -732,21 +732,23 @@ describe("delivery and sweep", () => {
 });
 
 describe("the V3_ROUTING_CONFIG of production", () => {
-  const PROJECT = "mandeta-devflow-v3-operation";
+  const PROJECT = "mandeta-devflow-v3-quality";
+  const OPERATION = "mandeta-devflow-v3-operation";
   // The tests load the variables of wrangler.jsonc.
   const deployed = () => ({ ...base, V3_ROUTING_CONFIG: (env as unknown as { V3_ROUTING_CONFIG: unknown }).V3_ROUTING_CONFIG }) as AppEnv;
 
-  it("covers five runs of the writer at their worst case", () => {
-    const routing = resolveRoutingContext(deployed(), "claude", PROJECT, [RUN_CAPABILITY]);
+  it.each([[OPERATION, 5], [PROJECT, 2]])("covers in %s %i runs of the writer at their worst case", (slug, runs) => {
+    const routing = resolveRoutingContext(deployed(), undefined, slug, [RUN_CAPABILITY]);
     expect(routing.policy).toMatchObject({ maxTokensPerRun: RUN_RESERVATION.tokens, maxCostUsdMicrosPerRun: RUN_RESERVATION.costUsdMicros });
-    expect(routing.remainingBudget).toEqual({ tokens: RUN_RESERVATION.tokens * 5, costUsdMicros: RUN_RESERVATION.costUsdMicros * 5 });
+    expect(routing.remainingBudget).toEqual({ tokens: RUN_RESERVATION.tokens * runs, costUsdMicros: RUN_RESERVATION.costUsdMicros * runs });
     expect(routing.estimates).toEqual([expect.objectContaining({ agentId: "writer", ...GENERATION_LIMIT })]);
   });
 
   it("grants only text generation, only to claude and only in that project", () => {
     const refused = expect.objectContaining({ code: "forbidden" });
     expect(() => resolveRoutingContext(deployed(), "codex", undefined, [RUN_CAPABILITY])).toThrow(refused);
-    expect(() => resolveRoutingContext(deployed(), "claude", "mandeta-devflow-mcp", [RUN_CAPABILITY])).toThrow(refused);
+    expect(resolveRoutingContext(deployed(), "claude", undefined, [RUN_CAPABILITY]).policy.projectId).toBe(PROJECT);
+    expect(() => resolveRoutingContext(deployed(), "claude", OPERATION, [RUN_CAPABILITY])).toThrow(refused);
     expect(() => resolveRoutingContext(deployed(), "claude", undefined, ["review"])).toThrow(refused);
   });
 
