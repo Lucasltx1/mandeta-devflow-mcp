@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
-import { DevflowClient, runAll } from "./runner.ts";
+import { DevflowClient, isFailure, runAll } from "./runner.ts";
 import { FatalError, ProtocolError, ToolRefusal } from "./worker.ts";
 
 /** Real HTTP and MCP, stateless like the Worker. `down` makes the next requests fail. */
@@ -64,3 +64,12 @@ test("a rejected or foreign credential is fatal", () => withServer(async url => 
   await assert.rejects(new DevflowClient("codex", "bad", url).call("project_status", {}), FatalError);
   await assert.rejects(new DevflowClient("claude", "good", url).call("project_status", {}), FatalError);
 }));
+
+test("a blocked task fails a --once run, and a watching runner only for its own faults", () => {
+  assert.equal(isFailure("blocked", true), true);
+  assert.equal(isFailure("blocked", false), false);
+  for (const once of [true, false]) {
+    for (const outcome of ["misconfigured", "refused"] as const) assert.equal(isFailure(outcome, once), true, outcome);
+    for (const outcome of ["idle", "delivered", "quota", "lost", "stopped"] as const) assert.equal(isFailure(outcome, once), false, outcome);
+  }
+});
