@@ -45,6 +45,8 @@ export const POLL_MS = 20_000;
 export const REVIEW_POLL_MS = 60_000;
 /** Around 75 thousand tokens, which the models still read with room for the files. */
 const MAX_DIFF_BYTES = 300_000;
+/** How long an opinion waits for the server or GitHub to come back; past that, the other reviews matter more. */
+const OPINION_WAIT_MS = 3_600_000;
 /** Well below any lease, so that a missed renewal or two costs nothing. */
 export const RENEW_MS = 120_000;
 const RETRY_MS = 5_000;
@@ -79,7 +81,8 @@ const briefAnswer = z.object({
 });
 type Brief = z.infer<typeof briefAnswer>;
 const briefsAnswer = z.object({ tasks: z.array(briefAnswer) });
-const verdictAnswer = z.object({});
+/** Set when the verdict is recorded but its comment, which the merge needs, did not reach the pull request. */
+const verdictAnswer = z.object({ commentError: z.string().nullish() });
 /** Approving a pull request that is out of draft merges and deploys it, and nobody asked for these reviews. */
 const openDraft = (pull: z.infer<typeof diffAnswer>): boolean => pull.state === "open" && pull.draft;
 
@@ -157,13 +160,13 @@ async function claimFirst(o: WorkerOptions, tasks: readonly number[], leaseTtlSe
  * Sends a category, never the provider's text. Repeated once when old locks could not be released.
  * In watch mode an outage only delays it: without the report the task would stay with a family that cannot work.
  */
-/** For what must not be lost: a watching runner waits out any outage, and gives up only when stopped or answered with an error. */
-async function untilAnswered<T>(o: WorkerOptions, send: () => Promise<T>): Promise<T> {
+/** For what must not be lost: a watching runner waits out an outage, until stopped, answered with an error or past `deadline`. */
+async function untilAnswered<T>(o: WorkerOptions, send: () => Promise<T>, deadline = Infinity): Promise<T> {
   for (;;) {
     try {
       return await send();
     } catch (error) {
-      if (isFinal(error) || o.once || o.signal.aborted) throw error;
+      if (isFinal(error) || o.once || o.signal.aborted || o.now() >= deadline) throw error;
       await o.sleep(MAX_SLEEP_MS, o.signal);
     }
   }
@@ -268,24 +271,31 @@ async function prepareReview(o: WorkerOptions, item: QueuedReview): Promise<Prep
  * checked again on each attempt, because an outage may last; after one, the answer to a verdict already sent may be missing.
  */
 async function recordOpinion(o: WorkerOptions, item: QueuedReview, { request, rounds }: PreparedReview, opinion: Opinion): Promise<Outcome> {
+  const feedback = `${opinion.feedback}\n\nParecer de ${o.family}, gravado pelo executor local.`;
+  // Another reviewer may have answered while this one waited, so the text tells whose verdict was recorded.
+  const recorded = (task: Brief | undefined) => task?.reviewFeedback === feedback && (task.status === "COMPLETE" || (task.reviewRounds ?? 0) > rounds);
   let sent = false;
   const attempt = async (): Promise<Outcome> => {
     const task = await readBrief(o, item);
-    if (sent && task !== undefined && (task.status === "COMPLETE" || (task.reviewRounds ?? 0) > rounds)) return "reviewed";
+    if (sent && recorded(task)) return "reviewed";
     if (!sameDelivery(task, item)) return "lost";
     const pull = await ask(o, "get_pr_diff", { number: item.prNumber, max_bytes: 1024 }, diffAnswer);
     if (!openDraft(pull) || pull.headSha !== request.headSha) return "lost";
     sent = true;
-    await ask(o, "review_task", {
-      project_slug: item.projectSlug, task: item.task, agent: o.family, head_sha: request.headSha, verdict: opinion.verdict,
-      feedback: `${opinion.feedback}\n\nParecer de ${o.family}, gravado pelo executor local.`,
+    const { commentError } = await ask(o, "review_task", {
+      project_slug: item.projectSlug, task: item.task, agent: o.family, head_sha: request.headSha, verdict: opinion.verdict, feedback,
     }, verdictAnswer);
+    if (commentError) o.log({ event: "verdict_not_published", project: item.projectSlug, task: item.task, pr: item.prNumber });
     return "reviewed";
   };
   try {
-    return await untilAnswered(o, () => persist(o, "review_task", attempt));
+    return await untilAnswered(o, () => persist(o, "review_task", attempt), o.now() + OPINION_WAIT_MS);
   } catch (error) {
-    if (!(error instanceof ToolRefusal)) throw error;
+    if (isFinal(error) && !(error instanceof ToolRefusal)) throw error;
+    if (!(error instanceof ToolRefusal)) {
+      o.log({ event: "verdict_not_recorded", project: item.projectSlug, task: item.task });
+      return "review_failed";
+    }
     o.log({ event: "verdict_refused", project: item.projectSlug, task: item.task, code: error.code });
     return "review_failed";
   }

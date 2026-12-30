@@ -335,7 +335,7 @@ test("a stop during a killed run leaves the task to the lease instead of blockin
 
 // ---- reviews ----
 const SHA = "a".repeat(40);
-interface Delivery { projectSlug: string; task: number; prNumber: number; updatedAt: number; status?: string; reviewRounds?: number; pull?: Record<string, unknown> }
+interface Delivery { projectSlug: string; task: number; prNumber: number; updatedAt: number; status?: string; reviewRounds?: number; reviewFeedback?: string; pull?: Record<string, unknown> }
 
 /** DevFlow with deliveries waiting for a verdict, and no task to claim unless given. */
 function reviewServer(deliveries: Delivery[], overrides: Parameters<typeof fakeServer>[1] = {}, tasks: Task[] = []) {
@@ -345,13 +345,13 @@ function reviewServer(deliveries: Delivery[], overrides: Parameters<typeof fakeS
     review_queue: args => ({ reviews: deliveries.filter(d => waiting(d) && (args.project_slug === undefined || args.project_slug === d.projectSlug)), next: null }),
     get_pr_diff: args => ({ headSha: SHA, state: "open", draft: true, truncated: false, diff: `diff of ${String(args.number)}`, ...deliveries.find(d => d.prNumber === args.number)!.pull }),
     project_status: args => args.detail === true
-      ? { tasks: deliveries.filter(d => d.projectSlug === args.project_slug).map(d => ({ seq: d.task, status: d.status ?? "REVIEW", updatedAt: d.updatedAt, reviewRounds: d.reviewRounds ?? 0, title: "Title", acceptance: ["criterion"], report: "did it" })) }
+      ? { tasks: deliveries.filter(d => d.projectSlug === args.project_slug).map(d => ({ seq: d.task, status: d.status ?? "REVIEW", updatedAt: d.updatedAt, reviewRounds: d.reviewRounds ?? 0, reviewFeedback: d.reviewFeedback ?? null, title: "Title", acceptance: ["criterion"], report: "did it" })) }
       : base.mcp.call("project_status", args),
     review_task: args => {
       const item = deliveries.find(d => d.projectSlug === args.project_slug && d.task === args.task)!;
       if ((item.status ?? "REVIEW") !== "REVIEW") throw new ToolRefusal("review_task", "conflict");
-      Object.assign(item, args.verdict === "APPROVED" ? { status: "COMPLETE" } : { status: "PENDING", reviewRounds: (item.reviewRounds ?? 0) + 1 }, { updatedAt: item.updatedAt + 1 });
-      return { task: {} };
+      Object.assign(item, args.verdict === "APPROVED" ? { status: "COMPLETE" } : { status: "PENDING", reviewRounds: (item.reviewRounds ?? 0) + 1 }, { updatedAt: item.updatedAt + 1, reviewFeedback: args.feedback });
+      return { task: {}, commentError: null };
     },
     ...overrides,
   });
@@ -577,4 +577,38 @@ test("a review cut short by the quota is tried again after the cooldown", async 
   const stop = new AbortController();
   await runFamily({ ...opts, signal: stop.signal, log: entry => { opts.log(entry); if (entry.event === "reviewed") stop.abort(); }, sleep: async (ms, signal) => { if (opts.now() > NOW + 40 * 86_400_000) stop.abort(); await opts.sleep(ms, signal); } });
   assert.equal(runs, 2);
+});
+
+test("another reviewer's verdict is not taken for the one that failed to arrive", async () => {
+  for (const other of [{ status: "COMPLETE" }, { status: "PENDING", reviewRounds: 1 }]) {
+    const item = delivery();
+    const { mcp } = reviewServer([item], { review_task: () => { Object.assign(item, other, { reviewFeedback: "someone else" }); throw new Error("network"); } });
+    const opts = options(mcp, noTask, { review: async () => opinion("APPROVED", []) });
+    assert.equal(await runFamily(opts), "lost");
+    assert.ok(!opts.logs.some(entry => entry.event === "shallow_review"));
+  }
+});
+
+test("tells when a recorded verdict did not reach the pull request, without the error text", async () => {
+  const { mcp } = reviewServer([delivery()], { review_task: () => ({ task: {}, commentError: "secret detail" }) });
+  const opts = options(mcp, noTask, { review: async () => opinion() });
+  assert.equal(await runFamily(opts), "reviewed");
+  assert.ok(opts.logs.some(entry => entry.event === "verdict_not_published" && entry.pr === 9));
+  assert.ok(!JSON.stringify(opts.logs).includes("secret detail"));
+});
+
+test("an opinion that cannot be recorded for an hour gives way to the next delivery", async () => {
+  const stuck = delivery(), next = delivery({ task: 5, prNumber: 10 });
+  const server = reviewServer([stuck, next]);
+  let runs = 0;
+  const { mcp } = reviewServer([stuck, next], {
+    get_pr_diff: args => { if (args.number === 9 && runs > 0) throw new Error("GitHub 403"); return server.mcp.call("get_pr_diff", args); },
+  });
+  const opts = options(mcp, noTask, { ...watching(3000), review: async () => { runs += 1; return opinion(); } });
+  const stop = new AbortController();
+  const start = opts.now();
+  await runFamily({ ...opts, signal: stop.signal, log: entry => { opts.log(entry); if (entry.event === "reviewed") stop.abort(); }, sleep: async (ms, signal) => { if (opts.now() > start + 86_400_000) stop.abort(); await opts.sleep(ms, signal); } });
+  assert.equal(next.status, "COMPLETE");
+  assert.equal(runs, 2);
+  assert.ok(opts.logs.some(entry => entry.event === "verdict_not_recorded" && entry.task === 4));
 });

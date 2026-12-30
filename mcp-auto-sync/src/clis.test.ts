@@ -120,6 +120,7 @@ test("reads an opinion only from the agent's last message, about the reviewed co
   for (const [name, result] of Object.entries({
     "an earlier message": out(said(good), said("Desisto.")),
     "a tool's answer": out(tool),
+    "a message before more reading": out(said(good), tool),
     "another commit": out(said(good.replace(sha, other))),
     "two verdicts": out(said(`${good}\nVERDICT ${sha} CHANGES_REQUESTED`)),
     "no feedback": out(said(`VERDICT ${sha} APPROVED\n`)),

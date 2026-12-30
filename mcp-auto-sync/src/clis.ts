@@ -181,14 +181,16 @@ export interface Opinion {
   readonly feedback: string;
 }
 
-/** The agent's last message; what its tools returned is never part of it. */
+/** The message the agent ended with: not what its tools returned, nor a message followed by another call. */
 function finalMessage(family: string, result: CliResult): string {
   const texts = result.stdout.split("\n").flatMap(line => {
     if (!line.startsWith("{")) return [];
     try {
       const event = JSON.parse(line) as { type?: string; item?: { type?: string; text?: unknown }; is_error?: unknown; result?: unknown };
       if (family === "claude") return event.is_error === false && typeof event.result === "string" ? [event.result] : [];
-      return event.type === "item.completed" && event.item?.type === "agent_message" && typeof event.item.text === "string" ? [event.item.text] : [];
+      if (event.type !== "item.completed") return [];
+      if (event.item?.type === "mcp_tool_call") return [""];
+      return event.item?.type === "agent_message" && typeof event.item.text === "string" ? [event.item.text] : [];
     } catch {
       return [];
     }
