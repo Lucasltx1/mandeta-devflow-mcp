@@ -35,6 +35,8 @@ const DEVFLOW = "devflow-cloud";
 const CLAUDE_MCP = fileURLToPath(new URL("./claude-mcp.json", import.meta.url));
 const COPILOT_MCP = fileURLToPath(new URL("../../cloud-agents/copilot/mcp-config.json", import.meta.url));
 const MAX_OUTPUT = 1_000_000;
+/** What is kept of each text in a tool call: enough for an error, without the files it read. */
+const MAX_CALL_TEXT = 500;
 const BUILTIN = new Set(["claude", "codex", "copilot"]);
 
 export const envPrefix = (family: string): string => `DEVFLOW_${family.toUpperCase().replaceAll("-", "_")}`;
@@ -179,11 +181,12 @@ export function verdictProblem(family: string, result: CliResult): string | null
   return /^(invalid_input|not_found|conflict|forbidden|internal_error):/.exec(text)?.[1] ?? "unknown";
 }
 
-/** An approval by an agent that opened no file. Only Codex shows its calls, so for the others this is always false. */
+/** An approval by an agent that had opened no file by then. Only Codex shows its calls, so for the others this is always false. */
 export function approvedUnread(family: string, result: CliResult): boolean {
   if (family !== "codex") return false;
   const done = codexCalls(result).filter(call => !call.error && call.status !== "failed");
-  return done.some(call => call.tool === "review_task" && call.arguments?.verdict === "APPROVED") && !done.some(call => call.tool === "get_file");
+  const approval = done.findIndex(call => call.tool === "review_task" && call.arguments?.verdict === "APPROVED");
+  return approval !== -1 && !done.slice(0, approval).some(call => call.tool === "get_file");
 }
 
 function modelArgs(flag: string, family: string, env: Env): string[] {
@@ -240,13 +243,30 @@ function killTree(pid: number): void {
   }
 }
 
+/** One line of output, with the long texts of a tool call cut: a review reads whole files, which would push its first calls out. */
+function compactCall(line: string): string {
+  if (!line.includes('"mcp_tool_call"')) return line;
+  try {
+    const event = JSON.parse(line) as { item?: CodexCall };
+    if (event.item?.type !== "mcp_tool_call") return line;
+    return JSON.stringify(event, (_key, value: unknown) => typeof value === "string" ? value.slice(0, MAX_CALL_TEXT) : value);
+  } catch {
+    return line;
+  }
+}
+
 export function runCli(launch: Launch, options: { env: NodeJS.ProcessEnv; cwd: string; timeoutMs: number; signal?: AbortSignal }): Promise<CliResult> {
   return new Promise(resolve => {
     const child = spawn(launch.file, launch.args, {
       env: options.env, cwd: options.cwd, shell: false, windowsHide: true, detached: process.platform !== "win32", stdio: "pipe",
     });
-    let stdout = "", stderr = "", timedOut = false;
-    child.stdout.setEncoding("utf8").on("data", (chunk: string) => { stdout = (stdout + chunk).slice(-MAX_OUTPUT); });
+    let stdout = "", partial = "", stderr = "", timedOut = false;
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+      const end = chunk.lastIndexOf("\n") + 1;
+      if (end === 0) { partial = (partial + chunk).slice(-MAX_OUTPUT); return; }
+      stdout = (stdout + (partial + chunk.slice(0, end)).split("\n").map(compactCall).join("\n")).slice(-MAX_OUTPUT);
+      partial = chunk.slice(end);
+    });
     child.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr = (stderr + chunk).slice(-MAX_OUTPUT); });
     child.stdin.on("error", () => { /* the CLI exited before reading its prompt; its exit code tells why */ });
     child.stdin.end(launch.stdin);
@@ -257,7 +277,7 @@ export function runCli(launch: Launch, options: { env: NodeJS.ProcessEnv; cwd: s
     const finish = (code: number | null) => {
       clearTimeout(timer);
       options.signal?.removeEventListener("abort", stop);
-      resolve({ code, stdout, stderr, timedOut });
+      resolve({ code, stdout: (stdout + partial).slice(-MAX_OUTPUT), stderr, timedOut });
     };
     child.once("error", () => finish(null));
     child.once("close", finish);

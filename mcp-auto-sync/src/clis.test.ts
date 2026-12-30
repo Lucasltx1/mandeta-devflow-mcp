@@ -114,6 +114,7 @@ test("spots an approval given without opening a file", () => {
   assert.equal(approvedUnread("codex", out(call("project_status"), verdict("APPROVED"))), true);
   assert.equal(approvedUnread("codex", out(call("get_file", { status: "failed" }), verdict("APPROVED"))), true);
   assert.equal(approvedUnread("codex", out(call("get_file"), verdict("APPROVED"))), false);
+  assert.equal(approvedUnread("codex", out(verdict("APPROVED"), call("get_file"))), true); // read too late
   assert.equal(approvedUnread("codex", out(verdict("CHANGES_REQUESTED"))), false);
   assert.equal(approvedUnread("codex", out(verdict("APPROVED", { status: "failed" }))), false);
   assert.equal(approvedUnread("claude", out(verdict("APPROVED"))), false);
@@ -148,6 +149,23 @@ test("captures output, exit code and stdin", async () => {
   const result = await runCli(node("process.stdin.on('data',d=>process.stdout.write(d));process.stdin.on('end',()=>{console.error('bad');process.exitCode=3})", "olá"),
     { env: process.env, cwd: tmpdir(), timeoutMs: 20_000 });
   assert.deepEqual(result, { code: 3, stdout: "olá", stderr: "bad\n", timedOut: false });
+});
+
+test("a long review keeps its first calls, and other output stays as it was", async () => {
+  const script = `
+    const call = (tool, extra) => console.log(JSON.stringify({ type: "item.completed", item: { type: "mcp_tool_call", tool, error: null, status: "completed", ...extra } }));
+    console.log("plain é " + "y".repeat(600));
+    call("get_file", { result: { content: [{ type: "text", text: "x".repeat(400000) }] } });
+    for (let i = 0; i < 4; i++) call("search_code", { result: { content: [{ type: "text", text: "x".repeat(400000) }] } });
+    call("review_task", { arguments: { verdict: "APPROVED" } });
+    process.stdout.write("no newline at the end");`;
+  const result = await runCli(node(script), { env: process.env, cwd: tmpdir(), timeoutMs: 20_000 });
+  assert.equal(result.code, 0);
+  assert.equal(result.stdout.split('"get_file"').length, 2);
+  assert.equal(approvedUnread("codex", result), false);
+  assert.ok(result.stdout.startsWith(`plain é ${"y".repeat(600)}\n`));
+  assert.ok(result.stdout.endsWith("no newline at the end"));
+  assert.ok(result.stdout.length < 10_000);
 });
 
 test("a missing executable is a failure, not a crash", async () => {

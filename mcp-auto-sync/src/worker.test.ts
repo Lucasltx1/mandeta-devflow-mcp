@@ -335,7 +335,7 @@ test("a stop during a killed run leaves the task to the lease instead of blockin
 
 // ---- reviews ----
 const SHA = "a".repeat(40);
-interface Delivery { projectSlug: string; task: number; prNumber: number; updatedAt: number; status?: string; pull?: Record<string, unknown> }
+interface Delivery { projectSlug: string; task: number; prNumber: number; updatedAt: number; status?: string; reviewRounds?: number; pull?: Record<string, unknown> }
 
 /** DevFlow with deliveries waiting for a verdict, and no task to claim unless given. */
 function reviewServer(deliveries: Delivery[], overrides: Parameters<typeof fakeServer>[1] = {}, tasks: Task[] = []) {
@@ -345,7 +345,7 @@ function reviewServer(deliveries: Delivery[], overrides: Parameters<typeof fakeS
     review_queue: args => ({ reviews: deliveries.filter(d => waiting(d) && (args.project_slug === undefined || args.project_slug === d.projectSlug)), next: null }),
     get_pr_diff: args => ({ headSha: SHA, state: "open", draft: true, truncated: false, diff: `diff of ${String(args.number)}`, ...deliveries.find(d => d.prNumber === args.number)!.pull }),
     project_status: args => args.detail === true
-      ? { tasks: deliveries.filter(d => d.projectSlug === args.project_slug).map(d => ({ seq: d.task, status: d.status ?? "REVIEW", updatedAt: d.updatedAt, title: "Title", acceptance: ["criterion"], report: "did it" })) }
+      ? { tasks: deliveries.filter(d => d.projectSlug === args.project_slug).map(d => ({ seq: d.task, status: d.status ?? "REVIEW", updatedAt: d.updatedAt, reviewRounds: d.reviewRounds ?? 0, title: "Title", acceptance: ["criterion"], report: "did it" })) }
       : base.mcp.call("project_status", args),
     ...overrides,
   });
@@ -377,7 +377,7 @@ test("reviews a waiting delivery with its criteria, report and whole diff, befor
 test("without a project it reviews in every project and never asks for tasks", async () => {
   const item = delivery({ projectSlug: "other" });
   const { mcp, named } = reviewServer([item]);
-  assert.equal(await runFamily(options(mcp, noTask, { project: null, review: async () => { item.status = "PENDING"; return OK; } })), "reviewed");
+  assert.equal(await runFamily(options(mcp, noTask, { project: null, review: async () => { item.status = "PENDING"; item.reviewRounds = 1; return OK; } })), "reviewed");
   assert.equal(await runFamily(options(mcp, noTask, { project: null, review: async () => assert.fail("nothing to review") })), "idle");
   assert.deepEqual(named("review_queue"), [{}, {}]);
   assert.equal(named("executor_poll").length, 0);
@@ -536,4 +536,18 @@ test("a task edited during its review is not reported as reviewed", async () => 
   const review = async () => { runs += 1; item.updatedAt = 200; return OK; };
   assert.equal(await runFamily(options(reviewServer([item]).mcp, noTask, { review })), "lost");
   assert.equal(runs, 1);
+});
+
+test("only a recorded verdict counts as reviewed, not a reset", async () => {
+  for (const [change, outcome] of [
+    [{ status: "PENDING" }, "lost"], // a reset clears the rounds and records nothing
+    [{ status: "PENDING", reviewRounds: 2 }, "reviewed"],
+    [{ status: "BLOCKED", reviewRounds: 2 }, "reviewed"],
+    [{ status: "REVIEW", reviewRounds: 2, updatedAt: 300 }, "reviewed"], // returned and already delivered again
+    [{ status: "COMPLETE" }, "reviewed"],
+  ] as const) {
+    const item = delivery({ reviewRounds: 1 });
+    const review = async () => { item.reviewRounds = 0; Object.assign(item, { updatedAt: 200, ...(outcome === "reviewed" ? { reviewRounds: 1 } : {}) }, change); return OK; };
+    assert.equal(await runFamily(options(reviewServer([item]).mcp, noTask, { review })), outcome, JSON.stringify(change));
+  }
 });
